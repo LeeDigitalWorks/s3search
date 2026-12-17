@@ -691,6 +691,16 @@ pub enum PreparedRaBitQTables<const BITS: usize> {
 }
 
 impl<const BITS: usize> PreparedRaBitQTables<BITS> {
+    /// Returns heap bytes retained by this prepared table variant.
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::BitPlane(_) => 0,
+            Self::NibbleF32(t) => t.heap_bytes(),
+            Self::FallbackF64(t) => t.heap_bytes(),
+        }
+    }
+
     /// Allocates a boxed reusable `BitPlane` buffer to fill in place across clusters.
     #[must_use]
     pub fn boxed_empty_bitplane() -> Box<Self> {
@@ -911,6 +921,39 @@ impl<const RABITQ_BITS: usize> ClusterScoringScratch<RABITQ_BITS> {
             rabitq_tables: None,
             rabitq_scratch: Vec::new(),
         }
+    }
+
+    /// Returns exact retained heap bytes across all internal vectors and lookup tables.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        let vecs = self
+            .relative
+            .capacity()
+            .saturating_mul(core::mem::size_of::<f64>())
+            .saturating_add(
+                self.relative_f32
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<f32>()),
+            )
+            .saturating_add(
+                self.scaled_query
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<f32>()),
+            )
+            .saturating_add(
+                self.one_bit_tables
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<([f64; 16], [f64; 16])>()),
+            )
+            .saturating_add(
+                self.rabitq_scratch
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<f32>()),
+            );
+        let tables = self.rabitq_tables.as_deref().map_or(0, |t| {
+            core::mem::size_of_val(t).saturating_add(t.heap_bytes())
+        });
+        vecs.saturating_add(tables)
     }
 
     /// Pre-sizes scratch buffers for repeated scoring under `(encoding, dimension)`.

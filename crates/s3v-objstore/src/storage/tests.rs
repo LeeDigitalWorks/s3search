@@ -1082,7 +1082,7 @@ async fn shared_budget_keeps_adapter_prepared_upload_ownership() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn write_deadline_is_unknown_and_read_deadline_is_dependency_error() {
+async fn write_deadline_is_unknown_and_active_saturation_read_deadline_is_capacity_error() {
     let store =
         ObjectStoreBlob::with_limits(Arc::new(InMemory::new()), 1, Duration::from_millis(1))
             .unwrap();
@@ -1098,7 +1098,7 @@ async fn write_deadline_is_unknown_and_read_deadline_is_dependency_error() {
     ));
     assert!(matches!(
         store.get(&reference).await,
-        Err(Error::Dependency(message)) if message == "object read deadline exceeded"
+        Err(Error::Capacity(message)) if message == "object read admission exhausted"
     ));
     let sibling =
         ObjectStoreBlob::with_limits(Arc::new(InMemory::new()), 1, Duration::from_millis(1))
@@ -1106,7 +1106,7 @@ async fn write_deadline_is_unknown_and_read_deadline_is_dependency_error() {
             .with_shared_io_budget(&store.io_budget());
     assert!(matches!(
         sibling.get(&reference).await,
-        Err(Error::Dependency(message)) if message == "object read deadline exceeded"
+        Err(Error::Capacity(message)) if message == "object read admission exhausted"
     ));
     assert!(sibling.shares_io_budget(&store.io_budget()));
     let id = IndexId {
@@ -5115,4 +5115,209 @@ async fn indexing_visit_uses_background_pending_lane_without_starving_foreground
         vec![Bytes::from_static(b"bg-1"), Bytes::from_static(b"bg-2")]
     );
     assert_eq!(budget.available_pending(), 8);
+}
+
+#[tokio::test(start_paused = true)]
+async fn active_permit_saturation_timeout_on_get_and_ranges_returns_capacity_with_zero_provider_gets()
+ {
+    let backend = Arc::new(CountingRemoteStore {
+        inner: InMemory::new(),
+        gets: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let store = ObjectStoreBlob::with_limits(backend.clone(), 1, Duration::from_millis(5)).unwrap();
+    let key = "v1/tenants/synthetic/indexes/index/checkpoints/active-cap";
+    let payload = Bytes::from_static(b"payload-for-active-saturation");
+    let reference = store.put(key, payload).await.unwrap();
+    backend.gets.store(0, std::sync::atomic::Ordering::SeqCst);
+
+    let _active = store.permits.acquire().await.unwrap();
+    assert!(matches!(
+        store.get(&reference).await,
+        Err(Error::Capacity(msg)) if msg == "object read admission exhausted"
+    ));
+    assert_eq!(backend.gets.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    assert!(matches!(
+        store
+            .get_plaintext_ranges(&reference, std::slice::from_ref(&(0..4)))
+            .await,
+        Err(Error::Capacity(msg)) if msg == "object read admission exhausted"
+    ));
+    assert_eq!(backend.gets.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn busy_resident_nvme_yields_once_and_hits_disk_without_remote_get() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(CountingRemoteStore {
+        inner: InMemory::new(),
+        gets: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let observer = Arc::new(CacheObservations::default());
+    let store = ObjectStoreBlob::with_limits(backend.clone(), 4, Duration::from_secs(2))
+        .unwrap()
+        .with_encryption(Arc::new(ChunkedTestCipher))
+        .with_metrics(observer.clone())
+        .with_checkpoint_disk_cache_concurrency(1)
+        .with_checkpoint_disk_cache_limits(
+            dir.path(),
+            CheckpointDiskCacheLimits {
+                capacity_bytes: 1024 * 1024,
+                minimum_available_bytes: 0,
+            },
+        )
+        .unwrap();
+
+    let key = "v1/tenants/synthetic/indexes/index/checkpoints/busy-yield";
+    let plaintext = Bytes::from(vec![0x5Au8; 64 * 1024]);
+    let reference = store.put(key, plaintext.clone()).await.unwrap();
+    assert_eq!(store.get(&reference).await.unwrap(), plaintext);
+    store.checkpoint_disk_cache_idle().await;
+    let disk = store.checkpoint_disk.as_ref().unwrap();
+    assert!(disk.contains_digest(&reference));
+
+    // Saturate the single NVMe permit so get() hits Busy, parks on acquire_busy_slot,
+    // and hits NVMe directly once the permit is released.
+    backend.gets.store(0, std::sync::atomic::Ordering::SeqCst);
+    observer.events.lock().unwrap().clear();
+    let permit = disk.operations_for_test().try_acquire_owned().unwrap();
+    let mut get_fut = std::pin::pin!(store.get(&reference));
+    assert!(futures::poll!(&mut get_fut).is_pending());
+    let saw_busy = observer.events.lock().unwrap().contains(&("read", "busy"));
+    drop(permit);
+    assert!(saw_busy);
+    assert_eq!(get_fut.await.unwrap(), plaintext);
+    assert_eq!(backend.gets.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(observer.events.lock().unwrap().contains(&("read", "hit")));
+
+    // Same for get_plaintext_ranges(): NVMe busy parks on acquire_busy_slot and serves from NVMe.
+    observer.events.lock().unwrap().clear();
+    let permit = disk.operations_for_test().try_acquire_owned().unwrap();
+    let mut ranges_fut =
+        std::pin::pin!(store.get_plaintext_ranges(&reference, std::slice::from_ref(&(0..32))));
+    assert!(futures::poll!(&mut ranges_fut).is_pending());
+    let saw_busy = observer.events.lock().unwrap().contains(&("read", "busy"));
+    drop(permit);
+    assert!(saw_busy);
+    let slices = ranges_fut.await.unwrap();
+    assert_eq!(slices, vec![plaintext.slice(0..32)]);
+    assert_eq!(backend.gets.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(observer.events.lock().unwrap().contains(&("read", "hit")));
+}
+
+#[tokio::test]
+async fn foreground_cold_read_backend_routes_query_lane_and_clears_on_routed_backends() {
+    let mut store = ObjectStoreBlob::s3_with_pool_limit(
+        S3Config {
+            endpoint: "http://127.0.0.1:9000".into(),
+            region: "us-east-1".into(),
+            bucket: "synthetic".into(),
+            access_key_id: "synthetic_ak".into(),
+            secret_access_key: "synthetic_sk".into(),
+            allow_http: true,
+            virtual_hosted_style: false,
+        },
+        Some(4),
+    )
+    .unwrap();
+    let fg = store
+        .foreground_backend
+        .clone()
+        .expect("s3 constructor must configure foreground_backend");
+    assert!(Arc::ptr_eq(store.cold_read_backend(), &store.backend));
+    let routed_fg = with_io_owner(IoOwner::HotQuery, async {
+        Arc::ptr_eq(store.cold_read_backend(), &fg)
+    })
+    .await;
+    assert!(routed_fg);
+    let routed_bg = with_io_owner(IoOwner::CheckpointBuild, async {
+        Arc::ptr_eq(store.cold_read_backend(), &store.backend)
+    })
+    .await;
+    assert!(routed_bg);
+
+    let custom_reads = Arc::new(InMemory::new());
+    let custom_cond = Arc::new(InMemory::new());
+    store = store.with_routed_backends(custom_reads.clone(), custom_cond);
+    assert!(store.foreground_backend.is_none());
+    let routed_after = with_io_owner(IoOwner::HotQuery, async {
+        Arc::ptr_eq(
+            store.cold_read_backend(),
+            &(custom_reads as Arc<dyn ObjectStore>),
+        )
+    })
+    .await;
+    assert!(routed_after);
+}
+
+#[tokio::test(start_paused = true)]
+async fn get_plaintext_ranges_fallback_shares_single_busy_window_with_open_range_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(CountingRemoteStore {
+        inner: InMemory::new(),
+        gets: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let observer = Arc::new(CacheObservations::default());
+    let store = ObjectStoreBlob::with_limits(backend.clone(), 4, Duration::from_secs(2))
+        .unwrap()
+        .with_encryption(Arc::new(ChunkedTestCipher))
+        .with_metrics(observer.clone())
+        .with_checkpoint_disk_cache_concurrency(1)
+        .with_checkpoint_disk_cache_limits(
+            dir.path(),
+            CheckpointDiskCacheLimits {
+                capacity_bytes: 1024 * 1024,
+                minimum_available_bytes: 0,
+            },
+        )
+        .unwrap();
+
+    let legacy_key = "v1/tenants/synthetic/indexes/index/checkpoints/legacy-busy-fallback";
+    let legacy_pt = Bytes::from(vec![0x3Cu8; 1024]);
+    let legacy_ctx = encryption_context(legacy_key).unwrap();
+    let legacy_encoded = ChunkedTestCipher::encode_legacy(&legacy_ctx, &legacy_pt);
+    backend
+        .inner
+        .put(&Path::from(legacy_key), legacy_encoded.clone().into())
+        .await
+        .unwrap();
+    let legacy_ref = ObjectRef {
+        key: legacy_key.into(),
+        bytes: legacy_encoded.len() as u64,
+        sha256: checksum(&legacy_encoded),
+    };
+    assert_eq!(store.get(&legacy_ref).await.unwrap(), legacy_pt);
+    store.checkpoint_disk_cache_idle().await;
+    let disk = store.checkpoint_disk.as_ref().unwrap();
+    assert!(disk.contains_digest(&legacy_ref));
+
+    backend.gets.store(0, std::sync::atomic::Ordering::SeqCst);
+    observer.events.lock().unwrap().clear();
+    let started = tokio::time::Instant::now();
+    let permit = disk.operations_for_test().try_acquire_owned().unwrap();
+    let mut ranges_fut =
+        std::pin::pin!(store.get_plaintext_ranges(&legacy_ref, std::slice::from_ref(&(0..32))));
+    assert!(futures::poll!(&mut ranges_fut).is_pending());
+
+    // Advance just past the single 25ms busy_deadline while keeping the disk permit saturated:
+    // read_committed_inner must reuse the expired busy_deadline instead of waiting another 25ms.
+    tokio::time::advance(Duration::from_millis(26)).await;
+    let slices = tokio::time::timeout(Duration::from_millis(1), &mut ranges_fut)
+        .await
+        .expect("fallback must not wait for a second 25ms busy window")
+        .unwrap();
+    assert_eq!(slices, vec![legacy_pt.slice(0..32)]);
+    assert_eq!(started.elapsed(), Duration::from_millis(26));
+    assert_eq!(
+        observer
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| **e == ("read", "busy"))
+            .count(),
+        2
+    );
+    assert!(backend.gets.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    drop(permit);
 }

@@ -777,11 +777,16 @@ impl Engine {
                 "exact_scoring",
             )
             .await?;
-            // Blocking CPU work keeps its permit even if caller cancels/times out.
-            let (hits, records) = tokio::task::spawn_blocking(move || {
+            // Blocking CPU work keeps its permit and TrackedArc allocation guard until scoring ends.
+            let (hits, matched_records) = tokio::task::spawn_blocking(move || {
                 let _permit = cpu;
                 let hits = query::exact_search(&schema, &records, &vector, top_k, filter.as_ref())?;
-                Ok::<_, Error>((hits, records))
+                let matched_records = hits
+                    .iter()
+                    .filter_map(|hit| records.get_key_value(&hit.key))
+                    .map(|(key, record)| (key.clone(), record.clone()))
+                    .collect::<BTreeMap<_, _>>();
+                Ok::<_, Error>((hits, matched_records))
             })
             .await
             .map_err(|_| Error::Dependency("query worker failed".into()))??;
@@ -789,7 +794,10 @@ impl Engine {
                 *ctx.scoring = scoring_started.elapsed();
             }
             *ctx.search_finished = Some(Instant::now());
-            Ok(Some((SearchResult { cursor, hits }, records)))
+            Ok(Some((
+                SearchResult { cursor, hits },
+                Arc::new(matched_records),
+            )))
         }
         .await;
         if let Some(observation) = observation {

@@ -46,6 +46,205 @@ impl<K: Eq + Hash + CacheScope> KeyEquivalent<K> for K {
     }
 }
 
+pub(super) trait CacheKeyCharge {
+    fn heap_bytes(&self) -> usize;
+}
+
+pub(super) struct LiveAllocationGuard {
+    live_bytes: Arc<AtomicUsize>,
+    charge: usize,
+}
+
+impl Drop for LiveAllocationGuard {
+    fn drop(&mut self) {
+        if self.charge > 0 {
+            self.live_bytes.fetch_sub(self.charge, Release);
+        }
+    }
+}
+
+/// Reference-counted cached value handle that keeps `ReadCache::live_bytes`
+/// charged until every caller reference is dropped after eviction.
+pub struct TrackedArc<V> {
+    value: Arc<V>,
+    guard: Option<Arc<LiveAllocationGuard>>,
+}
+
+impl<V> Clone for TrackedArc<V> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            value: Arc::clone(&self.value),
+            guard: self.guard.clone(),
+        }
+    }
+}
+
+impl<V> Deref for TrackedArc<V> {
+    type Target = V;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl<V> AsRef<V> for TrackedArc<V> {
+    #[inline]
+    fn as_ref(&self) -> &V {
+        &self.value
+    }
+}
+
+impl<V: std::fmt::Debug> std::fmt::Debug for TrackedArc<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.value.fmt(f)
+    }
+}
+
+impl<V> From<Arc<V>> for TrackedArc<V> {
+    #[inline]
+    fn from(value: Arc<V>) -> Self {
+        Self { value, guard: None }
+    }
+}
+
+impl<V> TrackedArc<V> {
+    #[inline]
+    pub(super) fn untracked(value: V) -> Self {
+        Self {
+            value: Arc::new(value),
+            guard: None,
+        }
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn as_arc(&self) -> &Arc<V> {
+        &self.value
+    }
+
+    #[inline]
+    pub fn unwrap_or_clone(self) -> V
+    where
+        V: Clone,
+    {
+        Arc::unwrap_or_clone(self.value)
+    }
+
+    #[inline]
+    pub(super) fn downgrade(&self) -> WeakTrackedArc<V> {
+        WeakTrackedArc {
+            value: Arc::downgrade(&self.value),
+            guard: self.guard.as_ref().map(Arc::downgrade),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn ptr_eq(a: &Self, b: &Self) -> bool {
+        Arc::ptr_eq(&a.value, &b.value)
+    }
+}
+
+pub(super) struct WeakTrackedArc<V> {
+    value: std::sync::Weak<V>,
+    guard: Option<std::sync::Weak<LiveAllocationGuard>>,
+}
+
+impl<V> Default for WeakTrackedArc<V> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            value: std::sync::Weak::new(),
+            guard: None,
+        }
+    }
+}
+
+impl<V> WeakTrackedArc<V> {
+    #[inline]
+    pub(super) fn strong_count(&self) -> usize {
+        self.value.strong_count()
+    }
+
+    #[inline]
+    pub(super) fn upgrade(&self) -> Option<TrackedArc<V>> {
+        let value = self.value.upgrade()?;
+        let guard = match self.guard.as_ref() {
+            Some(weak_guard) => Some(weak_guard.upgrade()?),
+            None => None,
+        };
+        Some(TrackedArc { value, guard })
+    }
+}
+
+fn interned_checkpoint_key_bytes(key: &CheckpointKey) -> usize {
+    2usize
+        .saturating_mul(size_of::<CheckpointKey>().saturating_add(key.heap_bytes()))
+        .saturating_add(2 * size_of::<usize>())
+        .saturating_add(size_of::<std::sync::Weak<CheckpointKey>>())
+}
+
+#[derive(Default)]
+pub(super) struct CheckpointKeyInterner {
+    entries: ParkingMutex<HashMap<CheckpointKey, std::sync::Weak<CheckpointKey>, FastBuildHasher>>,
+    key_bytes: Arc<AtomicUsize>,
+}
+
+impl CheckpointKeyInterner {
+    fn prune_locked(
+        entries: &mut HashMap<CheckpointKey, std::sync::Weak<CheckpointKey>, FastBuildHasher>,
+        key_bytes: &AtomicUsize,
+    ) {
+        let mut live_bytes = 0usize;
+        entries.retain(|key, weak| {
+            if weak.strong_count() > 0 {
+                live_bytes = live_bytes.saturating_add(interned_checkpoint_key_bytes(key));
+                true
+            } else {
+                false
+            }
+        });
+        key_bytes.store(live_bytes, Release);
+    }
+
+    pub(super) fn intern(&self, key: &CheckpointKey) -> Arc<CheckpointKey> {
+        let mut guard = self.entries.lock();
+        if let Some(existing) = guard.get(key).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        if guard.len() >= 64 {
+            Self::prune_locked(&mut guard, &self.key_bytes);
+        }
+        let arc = Arc::new(key.clone());
+        if guard.insert(key.clone(), Arc::downgrade(&arc)).is_none() {
+            self.key_bytes
+                .fetch_add(interned_checkpoint_key_bytes(key), Release);
+        }
+        arc
+    }
+
+    pub(super) fn prune(&self) {
+        let mut guard = self.entries.lock();
+        Self::prune_locked(&mut guard, &self.key_bytes);
+    }
+
+    #[cfg(test)]
+    pub(super) fn key_bytes(&self) -> usize {
+        self.key_bytes.load(Acquire)
+    }
+
+    pub(super) fn key_bytes_handle(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.key_bytes)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.lock().len()
+    }
+}
+
 pub(super) const READ_CACHE_STRIPES: usize = 64;
 
 #[derive(Clone, Copy, Default)]
@@ -668,6 +867,9 @@ pub(super) struct ReadCache<K, V> {
     pub(super) per_tenant_budget: Option<usize>,
     track_tenant: Arc<AtomicBool>,
     total_bytes: Arc<AtomicUsize>,
+    live_bytes: Arc<AtomicUsize>,
+    key_bytes: Arc<AtomicUsize>,
+    table_bytes: Arc<AtomicUsize>,
     total_entries: Arc<AtomicUsize>,
     access_clock: Arc<AtomicU64>,
     pub(super) evicting: Arc<AtomicBool>,
@@ -685,6 +887,9 @@ impl<K, V> Clone for ReadCache<K, V> {
             per_tenant_budget: self.per_tenant_budget,
             track_tenant: Arc::clone(&self.track_tenant),
             total_bytes: Arc::clone(&self.total_bytes),
+            live_bytes: Arc::clone(&self.live_bytes),
+            key_bytes: Arc::clone(&self.key_bytes),
+            table_bytes: Arc::clone(&self.table_bytes),
             total_entries: Arc::clone(&self.total_entries),
             access_clock: Arc::clone(&self.access_clock),
             evicting: Arc::clone(&self.evicting),
@@ -738,6 +943,15 @@ impl<K, V> PrehashedLru<K, V> {
     #[inline]
     pub(super) fn len(&self) -> usize {
         self.len
+    }
+
+    #[inline]
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.slots
+            .capacity()
+            .saturating_mul(size_of::<Option<LruSlot<K, V>>>())
+            .saturating_add(self.free.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(self.buckets.capacity().saturating_mul(size_of::<u32>()))
     }
 }
 
@@ -1224,6 +1438,9 @@ impl<K: Eq, V> PrehashedLru<K, V> {
 
 pub(super) struct CacheStripe<K, V> {
     pub(super) bytes: usize,
+    key_bytes: usize,
+    published_key_bytes: usize,
+    table_bytes: usize,
     tenant_bytes: HashMap<String, usize, FastBuildHasher>,
     tenant_counts: HashMap<String, usize, FastBuildHasher>,
     pub(super) tenant_order: HashMap<String, VecDeque<(u64, Arc<K>)>, FastBuildHasher>,
@@ -1233,20 +1450,30 @@ pub(super) struct CacheStripe<K, V> {
 pub(super) struct StripeSlot<K, V> {
     lock: RwLock<CacheStripe<K, V>>,
     len: AtomicUsize,
+    total_key_bytes: Arc<AtomicUsize>,
+    total_table_bytes: Arc<AtomicUsize>,
 }
 
 pub(super) struct StripeWriteGuard<'a, K, V> {
     guard: RwLockWriteGuard<'a, CacheStripe<K, V>>,
     len: &'a AtomicUsize,
+    total_key_bytes: &'a AtomicUsize,
+    total_table_bytes: &'a AtomicUsize,
 }
 
 impl<K, V> StripeSlot<K, V> {
     #[inline]
-    pub(super) fn new(stripe: CacheStripe<K, V>) -> Self {
+    pub(super) fn new(
+        stripe: CacheStripe<K, V>,
+        total_key_bytes: Arc<AtomicUsize>,
+        total_table_bytes: Arc<AtomicUsize>,
+    ) -> Self {
         let len = stripe.entries.len();
         Self {
             lock: RwLock::new(stripe),
             len: AtomicUsize::new(len),
+            total_key_bytes,
+            total_table_bytes,
         }
     }
 
@@ -1260,6 +1487,8 @@ impl<K, V> StripeSlot<K, V> {
         StripeWriteGuard {
             guard: self.lock.write(),
             len: &self.len,
+            total_key_bytes: &self.total_key_bytes,
+            total_table_bytes: &self.total_table_bytes,
         }
     }
 
@@ -1269,6 +1498,8 @@ impl<K, V> StripeSlot<K, V> {
         self.lock.try_write().map(|guard| StripeWriteGuard {
             guard,
             len: &self.len,
+            total_key_bytes: &self.total_key_bytes,
+            total_table_bytes: &self.total_table_bytes,
         })
     }
 
@@ -1303,16 +1534,58 @@ impl<K, V> DerefMut for StripeWriteGuard<'_, K, V> {
 impl<K, V> Drop for StripeWriteGuard<'_, K, V> {
     #[inline]
     fn drop(&mut self) {
-        // Publish the committed entry count with Release before `self.guard` drops so
-        // `is_empty_hint()` Acquire readers observe every prior committed write.
+        // Publish committed stripe entry/key/table counters with Release before `self.guard` drops
+        // so lock-free Acquire readers never observe partially updated totals.
+        let key_bytes = self.guard.key_bytes;
+        let published_key_bytes = self.guard.published_key_bytes;
+        if key_bytes != published_key_bytes {
+            if key_bytes > published_key_bytes {
+                self.total_key_bytes
+                    .fetch_add(key_bytes - published_key_bytes, Release);
+            } else {
+                self.total_key_bytes
+                    .fetch_sub(published_key_bytes - key_bytes, Release);
+            }
+            self.guard.published_key_bytes = key_bytes;
+        }
+        let new_table = self.guard.entries.allocated_bytes();
+        let old_table = self.guard.table_bytes;
+        if new_table != old_table {
+            if new_table > old_table {
+                self.total_table_bytes
+                    .fetch_add(new_table - old_table, Release);
+            } else {
+                self.total_table_bytes
+                    .fetch_sub(old_table - new_table, Release);
+            }
+            self.guard.table_bytes = new_table;
+        }
         self.len.store(self.guard.entries.len(), Release);
+    }
+}
+
+impl<K, V> Drop for StripeSlot<K, V> {
+    #[inline]
+    fn drop(&mut self) {
+        let stripe = self.lock.get_mut();
+        if stripe.published_key_bytes > 0 {
+            self.total_key_bytes
+                .fetch_sub(stripe.published_key_bytes, Release);
+            stripe.published_key_bytes = 0;
+        }
+        if stripe.table_bytes > 0 {
+            self.total_table_bytes
+                .fetch_sub(stripe.table_bytes, Release);
+            stripe.table_bytes = 0;
+        }
     }
 }
 
 pub(super) struct CacheEntry<K, V> {
     key: Arc<K>,
-    value: Arc<V>,
+    value: TrackedArc<V>,
     charge: usize,
+    key_charge: usize,
     access_seq: u64,
 }
 
@@ -1321,8 +1594,9 @@ impl<K, V> CacheEntry<K, V> {
     pub(super) fn new(key: Arc<K>, value: Arc<V>, charge: usize, access_seq: u64) -> Self {
         Self {
             key,
-            value,
+            value: TrackedArc::from(value),
             charge,
+            key_charge: 0,
             access_seq,
         }
     }
@@ -1379,6 +1653,17 @@ impl CheckpointKey {
     }
 }
 
+impl CacheKeyCharge for CheckpointKey {
+    fn heap_bytes(&self) -> usize {
+        self.index
+            .tenant
+            .capacity()
+            .saturating_add(self.index.index.capacity())
+            .saturating_add(self.manifest.object.key.capacity())
+            .saturating_add(self.manifest.object.sha256.capacity())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct CheckpointKeyRef<'a> {
     pub(super) index: &'a IndexId,
@@ -1412,7 +1697,7 @@ impl KeyEquivalent<CheckpointKey> for CheckpointKeyRef<'_> {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct CheckpointPageKey {
-    pub(super) checkpoint: CheckpointKey,
+    pub(super) checkpoint: Arc<CheckpointKey>,
     pub(super) object: ObjectRef,
 }
 
@@ -1434,6 +1719,15 @@ impl CacheScope for CheckpointPageKey {
     }
 }
 
+impl CacheKeyCharge for CheckpointPageKey {
+    fn heap_bytes(&self) -> usize {
+        self.object
+            .key
+            .capacity()
+            .saturating_add(self.object.sha256.capacity())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct CheckpointPageKeyRef<'a> {
     pub(super) checkpoint: &'a CheckpointKey,
@@ -1451,7 +1745,7 @@ impl Hash for CheckpointPageKeyRef<'_> {
 impl KeyEquivalent<CheckpointPageKey> for CheckpointPageKeyRef<'_> {
     #[inline]
     fn equivalent(&self, key: &CheckpointPageKey) -> bool {
-        self.checkpoint == &key.checkpoint && self.object == &key.object
+        self.checkpoint == key.checkpoint.as_ref() && self.object == &key.object
     }
 
     #[inline]
@@ -1477,7 +1771,7 @@ impl Hash for CheckpointPagePartsRef<'_> {
 impl KeyEquivalent<CheckpointPageKey> for CheckpointPagePartsRef<'_> {
     #[inline]
     fn equivalent(&self, key: &CheckpointPageKey) -> bool {
-        self.checkpoint.equivalent(&key.checkpoint) && self.object == &key.object
+        self.checkpoint.equivalent(key.checkpoint.as_ref()) && self.object == &key.object
     }
 
     #[inline]
@@ -1509,6 +1803,16 @@ impl CacheScope for CheckpointPointKey {
 
     fn index_id(&self) -> &IndexId {
         &self.checkpoint.index
+    }
+}
+
+impl CacheKeyCharge for CheckpointPointKey {
+    fn heap_bytes(&self) -> usize {
+        self.checkpoint
+            .heap_bytes()
+            .saturating_add(self.object.key.capacity())
+            .saturating_add(self.object.sha256.capacity())
+            .saturating_add(self.key.len())
     }
 }
 
@@ -1572,6 +1876,19 @@ impl CacheScope for WalKey {
     }
 }
 
+impl CacheKeyCharge for WalKey {
+    fn heap_bytes(&self) -> usize {
+        self.index
+            .tenant
+            .capacity()
+            .saturating_add(self.index.index.capacity())
+            .saturating_add(self.reference.object.key.capacity())
+            .saturating_add(self.reference.object.sha256.capacity())
+            .saturating_add(self.reference.request_id.capacity())
+            .saturating_add(self.reference.digest.capacity())
+    }
+}
+
 impl WalKey {
     pub(super) fn owned_key_bytes(&self) -> usize {
         self.index.tenant.len()
@@ -1625,13 +1942,13 @@ impl LiveWalBatches {
         &self,
         key: &WalKey,
         owner: &SharedWalBatchBudget,
-    ) -> Option<Arc<wal_batch_budget::BudgetedWalBatch>> {
+    ) -> Option<TrackedArc<wal_batch_budget::BudgetedWalBatch>> {
         let entry = self.get(key)?;
         let batch = entry.lock().expect("live WAL batch").batch.upgrade()?;
         batch.reserved_by(owner).then_some(batch)
     }
 
-    fn entry(&self, key: &WalKey) -> Option<Arc<std::sync::Mutex<LiveWalEntry>>> {
+    fn entry(&self, key: &WalKey) -> Option<TrackedArc<std::sync::Mutex<LiveWalEntry>>> {
         if let Some(entry) = self.get(key) {
             return Some(entry);
         }
@@ -1660,9 +1977,13 @@ impl LiveWalBatches {
         })
     }
 
-    pub(super) fn observe(&self, key: &WalKey, batch: &Arc<wal_batch_budget::BudgetedWalBatch>) {
+    pub(super) fn observe(
+        &self,
+        key: &WalKey,
+        batch: &TrackedArc<wal_batch_budget::BudgetedWalBatch>,
+    ) {
         if let Some(entry) = self.entry(key) {
-            entry.lock().expect("live WAL batch").batch = Arc::downgrade(batch);
+            entry.lock().expect("live WAL batch").batch = batch.downgrade();
         }
     }
 }
@@ -1705,6 +2026,20 @@ impl CacheScope for FilteredPageKey {
     }
 }
 
+impl CacheKeyCharge for FilteredPageKey {
+    fn heap_bytes(&self) -> usize {
+        self.index
+            .tenant
+            .capacity()
+            .saturating_add(self.index.index.capacity())
+            .saturating_add(self.object.key.capacity())
+            .saturating_add(self.object.sha256.capacity())
+            .saturating_add(self.first.capacity())
+            .saturating_add(self.last.capacity())
+            .saturating_add(self.filter.len())
+    }
+}
+
 #[cfg(test)]
 static TEST_SCOPE_INDEX: std::sync::LazyLock<IndexId> = std::sync::LazyLock::new(|| IndexId {
     tenant: "test-tenant".into(),
@@ -1723,6 +2058,13 @@ impl CacheScope for &str {
 }
 
 #[cfg(test)]
+impl CacheKeyCharge for &str {
+    fn heap_bytes(&self) -> usize {
+        0
+    }
+}
+
+#[cfg(test)]
 impl CacheScope for usize {
     fn tenant(&self) -> &str {
         TEST_SCOPE_INDEX.tenant.as_str()
@@ -1730,6 +2072,13 @@ impl CacheScope for usize {
 
     fn index_id(&self) -> &IndexId {
         &TEST_SCOPE_INDEX
+    }
+}
+
+#[cfg(test)]
+impl CacheKeyCharge for usize {
+    fn heap_bytes(&self) -> usize {
+        0
     }
 }
 
@@ -3846,7 +4195,7 @@ impl CachedRerankPage {
     }
 }
 
-impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
+impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
     pub(super) fn new(budget: usize) -> Self {
         Self::with_capacity(budget, MAX_CACHE_ENTRIES)
     }
@@ -3855,26 +4204,42 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         let max_entries = NonZeroUsize::new(max_entries)
             .expect("cache entry limit")
             .get();
-        let stripes = std::array::from_fn(|_| {
-            StripeSlot::new(CacheStripe {
-                bytes: 0,
-                tenant_bytes: HashMap::with_hasher(FastBuildHasher),
-                tenant_counts: HashMap::with_hasher(FastBuildHasher),
-                tenant_order: HashMap::with_hasher(FastBuildHasher),
-                entries: PrehashedLru::default(),
-            })
-        });
+        let key_bytes = Arc::new(AtomicUsize::new(0));
+        let table_bytes = Arc::new(AtomicUsize::new(0));
+        let mut stripes = Vec::with_capacity(READ_CACHE_STRIPES);
+        for _ in 0..READ_CACHE_STRIPES {
+            stripes.push(StripeSlot::new(
+                CacheStripe {
+                    bytes: 0,
+                    key_bytes: 0,
+                    published_key_bytes: 0,
+                    table_bytes: 0,
+                    tenant_bytes: HashMap::with_hasher(FastBuildHasher),
+                    tenant_counts: HashMap::with_hasher(FastBuildHasher),
+                    tenant_order: HashMap::with_hasher(FastBuildHasher),
+                    entries: PrehashedLru::default(),
+                },
+                Arc::clone(&key_bytes),
+                Arc::clone(&table_bytes),
+            ));
+        }
+        let stripes: Arc<[StripeSlot<K, V>]> = stripes.into();
+        let stripes: Arc<[StripeSlot<K, V>; READ_CACHE_STRIPES]> =
+            stripes.try_into().ok().expect("exact stripe count");
         Self {
             budget,
             max_entries,
             per_tenant_budget: None,
             track_tenant: Arc::new(AtomicBool::new(false)),
             total_bytes: Arc::new(AtomicUsize::new(0)),
+            live_bytes: Arc::new(AtomicUsize::new(0)),
+            key_bytes,
+            table_bytes,
             total_entries: Arc::new(AtomicUsize::new(0)),
             access_clock: Arc::new(AtomicU64::new(1)),
             evicting: Arc::new(AtomicBool::new(false)),
             evict_lock: Arc::new(EvictLock::new()),
-            stripes: Arc::new(stripes),
+            stripes,
             byte_pool: None,
             pool_tier: PoolEvictionTier::Bulk,
         }
@@ -3961,8 +4326,46 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         self.total_bytes.load(Acquire)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn resident_bytes(&self) -> usize {
+        self.total_bytes.load(Acquire)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn live_bytes(&self) -> usize {
+        self.live_bytes.load(Acquire)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn pinned_bytes(&self) -> usize {
+        self.live_bytes().saturating_sub(self.resident_bytes())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
+    pub(super) fn key_bytes(&self) -> usize {
+        self.key_bytes.load(Acquire)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn table_bytes(&self) -> usize {
+        self.table_bytes.load(Acquire)
+    }
+
     pub(super) fn total_bytes_handle(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.total_bytes)
+    }
+
+    pub(super) fn live_bytes_handle(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.live_bytes)
+    }
+
+    pub(super) fn key_bytes_handle(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.key_bytes)
+    }
+
+    pub(super) fn table_bytes_handle(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.table_bytes)
     }
 
     #[cfg(test)]
@@ -4000,7 +4403,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             if stripe_slot.is_empty_hint() {
                 continue;
             }
-            let entries: Vec<(Arc<K>, Arc<V>, usize)> = {
+            let entries: Vec<(Arc<K>, TrackedArc<V>, usize)> = {
                 let stripe = stripe_slot.read();
                 stripe
                     .entries
@@ -4010,7 +4413,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                     .map(|slot| {
                         (
                             Arc::clone(&slot.entry.key),
-                            Arc::clone(&slot.entry.value),
+                            slot.entry.value.clone(),
                             slot.entry.charge,
                         )
                     })
@@ -4057,7 +4460,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     }
 
     #[cfg(test)]
-    pub(super) fn peek_clone(&self, key: &K) -> Option<Arc<V>> {
+    pub(super) fn peek_clone(&self, key: &K) -> Option<TrackedArc<V>> {
         self.peek_ref(key)
     }
 
@@ -4065,7 +4468,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         &self,
         mut predicate: impl FnMut(&K, &V) -> bool,
         mut score: impl FnMut(&K) -> B,
-        mut map: impl FnMut(&K, &Arc<V>) -> T,
+        mut map: impl FnMut(&K, &TrackedArc<V>) -> T,
     ) -> Option<T> {
         let mut best: Option<(B, T)> = None;
         for stripe_slot in self.stripes.iter() {
@@ -4214,16 +4617,16 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         total_removed
     }
 
-    pub(super) fn get(&self, key: &K) -> Option<Arc<V>> {
+    pub(super) fn get(&self, key: &K) -> Option<TrackedArc<V>> {
         self.get_ref(key)
     }
 
-    pub(super) fn get_ref<Q: KeyEquivalent<K> + ?Sized>(&self, key: &Q) -> Option<Arc<V>> {
+    pub(super) fn get_ref<Q: KeyEquivalent<K> + ?Sized>(&self, key: &Q) -> Option<TrackedArc<V>> {
         self.get_charged_ref(key).map(|(value, _)| value)
     }
 
     /// Read-only cache residency check without modifying LRU frequency or access order.
-    pub(super) fn peek_ref<Q: KeyEquivalent<K> + ?Sized>(&self, key: &Q) -> Option<Arc<V>> {
+    pub(super) fn peek_ref<Q: KeyEquivalent<K> + ?Sized>(&self, key: &Q) -> Option<TrackedArc<V>> {
         let hash = cache_key_hash(key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         let stripe_slot = &self.stripes[idx];
@@ -4232,17 +4635,17 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         }
         let stripe = stripe_slot.read();
         let slot = stripe.entries.peek_slot_hashed(hash, key)?;
-        Some(Arc::clone(&slot.entry.value))
+        Some(slot.entry.value.clone())
     }
 
-    pub(super) fn get_charged(&self, key: &K) -> Option<(Arc<V>, usize)> {
+    pub(super) fn get_charged(&self, key: &K) -> Option<(TrackedArc<V>, usize)> {
         self.get_charged_ref(key)
     }
 
     pub(super) fn get_charged_ref<Q: KeyEquivalent<K> + ?Sized>(
         &self,
         key: &Q,
-    ) -> Option<(Arc<V>, usize)> {
+    ) -> Option<(TrackedArc<V>, usize)> {
         let hash = cache_key_hash(key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         let stripe_slot = &self.stripes[idx];
@@ -4258,7 +4661,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                 if f < 3 {
                     let _ = slot.freq.compare_exchange(f, f + 1, Relaxed, Relaxed);
                 }
-                return Some((Arc::clone(&slot.entry.value), slot.entry.charge));
+                return Some((slot.entry.value.clone(), slot.entry.charge));
             }
         }
         let mut stripe = self.stripes[idx].write();
@@ -4271,7 +4674,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             let entry = stripe.entries.get_mut_hashed(hash, key)?;
             entry.access_seq = seq;
             (
-                Arc::clone(&entry.value),
+                entry.value.clone(),
                 entry.charge,
                 track_tenant.then(|| Arc::clone(&entry.key)),
             )
@@ -4282,7 +4685,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         Some((value, charge))
     }
 
-    pub(super) fn remember(&self, key: K, value: V, charge: usize) -> Arc<V> {
+    pub(super) fn remember(&self, key: K, value: V, charge: usize) -> TrackedArc<V> {
         self.remember_with_budget(key, value, charge, self.budget, None)
     }
 
@@ -4518,7 +4921,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         charge: usize,
         budget: usize,
         mut trace: Option<&mut WalRetentionTiming>,
-    ) -> Arc<V> {
+    ) -> TrackedArc<V> {
         if let Some(t) = trace.as_deref_mut() {
             t.maximum_charge = t.maximum_charge.max(charge);
             t.minimum_budget = Some(t.minimum_budget.map_or(budget, |old| old.min(budget)));
@@ -4536,7 +4939,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             if let Some(t) = trace {
                 t.bypassed += 1;
             }
-            return Arc::new(value);
+            return TrackedArc::untracked(value);
         }
         let hash = cache_key_hash(&key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
@@ -4552,7 +4955,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                     if let Some(t) = trace {
                         t.already_present += 1;
                     }
-                    let existing_val = Arc::clone(&slot.entry.value);
+                    let existing_val = slot.entry.value.clone();
                     drop(stripe);
                     drop(value);
                     return existing_val;
@@ -4569,7 +4972,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                     self.access_clock.load(Relaxed)
                 };
                 existing.access_seq = seq;
-                let existing_val = Arc::clone(&existing.value);
+                let existing_val = existing.value.clone();
                 let key_arc = track_tenant.then(|| Arc::clone(&existing.key));
                 if let Some(key_arc) = key_arc {
                     stripe.record_tenant_access(key.tenant(), &key_arc, seq);
@@ -4586,14 +4989,14 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                 && self.try_reserve_under_stripe_lock(charge, budget)
             {
                 let seq = self.next_seq();
-                let replaced =
-                    stripe.insert_prepared(hash, key, Arc::clone(&value), charge, seq, false);
+                let (tracked, replaced) =
+                    stripe.insert_prepared(hash, key, value, charge, seq, false, &self.live_bytes);
                 if let Some(t) = trace {
                     t.inserted += 1;
                 }
                 drop(stripe);
                 drop(replaced);
-                return value;
+                return tracked;
             }
         }
 
@@ -4605,7 +5008,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             if let Some(t) = trace {
                 t.bypassed += 1;
             }
-            return value;
+            return TrackedArc::from(value);
         }
         let mut pending_key = key;
         let mut pending_value = value;
@@ -4645,7 +5048,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         if let Some(t) = trace {
             t.bypassed += 1;
         }
-        pending_value
+        TrackedArc::from(pending_value)
     }
 
     pub(super) fn try_remember_if(
@@ -4723,11 +5126,12 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
     pub(super) fn remember_with_budget_locked(
         &self,
         key: K,
-        value: Arc<V>,
+        value: impl Into<TrackedArc<V>>,
         charge: usize,
         budget: usize,
         mut trace: Option<&mut WalRetentionTiming>,
-    ) -> Arc<V> {
+    ) -> TrackedArc<V> {
+        let value = value.into().value;
         if charge > budget
             || budget == 0
             || self
@@ -4738,7 +5142,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             if let Some(t) = trace {
                 t.bypassed += 1;
             }
-            return value;
+            return TrackedArc::from(value);
         }
         if let Some(pool) = &self.byte_pool
             && !pool.has_room(charge)
@@ -4748,7 +5152,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             if let Some(t) = trace {
                 t.bypassed += 1;
             }
-            return value;
+            return TrackedArc::from(value);
         }
         let mut evicted_entries = Vec::new();
         let outcome = self.remember_with_budget_collecting(
@@ -4766,7 +5170,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                 if let Some(t) = trace {
                     t.bypassed += 1;
                 }
-                ret_val
+                TrackedArc::from(ret_val)
             }
         }
     }
@@ -4779,7 +5183,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
         budget: usize,
         trace: Option<&mut WalRetentionTiming>,
         evicted_entries: &mut Vec<CacheEntry<K, V>>,
-    ) -> Result<Arc<V>, (K, Arc<V>)> {
+    ) -> Result<TrackedArc<V>, (K, Arc<V>)> {
         let hash = cache_key_hash(&key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         let track_tenant = self.per_tenant_budget.is_some();
@@ -4792,7 +5196,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
                     self.access_clock.load(Relaxed)
                 };
                 existing.access_seq = seq;
-                let existing_val = Arc::clone(&existing.value);
+                let existing_val = existing.value.clone();
                 let key_arc = track_tenant.then(|| Arc::clone(&existing.key));
                 if let Some(key_arc) = key_arc {
                     stripe.record_tenant_access(key.tenant(), &key_arc, seq);
@@ -4851,14 +5255,22 @@ impl<K: Eq + Hash + Clone + CacheScope, V> ReadCache<K, V> {
             t.evicted_on_insert += evicted;
         }
         let seq = self.next_seq();
-        let replaced = {
+        let (tracked, replaced) = {
             let mut stripe = self.stripes[idx].write();
-            stripe.insert_prepared(hash, key, Arc::clone(&value), charge, seq, track_tenant)
+            stripe.insert_prepared(
+                hash,
+                key,
+                value,
+                charge,
+                seq,
+                track_tenant,
+                &self.live_bytes,
+            )
         };
         if let Some(old) = replaced {
             evicted_entries.push(old);
         }
-        Ok(value)
+        Ok(tracked)
     }
 }
 
@@ -4866,7 +5278,10 @@ const EVICT_CANDIDATE_BATCH: usize = 8;
 const MAX_VICTIMS_PER_LOCK_PASS: usize = 8;
 
 #[allow(clippy::too_many_arguments)]
-fn evict_up_to_target_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScope, V>(
+fn evict_up_to_target_across_stripes_from_parts<
+    K: Eq + Hash + Clone + CacheScope + CacheKeyCharge,
+    V,
+>(
     stripes: &[StripeSlot<K, V>; READ_CACHE_STRIPES],
     total_entries: &AtomicUsize,
     total_bytes: &AtomicUsize,
@@ -5067,7 +5482,7 @@ fn select_eviction_batch(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_stripe_eviction_pass<K: Eq + Hash + Clone + CacheScope, V>(
+fn run_stripe_eviction_pass<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V>(
     stripes: &[StripeSlot<K, V>; READ_CACHE_STRIPES],
     access_clock: &AtomicU64,
     track_tenant: bool,
@@ -5194,7 +5609,7 @@ fn run_stripe_eviction_pass<K: Eq + Hash + Clone + CacheScope, V>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn evict_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScope, V>(
+fn evict_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V>(
     stripes: &[StripeSlot<K, V>; READ_CACHE_STRIPES],
     total_entries: &AtomicUsize,
     total_bytes: &AtomicUsize,
@@ -5225,7 +5640,7 @@ fn evict_across_stripes_from_parts<K: Eq + Hash + Clone + CacheScope, V>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn evict_across_stripes_from_parts_inner<K: Eq + Hash + Clone + CacheScope, V>(
+fn evict_across_stripes_from_parts_inner<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V>(
     stripes: &[StripeSlot<K, V>; READ_CACHE_STRIPES],
     total_entries: &AtomicUsize,
     total_bytes: &AtomicUsize,
@@ -5376,7 +5791,7 @@ fn evict_across_stripes_from_parts_inner<K: Eq + Hash + Clone + CacheScope, V>(
     freed
 }
 
-impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
+impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> CacheStripe<K, V> {
     fn add_charge(&mut self, tenant: &str, charge: usize) {
         self.bytes += charge;
         *self.tenant_bytes.entry(tenant.to_owned()).or_default() += charge;
@@ -5550,6 +5965,7 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
         }
         let (key, entry) = popped?;
         self.release_charge(key.tenant(), entry.charge);
+        self.key_bytes = self.key_bytes.saturating_sub(entry.key_charge);
         Some(entry)
     }
 
@@ -5591,9 +6007,11 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
         let hash = cache_key_hash(key);
         let entry = self.entries.pop_hashed(hash, key)?;
         self.release_charge(key.tenant(), entry.charge);
+        self.key_bytes = self.key_bytes.saturating_sub(entry.key_charge);
         Some(entry)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_prepared(
         &mut self,
         hash: u64,
@@ -5602,24 +6020,39 @@ impl<K: Eq + Hash + Clone + CacheScope, V> CacheStripe<K, V> {
         charge: usize,
         seq: u64,
         track_tenant: bool,
-    ) -> Option<CacheEntry<K, V>> {
+        live_bytes: &Arc<AtomicUsize>,
+    ) -> (TrackedArc<V>, Option<CacheEntry<K, V>>) {
         debug_assert!(self.entries.peek_hashed(hash, &key).is_none());
         let tenant = key.tenant().to_owned();
+        let key_charge = size_of::<K>().saturating_add(key.heap_bytes());
         let key_arc = Arc::new(key);
         self.add_charge(&tenant, charge);
+        self.key_bytes = self.key_bytes.saturating_add(key_charge);
+        let guard = (charge > 0).then(|| {
+            live_bytes.fetch_add(charge, Release);
+            Arc::new(LiveAllocationGuard {
+                live_bytes: Arc::clone(live_bytes),
+                charge,
+            })
+        });
+        let tracked = TrackedArc { value, guard };
         let replaced = self.entries.put_hashed(
             hash,
             CacheEntry {
                 key: Arc::clone(&key_arc),
-                value,
+                value: tracked.clone(),
                 charge,
+                key_charge,
                 access_seq: seq,
             },
         );
+        if let Some(old) = &replaced {
+            self.key_bytes = self.key_bytes.saturating_sub(old.key_charge);
+        }
         if track_tenant {
             self.record_tenant_access(&tenant, &key_arc, seq);
         }
-        replaced
+        (tracked, replaced)
     }
 }
 
@@ -6117,6 +6550,14 @@ mod tests {
                 &self.0
             }
         }
+        impl CacheKeyCharge for ScopeKey {
+            fn heap_bytes(&self) -> usize {
+                self.0
+                    .tenant
+                    .capacity()
+                    .saturating_add(self.0.index.capacity())
+            }
+        }
 
         let key = ScopeKey(IndexId {
             tenant: "tenant-sync".into(),
@@ -6225,6 +6666,14 @@ mod tests {
 
             fn index_id(&self) -> &IndexId {
                 &self.0
+            }
+        }
+        impl CacheKeyCharge for ScopeKey {
+            fn heap_bytes(&self) -> usize {
+                self.0
+                    .tenant
+                    .capacity()
+                    .saturating_add(self.0.index.capacity())
             }
         }
 
@@ -6524,8 +6973,9 @@ mod tests {
                     h_1b,
                     CacheEntry {
                         key: Arc::new(k_1b),
-                        value: Arc::new(1),
+                        value: TrackedArc::untracked(1),
                         charge: 1,
+                        key_charge: 0,
                         access_seq: 1,
                     },
                 )
@@ -6543,8 +6993,9 @@ mod tests {
                     h_25b,
                     CacheEntry {
                         key: Arc::new(k_25b),
-                        value: Arc::new(2),
+                        value: TrackedArc::untracked(2),
                         charge: 25,
+                        key_charge: 0,
                         access_seq: 2,
                     },
                 )

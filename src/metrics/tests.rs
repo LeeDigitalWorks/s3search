@@ -892,6 +892,14 @@ mod disk_cache_observation_tests {
                 columnar_rerank_bytes: 700,
                 delta_overlays_bytes: 800,
                 other_bytes: 900,
+                live_bytes: 2_345_678,
+                pinned_bytes: 1_111_111,
+                key_bytes: 12_345,
+                table_bytes: 23_456,
+                scratch_retained_bytes: 34_567,
+                hydration_capacity_failures: 7,
+                hydration_dependency_failures: 3,
+                hydration_flight_timeouts: 2,
             }
         })));
         let live = String::from_utf8(metrics.encode().unwrap()).unwrap();
@@ -915,9 +923,88 @@ mod disk_cache_observation_tests {
                 "missing snapshot cache gauge for cache={label}"
             );
         }
+        for (kind, value) in [
+            ("live", 2_345_678_usize),
+            ("pinned", 1_111_111),
+            ("key", 12_345),
+            ("table", 23_456),
+            ("scratch", 34_567),
+        ] {
+            assert!(
+                live.contains(&format!(
+                    "s3search_snapshot_cache_overhead_bytes{{kind=\"{kind}\"}} {value}\n"
+                )),
+                "missing snapshot cache overhead gauge for kind={kind}: {live}"
+            );
+        }
+        for (reason, value) in [
+            ("capacity", 7_u64),
+            ("dependency", 3),
+            ("flight_timeout", 2),
+        ] {
+            assert!(
+                live.contains(&format!(
+                    "s3search_hydration_failures_total{{reason=\"{reason}\"}} {value}\n"
+                )),
+                "missing hydration failure counter for reason={reason}: {live}"
+            );
+        }
 
         metrics.set_snapshot_cache_reporter(None);
         let cleared = String::from_utf8(metrics.encode().unwrap()).unwrap();
         assert!(cleared.contains("s3search_snapshot_cache_bytes{cache=\"total\"} 0\n"));
+        assert!(cleared.contains("s3search_snapshot_cache_overhead_bytes{kind=\"live\"} 0\n"));
+        assert!(cleared.contains("s3search_hydration_failures_total{reason=\"capacity\"} 0\n"));
+    }
+
+    #[test]
+    fn disk_cache_writeback_fadvise_bypass_and_extra_memory_metrics_encode_safely() {
+        let metrics = Metrics::default();
+        metrics.set_checkpoint_disk_cache_gauge("metadata_bytes", 16_384);
+        metrics.set_checkpoint_disk_cache_gauge("ghost_entries", 42);
+        metrics.observe_disk_cache_write("ephemeral", 8192, std::time::Duration::from_millis(2));
+        metrics.set_disk_cache_dirty_bytes(8192);
+        metrics.observe_disk_cache_fadvise("write", 8192, true);
+        metrics.observe_disk_cache_fadvise("read", 4096, false);
+        metrics.observe_disk_cache_insert_bypass("dirty_budget");
+
+        metrics.set_snapshot_cache_reporter(Some(Arc::new(|| {
+            s3v_query::snapshot::SnapshotCacheStats {
+                live_bytes: 200,
+                key_bytes: 20,
+                table_bytes: 30,
+                scratch_retained_bytes: 50,
+                ..Default::default()
+            }
+        })));
+        metrics.set_process_memory_sampler(Some(Arc::new(|| ProcessMemorySample {
+            rss_anon_bytes: 1_000,
+            cgroup_file_dirty_bytes: 111,
+            cgroup_file_writeback_bytes: 222,
+            cgroup_workingset_refault_file: 33,
+            cgroup_slab_reclaimable_bytes: 444,
+            cgroup_slab_unreclaimable_bytes: 555,
+            ..Default::default()
+        })));
+
+        let text = String::from_utf8(metrics.encode().unwrap()).unwrap();
+        assert!(text.contains("s3search_checkpoint_disk_cache{kind=\"metadata_bytes\"} 16384\n"));
+        assert!(text.contains("s3search_checkpoint_disk_cache{kind=\"ghost_entries\"} 42\n"));
+        assert!(text.contains("s3search_disk_cache_write_bytes_total{mode=\"ephemeral\"} 8192\n"));
+        assert!(text.contains("s3search_disk_cache_dirty_bytes 8192\n"));
+        assert!(
+            text.contains("s3search_disk_cache_fadvise_bytes_total{operation=\"write\"} 8192\n")
+        );
+        assert!(text.contains("s3search_disk_cache_fadvise_errors_total{operation=\"read\"} 1\n"));
+        assert!(
+            text.contains("s3search_disk_cache_insert_bypass_total{reason=\"dirty_budget\"} 1\n")
+        );
+        assert!(
+            text.contains("s3search_process_memory_extra_bytes{kind=\"cgroup_file_dirty\"} 111\n")
+        );
+        assert!(text.contains(
+            "s3search_process_memory_extra_bytes{kind=\"rss_anon_minus_live_pool\"} 700\n"
+        ));
+        assert!(text.contains("s3search_process_memory_refaults_total{kind=\"file\"} 33\n"));
     }
 }

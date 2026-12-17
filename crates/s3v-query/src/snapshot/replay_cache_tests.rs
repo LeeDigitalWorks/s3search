@@ -272,7 +272,7 @@ async fn ann_overlay_zero_copy_prefix_reuse_compaction_safety_and_eviction() {
         .unwrap();
     assert_eq!(store.take_gets(), 0);
     assert!(t2.ann_replay_cache_hit);
-    assert!(Arc::ptr_eq(&overlay1, &overlay2));
+    assert!(TrackedArc::ptr_eq(&overlay1, &overlay2));
 
     // (b) Append 2 new batches onto the 10-batch cached prefix -> fetches ONLY the 2 new batches.
     all_wal.push(make_batch(
@@ -307,7 +307,7 @@ async fn ann_overlay_zero_copy_prefix_reuse_compaction_safety_and_eviction() {
     assert_eq!(store.take_gets(), 2);
     assert!(!t3.ann_replay_cache_hit);
     assert_eq!(t3.ann_prefix_batches, 10);
-    assert!(!Arc::ptr_eq(&overlay1, &overlay3));
+    assert!(!TrackedArc::ptr_eq(&overlay1, &overlay3));
     assert_eq!(overlay3.records["doc-5"].sequence, 13);
     assert_eq!(overlay3.records["doc-5"].document.vector[0], 50.0);
     assert_eq!(overlay3.records["doc-14"].sequence, 14);
@@ -333,7 +333,7 @@ async fn ann_overlay_zero_copy_prefix_reuse_compaction_safety_and_eviction() {
         .unwrap();
     assert_eq!(store.take_gets(), 0);
     assert!(t4.ann_replay_cache_hit);
-    assert!(Arc::ptr_eq(&overlay3, &overlay4));
+    assert!(TrackedArc::ptr_eq(&overlay3, &overlay4));
 
     let mut extended_after_compact = all_wal[1..].to_vec();
     extended_after_compact.push(make_batch(
@@ -606,7 +606,7 @@ async fn ann_overlay_prefix_spill_fallback_under_tight_per_tenant_cap() {
     assert_eq!(store.take_gets(), 0);
     assert!(t1_warm.ann_replay_cache_hit);
     assert!(t1_warm.ann_replay_entry_bytes > 512 && t1_warm.ann_replay_entry_bytes <= 2048);
-    assert!(Arc::ptr_eq(&small, &small_warm));
+    assert!(TrackedArc::ptr_eq(&small, &small_warm));
 
     // Append an 8-document batch so the extended overlay exceeds the 2 KiB per-tenant cap.
     let large_mutations = (2..=9)
@@ -1718,4 +1718,165 @@ async fn compact_misses_coalesce_without_holding_read_semaphore_and_enforce_boun
     .unwrap();
     assert_eq!(hits[0].key, "a");
     releaser.await.unwrap();
+}
+
+#[test]
+fn compact_wave_scratch_enforces_byte_budget_and_drops_under_pool_pressure() {
+    use super::cache_tests::NoopFactory;
+    use super::compact_search::CompactWaveScratch;
+    use s3v_index::Encoding;
+
+    let budget = 64 * 1024usize;
+    let cache = SnapshotCache::new(budget, Arc::new(NoopFactory), Arc::new(UnitObserver));
+
+    // Both table-based and cluster-scratch-backed variants account retained bytes accurately.
+    let rabitq_scratch = CompactWaveScratch::new(Encoding::RaBitQ, true, 128);
+    let int8_scratch = CompactWaveScratch::new(Encoding::Int8, false, 128);
+    assert!(rabitq_scratch.retained_bytes() > 0);
+    assert!(int8_scratch.retained_bytes() > 0);
+
+    cache.checkin_compact_wave_scratch(rabitq_scratch);
+    let first_retained = cache.stats().scratch_retained_bytes;
+    assert!(first_retained > 0);
+
+    let reused = cache.checkout_compact_wave_scratch(Encoding::RaBitQ, true, 128);
+    assert_eq!(cache.stats().scratch_retained_bytes, 0);
+    drop(reused);
+
+    // Filling up to MAX_COMPACT_WAVE_SCRATCH_POOL with ~600 KiB retained per scratch hits the
+    // 32 MiB byte budget before reaching 64 pooled entries.
+    let mut single_bytes = 0usize;
+    let mut admitted_expected = 0usize;
+    for _ in 0..64 {
+        let mut s = CompactWaveScratch::new(Encoding::RaBitQ, true, 4096);
+        s.reserve_ranked_for_test(16_384);
+        s.reserve_eligible_mask_words_for_test(16_384);
+        s.reserve_targets_for_test(1_024);
+        s.reserve_f32_buf_for_test(8_192);
+        single_bytes = s.retained_bytes();
+        assert!(single_bytes > 512 * 1024);
+        cache.checkin_compact_wave_scratch(s);
+        if admitted_expected.saturating_add(single_bytes) <= 32 * 1024 * 1024 {
+            admitted_expected += single_bytes;
+        }
+    }
+    let after_budget = cache.stats().scratch_retained_bytes;
+    assert_eq!(after_budget, admitted_expected);
+    assert!(after_budget > 31 * 1024 * 1024);
+    assert!(after_budget <= 32 * 1024 * 1024);
+    assert!(admitted_expected / single_bytes < 64);
+
+    // Drain pooled scratches cleanly.
+    let drained_count = admitted_expected / single_bytes;
+    for _ in 0..drained_count {
+        let _ = cache.checkout_compact_wave_scratch(Encoding::Int8, false, 128);
+    }
+    assert_eq!(cache.stats().scratch_retained_bytes, 0);
+
+    // Under >= 7/8 byte_pool pressure (56 KiB of 64 KiB), incoming idle scratch is dropped.
+    let pressure_bytes = budget - budget / 8;
+    assert!(
+        cache
+            .byte_pool
+            .try_reserve(super::read_cache::PoolEvictionTier::Bulk, pressure_bytes)
+    );
+    assert!(cache.stats().total_bytes >= pressure_bytes);
+
+    cache.checkin_compact_wave_scratch(int8_scratch);
+    assert_eq!(cache.stats().scratch_retained_bytes, 0);
+    cache
+        .byte_pool
+        .release(super::read_cache::PoolEvictionTier::Bulk, pressure_bytes);
+}
+
+#[test]
+fn compact_wave_scratch_retained_bytes_tracks_mixed_int8_and_one_bit_reuse() {
+    use super::compact_search::CompactWaveScratch;
+    use s3v_index::Encoding;
+    use s3v_proto::{Document, Metric, VersionedDocument};
+
+    let dimension = 64usize;
+    let center = vec![0.0_f64; dimension];
+    let query = vec![1.0_f32; dimension];
+    let doc = VersionedDocument {
+        sequence: 1,
+        document: Document {
+            key: "k1".into(),
+            vector: vec![1.0_f32; dimension],
+            metadata: BTreeMap::new(),
+            text: None,
+        },
+    };
+    let int8_payload = s3v_index::compact_candidates::encode_with_metric(
+        Encoding::Int8,
+        Metric::Euclidean,
+        &center,
+        dimension,
+        [(0_u32, &doc)],
+    )
+    .unwrap();
+    let one_bit_payload = s3v_index::compact_candidates::encode_with_metric(
+        Encoding::OneBit,
+        Metric::Euclidean,
+        &center,
+        dimension,
+        [(0_u32, &doc)],
+    )
+    .unwrap();
+    let int8_page =
+        s3v_index::compact_candidates::decode_owned(&int8_payload, Encoding::Int8, dimension)
+            .unwrap();
+    let one_bit_page =
+        s3v_index::compact_candidates::decode_owned(&one_bit_payload, Encoding::OneBit, dimension)
+            .unwrap();
+
+    let mut scratch = CompactWaveScratch::new(Encoding::Int8, false, dimension);
+    let initial_cluster_bytes = scratch.cluster_scratch_retained_bytes();
+    let initial_total_bytes = scratch.retained_bytes();
+    assert!(initial_cluster_bytes > 0);
+
+    let int8_hits = scratch
+        .score_owned_page_for_test(
+            Encoding::Int8,
+            dimension,
+            Some(&center),
+            Metric::Euclidean,
+            &query,
+            None,
+            None,
+            None,
+            &int8_page,
+        )
+        .unwrap();
+    assert_eq!(int8_hits.len(), 1);
+    let after_int8_cluster_bytes = scratch.cluster_scratch_retained_bytes();
+    let after_int8_total_bytes = scratch.retained_bytes();
+    assert!(after_int8_cluster_bytes >= initial_cluster_bytes);
+    assert!(after_int8_total_bytes >= initial_total_bytes);
+
+    scratch.prepare_for_search(Encoding::OneBit, false, dimension);
+    let one_bit_hits = scratch
+        .score_owned_page_for_test(
+            Encoding::OneBit,
+            dimension,
+            Some(&center),
+            Metric::Euclidean,
+            &query,
+            None,
+            None,
+            None,
+            &one_bit_page,
+        )
+        .unwrap();
+    assert_eq!(one_bit_hits.len(), 1);
+    let after_one_bit_cluster_bytes = scratch.cluster_scratch_retained_bytes();
+    let after_one_bit_total_bytes = scratch.retained_bytes();
+    assert!(
+        after_one_bit_cluster_bytes > after_int8_cluster_bytes,
+        "mixed Int8 -> OneBit reuse must account combined vector capacities ({after_int8_cluster_bytes} -> {after_one_bit_cluster_bytes})"
+    );
+    assert_eq!(
+        after_one_bit_total_bytes - after_int8_total_bytes,
+        after_one_bit_cluster_bytes - after_int8_cluster_bytes
+    );
 }

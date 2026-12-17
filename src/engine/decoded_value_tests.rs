@@ -89,7 +89,22 @@ fn replace_gauge_sample(metrics: &str, family: &str, kind: &str, from: i64, to: 
     metrics.replacen(&previous, &replacement, 1)
 }
 
-type TestRecords = Arc<BTreeMap<String, VersionedDocument>>;
+fn zero_gauge_family(metrics: &str, family_prefix: &str) -> String {
+    metrics
+        .split_inclusive('\n')
+        .map(|line| {
+            if let Some(rest) = line.strip_prefix(family_prefix)
+                && let Some((labels, _)) = rest.split_once("} ")
+            {
+                format!("{family_prefix}{labels}}} 0\n")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect()
+}
+
+type TestRecords = s3v_query::snapshot::TrackedArc<BTreeMap<String, VersionedDocument>>;
 
 fn assert_cached_wal_records(records: &TestRecords) {
     assert_eq!(records.len(), 1);
@@ -364,6 +379,7 @@ async fn independent_wal_replacement_fences_cached_values() {
             wal_bytes as i64,
             0,
         );
+        let expected = zero_gauge_family(&expected, "s3search_snapshot_cache_overhead_bytes{");
         assert_eq!(encoded_metrics(&metrics), expected);
     }
 }
@@ -433,18 +449,8 @@ async fn independent_wal_replacement_recovers_without_fencing_page_values() {
         wal_bytes as i64,
         0,
     );
-    let expected: String = expected
-        .split_inclusive('\n')
-        .map(|line| {
-            if let Some(prefix) = line.strip_prefix("s3search_snapshot_cache_bytes{")
-                && let Some((labels, _)) = prefix.split_once("} ")
-            {
-                format!("s3search_snapshot_cache_bytes{{{labels}}} 0\n")
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect();
+    let expected = zero_gauge_family(&expected, "s3search_snapshot_cache_bytes{");
+    let expected = zero_gauge_family(&expected, "s3search_snapshot_cache_overhead_bytes{");
     assert_eq!(encoded_metrics(&metrics), expected);
     drop(page);
     assert_eq!(page_owner.reserved_bytes(), 0);
@@ -527,6 +533,7 @@ async fn shared_wal_replacement_preserves_partial_selection_precedence() {
         wal_bytes as i64,
         0,
     );
+    let expected = zero_gauge_family(&expected, "s3search_snapshot_cache_overhead_bytes{");
     assert_eq!(encoded_metrics(&metrics), expected);
 }
 

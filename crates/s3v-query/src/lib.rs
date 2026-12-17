@@ -37,7 +37,7 @@ pub enum QueryError {
     #[error(transparent)]
     Index(#[from] s3v_index::Error),
     #[error("query backend error")]
-    Backend(#[source] Box<dyn std::error::Error + Send + Sync>),
+    Backend(#[source] std::sync::Arc<dyn std::error::Error + Send + Sync>),
 }
 
 pub type Result<T> = std::result::Result<T, QueryError>;

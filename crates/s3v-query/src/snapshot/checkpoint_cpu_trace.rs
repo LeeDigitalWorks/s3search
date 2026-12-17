@@ -21,8 +21,11 @@ pub fn enabled() -> bool {
 
 tokio::task_local! { static READ_OWNER: &'static str; }
 
-pub async fn with_read_owner<F: std::future::Future>(owner: &'static str, run: F) -> F::Output {
-    READ_OWNER.scope(owner, run).await
+pub fn with_read_owner<F: std::future::Future>(
+    owner: &'static str,
+    run: F,
+) -> impl std::future::Future<Output = F::Output> {
+    READ_OWNER.scope(owner, run)
 }
 
 pub(super) fn read_owner() -> &'static str {

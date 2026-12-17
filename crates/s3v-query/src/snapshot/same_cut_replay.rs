@@ -15,7 +15,7 @@ struct Flight {
     selected: Snapshot,
     cpu: Arc<Semaphore>,
     charge: usize,
-    records: OnceCell<Weak<Records>>,
+    records: OnceCell<WeakTrackedArc<Records>>,
 }
 
 impl Flight {
@@ -154,8 +154,8 @@ impl SameCutReplays {
 impl Participant<'_> {
     pub(super) async fn materialize(
         self,
-        work: impl Future<Output = Result<Arc<Records>>>,
-    ) -> Result<(Arc<Records>, bool)> {
+        work: impl Future<Output = Result<TrackedArc<Records>>>,
+    ) -> Result<(TrackedArc<Records>, bool)> {
         let mut work = Some(work);
         let mut own = None;
         let result = self
@@ -163,7 +163,7 @@ impl Participant<'_> {
             .records
             .get_or_try_init(|| async {
                 let records = work.take().expect("one initializer per caller").await?;
-                let weak = Arc::downgrade(&records);
+                let weak = records.downgrade();
                 own = Some(records);
                 Ok::<_, Error>(weak)
             })
@@ -279,29 +279,30 @@ mod tests {
         let (release, wait) = tokio::sync::oneshot::channel();
         let mut leader = Box::pin(join().materialize(async {
             wait.await.unwrap();
-            Ok(Arc::new(Records::new()))
+            Ok(TrackedArc::untracked(Records::new()))
         }));
         assert!(futures::poll!(&mut leader).is_pending());
-        let mut waiter = Box::pin(join().materialize(async { Ok(Arc::new(Records::new())) }));
+        let mut waiter =
+            Box::pin(join().materialize(async { Ok(TrackedArc::untracked(Records::new())) }));
         assert!(futures::poll!(&mut waiter).is_pending());
         drop(leader);
         assert!(release.send(()).is_err());
         let (recovered, hit) = waiter.await.unwrap();
         assert!(!hit);
-        let weak = Arc::downgrade(&recovered);
+        let weak = recovered.downgrade();
         // No materializer remains. Only the scoring caller owns the returned result.
         let (same, hit) = join()
             .materialize(async { panic!("duplicate work") })
             .await
             .unwrap();
-        assert!(hit && Arc::ptr_eq(&same, &recovered));
+        assert!(hit && TrackedArc::ptr_eq(&same, &recovered));
         let late = join();
         drop(same);
         drop(recovered);
         assert!(weak.upgrade().is_none());
         // Even an existing waiter cannot resurrect plaintext after the last reader drains.
         let (_, hit) = late
-            .materialize(async { Ok(Arc::new(Records::new())) })
+            .materialize(async { Ok(TrackedArc::untracked(Records::new())) })
             .await
             .unwrap();
         assert!(!hit);

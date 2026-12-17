@@ -8,17 +8,23 @@ use super::{
     HierarchicalPartitionKey, HierarchicalPartitionKeyRef, IndexId, ObjectRef,
     ProtectedCheckpointFactory, ProtectedCheckpointView, ProtectedView, ReadCache, Records,
     ResetEvictingFlag, Result, SharedCentroidPageScratchBudget, SharedDecodedCentroidPageBudget,
-    SharedWalBatchBudget, Snapshot, SnapshotCache, SnapshotObserver, SnapshotReadRef,
+    SharedWalBatchBudget, Snapshot, SnapshotCache, SnapshotObserver, SnapshotReadRef, TrackedArc,
     VersionedDocument, WalKey, WalLoads, ann_wal_blocks, centroid_page_budget, compact_search,
     replay_cache, same_cut_replay,
 };
 use std::{
     collections::BTreeMap,
     num::NonZeroUsize,
-    sync::{Arc, Mutex, atomic::Ordering::SeqCst},
+    sync::{
+        Arc, Mutex,
+        atomic::{
+            AtomicU64, AtomicUsize,
+            Ordering::{Acquire, Relaxed, Release, SeqCst},
+        },
+    },
     time::Duration,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 const FILTERED_CACHE_BYTES_PER_ENTRY: usize = 16 * 1024;
 const MAX_FILTERED_CACHE_ENTRIES: usize = 16 * s3v_format::layout::MAX_PACKED_RECORD_PAGES;
@@ -32,9 +38,325 @@ const POINT_RECORD_CACHE_BYTES_PER_ENTRY: usize = 4 * 1024;
 const MAX_RERANK_TWO_HIT_ENTRIES: usize = 16_384;
 const MAX_COLUMNAR_RERANK_INDEX_CACHE_ENTRIES: usize = 4_096;
 const MAX_COMPACT_WAVE_SCRATCH_POOL: usize = 64;
+const COMPACT_WAVE_SCRATCH_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_COLD_HYDRATION_WAIT: Duration = Duration::from_secs(2);
 const MAX_POOLED_SCRATCH_F32_CAP: usize = 8192;
 const MAX_POOLED_SCRATCH_TARGETS_CAP: usize = 1024;
 const MAX_POOLED_SCRATCH_RANKED_CAP: usize = 16_384;
+
+pub(super) struct ColdBytePermit {
+    budget: Arc<ColdByteBudget>,
+    charge: usize,
+    for_metadata: bool,
+}
+
+impl Drop for ColdBytePermit {
+    fn drop(&mut self) {
+        if self.charge > 0 {
+            {
+                let mut state = self.budget.state.lock();
+                state.total -= self.charge;
+                if !self.for_metadata {
+                    state.non_metadata -= self.charge;
+                }
+            }
+            self.budget.notify.notify_waiters();
+        }
+    }
+}
+
+struct ColdByteState {
+    total: usize,
+    non_metadata: usize,
+}
+
+pub(super) struct ColdByteBudget {
+    limit: usize,
+    non_metadata_limit: usize,
+    state: parking_lot::Mutex<ColdByteState>,
+    notify: Notify,
+}
+
+impl ColdByteBudget {
+    fn new(limit: usize) -> Self {
+        let limit = limit.max(1);
+        let metadata_reserve_bytes = limit.div_ceil(4);
+        let non_metadata_limit = limit.saturating_sub(metadata_reserve_bytes);
+        Self {
+            limit,
+            non_metadata_limit,
+            state: parking_lot::Mutex::new(ColdByteState {
+                total: 0,
+                non_metadata: 0,
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn limit(&self) -> usize {
+        self.limit
+    }
+
+    #[cfg(test)]
+    pub(super) fn non_metadata_limit(&self) -> usize {
+        self.non_metadata_limit
+    }
+
+    #[cfg(test)]
+    pub(super) fn metadata_reserve_bytes(&self) -> usize {
+        self.limit.saturating_sub(self.non_metadata_limit)
+    }
+
+    #[cfg(test)]
+    pub(super) fn used(&self) -> usize {
+        self.state.lock().total
+    }
+
+    #[cfg(test)]
+    pub(super) fn non_metadata_used(&self) -> usize {
+        self.state.lock().non_metadata
+    }
+
+    fn try_reserve(&self, charge: usize, for_metadata: bool) -> bool {
+        let mut state = self.state.lock();
+        let Some(next_total) = state.total.checked_add(charge) else {
+            return false;
+        };
+        if next_total > self.limit {
+            return false;
+        }
+        if !for_metadata {
+            let Some(next_non_meta) = state.non_metadata.checked_add(charge) else {
+                return false;
+            };
+            if next_non_meta > self.non_metadata_limit {
+                return false;
+            }
+            state.non_metadata = next_non_meta;
+        }
+        state.total = next_total;
+        true
+    }
+
+    pub(super) async fn acquire(
+        self: &Arc<Self>,
+        requested_bytes: usize,
+        wait: Duration,
+        for_metadata: bool,
+    ) -> Result<ColdBytePermit> {
+        let cap = if for_metadata {
+            self.limit
+        } else {
+            self.non_metadata_limit
+        };
+        let charge = requested_bytes.min(cap);
+        if charge == 0 || self.try_reserve(charge, for_metadata) {
+            return Ok(ColdBytePermit {
+                budget: Arc::clone(self),
+                charge,
+                for_metadata,
+            });
+        }
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.try_reserve(charge, for_metadata) {
+                return Ok(ColdBytePermit {
+                    budget: Arc::clone(self),
+                    charge,
+                    for_metadata,
+                });
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                if self.try_reserve(charge, for_metadata) {
+                    return Ok(ColdBytePermit {
+                        budget: Arc::clone(self),
+                        charge,
+                        for_metadata,
+                    });
+                }
+                return Err(Error::Capacity(
+                    "cold hydration encoded byte budget exhausted".into(),
+                ));
+            }
+        }
+    }
+}
+
+pub(super) struct ColdHydrationPermit {
+    _semaphore_permit: OwnedSemaphorePermit,
+    byte_permit: ColdBytePermit,
+}
+
+struct BudgetedSnapshotRead<'a> {
+    inner: SnapshotReadRef<'a>,
+    budget: &'a ColdHydrationBudget,
+    for_metadata: bool,
+    prepaid: parking_lot::Mutex<Option<(String, ColdBytePermit)>>,
+}
+
+#[async_trait::async_trait]
+impl super::SnapshotRead for BudgetedSnapshotRead<'_> {
+    async fn get(&self, reference: &ObjectRef) -> Result<bytes::Bytes> {
+        let taken = {
+            let mut prepaid = self.prepaid.lock();
+            if prepaid
+                .as_ref()
+                .is_some_and(|(key, _)| key == &reference.key)
+            {
+                prepaid.take().map(|(_, permit)| permit)
+            } else {
+                None
+            }
+        };
+        let _permit = match taken {
+            Some(permit) => permit,
+            None => {
+                self.budget
+                    .encoded_bytes
+                    .acquire(
+                        reference.bytes as usize,
+                        self.budget.acquire_timeout,
+                        self.for_metadata,
+                    )
+                    .await?
+            }
+        };
+        self.inner.get(reference).await
+    }
+
+    async fn get_plaintext_ranges(
+        &self,
+        reference: &ObjectRef,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<bytes::Bytes>> {
+        let total = ranges.iter().fold(0usize, |acc, r| {
+            acc.saturating_add(r.end.saturating_sub(r.start) as usize)
+        });
+        let _permit = self
+            .budget
+            .encoded_bytes
+            .acquire(total, self.budget.acquire_timeout, self.for_metadata)
+            .await?;
+        self.inner.get_plaintext_ranges(reference, ranges).await
+    }
+
+    fn max_concurrent_range_batches(&self) -> usize {
+        self.inner.max_concurrent_range_batches()
+    }
+
+    fn route_work(&self) -> Option<&super::QueryRouteWork> {
+        self.inner.route_work()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ColdHydrationBudget {
+    pub(super) metadata_reserve: Arc<Semaphore>,
+    pub(super) leaders: Arc<Semaphore>,
+    pub(super) encoded_bytes: Arc<ColdByteBudget>,
+    acquire_timeout: Duration,
+}
+
+impl ColdHydrationBudget {
+    pub(super) fn new(cache_budget: usize, centroid_reads_limit: usize) -> Self {
+        let encoded_limit = (cache_budget / 8).clamp(32 * 1024 * 1024, 256 * 1024 * 1024);
+        Self {
+            metadata_reserve: Arc::new(Semaphore::new(centroid_reads_limit.clamp(4, 16))),
+            leaders: Arc::new(Semaphore::new(centroid_reads_limit.max(1))),
+            encoded_bytes: Arc::new(ColdByteBudget::new(encoded_limit)),
+            acquire_timeout: DEFAULT_COLD_HYDRATION_WAIT,
+        }
+    }
+
+    pub(super) fn with_centroid_reads_limit(&self, centroid_reads_limit: usize) -> Self {
+        Self {
+            metadata_reserve: Arc::new(Semaphore::new(centroid_reads_limit.clamp(4, 16))),
+            leaders: Arc::new(Semaphore::new(centroid_reads_limit.max(1))),
+            encoded_bytes: Arc::clone(&self.encoded_bytes),
+            acquire_timeout: self.acquire_timeout,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_limits(
+        metadata_permits: usize,
+        leader_permits: usize,
+        byte_limit: usize,
+        acquire_timeout: Duration,
+    ) -> Self {
+        Self {
+            metadata_reserve: Arc::new(Semaphore::new(metadata_permits.max(1))),
+            leaders: Arc::new(Semaphore::new(leader_permits.max(1))),
+            encoded_bytes: Arc::new(ColdByteBudget::new(byte_limit.max(1))),
+            acquire_timeout,
+        }
+    }
+
+    pub(super) async fn acquire_metadata(
+        &self,
+        requested_bytes: usize,
+    ) -> Result<ColdHydrationPermit> {
+        let permit = tokio::time::timeout(
+            self.acquire_timeout,
+            self.metadata_reserve.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| Error::Capacity("cold metadata hydration reserve exhausted".into()))?
+        .expect("cold hydration metadata semaphore");
+        let byte_permit = self
+            .encoded_bytes
+            .acquire(requested_bytes, self.acquire_timeout, true)
+            .await?;
+        Ok(ColdHydrationPermit {
+            _semaphore_permit: permit,
+            byte_permit,
+        })
+    }
+
+    pub(super) async fn acquire_leader(
+        &self,
+        requested_bytes: usize,
+    ) -> Result<ColdHydrationPermit> {
+        let permit =
+            tokio::time::timeout(self.acquire_timeout, self.leaders.clone().acquire_owned())
+                .await
+                .map_err(|_| Error::Capacity("cold hydration leader limit exceeded".into()))?
+                .expect("cold hydration leader semaphore");
+        let byte_permit = self
+            .encoded_bytes
+            .acquire(requested_bytes, self.acquire_timeout, false)
+            .await?;
+        Ok(ColdHydrationPermit {
+            _semaphore_permit: permit,
+            byte_permit,
+        })
+    }
+
+    fn wrap_store<'a>(
+        &'a self,
+        permit: ColdHydrationPermit,
+        inner: SnapshotReadRef<'a>,
+        manifest_object: &ObjectRef,
+        for_metadata: bool,
+    ) -> (OwnedSemaphorePermit, BudgetedSnapshotRead<'a>) {
+        (
+            permit._semaphore_permit,
+            BudgetedSnapshotRead {
+                inner,
+                budget: self,
+                for_metadata,
+                prepaid: parking_lot::Mutex::new(Some((
+                    manifest_object.key.clone(),
+                    permit.byte_permit,
+                ))),
+            },
+        )
+    }
+}
 
 /// Parsed columnar rerank directory header, sorted keys, and sequences cached per page SHA-256.
 #[derive(Clone, Debug)]
@@ -88,6 +410,14 @@ impl ColumnarRerankIndexCacheInner {
 pub struct SnapshotCacheStats {
     pub budget_bytes: usize,
     pub total_bytes: usize,
+    pub live_bytes: usize,
+    pub pinned_bytes: usize,
+    pub key_bytes: usize,
+    pub table_bytes: usize,
+    pub scratch_retained_bytes: usize,
+    pub hydration_capacity_failures: u64,
+    pub hydration_dependency_failures: u64,
+    pub hydration_flight_timeouts: u64,
     pub compact_candidates_bytes: usize,
     pub compact_rerank_bytes: usize,
     pub centroid_directories_bytes: usize,
@@ -730,7 +1060,6 @@ impl SnapshotCache {
 
     /// Lock-free reporter closure capturing the underlying atomic counters of this cache.
     pub fn stats_reporter(&self) -> Arc<dyn Fn() -> SnapshotCacheStats + Send + Sync> {
-        use std::sync::atomic::Ordering::Acquire;
         let pool = Arc::clone(&self.byte_pool);
         let budget_bytes = self.configured_budget;
         let compact_candidates = self.compact_candidates.total_bytes_handle();
@@ -742,7 +1071,10 @@ impl SnapshotCache {
         let filtered_pages = self.filtered_pages.total_bytes_handle();
         let columnar_rerank = self.columnar_rerank_indexes.bytes_handle();
         let delta_overlays = self.delta_overlays.total_bytes_handle();
-        let other_handles: Vec<Arc<std::sync::atomic::AtomicUsize>> = [
+        let scratch_retained_bytes = Arc::clone(&self.compact_wave_scratch_bytes);
+        let hydration_capacity_failures = Arc::clone(&self.hydration_capacity_failures);
+        let hydration_dependency_failures = Arc::clone(&self.hydration_dependency_failures);
+        let other_handles: Vec<Arc<AtomicUsize>> = [
             Some(self.checkpoints.total_bytes_handle()),
             Some(self.packed_pages.total_bytes_handle()),
             Some(self.packed_point_records.total_bytes_handle()),
@@ -757,22 +1089,159 @@ impl SnapshotCache {
         .into_iter()
         .flatten()
         .collect();
-        Arc::new(move || SnapshotCacheStats {
-            budget_bytes,
-            total_bytes: pool.used_bytes(),
-            compact_candidates_bytes: compact_candidates.load(Acquire),
-            compact_rerank_bytes: compact_rerank
-                .load(Acquire)
-                .saturating_add(derived_filter_bytes.load(Acquire)),
-            centroid_directories_bytes: centroid_directories.load(Acquire),
-            packed_manifests_bytes: packed_manifests.load(Acquire),
-            hierarchical_l1_bytes: hierarchical_l1.load(Acquire),
-            filtered_pages_bytes: filtered_pages.load(Acquire),
-            columnar_rerank_bytes: columnar_rerank.load(Acquire),
-            delta_overlays_bytes: delta_overlays.load(Acquire),
-            other_bytes: other_handles.iter().fold(0usize, |acc, handle| {
+        let read_cache_resident_handles: Vec<Arc<AtomicUsize>> = [
+            Some(self.checkpoints.total_bytes_handle()),
+            Some(Arc::clone(&packed_manifests)),
+            Some(self.packed_pages.total_bytes_handle()),
+            Some(self.packed_point_records.total_bytes_handle()),
+            Some(self.wal.total_bytes_handle()),
+            self.replayed.as_ref().map(|c| c.total_bytes_handle()),
+            Some(self.centroids.total_bytes_handle()),
+            Some(Arc::clone(&centroid_directories)),
+            Some(self.centroid_pages.total_bytes_handle()),
+            Some(Arc::clone(&compact_candidates)),
+            Some(Arc::clone(&compact_rerank)),
+            Some(Arc::clone(&hierarchical_l1)),
+            Some(Arc::clone(&delta_overlays)),
+            Some(Arc::clone(&filtered_pages)),
+            self.wal_key_summaries
+                .as_ref()
+                .map(|c| c.total_bytes_handle()),
+            self.live_wal.as_ref().map(|c| c.total_bytes_handle()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let live_handles: Vec<Arc<AtomicUsize>> = [
+            Some(self.checkpoints.live_bytes_handle()),
+            Some(self.packed_manifests.live_bytes_handle()),
+            Some(self.packed_pages.live_bytes_handle()),
+            Some(self.packed_point_records.live_bytes_handle()),
+            Some(self.wal.live_bytes_handle()),
+            self.replayed.as_ref().map(|c| c.live_bytes_handle()),
+            Some(self.centroids.live_bytes_handle()),
+            Some(self.centroid_directories.live_bytes_handle()),
+            Some(self.centroid_pages.live_bytes_handle()),
+            Some(self.compact_candidates.live_bytes_handle()),
+            Some(self.compact_rerank_pages.live_bytes_handle()),
+            Some(self.hierarchical_l1_partitions.live_bytes_handle()),
+            Some(self.delta_overlays.live_bytes_handle()),
+            Some(self.filtered_pages.live_bytes_handle()),
+            self.wal_key_summaries
+                .as_ref()
+                .map(|c| c.live_bytes_handle()),
+            self.live_wal.as_ref().map(|c| c.live_bytes_handle()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let key_handles: Vec<Arc<AtomicUsize>> = [
+            Some(self.checkpoints.key_bytes_handle()),
+            Some(self.packed_manifests.key_bytes_handle()),
+            Some(self.packed_pages.key_bytes_handle()),
+            Some(self.packed_point_records.key_bytes_handle()),
+            Some(self.wal.key_bytes_handle()),
+            self.replayed.as_ref().map(|c| c.key_bytes_handle()),
+            Some(self.centroids.key_bytes_handle()),
+            Some(self.centroid_directories.key_bytes_handle()),
+            Some(self.centroid_pages.key_bytes_handle()),
+            Some(self.compact_candidates.key_bytes_handle()),
+            Some(self.compact_rerank_pages.key_bytes_handle()),
+            Some(self.hierarchical_l1_partitions.key_bytes_handle()),
+            Some(self.delta_overlays.key_bytes_handle()),
+            Some(self.filtered_pages.key_bytes_handle()),
+            self.wal_key_summaries
+                .as_ref()
+                .map(|c| c.key_bytes_handle()),
+            self.live_wal.as_ref().map(|c| c.key_bytes_handle()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let table_handles: Vec<Arc<AtomicUsize>> = [
+            Some(self.checkpoints.table_bytes_handle()),
+            Some(self.packed_manifests.table_bytes_handle()),
+            Some(self.packed_pages.table_bytes_handle()),
+            Some(self.packed_point_records.table_bytes_handle()),
+            Some(self.wal.table_bytes_handle()),
+            self.replayed.as_ref().map(|c| c.table_bytes_handle()),
+            Some(self.centroids.table_bytes_handle()),
+            Some(self.centroid_directories.table_bytes_handle()),
+            Some(self.centroid_pages.table_bytes_handle()),
+            Some(self.compact_candidates.table_bytes_handle()),
+            Some(self.compact_rerank_pages.table_bytes_handle()),
+            Some(self.hierarchical_l1_partitions.table_bytes_handle()),
+            Some(self.delta_overlays.table_bytes_handle()),
+            Some(self.filtered_pages.table_bytes_handle()),
+            self.wal_key_summaries
+                .as_ref()
+                .map(|c| c.table_bytes_handle()),
+            self.live_wal.as_ref().map(|c| c.table_bytes_handle()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let flight_timeout_handles = [
+            self.checkpoint_loads.timeouts_handle(),
+            self.packed_manifest_loads.timeouts_handle(),
+            self.packed_page_loads.timeouts_handle(),
+            self.centroid_directory_loads.timeouts_handle(),
+            self.centroid_page_loads.timeouts_handle(),
+            self.compact_candidate_loads.timeouts_handle(),
+            self.compact_rerank_loads.timeouts_handle(),
+            self.hierarchical_l1_partition_loads.timeouts_handle(),
+            self.delta_overlay_loads.timeouts_handle(),
+        ];
+        let interner_key_bytes = self.checkpoint_key_interner.key_bytes_handle();
+        Arc::new(move || {
+            let derived = derived_filter_bytes.load(Acquire);
+            let columnar = columnar_rerank.load(Acquire);
+            let read_cache_resident = read_cache_resident_handles
+                .iter()
+                .fold(0usize, |acc, handle| {
+                    acc.saturating_add(handle.load(Acquire))
+                });
+            let read_cache_live = live_handles.iter().fold(0usize, |acc, handle| {
                 acc.saturating_add(handle.load(Acquire))
-            }),
+            });
+            let pinned_bytes = read_cache_live.saturating_sub(read_cache_resident);
+            let live_bytes = read_cache_live
+                .saturating_add(derived)
+                .saturating_add(columnar);
+            let key_bytes = key_handles
+                .iter()
+                .fold(interner_key_bytes.load(Acquire), |acc, handle| {
+                    acc.saturating_add(handle.load(Acquire))
+                });
+            let table_bytes = table_handles.iter().fold(0usize, |acc, handle| {
+                acc.saturating_add(handle.load(Acquire))
+            });
+            let hydration_flight_timeouts = flight_timeout_handles
+                .iter()
+                .fold(0u64, |acc, handle| acc.saturating_add(handle.load(Acquire)));
+            SnapshotCacheStats {
+                budget_bytes,
+                total_bytes: pool.used_bytes(),
+                live_bytes,
+                pinned_bytes,
+                key_bytes,
+                table_bytes,
+                scratch_retained_bytes: scratch_retained_bytes.load(Acquire),
+                hydration_capacity_failures: hydration_capacity_failures.load(Acquire),
+                hydration_dependency_failures: hydration_dependency_failures.load(Acquire),
+                hydration_flight_timeouts,
+                compact_candidates_bytes: compact_candidates.load(Acquire),
+                compact_rerank_bytes: compact_rerank.load(Acquire).saturating_add(derived),
+                centroid_directories_bytes: centroid_directories.load(Acquire),
+                packed_manifests_bytes: packed_manifests.load(Acquire),
+                hierarchical_l1_bytes: hierarchical_l1.load(Acquire),
+                filtered_pages_bytes: filtered_pages.load(Acquire),
+                columnar_rerank_bytes: columnar,
+                delta_overlays_bytes: delta_overlays.load(Acquire),
+                other_bytes: other_handles.iter().fold(0usize, |acc, handle| {
+                    acc.saturating_add(handle.load(Acquire))
+                }),
+            }
         })
     }
 
@@ -1053,11 +1522,13 @@ impl SnapshotCache {
             delta_overlays.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
             filtered_pages.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
         }
+        let initial_centroid_reads = if budget == 0 { 4 } else { 8 };
         Self {
             factory,
             metrics,
             configured_budget: budget,
             byte_pool,
+            checkpoint_key_interner: super::CheckpointKeyInterner::default(),
             per_tenant_budget: None,
             checkpoints,
             checkpoint_loads: CoalescedLoads::default(),
@@ -1085,16 +1556,18 @@ impl SnapshotCache {
             centroid_directories,
             centroid_directory_loads: CoalescedLoads::default(),
             centroid_pages,
+            centroid_page_loads: CoalescedLoads::default(),
             compact_candidates,
             compact_candidate_loads: CoalescedLoads::default(),
             compact_rerank_pages,
-            derived_filter_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            derived_filter_bytes: Arc::new(AtomicUsize::new(0)),
             compact_rerank_loads: CoalescedLoads::default(),
             compact_rerank_two_hit: parking_lot::Mutex::new(lru::LruCache::new(
                 NonZeroUsize::new(MAX_RERANK_TWO_HIT_ENTRIES)
                     .expect("non-zero two-hit filter capacity"),
             )),
             compact_wave_scratch: parking_lot::Mutex::new(Vec::new()),
+            compact_wave_scratch_bytes: Arc::new(AtomicUsize::new(0)),
             columnar_rerank_indexes,
             hierarchical_l1_partitions,
             hierarchical_l1_partition_loads: CoalescedLoads::default(),
@@ -1104,8 +1577,12 @@ impl SnapshotCache {
             decoded_centroid_pages,
             centroid_scoring_cpu_wait: Duration::ZERO,
             posting_cpu_wait_budget: None,
-            centroid_reads: Semaphore::new(if budget == 0 { 4 } else { 8 }),
+            centroid_reads: Semaphore::new(initial_centroid_reads),
             centroid_read_window: 4,
+            cold_hydration: ColdHydrationBudget::new(budget, initial_centroid_reads),
+            backend_capacity_classifier: None,
+            hydration_capacity_failures: Arc::new(AtomicU64::new(0)),
+            hydration_dependency_failures: Arc::new(AtomicU64::new(0)),
             candidate_decode: Arc::new(Semaphore::new(4)),
             candidate_decode_limit: 4,
             #[cfg(test)]
@@ -1128,6 +1605,9 @@ impl SnapshotCache {
     pub fn with_centroid_read_window(mut self, window: usize) -> Self {
         self.centroid_read_window = window.max(1);
         self.centroid_reads = Semaphore::new(self.centroid_read_window);
+        self.cold_hydration = self
+            .cold_hydration
+            .with_centroid_reads_limit(self.centroid_read_window);
         self
     }
 
@@ -1135,6 +1615,7 @@ impl SnapshotCache {
         let permits = permits.max(1);
         self.centroid_read_window = permits.clamp(4, 32);
         self.centroid_reads = Semaphore::new(permits);
+        self.cold_hydration = self.cold_hydration.with_centroid_reads_limit(permits);
         self
     }
 
@@ -1572,13 +2053,58 @@ impl SnapshotCache {
         }
     }
 
+    pub fn set_backend_capacity_classifier(
+        &mut self,
+        classifier: fn(&(dyn std::error::Error + Send + Sync + 'static)) -> bool,
+    ) {
+        self.backend_capacity_classifier = Some(classifier);
+    }
+
+    pub(super) fn intern_checkpoint_key(&self, key: &CheckpointKey) -> Arc<CheckpointKey> {
+        self.checkpoint_key_interner.intern(key)
+    }
+
+    pub(super) fn observe_hydration_result<T>(&self, result: Result<T>) -> Result<T> {
+        if let Err(err) = &result {
+            match err {
+                Error::Capacity(_) => {
+                    self.hydration_capacity_failures.fetch_add(1, Relaxed);
+                }
+                Error::Dependency(_) => {
+                    self.hydration_dependency_failures.fetch_add(1, Relaxed);
+                }
+                Error::Backend(src) => {
+                    if matches!(
+                        src.downcast_ref::<s3v_format::layout::LayoutError>(),
+                        Some(s3v_format::layout::LayoutError::Capacity(_))
+                    ) || self
+                        .backend_capacity_classifier
+                        .is_some_and(|is_capacity| is_capacity(src.as_ref()))
+                    {
+                        self.hydration_capacity_failures.fetch_add(1, Relaxed);
+                    } else {
+                        self.hydration_dependency_failures.fetch_add(1, Relaxed);
+                    }
+                }
+                _ => {}
+            }
+        }
+        result
+    }
+
     pub(super) fn checkout_compact_wave_scratch(
         &self,
         encoding: s3v_index::Encoding,
         enable_tables: bool,
         dimension: usize,
     ) -> compact_search::CompactWaveScratch {
-        let popped = self.compact_wave_scratch.lock().pop();
+        let popped = {
+            let mut pool = self.compact_wave_scratch.lock();
+            pool.pop().inspect(|scratch| {
+                self.compact_wave_scratch_bytes
+                    .fetch_sub(scratch.retained_bytes(), Release);
+            })
+        };
         match popped {
             Some(mut scratch) => {
                 scratch.prepare_for_search(encoding, enable_tables, dimension);
@@ -1599,8 +2125,17 @@ impl SnapshotCache {
         ) {
             return;
         }
+        let limit = self.byte_pool.limit();
+        if limit > 0 && self.byte_pool.used_bytes() >= limit.saturating_sub(limit / 8) {
+            return;
+        }
         let mut pool = self.compact_wave_scratch.lock();
-        if pool.len() < MAX_COMPACT_WAVE_SCRATCH_POOL {
+        let incoming = scratch.retained_bytes();
+        let current = self.compact_wave_scratch_bytes.load(Acquire);
+        if pool.len() < MAX_COMPACT_WAVE_SCRATCH_POOL
+            && current.saturating_add(incoming) <= COMPACT_WAVE_SCRATCH_BUDGET_BYTES
+        {
+            self.compact_wave_scratch_bytes.fetch_add(incoming, Release);
             pool.push(scratch);
         }
     }
@@ -1642,6 +2177,7 @@ impl SnapshotCache {
         if let Some(replayed) = &self.replayed {
             evicted += replayed.evict_tenant(tenant);
         }
+        self.checkpoint_key_interner.prune();
         evicted
     }
 
@@ -1682,6 +2218,7 @@ impl SnapshotCache {
         if let Some(replayed) = &self.replayed {
             evicted += replayed.evict_index(id);
         }
+        self.checkpoint_key_interner.prune();
         evicted
     }
 
@@ -1725,6 +2262,7 @@ impl SnapshotCache {
         if let Some(replayed) = &self.replayed {
             evicted += replayed.evict_indexes(ids);
         }
+        self.checkpoint_key_interner.prune();
         evicted
     }
 
@@ -1736,7 +2274,7 @@ impl SnapshotCache {
         ordinal: usize,
         filter: &s3v_filter::Filter,
         filter_key: &Arc<str>,
-    ) -> Result<Arc<FilteredPage>> {
+    ) -> Result<TrackedArc<FilteredPage>> {
         let CanonicalPageIdentity {
             object,
             watermark,
@@ -1771,22 +2309,37 @@ impl SnapshotCache {
         }
         self.metrics.observe_filtered_page_lookup(false);
         let page = if self.cache_packed_pages {
-            self.packed_page(store, checkpoint_key, checkpoint, ordinal)
-                .await?
+            Some(
+                self.packed_page(store, checkpoint_key, checkpoint, ordinal)
+                    .await?,
+            )
         } else {
-            Arc::new(checkpoint.read_page(store, ordinal).await?)
+            None
         };
-        let sequences: Vec<_> = page.values().map(|record| record.sequence).collect();
-        let records = match Arc::try_unwrap(page) {
-            Ok(mut records) => {
-                records.retain(|_, record| s3v_filter::matches(filter, &record.document.metadata));
-                records
+        let (sequences, records) = match page {
+            Some(page) => {
+                let sequences: Vec<_> = page.values().map(|record| record.sequence).collect();
+                let records = if Arc::strong_count(page.as_arc()) == 1 {
+                    let mut records = page.unwrap_or_clone();
+                    records
+                        .retain(|_, record| s3v_filter::matches(filter, &record.document.metadata));
+                    records
+                } else {
+                    page.iter()
+                        .filter(|(_, record)| {
+                            s3v_filter::matches(filter, &record.document.metadata)
+                        })
+                        .map(|(key, record)| (key.clone(), record.clone()))
+                        .collect()
+                };
+                (sequences, records)
             }
-            Err(page) => page
-                .iter()
-                .filter(|(_, record)| s3v_filter::matches(filter, &record.document.metadata))
-                .map(|(key, record)| (key.clone(), record.clone()))
-                .collect(),
+            None => {
+                let mut records = checkpoint.read_page(store, ordinal).await?;
+                let sequences: Vec<_> = records.values().map(|record| record.sequence).collect();
+                records.retain(|_, record| s3v_filter::matches(filter, &record.document.metadata));
+                (sequences, records)
+            }
         };
         let charge = 1024
             + key.index.tenant.capacity()
@@ -1807,24 +2360,34 @@ impl SnapshotCache {
         ))
     }
 
-    pub async fn load(
+    pub(super) async fn load_tracked(
         &self,
         store: SnapshotReadRef<'_>,
         key: CheckpointKey,
-    ) -> Result<Arc<Records>> {
+    ) -> Result<TrackedArc<Records>> {
         if let Some(records) = self.checkpoints.get(&key) {
             return Ok(records);
         }
         if !self.share_checkpoint_loads {
-            return self.fetch_checkpoint(store, key).await;
+            return self.observe_hydration_result(self.fetch_checkpoint(store, key).await);
         }
-        self.checkpoint_loads
-            .get_or_init(
-                key.clone(),
-                || self.metrics.observe_checkpoint_load("overlap"),
-                self.fetch_checkpoint(store, key),
-            )
-            .await
+        self.observe_hydration_result(
+            self.checkpoint_loads
+                .get_or_init(
+                    key.clone(),
+                    || self.metrics.observe_checkpoint_load("overlap"),
+                    self.fetch_checkpoint(store, key),
+                )
+                .await,
+        )
+    }
+
+    pub async fn load(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: CheckpointKey,
+    ) -> Result<TrackedArc<Records>> {
+        self.load_tracked(store, key).await
     }
 
     async fn open_packed(
@@ -1851,15 +2414,15 @@ impl SnapshotCache {
         Ok(view.packed().then_some(view))
     }
 
-    pub async fn packed_manifest(
+    pub(super) async fn packed_manifest_tracked(
         &self,
         store: SnapshotReadRef<'_>,
         key: CheckpointKey,
-    ) -> Result<Arc<Option<ProtectedView>>> {
+    ) -> Result<TrackedArc<Option<ProtectedView>>> {
         if self.share_checkpoint_loads
             && let Some(directory) = self.centroid_directories.get(&key)
         {
-            return Ok(Arc::new(
+            return Ok(TrackedArc::untracked(
                 directory.packed().then(|| directory.as_ref().clone()),
             ));
         }
@@ -1867,88 +2430,156 @@ impl SnapshotCache {
             return Ok(manifest);
         }
         if !self.share_checkpoint_loads {
-            self.metrics
-                .observe_checkpoint_load("packed_manifest_fetch");
-            return self.open_packed(store, &key).await.map(Arc::new);
+            return self
+                .observe_hydration_result(
+                    async {
+                        let hydration = self
+                            .cold_hydration
+                            .acquire_metadata(key.manifest.object.bytes as usize)
+                            .await?;
+                        let (_sem, budgeted) = self.cold_hydration.wrap_store(
+                            hydration,
+                            store,
+                            &key.manifest.object,
+                            true,
+                        );
+                        self.metrics
+                            .observe_checkpoint_load("packed_manifest_fetch");
+                        self.open_packed(&budgeted, &key).await
+                    }
+                    .await,
+                )
+                .map(TrackedArc::untracked);
         }
         let fetch = async {
             if let Some(directory) = self.centroid_directories.get(&key) {
-                return Ok(Arc::new(
+                return Ok(TrackedArc::untracked(
                     directory.packed().then(|| directory.as_ref().clone()),
                 ));
             }
             if let Some(manifest) = self.packed_manifests.get(&key) {
                 return Ok(manifest);
             }
+            let hydration = self
+                .cold_hydration
+                .acquire_metadata(key.manifest.object.bytes as usize)
+                .await?;
+            let (_sem, budgeted) =
+                self.cold_hydration
+                    .wrap_store(hydration, store, &key.manifest.object, true);
             self.metrics
                 .observe_checkpoint_load("packed_manifest_fetch");
-            let result = self.open_packed(store, &key).await?;
+            let result = self.open_packed(&budgeted, &key).await?;
             let charge = result
                 .as_ref()
                 .map_or(1024, |view| view.resident_bytes_estimate())
                 .max(1024 + 4 * key.manifest.object.bytes as usize);
             Ok(self.packed_manifests.remember(key.clone(), result, charge))
         };
-        self.packed_manifest_loads
-            .get_or_init(
-                key.clone(),
-                || {
-                    self.metrics
-                        .observe_checkpoint_load("packed_manifest_overlap")
-                },
-                fetch,
-            )
-            .await
+        self.observe_hydration_result(
+            self.packed_manifest_loads
+                .get_or_init(
+                    key.clone(),
+                    || {
+                        self.metrics
+                            .observe_checkpoint_load("packed_manifest_overlap")
+                    },
+                    fetch,
+                )
+                .await,
+        )
+    }
+
+    pub async fn packed_manifest(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: CheckpointKey,
+    ) -> Result<TrackedArc<Option<ProtectedView>>> {
+        self.packed_manifest_tracked(store, key).await
+    }
+
+    pub(super) async fn packed_record_manifest_tracked(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: CheckpointKey,
+    ) -> Result<TrackedArc<Option<ProtectedView>>> {
+        if self.share_checkpoint_loads
+            && let Some(directory) = self.centroid_directories.get(&key)
+        {
+            return Ok(TrackedArc::untracked(
+                directory.packed().then(|| directory.as_ref().clone()),
+            ));
+        }
+        if let Some(manifest) = self.packed_manifests.get(&key) {
+            return Ok(manifest);
+        }
+        if !self.share_checkpoint_loads {
+            return self
+                .observe_hydration_result(
+                    async {
+                        let hydration = self
+                            .cold_hydration
+                            .acquire_metadata(key.manifest.object.bytes as usize)
+                            .await?;
+                        let (_sem, budgeted) = self.cold_hydration.wrap_store(
+                            hydration,
+                            store,
+                            &key.manifest.object,
+                            true,
+                        );
+                        self.metrics
+                            .observe_checkpoint_load("packed_manifest_fetch");
+                        self.open_packed_records(&budgeted, &key).await
+                    }
+                    .await,
+                )
+                .map(TrackedArc::untracked);
+        }
+        let fetch = async {
+            if let Some(directory) = self.centroid_directories.get(&key) {
+                return Ok(TrackedArc::untracked(
+                    directory.packed().then(|| directory.as_ref().clone()),
+                ));
+            }
+            if let Some(manifest) = self.packed_manifests.get(&key) {
+                return Ok(manifest);
+            }
+            let hydration = self
+                .cold_hydration
+                .acquire_metadata(key.manifest.object.bytes as usize)
+                .await?;
+            let (_sem, budgeted) =
+                self.cold_hydration
+                    .wrap_store(hydration, store, &key.manifest.object, true);
+            self.metrics
+                .observe_checkpoint_load("packed_manifest_fetch");
+            let result = self.open_packed_records(&budgeted, &key).await?;
+            let charge = result
+                .as_ref()
+                .map_or(1024, |view| view.resident_bytes_estimate())
+                .max(1024 + 4 * key.manifest.object.bytes as usize);
+            Ok(self.packed_manifests.remember(key.clone(), result, charge))
+        };
+        self.observe_hydration_result(
+            self.packed_manifest_loads
+                .get_or_init(
+                    key.clone(),
+                    || {
+                        self.metrics
+                            .observe_checkpoint_load("packed_manifest_overlap")
+                    },
+                    fetch,
+                )
+                .await,
+        )
     }
 
     pub async fn packed_record_manifest(
         &self,
         store: SnapshotReadRef<'_>,
         key: CheckpointKey,
-    ) -> Result<Arc<Option<ProtectedView>>> {
-        if self.share_checkpoint_loads
-            && let Some(directory) = self.centroid_directories.get(&key)
-        {
-            return Ok(Arc::new(
-                directory.packed().then(|| directory.as_ref().clone()),
-            ));
-        }
-        if let Some(manifest) = self.packed_manifests.get(&key) {
-            return Ok(manifest);
-        }
-        if !self.share_checkpoint_loads {
-            self.metrics
-                .observe_checkpoint_load("packed_manifest_fetch");
-            return self.open_packed_records(store, &key).await.map(Arc::new);
-        }
-        let fetch = async {
-            if let Some(directory) = self.centroid_directories.get(&key) {
-                return Ok(Arc::new(
-                    directory.packed().then(|| directory.as_ref().clone()),
-                ));
-            }
-            if let Some(manifest) = self.packed_manifests.get(&key) {
-                return Ok(manifest);
-            }
-            self.metrics
-                .observe_checkpoint_load("packed_manifest_fetch");
-            let result = self.open_packed_records(store, &key).await?;
-            let charge = result
-                .as_ref()
-                .map_or(1024, |view| view.resident_bytes_estimate())
-                .max(1024 + 4 * key.manifest.object.bytes as usize);
-            Ok(self.packed_manifests.remember(key.clone(), result, charge))
-        };
-        self.packed_manifest_loads
-            .get_or_init(
-                key.clone(),
-                || {
-                    self.metrics
-                        .observe_checkpoint_load("packed_manifest_overlap")
-                },
-                fetch,
-            )
-            .await
+    ) -> Result<TrackedArc<Option<ProtectedView>>> {
+        self.packed_record_manifest_tracked(store, key).await
     }
 
     pub(super) async fn canonical_view_for_planning(
@@ -1963,60 +2594,94 @@ impl SnapshotCache {
             if let Some(view) = manifest.as_ref() {
                 return Ok(view.clone());
             }
-            return Ok(self.centroid_directory(store, key).await?.as_ref().clone());
+            return Ok(self
+                .centroid_directory_tracked(store, key)
+                .await?
+                .as_ref()
+                .clone());
         }
         if !self.share_checkpoint_loads {
-            self.metrics
-                .observe_checkpoint_load("packed_manifest_fetch");
-            return self
-                .factory
-                .open_canonical_view(store, &key.index, &key.schema, &key.manifest)
-                .await;
-        }
-        let manifest = self
-            .packed_manifest_loads
-            .get_or_init(
-                key.clone(),
-                || {
-                    self.metrics
-                        .observe_checkpoint_load("packed_manifest_overlap")
-                },
+            return self.observe_hydration_result(
                 async {
-                    if let Some(directory) = self.centroid_directories.get(key) {
-                        return Ok(Arc::new(
-                            directory.packed().then(|| directory.as_ref().clone()),
-                        ));
-                    }
-                    if let Some(manifest) = self.packed_manifests.get(key) {
-                        return Ok(manifest);
-                    }
+                    let hydration = self
+                        .cold_hydration
+                        .acquire_metadata(key.manifest.object.bytes as usize)
+                        .await?;
+                    let (_sem, budgeted) = self.cold_hydration.wrap_store(
+                        hydration,
+                        store,
+                        &key.manifest.object,
+                        true,
+                    );
                     self.metrics
                         .observe_checkpoint_load("packed_manifest_fetch");
-                    let view = self
-                        .factory
-                        .open_canonical_view(store, &key.index, &key.schema, &key.manifest)
-                        .await?;
-                    if view.packed() {
-                        let charge = view
-                            .resident_bytes_estimate()
-                            .max(1024 + 4 * key.manifest.object.bytes as usize);
-                        Ok(self
-                            .packed_manifests
-                            .remember(key.clone(), Some(view), charge))
-                    } else {
-                        let _ = self
-                            .centroid_directory_from_view(store, key, Some(view))
+                    self.factory
+                        .open_canonical_view(&budgeted, &key.index, &key.schema, &key.manifest)
+                        .await
+                }
+                .await,
+            );
+        }
+        let manifest = self.observe_hydration_result(
+            self.packed_manifest_loads
+                .get_or_init(
+                    key.clone(),
+                    || {
+                        self.metrics
+                            .observe_checkpoint_load("packed_manifest_overlap")
+                    },
+                    async {
+                        if let Some(directory) = self.centroid_directories.get(key) {
+                            return Ok(TrackedArc::untracked(
+                                directory.packed().then(|| directory.as_ref().clone()),
+                            ));
+                        }
+                        if let Some(manifest) = self.packed_manifests.get(key) {
+                            return Ok(manifest);
+                        }
+                        let hydration = self
+                            .cold_hydration
+                            .acquire_metadata(key.manifest.object.bytes as usize)
                             .await?;
-                        let charge = 1024 + 4 * key.manifest.object.bytes as usize;
-                        Ok(self.packed_manifests.remember(key.clone(), None, charge))
-                    }
-                },
-            )
-            .await?;
+                        let (sem, budgeted) = self.cold_hydration.wrap_store(
+                            hydration,
+                            store,
+                            &key.manifest.object,
+                            true,
+                        );
+                        self.metrics
+                            .observe_checkpoint_load("packed_manifest_fetch");
+                        let view = self
+                            .factory
+                            .open_canonical_view(&budgeted, &key.index, &key.schema, &key.manifest)
+                            .await?;
+                        if view.packed() {
+                            let charge = view
+                                .resident_bytes_estimate()
+                                .max(1024 + 4 * key.manifest.object.bytes as usize);
+                            Ok(self
+                                .packed_manifests
+                                .remember(key.clone(), Some(view), charge))
+                        } else {
+                            drop((budgeted, sem));
+                            let _ = self
+                                .centroid_directory_from_view(store, key, Some(view))
+                                .await?;
+                            let charge = 1024 + 4 * key.manifest.object.bytes as usize;
+                            Ok(self.packed_manifests.remember(key.clone(), None, charge))
+                        }
+                    },
+                )
+                .await,
+        )?;
         if let Some(view) = manifest.as_ref() {
             return Ok(view.clone());
         }
-        Ok(self.centroid_directory(store, key).await?.as_ref().clone())
+        Ok(self
+            .centroid_directory_tracked(store, key)
+            .await?
+            .as_ref()
+            .clone())
     }
 
     pub(super) fn cached_packed_page(
@@ -2024,7 +2689,7 @@ impl SnapshotCache {
         key: &CheckpointKey,
         checkpoint: &dyn ProtectedCheckpointView,
         ordinal: usize,
-    ) -> Option<Arc<Records>> {
+    ) -> Option<TrackedArc<Records>> {
         let page = checkpoint.page_identity(ordinal);
         self.packed_pages.get_ref(&CheckpointPageKeyRef {
             checkpoint: key,
@@ -2039,7 +2704,7 @@ impl SnapshotCache {
         checkpoint: &dyn ProtectedCheckpointView,
         ordinal: usize,
         keys: &std::collections::BTreeSet<&str>,
-    ) -> Result<Arc<Records>> {
+    ) -> Result<TrackedArc<Records>> {
         if let Some(page) = self.cached_packed_page(key, checkpoint, ordinal) {
             return Ok(page);
         }
@@ -2048,7 +2713,7 @@ impl SnapshotCache {
             return checkpoint
                 .read_page_keys(store, ordinal, keys)
                 .await
-                .map(Arc::new);
+                .map(TrackedArc::untracked);
         }
         if keys.len() > MAX_POINT_RECORD_CACHE_KEYS || self.packed_point_records.budget == 0 {
             return self.packed_page(store, key, checkpoint, ordinal).await;
@@ -2072,7 +2737,7 @@ impl SnapshotCache {
             }
         }
         if missing.is_empty() {
-            return Ok(Arc::new(records));
+            return Ok(TrackedArc::untracked(records));
         }
         self.metrics.observe_checkpoint_load("packed_page_fetch");
         let mut fetched = checkpoint.read_page_keys(store, ordinal, &missing).await?;
@@ -2094,7 +2759,7 @@ impl SnapshotCache {
                 records.insert(doc.document.key.clone(), doc.as_ref().clone());
             }
         }
-        Ok(Arc::new(records))
+        Ok(TrackedArc::untracked(records))
     }
 
     pub async fn packed_page(
@@ -2103,7 +2768,7 @@ impl SnapshotCache {
         key: &CheckpointKey,
         checkpoint: &dyn ProtectedCheckpointView,
         ordinal: usize,
-    ) -> Result<Arc<Records>> {
+    ) -> Result<TrackedArc<Records>> {
         let page = checkpoint.page_identity(ordinal);
         if let Some(cached_page) = self.packed_pages.get_ref(&CheckpointPageKeyRef {
             checkpoint: key,
@@ -2112,50 +2777,73 @@ impl SnapshotCache {
             return Ok(cached_page);
         }
         if !self.cache_packed_pages && !self.share_checkpoint_loads {
-            self.metrics.observe_checkpoint_load("packed_page_fetch");
-            let result = checkpoint.read_page(store, ordinal).await;
-            return result.map(Arc::new);
+            return self
+                .observe_hydration_result(
+                    async {
+                        let _hydration = self
+                            .cold_hydration
+                            .acquire_leader(page.object.bytes as usize)
+                            .await?;
+                        self.metrics.observe_checkpoint_load("packed_page_fetch");
+                        checkpoint.read_page(store, ordinal).await
+                    }
+                    .await,
+                )
+                .map(TrackedArc::untracked);
         }
         let page_key = CheckpointPageKey {
-            checkpoint: key.clone(),
+            checkpoint: self.intern_checkpoint_key(key),
             object: page.object.into_owned(),
         };
-        self.packed_page_loads
-            .get_or_init(
-                page_key.clone(),
-                || self.metrics.observe_checkpoint_load("packed_page_overlap"),
-                async {
-                    if self.cache_packed_pages
-                        && let Some(page) = self.packed_pages.get(&page_key)
-                    {
-                        return Ok(page);
-                    }
-                    self.metrics.observe_checkpoint_load("packed_page_fetch");
-                    let records = checkpoint.read_page(store, ordinal).await?;
-                    if !self.cache_packed_pages {
-                        return Ok::<_, Error>(Arc::new(records));
-                    }
-                    let charge = 1024
-                        + page_key.object.bytes as usize
-                        + records.values().map(record_charge).sum::<usize>();
-                    Ok::<_, Error>(self.packed_pages.remember(page_key, records, charge))
-                },
-            )
-            .await
+        self.observe_hydration_result(
+            self.packed_page_loads
+                .get_or_init(
+                    page_key.clone(),
+                    || self.metrics.observe_checkpoint_load("packed_page_overlap"),
+                    async {
+                        if self.cache_packed_pages
+                            && let Some(page) = self.packed_pages.get(&page_key)
+                        {
+                            return Ok(page);
+                        }
+                        let _hydration = self
+                            .cold_hydration
+                            .acquire_leader(page_key.object.bytes as usize)
+                            .await?;
+                        self.metrics.observe_checkpoint_load("packed_page_fetch");
+                        let records = checkpoint.read_page(store, ordinal).await?;
+                        if !self.cache_packed_pages {
+                            return Ok::<_, Error>(TrackedArc::untracked(records));
+                        }
+                        let charge = 1024
+                            + page_key.object.bytes as usize
+                            + records.values().map(record_charge).sum::<usize>();
+                        Ok::<_, Error>(self.packed_pages.remember(page_key, records, charge))
+                    },
+                )
+                .await,
+        )
     }
 
     async fn fetch_checkpoint(
         &self,
         store: SnapshotReadRef<'_>,
         key: CheckpointKey,
-    ) -> Result<Arc<Records>> {
+    ) -> Result<TrackedArc<Records>> {
         if let Some(records) = self.checkpoints.get(&key) {
             return Ok(records);
         }
+        let hydration = self
+            .cold_hydration
+            .acquire_leader(key.manifest.object.bytes as usize)
+            .await?;
+        let (_sem, budgeted) =
+            self.cold_hydration
+                .wrap_store(hydration, store, &key.manifest.object, false);
         self.metrics.observe_checkpoint_load("fetch");
         let (records, encoded_bytes) = self
             .factory
-            .records(store, &key.index, &key.schema, &key.manifest)
+            .records(&budgeted, &key.index, &key.schema, &key.manifest)
             .await?;
         // Charge encoded bytes plus estimated decoded allocation overhead.
         let charge = 1024 + encoded_bytes as usize * 4 + records.len() * 512;
@@ -2172,11 +2860,19 @@ impl SnapshotCache {
         })
     }
 
+    pub(super) async fn centroid_directory_tracked(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: &CheckpointKey,
+    ) -> Result<TrackedArc<ProtectedView>> {
+        self.centroid_directory_from_view(store, key, None).await
+    }
+
     pub async fn centroid_directory(
         &self,
         store: SnapshotReadRef<'_>,
         key: &CheckpointKey,
-    ) -> Result<Arc<ProtectedView>> {
+    ) -> Result<TrackedArc<ProtectedView>> {
         self.centroid_directory_from_view(store, key, None).await
     }
 
@@ -2185,39 +2881,61 @@ impl SnapshotCache {
         store: SnapshotReadRef<'_>,
         key: &CheckpointKey,
         view: Option<ProtectedView>,
-    ) -> Result<Arc<ProtectedView>> {
+    ) -> Result<TrackedArc<ProtectedView>> {
         if let Some(directory) = self.centroid_directories.get(key) {
             return Ok(directory);
         }
         if let Some(view) = view {
+            let _hydration = self
+                .cold_hydration
+                .acquire_metadata(view.checkpoint_directory_objects_bytes())
+                .await?;
             let directory = view.with_centroid_coordinates(store).await?.unwrap_or(view);
             let charge = centroid_directory_charge(key, &directory);
             return Ok(self
                 .centroid_directories
                 .remember(key.clone(), directory, charge));
         }
-        self.centroid_directory_loads
-            .get_or_init(key.clone(), || {}, async {
-                if let Some(directory) = self.centroid_directories.get(key) {
-                    return Ok(directory);
-                }
-                let directory = self
-                    .factory
-                    .open_view(store, &key.index, &key.schema, &key.manifest)
-                    .await?;
-                let charge = centroid_directory_charge(key, &directory);
-                Ok(self
-                    .centroid_directories
-                    .remember(key.clone(), directory, charge))
-            })
-            .await
+        self.observe_hydration_result(
+            self.centroid_directory_loads
+                .get_or_init(key.clone(), || {}, async {
+                    if let Some(directory) = self.centroid_directories.get(key) {
+                        return Ok(directory);
+                    }
+                    let hydration = self
+                        .cold_hydration
+                        .acquire_metadata(key.manifest.object.bytes as usize)
+                        .await?;
+                    let (sem, budgeted) = self.cold_hydration.wrap_store(
+                        hydration,
+                        store,
+                        &key.manifest.object,
+                        true,
+                    );
+                    let view = self
+                        .factory
+                        .open_canonical_view(&budgeted, &key.index, &key.schema, &key.manifest)
+                        .await?;
+                    drop((budgeted, sem));
+                    let _dir_hydration = self
+                        .cold_hydration
+                        .acquire_metadata(view.checkpoint_directory_objects_bytes())
+                        .await?;
+                    let directory = view.with_centroid_coordinates(store).await?.unwrap_or(view);
+                    let charge = centroid_directory_charge(key, &directory);
+                    Ok(self
+                        .centroid_directories
+                        .remember(key.clone(), directory, charge))
+                })
+                .await,
+        )
     }
 
     pub(super) fn cached_centroid_page(
         &self,
         key: &CheckpointKey,
         reference: &ObjectRef,
-    ) -> Option<Arc<CentroidPageData>> {
+    ) -> Option<TrackedArc<CentroidPageData>> {
         let page = self.centroid_pages.get_ref(&CheckpointPageKeyRef {
             checkpoint: key,
             object: reference,
@@ -2234,48 +2952,59 @@ impl SnapshotCache {
         view: &dyn ProtectedCheckpointView,
         key: &CheckpointKey,
         reference: ObjectRef,
-    ) -> Result<Arc<CentroidPageData>> {
-        if let Some(page) = self.centroid_pages.get_ref(&CheckpointPageKeyRef {
-            checkpoint: key,
-            object: &reference,
-        }) {
-            self.metrics.observe_centroid_page_lookup(true);
+    ) -> Result<TrackedArc<CentroidPageData>> {
+        if let Some(page) = self.cached_centroid_page(key, &reference) {
             return Ok(page);
         }
-        let _read = self
-            .centroid_reads
-            .acquire()
-            .await
-            .expect("cache owns semaphore");
-        if let Some(page) = self.centroid_pages.get_ref(&CheckpointPageKeyRef {
-            checkpoint: key,
-            object: &reference,
-        }) {
-            self.metrics.observe_centroid_page_lookup(true);
-            return Ok(page);
-        }
-        self.metrics.observe_centroid_page_lookup(false);
-        let mut page = view
-            .read_centroid_page_with_budget(store, &reference, &self.decoded_centroid_pages)
-            .await?;
-        page.prevalidate_for(&key.schema);
-        self.metrics.observe_centroid_page_read(page.encoded_bytes);
-        let charge = 1024
-            + page
-                .scratch_charge
-                .saturating_sub(centroid_page_budget::CENTROID_PAGE_SCRATCH_OVERHEAD);
         let cache_key = CheckpointPageKey {
-            checkpoint: key.clone(),
+            checkpoint: self.intern_checkpoint_key(key),
             object: reference,
         };
-        Ok(self.centroid_pages.remember(cache_key, page, charge))
+        self.observe_hydration_result(
+            self.centroid_page_loads
+                .get_or_init(cache_key.clone(), || {}, async {
+                    if let Some(page) = self.centroid_pages.get(&cache_key) {
+                        self.metrics.observe_centroid_page_lookup(true);
+                        return Ok(page);
+                    }
+                    let _hydration = self
+                        .cold_hydration
+                        .acquire_leader(cache_key.object.bytes as usize)
+                        .await?;
+                    let _read = self
+                        .centroid_reads
+                        .acquire()
+                        .await
+                        .expect("cache owns semaphore");
+                    if let Some(page) = self.centroid_pages.get(&cache_key) {
+                        self.metrics.observe_centroid_page_lookup(true);
+                        return Ok(page);
+                    }
+                    self.metrics.observe_centroid_page_lookup(false);
+                    let mut page = view
+                        .read_centroid_page_with_budget(
+                            store,
+                            &cache_key.object,
+                            &self.decoded_centroid_pages,
+                        )
+                        .await?;
+                    page.prevalidate_for(&key.schema);
+                    self.metrics.observe_centroid_page_read(page.encoded_bytes);
+                    let charge = 1024
+                        + page
+                            .scratch_charge
+                            .saturating_sub(centroid_page_budget::CENTROID_PAGE_SCRATCH_OVERHEAD);
+                    Ok(self.centroid_pages.remember(cache_key, page, charge))
+                })
+                .await,
+        )
     }
 
     pub(super) fn cached_hierarchical_l1_partition(
         &self,
         key: &CheckpointKey,
         l0: usize,
-    ) -> Option<Arc<HierarchicalL1Partition>> {
+    ) -> Option<TrackedArc<HierarchicalL1Partition>> {
         self.hierarchical_l1_partitions
             .get_ref(&HierarchicalPartitionKeyRef {
                 checkpoint: key,
@@ -2289,42 +3018,47 @@ impl SnapshotCache {
         view: &dyn ProtectedCheckpointView,
         key: &CheckpointKey,
         l0: usize,
-    ) -> Result<Arc<HierarchicalL1Partition>> {
+    ) -> Result<TrackedArc<HierarchicalL1Partition>> {
         if let Some(partition) = self.cached_hierarchical_l1_partition(key, l0) {
             return Ok(partition);
         }
         let cache_key = HierarchicalPartitionKey {
-            checkpoint: key.clone(),
+            checkpoint: self.intern_checkpoint_key(key),
             l0,
         };
         let cache_enabled = self.hierarchical_l1_partitions.budget > 0;
-        self.hierarchical_l1_partition_loads
-            .get_or_init(cache_key.clone(), || {}, async {
-                if cache_enabled
-                    && let Some(partition) = self.hierarchical_l1_partitions.get(&cache_key)
-                {
-                    return Ok(partition);
-                }
-                let _read = self
-                    .centroid_reads
-                    .acquire()
-                    .await
-                    .expect("cache owns semaphore");
-                let partition = view.load_hierarchical_l1_partition(store, l0).await?;
-                if cache_enabled {
-                    let charge = hierarchical_partition_charge(&partition);
-                    let partition = match Arc::try_unwrap(partition) {
-                        Ok(owned) => owned,
-                        Err(shared) => (*shared).clone(),
-                    };
-                    Ok(self
-                        .hierarchical_l1_partitions
-                        .remember(cache_key, partition, charge))
-                } else {
-                    Ok(partition)
-                }
-            })
-            .await
+        self.observe_hydration_result(
+            self.hierarchical_l1_partition_loads
+                .get_or_init(cache_key.clone(), || {}, async {
+                    if cache_enabled
+                        && let Some(partition) = self.hierarchical_l1_partitions.get(&cache_key)
+                    {
+                        return Ok(partition);
+                    }
+                    let _hydration = self
+                        .cold_hydration
+                        .acquire_metadata(view.hierarchical_l1_encoded_bytes(l0).unwrap_or(0))
+                        .await?;
+                    let partition = view.load_hierarchical_l1_partition(store, l0).await?;
+                    if cache_enabled {
+                        let charge = hierarchical_partition_charge(&partition);
+                        let partition = match Arc::try_unwrap(partition) {
+                            Ok(owned) => owned,
+                            Err(shared) => (*shared).clone(),
+                        };
+                        Ok(self
+                            .hierarchical_l1_partitions
+                            .remember(cache_key, partition, charge))
+                    } else {
+                        let partition = match Arc::try_unwrap(partition) {
+                            Ok(owned) => owned,
+                            Err(shared) => (*shared).clone(),
+                        };
+                        Ok(TrackedArc::untracked(partition))
+                    }
+                })
+                .await,
+        )
     }
 
     pub(super) async fn delta_overlay_for_keys(
@@ -2333,24 +3067,30 @@ impl SnapshotCache {
         view: &dyn ProtectedCheckpointView,
         key: &CheckpointKey,
         keys: &std::collections::BTreeSet<&str>,
-    ) -> Result<Arc<replay_cache::ReplayOverlay>> {
+    ) -> Result<TrackedArc<replay_cache::ReplayOverlay>> {
         if let Some(overlay) = self.delta_overlays.get(key) {
             return Ok(overlay);
         }
         if self.cache_packed_pages && self.delta_overlays.budget > 0 {
             return self.delta_overlay(store, view, key).await;
         }
+        let _hydration = self.observe_hydration_result(
+            self.cold_hydration
+                .acquire_leader(view.delta_overlay_encoded_bytes())
+                .await,
+        )?;
         let _read = self
             .centroid_reads
             .acquire()
             .await
             .expect("cache owns semaphore");
-        let (delta_deleted, delta_records) = view.load_delta_overlay_for_keys(store, keys).await?;
+        let (delta_deleted, delta_records) =
+            self.observe_hydration_result(view.load_delta_overlay_for_keys(store, keys).await)?;
         let mut changed = delta_deleted;
         for doc_key in delta_records.keys() {
             changed.insert(doc_key.clone());
         }
-        Ok(Arc::new(replay_cache::ReplayOverlay {
+        Ok(TrackedArc::untracked(replay_cache::ReplayOverlay {
             changed,
             records: delta_records,
         }))
@@ -2361,38 +3101,44 @@ impl SnapshotCache {
         store: SnapshotReadRef<'_>,
         view: &dyn ProtectedCheckpointView,
         key: &CheckpointKey,
-    ) -> Result<Arc<replay_cache::ReplayOverlay>> {
+    ) -> Result<TrackedArc<replay_cache::ReplayOverlay>> {
         if let Some(overlay) = self.delta_overlays.get(key) {
             return Ok(overlay);
         }
         let cache_enabled = self.delta_overlays.budget > 0;
-        self.delta_overlay_loads
-            .get_or_init(key.clone(), || {}, async {
-                if cache_enabled && let Some(overlay) = self.delta_overlays.get(key) {
-                    return Ok(overlay);
-                }
-                let _read = self
-                    .centroid_reads
-                    .acquire()
-                    .await
-                    .expect("cache owns semaphore");
-                let (delta_deleted, delta_records) = view.load_delta_overlay(store).await?;
-                let mut changed = delta_deleted;
-                for doc_key in delta_records.keys() {
-                    changed.insert(doc_key.clone());
-                }
-                let overlay = replay_cache::ReplayOverlay {
-                    changed,
-                    records: delta_records,
-                };
-                if cache_enabled {
-                    let charge = delta_overlay_charge(&overlay);
-                    Ok(self.delta_overlays.remember(key.clone(), overlay, charge))
-                } else {
-                    Ok(Arc::new(overlay))
-                }
-            })
-            .await
+        self.observe_hydration_result(
+            self.delta_overlay_loads
+                .get_or_init(key.clone(), || {}, async {
+                    if cache_enabled && let Some(overlay) = self.delta_overlays.get(key) {
+                        return Ok(overlay);
+                    }
+                    let _hydration = self
+                        .cold_hydration
+                        .acquire_leader(view.delta_overlay_encoded_bytes())
+                        .await?;
+                    let _read = self
+                        .centroid_reads
+                        .acquire()
+                        .await
+                        .expect("cache owns semaphore");
+                    let (delta_deleted, delta_records) = view.load_delta_overlay(store).await?;
+                    let mut changed = delta_deleted;
+                    for doc_key in delta_records.keys() {
+                        changed.insert(doc_key.clone());
+                    }
+                    let overlay = replay_cache::ReplayOverlay {
+                        changed,
+                        records: delta_records,
+                    };
+                    if cache_enabled {
+                        let charge = delta_overlay_charge(&overlay);
+                        Ok(self.delta_overlays.remember(key.clone(), overlay, charge))
+                    } else {
+                        Ok(TrackedArc::untracked(overlay))
+                    }
+                })
+                .await,
+        )
     }
 
     /// Configure the process-wide default for lazy in-RAM derived filter columns on
@@ -2407,11 +3153,14 @@ impl SnapshotCache {
     }
 
     /// Scope whether compact rerank filtering uses lazy in-RAM derived columns on the current task.
-    pub async fn with_derived_filter_columns<F>(enabled: bool, future: F) -> F::Output
+    pub fn with_derived_filter_columns<F>(
+        enabled: bool,
+        future: F,
+    ) -> impl std::future::Future<Output = F::Output>
     where
         F: std::future::Future,
     {
-        compact_search::with_derived_filter_columns(enabled, future).await
+        compact_search::with_derived_filter_columns(enabled, future)
     }
 
     /// Configure the process-wide default for Path C pre-scoring eligible row masks on
@@ -2427,11 +3176,14 @@ impl SnapshotCache {
 
     /// Scope whether compact posting scoring uses Path C pre-scoring eligible row masks
     /// over already-resident `CachedRerankPage` entries on the current task.
-    pub async fn with_prescore_filter_masks<F>(enabled: bool, future: F) -> F::Output
+    pub fn with_prescore_filter_masks<F>(
+        enabled: bool,
+        future: F,
+    ) -> impl std::future::Future<Output = F::Output>
     where
         F: std::future::Future,
     {
-        compact_search::with_prescore_filter_masks(enabled, future).await
+        compact_search::with_prescore_filter_masks(enabled, future)
     }
 
     /// Process-wide count of Path C pre-scoring eligible row masks built and applied
@@ -4026,7 +4778,7 @@ mod slice2_cache_tests {
         );
         let cached_page = cache.compact_rerank_pages.remember(
             CheckpointPageKey {
-                checkpoint: ckpt,
+                checkpoint: Arc::new(ckpt),
                 object: ObjectRef {
                     key: "rerank-page-0".into(),
                     sha256: "r".repeat(64),

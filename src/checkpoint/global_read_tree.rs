@@ -76,6 +76,14 @@ pub struct LoadedGlobalReadTree {
 
 pub const DEFAULT_ROUTE_DISTANCE_RATIO: f64 = 1.6;
 
+impl LoadedGlobalReadTree {
+    fn l0_count(&self) -> usize {
+        self.l0_centers_f32
+            .as_ref()
+            .map_or(self.l0_centers.len(), s3v_index::FlatCentersF32::len)
+    }
+}
+
 enum RankedL0Groups {
     F32(Vec<(usize, f32)>),
     F64(Vec<(usize, f64)>),
@@ -126,11 +134,12 @@ impl LoadedGlobalReadTree {
         mut allow_shard: impl FnMut(usize) -> bool,
     ) -> Vec<usize> {
         let shard_count = self.manifest.shard_count;
-        if max_shards == 0 || shard_count == 0 || self.l0_centers.is_empty() {
+        let l0_count = self.l0_count();
+        if max_shards == 0 || shard_count == 0 || l0_count == 0 {
             return Vec::new();
         }
         let cap = max_shards.min(shard_count);
-        let top_l0_bound = (cap * 4).max(16).min(self.l0_centers.len());
+        let top_l0_bound = (cap * 4).max(16).min(l0_count);
         let ranked = self.rank_l0_groups(metric, query, top_l0_bound);
         let Some(best_dist) = ranked.best_dist() else {
             return Vec::new();
@@ -156,10 +165,10 @@ impl LoadedGlobalReadTree {
             &mut allow_shard,
         ) {
             out
-        } else if top_l0_bound < self.l0_centers.len() {
+        } else if top_l0_bound < l0_count {
             // Only if partial top_l0_bound had high shard overlap (or filtered pruning) and did
             // not hit cap or cutoff, rank all remaining L0 centroids cleanly.
-            let full = self.rank_l0_groups(metric, query, self.l0_centers.len());
+            let full = self.rank_l0_groups(metric, query, l0_count);
             seen = ShardBitSet::new(shard_count);
             self.collect_ranked_shards(&full, cap, min_probes, cutoff, &mut seen, &mut allow_shard)
                 .unwrap_or_default()
@@ -212,8 +221,9 @@ impl LoadedGlobalReadTree {
         }
         let mut remaining =
             Vec::with_capacity(shard_count.saturating_sub(already_probed.len().min(shard_count)));
-        if !self.l0_centers.is_empty() {
-            let ranked = self.rank_l0_groups(metric, query, self.l0_centers.len());
+        let l0_count = self.l0_count();
+        if l0_count > 0 {
+            let ranked = self.rank_l0_groups(metric, query, l0_count);
             match ranked {
                 RankedL0Groups::F32(rows) => {
                     self.collect_remaining_with_distances(
@@ -262,10 +272,14 @@ impl LoadedGlobalReadTree {
     }
 
     fn rank_l0_groups(&self, metric: Metric, query: &[f32], top_k: usize) -> RankedL0Groups {
-        if let Some(flat) = self.l0_centers_f32.as_ref()
-            && let Some(rows) = flat.rank_with_distances(metric, query, top_k.min(flat.count()))
-        {
-            return RankedL0Groups::F32(rows);
+        if let Some(flat) = self.l0_centers_f32.as_ref() {
+            let limit = top_k.min(flat.len());
+            if let Some(rows) = flat.rank_with_distances(metric, query, limit) {
+                return RankedL0Groups::F32(rows);
+            }
+            return RankedL0Groups::F64(
+                flat.rank_f64_fallback_with_distances(metric, query, limit),
+            );
         }
         RankedL0Groups::F64(s3v_index::rank_centers_with_distances(
             metric,
@@ -325,7 +339,7 @@ impl LoadedGlobalReadTree {
                 }
             }
         }
-        if ranked.len() >= self.l0_centers.len() {
+        if ranked.len() >= self.l0_count() {
             Some(out)
         } else {
             None
@@ -1644,6 +1658,11 @@ pub async fn load_global_read_tree(
     let l0_centers =
         fetch_and_decode_global_centers(blobs, &manifest.l0_centers, manifest.l0_count).await?;
     let l0_centers_f32 = s3v_index::FlatCentersF32::from_f64_rows(&l0_centers);
+    let l0_centers = if l0_centers_f32.is_some() {
+        Vec::new()
+    } else {
+        l0_centers
+    };
     Ok(Some(LoadedGlobalReadTree {
         manifest,
         l0_centers,
@@ -1961,7 +1980,9 @@ mod tests {
             .expect("global read tree head present");
         assert_eq!(loaded.manifest.shard_count, 8);
         assert_eq!(loaded.manifest.shard_ids, shard_ids);
-        assert_eq!(loaded.l0_centers.len(), 8);
+        assert_eq!(loaded.l0_count(), 8);
+        assert!(loaded.l0_centers_f32.is_some());
+        assert!(loaded.l0_centers.is_empty());
 
         // Query aligned to shard 5 must route shard 5 first in `<= 2` shards.
         let mut q5 = vec![0.0_f32; 8];
@@ -3507,6 +3528,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        assert!(tree_v2.l0_centers_f32.is_some());
+        assert_eq!(tree_v2.l0_centers_f32, tree_v1.l0_centers_f32);
         assert_eq!(tree_v2.l0_centers, tree_v1.l0_centers);
 
         // Untouched 7 shards keep exact routing in every group and route queries identically.
@@ -3633,7 +3656,7 @@ mod tests {
             let tree_f32 = LoadedGlobalReadTree {
                 manifest: manifest.clone(),
                 l0_centers_f32: s3v_index::FlatCentersF32::from_f64_rows(&centers),
-                l0_centers: centers.clone(),
+                l0_centers: Vec::new(),
             };
             assert!(tree_f32.l0_centers_f32.is_some());
             let tree_f64 = LoadedGlobalReadTree {
@@ -3796,7 +3819,7 @@ mod tests {
             let tree_f32 = LoadedGlobalReadTree {
                 manifest: manifest.clone(),
                 l0_centers_f32: s3v_index::FlatCentersF32::from_f64_rows(&centers),
-                l0_centers: centers.clone(),
+                l0_centers: Vec::new(),
             };
             assert!(tree_f32.l0_centers_f32.is_some());
             let tree_f64 = LoadedGlobalReadTree {

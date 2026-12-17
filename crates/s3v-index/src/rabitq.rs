@@ -42,6 +42,12 @@ impl NibbleTables {
         self.padded_dim
     }
 
+    /// Returns heap bytes retained by the lookup table vector.
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        self.tables.capacity() * core::mem::size_of::<[f64; 16]>()
+    }
+
     /// Builds nibble lookup tables once per rotated query residual `q_rot`.
     pub fn from_rotated(q_rot: &[f64]) -> Result<Self> {
         let padded_dim = validate_rotated_dim_len(q_rot.len())?;
@@ -213,6 +219,12 @@ impl NibbleTablesF32 {
     #[inline]
     pub fn padded_dim(&self) -> usize {
         self.padded_dim
+    }
+
+    /// Returns heap bytes retained by the lookup table vector.
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        self.tables.capacity() * core::mem::size_of::<[f32; 16]>()
     }
 
     /// Builds `f32` nibble lookup tables from a rotated query residual `q_rot`.

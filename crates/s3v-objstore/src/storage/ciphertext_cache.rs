@@ -18,7 +18,7 @@ use persistence::{
     ManifestWriter, PERSISTENT_SUBDIR, WAL_COMPACT_BYTES, WAL_COMPACT_OPS, WalOp, encode_wal_op,
     entry_blob_path, load_persistent_state, sync_dir, write_manifest_atomic,
 };
-use policy::{CachedFile, Entries, ManifestEntry, Resident};
+use policy::{CachedFile, DigestKey, Entries, ManifestEntry, Resident, parse_digest_hex};
 use s3v_format::layout::{MAX_OBJECT_BYTES, checksum};
 use s3v_proto::ObjectRef;
 use std::{
@@ -35,9 +35,10 @@ use std::{
     time::Duration,
 };
 use tempfile::{NamedTempFile, TempDir};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const BUDGET: u64 = 256 * 1024 * 1024;
+pub(super) const MAX_PENDING_DISK_WRITE_BYTES: u64 = 128 * 1024 * 1024;
 pub(super) const DEFAULT_DISK_CONCURRENCY: usize = 8;
 pub(super) const MAX_DISK_CONCURRENCY: usize = 128;
 // A logical charge for small objects and the in-memory index; this is not
@@ -46,28 +47,13 @@ pub(super) const MIN_ENTRY_CHARGE: u64 = 4096;
 // Waiting on this optional lookup cannot consume the object-read deadline.
 // An owned blocking operation can finish after its caller falls back.
 const CACHE_READ_WAIT: Duration = Duration::from_millis(100);
-// Hint sequential kernel readahead only when the object spans multiple 4 KiB
-// pages beyond Linux's default 128 KiB readahead window, skipping the extra
-// syscall on small hits.
-const FADVISE_SEQUENTIAL_MIN_BYTES: u64 = 128 * 1024;
+const BUSY_SLOT_WAIT_MAX: Duration = Duration::from_millis(25);
 const DISK_RANGE_BUFFER_UNIT_BYTES: usize = 4096;
 const DEFAULT_MAX_IN_FLIGHT_DISK_RANGE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_MAX_IN_FLIGHT_DISK_RANGE_UNITS: usize =
     DEFAULT_MAX_IN_FLIGHT_DISK_RANGE_BYTES / DISK_RANGE_BUFFER_UNIT_BYTES;
-
-fn should_advise_sequential(len: u64) -> bool {
-    len >= FADVISE_SEQUENTIAL_MIN_BYTES
-}
-
-#[cfg(target_os = "linux")]
-fn advise_sequential_read(file: &File, len: u64) {
-    if let Some(nonzero_len) = std::num::NonZeroU64::new(len) {
-        let _ = rustix::fs::fadvise(file, 0, Some(nonzero_len), rustix::fs::Advice::Sequential);
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn advise_sequential_read(_file: &File, _len: u64) {}
+const RETAINED_BINDING_METADATA_BYTES: usize =
+    std::mem::size_of::<DigestKey>() + std::mem::size_of::<RetainedDigestBinding>() + 32;
 
 #[cfg(target_os = "linux")]
 fn kernel_page_size() -> u64 {
@@ -135,36 +121,84 @@ pub(super) fn advise_random(file: &File) {
 pub(super) fn advise_random(_file: &File) {}
 
 #[cfg(target_os = "linux")]
-pub(super) fn advise_dont_need(file: &File, offset: u64, len: u64) {
+pub(super) fn advise_dont_need(
+    file: &File,
+    offset: u64,
+    len: u64,
+    metrics: Option<&dyn StorageObserver>,
+    operation: &'static str,
+) {
     if let Some((aligned_start, aligned_len)) =
         page_aligned_dont_need_range_with(offset, len, kernel_page_size())
     {
-        let _ = rustix::fs::fadvise(
+        let ok = rustix::fs::fadvise(
             file,
             aligned_start,
             std::num::NonZeroU64::new(aligned_len),
             rustix::fs::Advice::DontNeed,
-        );
+        )
+        .is_ok();
+        if let Some(metrics) = metrics {
+            metrics.observe_disk_cache_fadvise(operation, aligned_len, ok);
+        }
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn advise_dont_need(_file: &File, _offset: u64, _len: u64) {}
+pub(super) fn advise_dont_need(
+    _file: &File,
+    _offset: u64,
+    _len: u64,
+    _metrics: Option<&dyn StorageObserver>,
+    _operation: &'static str,
+) {
+}
 
 #[cfg(target_os = "linux")]
-fn advise_coalesced_dont_need(file: &File, specs: &[(u64, usize)]) {
+fn advise_coalesced_dont_need(
+    file: &File,
+    specs: &[(u64, usize)],
+    metrics: Option<&dyn StorageObserver>,
+    operation: &'static str,
+) {
     for (aligned_start, aligned_len) in coalesce_page_aligned_ranges(specs, kernel_page_size()) {
-        let _ = rustix::fs::fadvise(
+        let ok = rustix::fs::fadvise(
             file,
             aligned_start,
             std::num::NonZeroU64::new(aligned_len),
             rustix::fs::Advice::DontNeed,
-        );
+        )
+        .is_ok();
+        if let Some(metrics) = metrics {
+            metrics.observe_disk_cache_fadvise(operation, aligned_len, ok);
+        }
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn advise_coalesced_dont_need(_file: &File, _specs: &[(u64, usize)]) {}
+fn advise_coalesced_dont_need(
+    _file: &File,
+    _specs: &[(u64, usize)],
+    _metrics: Option<&dyn StorageObserver>,
+    _operation: &'static str,
+) {
+}
+
+fn finish_blob_write(
+    file: &File,
+    encoded_len: u64,
+    metrics: Option<&dyn StorageObserver>,
+    mode: &'static str,
+) -> std::io::Result<()> {
+    let started = std::time::Instant::now();
+    file.sync_data()?;
+    let writeback = started.elapsed();
+    advise_dont_need(file, 0, encoded_len, metrics, "write");
+    if let Some(metrics) = metrics {
+        metrics.observe_disk_cache_write(mode, encoded_len, writeback);
+    }
+    Ok(())
+}
 
 // Called only for a nonzero minimum; zero bypasses the filesystem probe.
 fn available_space_admits(available: u64, charge: u64, minimum: u64) -> bool {
@@ -216,16 +250,70 @@ pub(super) struct RetainedDigestBinding {
     pub(super) header_sha256: Option<[u8; 32]>,
 }
 
-pub(super) fn new_retained_bindings() -> LruCache<String, RetainedDigestBinding> {
+pub(super) fn new_retained_bindings() -> LruCache<DigestKey, RetainedDigestBinding> {
     LruCache::new(NonZeroUsize::new(MAX_RETAINED_BINDINGS).expect("non-zero capacity"))
 }
 
 struct State {
     entries: Entries,
-    retained_bindings: LruCache<String, RetainedDigestBinding>,
+    retained_bindings: LruCache<DigestKey, RetainedDigestBinding>,
     charged: u64,
     next_op_seq: u64,
     pending_wal: VecDeque<WalOp>,
+}
+
+impl State {
+    fn estimated_metadata_bytes(&self) -> usize {
+        self.entries.estimated_metadata_bytes().saturating_add(
+            self.retained_bindings
+                .len()
+                .saturating_mul(RETAINED_BINDING_METADATA_BYTES),
+        )
+    }
+}
+
+struct PendingWriteGuard {
+    cache: Arc<CiphertextCache>,
+    bytes: u64,
+}
+
+impl PendingWriteGuard {
+    fn try_acquire(cache: &Arc<CiphertextCache>, bytes: u64) -> Option<Self> {
+        let mut current = cache.pending_write_bytes.load(Ordering::Acquire);
+        loop {
+            let next = current.checked_add(bytes)?;
+            if next > MAX_PENDING_DISK_WRITE_BYTES {
+                return None;
+            }
+            match cache.pending_write_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    let guard = Self {
+                        cache: Arc::clone(cache),
+                        bytes,
+                    };
+                    guard.cache.observe_dirty_bytes();
+                    return Some(guard);
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for PendingWriteGuard {
+    fn drop(&mut self) {
+        self.cache
+            .pending_write_bytes
+            .fetch_sub(self.bytes, Ordering::AcqRel);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.cache.observe_dirty_bytes();
+        }));
+    }
 }
 
 #[cfg(test)]
@@ -326,10 +414,11 @@ impl CacheDirectory {
 /// object against its SHA-256 digest before returning plaintext.
 pub(super) struct CiphertextCache {
     state: Mutex<State>,
-    resident_ids: Mutex<HashMap<String, u64>>,
+    resident_ids: Mutex<HashMap<DigestKey, u64>>,
     manifest_writer: Mutex<ManifestWriter>,
     next_gen: AtomicU64,
     next_resident_id: AtomicU64,
+    pending_write_bytes: AtomicU64,
     directory: CacheDirectory,
     limits: CheckpointDiskCacheLimits,
     max_entries: usize,
@@ -354,10 +443,42 @@ impl CiphertextCache {
     /// A nonblocking cache-index hint only. Missing, corrupt and contended
     /// entries can all report false; actual reads still authenticate the bytes.
     pub(super) fn contains(&self, reference: &ObjectRef) -> bool {
+        let Some(digest) = parse_digest_hex(&reference.sha256) else {
+            return false;
+        };
         self.state
             .try_lock()
             .ok()
-            .is_some_and(|state| state.entries.peek(&reference.sha256).is_some())
+            .is_some_and(|state| state.entries.peek(&digest).is_some())
+    }
+
+    pub(super) fn contains_digest(&self, reference: &ObjectRef) -> bool {
+        let Some(digest) = parse_digest_hex(&reference.sha256) else {
+            return false;
+        };
+        self.state
+            .lock()
+            .ok()
+            .is_some_and(|state| state.entries.peek(&digest).is_some())
+    }
+
+    pub(super) fn busy_wait_deadline(deadline: tokio::time::Instant) -> tokio::time::Instant {
+        deadline.min(tokio::time::Instant::now() + BUSY_SLOT_WAIT_MAX)
+    }
+
+    pub(super) async fn acquire_busy_slot(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Option<OwnedSemaphorePermit> {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let busy_deadline = deadline.min(now + BUSY_SLOT_WAIT_MAX);
+        tokio::time::timeout_at(busy_deadline, self.operations.clone().acquire_owned())
+            .await
+            .ok()?
+            .ok()
     }
 
     pub(super) fn max_concurrent_operations(&self) -> usize {
@@ -372,16 +493,19 @@ impl CiphertextCache {
         verified_bytes: u64,
         header_sha256: Option<[u8; 32]>,
     ) {
+        let Some(digest) = parse_digest_hex(digest) else {
+            return;
+        };
         let Ok(mut state) = self.state.lock() else {
             return;
         };
         let Ok(ids) = self.resident_ids.lock() else {
             return;
         };
-        if ids.get(digest).copied() != Some(expected_resident_id) {
+        if ids.get(&digest).copied() != Some(expected_resident_id) {
             return;
         }
-        if let Some(resident) = state.entries.peek_mut(digest) {
+        if let Some(resident) = state.entries.peek_mut(&digest) {
             resident.stored_bytes = Some(verified_bytes);
             resident.header_sha256 = header_sha256;
             resident.digest_verified = true;
@@ -450,6 +574,7 @@ impl CiphertextCache {
                 &wal_path,
                 limits.capacity_bytes,
                 max_entries,
+                observer.as_deref(),
             )?;
             (
                 CacheDirectory::Persistent {
@@ -491,6 +616,7 @@ impl CiphertextCache {
             manifest_writer: Mutex::new(ManifestWriter::default()),
             next_gen: AtomicU64::new(initial_gen),
             next_resident_id,
+            pending_write_bytes: AtomicU64::new(0),
             directory,
             limits,
             max_entries,
@@ -564,7 +690,14 @@ impl CiphertextCache {
                     state.entries.snapshot_manifest(),
                 )
             };
-            if let Err(err) = write_manifest_atomic(root, manifest_path, snapshot_seq, &snapshot) {
+            let observer = self.registered_observer();
+            if let Err(err) = write_manifest_atomic(
+                root,
+                manifest_path,
+                snapshot_seq,
+                &snapshot,
+                observer.as_deref(),
+            ) {
                 restore_pending(pending);
                 return Err(err);
             }
@@ -596,7 +729,8 @@ impl CiphertextCache {
                 .metadata()
                 .map(|m| m.len())
                 .unwrap_or(encoded_batch.len() as u64);
-            advise_dont_need(&file, 0, file_len);
+            let observer = self.registered_observer();
+            advise_dont_need(&file, 0, file_len, observer.as_deref(), "wal_write");
             Ok(())
         })();
         if let Err(err) = write_result {
@@ -621,10 +755,14 @@ impl CiphertextCache {
     }
 
     fn publish_state(&self) {
-        self.observe_gauge("capacity_bytes", self.limits.capacity_bytes);
-        self.observe_gauge("reserve_bytes", self.limits.minimum_available_bytes);
+        let Some(observer) = self.registered_observer() else {
+            return;
+        };
+        observer.set_checkpoint_disk_cache_gauge("capacity_bytes", self.limits.capacity_bytes);
+        observer
+            .set_checkpoint_disk_cache_gauge("reserve_bytes", self.limits.minimum_available_bytes);
         if let Ok(state) = self.state.lock() {
-            self.observe_entry_state(&state);
+            self.observe_entry_state_with(&observer, &state);
         }
     }
 
@@ -634,15 +772,33 @@ impl CiphertextCache {
         }
     }
 
-    fn observe_gauge(&self, kind: &'static str, value: u64) {
+    fn observe_dirty_bytes(&self) {
         if let Some(observer) = self.registered_observer() {
-            observer.set_checkpoint_disk_cache_gauge(kind, value);
+            observer.set_disk_cache_dirty_bytes(self.pending_write_bytes.load(Ordering::Acquire));
+        }
+    }
+
+    fn observe_insert_bypass(&self, reason: &'static str) {
+        if let Some(observer) = self.registered_observer() {
+            observer.observe_disk_cache_insert_bypass(reason);
         }
     }
 
     fn observe_entry_state(&self, state: &State) {
-        self.observe_gauge("entries", state.entries.len() as u64);
-        self.observe_gauge("charged_bytes", state.charged);
+        let Some(observer) = self.registered_observer() else {
+            return;
+        };
+        self.observe_entry_state_with(&observer, state);
+    }
+
+    fn observe_entry_state_with(&self, observer: &Arc<dyn StorageObserver>, state: &State) {
+        observer.set_checkpoint_disk_cache_gauge("entries", state.entries.len() as u64);
+        observer.set_checkpoint_disk_cache_gauge("charged_bytes", state.charged);
+        observer.set_checkpoint_disk_cache_gauge(
+            "metadata_bytes",
+            state.estimated_metadata_bytes() as u64,
+        );
+        observer.set_checkpoint_disk_cache_gauge("ghost_entries", state.entries.ghost_len() as u64);
     }
 
     /// Wait for the disk permits occupied at this instant. This is a test and
@@ -660,11 +816,12 @@ impl CiphertextCache {
 
     #[cfg(test)]
     pub(super) fn cached_file(&self, reference: &ObjectRef) -> Option<std::path::PathBuf> {
+        let digest = parse_digest_hex(&reference.sha256)?;
         self.state
             .lock()
             .ok()?
             .entries
-            .peek(&reference.sha256)
+            .peek(&digest)
             .map(|resident| resident.file.to_path_buf())
     }
 
@@ -678,11 +835,8 @@ impl CiphertextCache {
 
     #[cfg(test)]
     pub(super) fn resident_id(&self, reference: &ObjectRef) -> Option<u64> {
-        self.resident_ids
-            .lock()
-            .ok()?
-            .get(&reference.sha256)
-            .copied()
+        let digest = parse_digest_hex(&reference.sha256)?;
+        self.resident_ids.lock().ok()?.get(&digest).copied()
     }
 
     #[cfg(test)]
@@ -753,13 +907,39 @@ impl CiphertextCache {
     }
 
     pub(super) async fn get_verified(self: &Arc<Self>, reference: &ObjectRef) -> VerifiedCacheRead {
-        let cache = self.clone();
-        let digest = reference.sha256.clone();
-        let expected_ref_bytes = reference.bytes;
+        let Some(digest) = parse_digest_hex(&reference.sha256) else {
+            self.observe("read", "miss");
+            return VerifiedCacheRead::Miss;
+        };
         let Ok(permit) = self.operations.clone().try_acquire_owned() else {
             self.observe("read", "busy");
             return VerifiedCacheRead::Busy;
         };
+        self.get_verified_inner(digest, reference.bytes, permit)
+            .await
+    }
+
+    pub(super) async fn get_verified_with_permit(
+        self: &Arc<Self>,
+        reference: &ObjectRef,
+        permit: OwnedSemaphorePermit,
+    ) -> VerifiedCacheRead {
+        let Some(digest) = parse_digest_hex(&reference.sha256) else {
+            drop(permit);
+            self.observe("read", "miss");
+            return VerifiedCacheRead::Miss;
+        };
+        self.get_verified_inner(digest, reference.bytes, permit)
+            .await
+    }
+
+    async fn get_verified_inner(
+        self: &Arc<Self>,
+        digest: DigestKey,
+        expected_ref_bytes: u64,
+        permit: OwnedSemaphorePermit,
+    ) -> VerifiedCacheRead {
+        let cache = self.clone();
         let task = tokio::task::spawn_blocking(move || {
             // Drop order matters: `_permit` is declared before `cache` so the
             // `Arc<CiphertextCache>` (and any persistent `_dir_lock`) is always
@@ -799,9 +979,7 @@ impl CiphertextCache {
                     resident_id: Some(resident_id),
                 });
             };
-            if should_advise_sequential(file_len) {
-                advise_sequential_read(&file, file_len);
-            }
+            advise_random(&file);
             let mut bytes = vec![0u8; read_len];
             #[cfg(unix)]
             let read_result = std::os::unix::fs::FileExt::read_exact_at(&file, &mut bytes, 0);
@@ -810,6 +988,8 @@ impl CiphertextCache {
                 let mut reader = &file;
                 std::io::Read::read_exact(&mut reader, &mut bytes)
             };
+            let observer = cache.registered_observer();
+            advise_dont_need(&file, 0, file_len, observer.as_deref(), "read");
             match read_result {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -819,13 +999,12 @@ impl CiphertextCache {
                 }
                 Err(_) => return Err(()),
             }
-            advise_dont_need(&file, 0, file_len);
             if file.metadata().map_err(|_| ())?.len() != file_len {
                 return Ok(VerifiedCacheRead::Corrupt {
                     resident_id: Some(resident_id),
                 });
             }
-            if checksum(&bytes) != digest {
+            if parse_digest_hex(&checksum(&bytes)) != Some(digest) {
                 return Ok(VerifiedCacheRead::Corrupt {
                     resident_id: Some(resident_id),
                 });
@@ -857,6 +1036,9 @@ impl CiphertextCache {
         digest: &str,
         expected_resident_id: u64,
     ) {
+        let Some(digest) = parse_digest_hex(digest) else {
+            return;
+        };
         let Ok(permit) = self.operations.clone().try_acquire_owned() else {
             return;
         };
@@ -867,20 +1049,16 @@ impl CiphertextCache {
             let Ok(mut ids) = self.resident_ids.lock() else {
                 return;
             };
-            if ids.get(digest).copied() != Some(expected_resident_id) {
+            if ids.get(&digest).copied() != Some(expected_resident_id) {
                 return;
             }
-            let Some(old) = state.entries.remove(digest) else {
-                ids.remove(digest);
+            let Some(old) = state.entries.remove(&digest) else {
+                ids.remove(&digest);
                 return;
             };
-            ids.remove(digest);
-            let (wal_op, file) = remove_entry_locked(
-                &mut state,
-                digest.to_owned(),
-                old,
-                self.directory.is_persistent(),
-            );
+            ids.remove(&digest);
+            let (wal_op, file) =
+                remove_entry_locked(&mut state, digest, old, self.directory.is_persistent());
             if let Some(op) = wal_op {
                 state.pending_wal.push_back(op);
             }
@@ -908,14 +1086,38 @@ impl CiphertextCache {
         reference: &ObjectRef,
         require_header_sha256: bool,
     ) -> OpenRangeReadOutcome {
+        self.open_for_range_reads_inner(reference, require_header_sha256, None)
+            .await
+    }
+
+    pub(super) async fn open_for_range_reads_with_permit(
+        self: &Arc<Self>,
+        reference: &ObjectRef,
+        require_header_sha256: bool,
+        permit: OwnedSemaphorePermit,
+    ) -> OpenRangeReadOutcome {
+        self.open_for_range_reads_inner(reference, require_header_sha256, Some(permit))
+            .await
+    }
+
+    async fn open_for_range_reads_inner(
+        self: &Arc<Self>,
+        reference: &ObjectRef,
+        require_header_sha256: bool,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> OpenRangeReadOutcome {
+        let Some(digest) = parse_digest_hex(&reference.sha256) else {
+            self.observe("read", "miss");
+            return OpenRangeReadOutcome::Miss(None);
+        };
         let (path, stored_bytes, header_sha256, resident_id) = {
             let Ok(mut state) = self.state.lock() else {
                 self.observe("read", "error");
                 return OpenRangeReadOutcome::Error(None);
             };
-            let Some(peeked) = state.entries.peek(&reference.sha256) else {
+            let Some(peeked) = state.entries.peek(&digest) else {
                 self.observe("read", "miss");
-                let Some(&binding) = state.retained_bindings.get(&reference.sha256) else {
+                let Some(&binding) = state.retained_bindings.get(&digest) else {
                     return OpenRangeReadOutcome::Miss(None);
                 };
                 if binding.stored_bytes != reference.bytes {
@@ -933,7 +1135,7 @@ impl CiphertextCache {
                 self.observe("read", "error");
                 return OpenRangeReadOutcome::Error(None);
             };
-            let resident_id = ids.get(&reference.sha256).copied();
+            let resident_id = ids.get(&digest).copied();
             if !peeked.digest_verified {
                 return OpenRangeReadOutcome::LegacyFallback(resident_id);
             }
@@ -947,7 +1149,7 @@ impl CiphertextCache {
             if require_header_sha256 && peeked.header_sha256.is_none() {
                 return OpenRangeReadOutcome::LegacyFallback(resident_id);
             }
-            let Some(cached) = state.entries.get(&reference.sha256) else {
+            let Some(cached) = state.entries.get(&digest) else {
                 self.observe("read", "miss");
                 return OpenRangeReadOutcome::Miss(None);
             };
@@ -959,9 +1161,15 @@ impl CiphertextCache {
             };
             (path, stored_bytes, header_sha256, resident_id)
         };
-        let Ok(permit) = self.operations.clone().try_acquire_owned() else {
-            self.observe("read", "busy");
-            return OpenRangeReadOutcome::Busy(header_sha256);
+        let permit = match permit {
+            Some(permit) => permit,
+            None => match self.operations.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    self.observe("read", "busy");
+                    return OpenRangeReadOutcome::Busy(header_sha256);
+                }
+            },
         };
         let cache = Arc::clone(self);
         enum OpenStep {
@@ -1049,22 +1257,34 @@ impl CiphertextCache {
         }
         if encoded.len() > MAX_OBJECT_BYTES {
             self.observe("write", CacheWriteOutcome::Oversized.label());
+            self.observe_insert_bypass("oversized");
             return Err(CacheWriteOutcome::Oversized);
         }
+        let Some(digest) = parse_digest_hex(&reference.sha256) else {
+            self.observe("write", CacheWriteOutcome::Rejected.label());
+            return Err(CacheWriteOutcome::Rejected);
+        };
         let cache = self.clone();
-        let digest = reference.sha256.clone();
         let Ok(permit) = self.operations.clone().try_acquire_owned() else {
             self.observe("write", CacheWriteOutcome::Busy.label());
+            self.observe_insert_bypass("busy");
+            return Err(CacheWriteOutcome::Busy);
+        };
+        let Some(write_guard) = PendingWriteGuard::try_acquire(self, encoded.len() as u64) else {
+            self.observe("write", CacheWriteOutcome::Busy.label());
+            self.observe_insert_bypass("dirty_budget");
             return Err(CacheWriteOutcome::Busy);
         };
         let task = tokio::task::spawn_blocking(move || {
-            // Drop order matters: `_permit` is declared before `cache` so the
-            // `Arc<CiphertextCache>` (and any persistent `_dir_lock`) is always
-            // dropped before releasing the semaphore permit that unblocks `idle()`.
+            // Drop order matters: `_write_guard` drops first (clearing dirty bytes),
+            // then `cache`, and finally `_permit` (unblocking `idle()`).
             let _permit = permit;
             let cache = cache;
+            let _write_guard = write_guard;
             let charge = (encoded.len() as u64).next_multiple_of(MIN_ENTRY_CHARGE);
             if charge > cache.limits.capacity_bytes {
+                cache.observe("write", CacheWriteOutcome::OverCapacity.label());
+                cache.observe_insert_bypass("over_capacity");
                 return CacheWriteOutcome::OverCapacity;
             }
             // This is only an admission heuristic. Other processes, temporary-file
@@ -1078,6 +1298,8 @@ impl CiphertextCache {
                             charge,
                             cache.limits.minimum_available_bytes,
                         ) {
+                            cache.observe("write", CacheWriteOutcome::Reserve.label());
+                            cache.observe_insert_bypass("reserve");
                             return CacheWriteOutcome::Reserve;
                         }
                     }
@@ -1097,12 +1319,24 @@ impl CiphertextCache {
                 cache.observe("write", CacheWriteOutcome::Error.label());
                 return CacheWriteOutcome::Error;
             }
+            let observer = cache.registered_observer();
+            let mode = if cache.directory.is_persistent() {
+                "persistent"
+            } else {
+                "ephemeral"
+            };
+            if finish_blob_write(
+                file.as_file(),
+                encoded.len() as u64,
+                observer.as_deref(),
+                mode,
+            )
+            .is_err()
+            {
+                cache.observe("write", CacheWriteOutcome::Error.label());
+                return CacheWriteOutcome::Error;
+            }
             let (pending, blob_gen) = if cache.directory.is_persistent() {
-                if file.as_file().sync_data().is_err() {
-                    cache.observe("write", CacheWriteOutcome::Error.label());
-                    return CacheWriteOutcome::Error;
-                }
-                advise_dont_need(file.as_file(), 0, encoded.len() as u64);
                 let generation = cache.next_gen.fetch_add(1, Ordering::Relaxed);
                 let target_path = entry_blob_path(cache.directory.path(), &digest, generation);
                 if file.persist(&target_path).is_err() {
@@ -1139,7 +1373,7 @@ impl CiphertextCache {
                     if let Some(old) = state.entries.remove(&digest) {
                         ids.remove(&digest);
                         let (wal_op, file) =
-                            remove_entry_locked(&mut state, digest.clone(), old, persistent);
+                            remove_entry_locked(&mut state, digest, old, persistent);
                         wal_ops.extend(wal_op);
                         removed.push(file);
                         cache.observe("eviction", "replacement");
@@ -1161,10 +1395,10 @@ impl CiphertextCache {
                     let stored_bytes = encoded.len() as u64;
                     let resident =
                         Resident::new(pending, stored_bytes, header_sha256, charge, blob_gen);
-                    let queue = state.entries.insert(digest.clone(), resident);
+                    let queue = state.entries.insert(digest, resident);
                     state.retained_bindings.pop(&digest);
                     let resident_id = cache.next_resident_id.fetch_add(1, Ordering::Relaxed);
-                    ids.insert(digest.clone(), resident_id);
+                    ids.insert(digest, resident_id);
                     if persistent {
                         let op_seq = state.next_op_seq;
                         state.next_op_seq = state.next_op_seq.saturating_add(1);
@@ -1217,7 +1451,7 @@ impl CiphertextCache {
 
 fn remove_entry_locked(
     state: &mut State,
-    digest: String,
+    digest: DigestKey,
     old: Resident,
     persistent: bool,
 ) -> (Option<WalOp>, CachedFile) {
@@ -1226,7 +1460,7 @@ fn remove_entry_locked(
         && let Some(stored_bytes) = old.stored_bytes
     {
         state.retained_bindings.put(
-            digest.clone(),
+            digest,
             RetainedDigestBinding {
                 stored_bytes,
                 header_sha256: old.header_sha256,
@@ -1349,6 +1583,7 @@ fn read_range_specs(
     #[cfg(not(unix))] seek_lock: &Mutex<()>,
     specs: &[(u64, usize)],
     bytes_read: &AtomicU64,
+    metrics: Option<&dyn StorageObserver>,
 ) -> std::result::Result<Vec<Bytes>, DiskRangeError> {
     let mut out = Vec::with_capacity(specs.len());
     let mut attempted = 0usize;
@@ -1389,7 +1624,7 @@ fn read_range_specs(
         Ok(())
     })();
     // Release pages for every slice attempted so far, including any partially-populated failing slice.
-    advise_coalesced_dont_need(file, &specs[..attempted]);
+    advise_coalesced_dont_need(file, &specs[..attempted], metrics, "range_read");
     read_all?;
     Ok(out)
 }
@@ -1544,12 +1779,14 @@ impl DiskRangeBackend {
                 if file_len != expected_bytes {
                     return Err(DiskRangeError::Truncated);
                 }
+                let observer = cache.registered_observer();
                 read_range_specs(
                     &file,
                     #[cfg(not(unix))]
                     &seek_lock,
                     &specs,
                     &bytes_read,
+                    observer.as_deref(),
                 )
             })();
             DiskRangeReadOutput {

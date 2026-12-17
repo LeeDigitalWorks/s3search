@@ -1,7 +1,7 @@
 use super::{
     CheckpointKey, Error, FilteredQueryPlan, IndexId, MaterializationTiming, Mutation,
     ProtectedCheckpointFactory, Records, Result, SharedWalBatchBudget, Snapshot, SnapshotCache,
-    SnapshotReadRef, load_wal,
+    SnapshotReadRef, TrackedArc, load_wal,
 };
 use futures::{StreamExt, TryStreamExt};
 use std::{
@@ -149,14 +149,17 @@ pub async fn search_packed_snapshot_planned(
                 let page = cache
                     .filtered_page(blobs, key, checkpoint, ordinal, filter, filter_key)
                     .await?;
-                (page.records.clone(), Some(page))
+                (TrackedArc::from(page.records.clone()), Some(page))
             } else if let Some(cache) = cache {
                 (
                     cache.packed_page(blobs, key, checkpoint, ordinal).await?,
                     None,
                 )
             } else {
-                (Arc::new(checkpoint.read_page(blobs, ordinal).await?), None)
+                (
+                    TrackedArc::untracked(checkpoint.read_page(blobs, ordinal).await?),
+                    None,
+                )
             };
             if let Some(work) = work {
                 work.read_page(checkpoint.page_identity(ordinal).object.bytes);
@@ -172,12 +175,15 @@ pub async fn search_packed_snapshot_planned(
     let vector: Arc<[f32]> = vector.into();
     let filter = filter.cloned().map(Arc::new);
     for ordinal in 0..=page_count {
-        let records = if ordinal == page_count {
-            Arc::new(overlay.take().expect("score WAL overlay once"))
+        let (records, filtered_page) = if ordinal == page_count {
+            (
+                TrackedArc::untracked(overlay.take().expect("score WAL overlay once")),
+                None,
+            )
         } else {
             let started = timing.is_some().then(Instant::now);
             let (records, page) = pages.try_next().await?.expect("one result per page");
-            if let Some(page) = page {
+            if let Some(page) = &page {
                 check_unique_sequences(&mut sequences, page.sequences.iter().copied())?;
             } else {
                 check_unique_sequences(
@@ -188,7 +194,7 @@ pub async fn search_packed_snapshot_planned(
             if let (Some(timing), Some(started)) = (timing.as_deref_mut(), started) {
                 timing.checkpoint_load += started.elapsed();
             }
-            records
+            (records, page)
         };
         if records.is_empty() {
             continue;
@@ -208,6 +214,7 @@ pub async fn search_packed_snapshot_planned(
         let superseded = (ordinal != page_count).then(|| changed.clone());
         let (page_hits, page_matches) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let _filtered_page = filtered_page;
             let live = records
                 .iter()
                 .filter(|(key, _)| superseded.as_ref().is_none_or(|keys| !keys.contains(*key)));

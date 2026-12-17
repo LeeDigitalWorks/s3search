@@ -55,7 +55,7 @@ async fn fetch_test_page(
     pages: &Pages,
     key: &CheckpointKey,
     ordinal: usize,
-) -> Result<Arc<CentroidPageData>> {
+) -> Result<TrackedArc<CentroidPageData>> {
     cache
         .centroid_page(&NoopRead, pages, key, page_reference(ordinal))
         .await
@@ -90,7 +90,7 @@ fn decoded_page_outlives_cache_eviction_until_last_arc() {
     let cache = ReadCache::<usize, CentroidPageData>::new(1);
     let (data, charge) = guarded_page(&budget, "retained");
     let page = cache.remember(1, data, 1);
-    let borrowed = Arc::clone(&page);
+    let borrowed = page.clone();
     assert_eq!(budget.reserved_bytes(), charge);
     cache.remember(2, CentroidPageData::from_records(Vec::new(), 1), 1);
     assert!(cache.get(&1).is_none());
@@ -177,14 +177,14 @@ async fn cache_hits_share_one_owner_and_eviction_preserves_outstanding_pages() {
     let charge = budget.reserved_bytes();
     assert!(charge > 0);
     let hit = fetch_test_page(&cache, &pages, &key, 0).await.unwrap();
-    assert!(Arc::ptr_eq(&first, &hit));
+    assert!(TrackedArc::ptr_eq(&first, &hit));
     assert_eq!(pages.read_count(), 1);
     assert_eq!(budget.reserved_bytes(), charge);
     drop(hit);
 
     let second = fetch_test_page(&cache, &pages, &key, 1).await.unwrap();
     let first_key = CheckpointPageKey {
-        checkpoint: key.clone(),
+        checkpoint: Arc::new(key),
         object: page_reference(0),
     };
     assert!(cache.centroid_pages.get(&first_key).is_none());

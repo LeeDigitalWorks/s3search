@@ -1,8 +1,8 @@
 use super::{
     CheckpointKey, Error, IndexId, IndexSchema, Mutation, ProtectedCheckpointFactory,
     ReadCpuPermit, Records, Result, SharedWalBatchBudget, Snapshot, SnapshotCache, SnapshotReadRef,
-    SnapshotRecords, TextArchiveData, VersionedDocument, WalFlightParticipant, WalKey, WalRef,
-    checkpoint_cpu_trace, read_cache, read_cpu_trace, wal_batch_budget,
+    SnapshotRecords, TextArchiveData, TrackedArc, VersionedDocument, WalFlightParticipant, WalKey,
+    WalRef, checkpoint_cpu_trace, read_cache, read_cpu_trace, wal_batch_budget,
     wal_key_summary::WalKeySummary,
 };
 use futures::StreamExt;
@@ -124,11 +124,11 @@ tokio::task_local! {
 
 /// Scope bounded CPU admission to the foreground vector read. All CPU work
 /// continues to use the caller's existing semaphore and request deadline.
-pub async fn with_materialized_read_cpu_wait<F: std::future::Future>(
+pub fn with_materialized_read_cpu_wait<F: std::future::Future>(
     wait: Duration,
     read: F,
-) -> F::Output {
-    MATERIALIZED_READ_CPU_WAIT.scope(wait, read).await
+) -> impl std::future::Future<Output = F::Output> {
+    MATERIALIZED_READ_CPU_WAIT.scope(wait, read)
 }
 
 pub async fn materialized_read_cpu_permit(
@@ -274,7 +274,7 @@ pub async fn materialize_original_snapshot(
     Ok((
         SnapshotRecords {
             cursor,
-            records: Arc::unwrap_or_clone(records),
+            records: records.unwrap_or_clone(),
         },
         archive,
     ))
@@ -302,7 +302,7 @@ pub async fn materialize_checkpoint_input(
     .await?;
     Ok(SnapshotRecords {
         cursor,
-        records: Arc::unwrap_or_clone(records),
+        records: records.unwrap_or_clone(),
     })
 }
 
@@ -316,7 +316,7 @@ pub async fn materialize_vector_snapshot(
     cache: Option<&SnapshotCache>,
     budget: &SharedWalBatchBudget,
     mut timing: Option<&mut MaterializationTiming>,
-) -> Result<(u64, Arc<Records>)> {
+) -> Result<(u64, TrackedArc<Records>)> {
     let participant = if let Some(replays) = cache.and_then(|c| c.same_cut_replays.as_ref()) {
         // Every request independently selects and validates its own cut before lookup.
         crate::validate_id(id)?;
@@ -376,7 +376,7 @@ pub async fn materialize_vector_keys(
         timing,
     )
     .await?;
-    let mut records = Arc::unwrap_or_clone(records);
+    let mut records = records.unwrap_or_clone();
     records.retain(|key, _| keys.contains(key.as_str()));
     Ok(SnapshotRecords { cursor, records })
 }
@@ -397,7 +397,7 @@ async fn materialize_snapshot(
     mode: Materialization<'_>,
     budget: &SharedWalBatchBudget,
     mut timing: Option<&mut MaterializationTiming>,
-) -> Result<(u64, Arc<Records>, Option<TextArchiveData>)> {
+) -> Result<(u64, TrackedArc<Records>, Option<TextArchiveData>)> {
     crate::validate_id(id)?;
     crate::validate_snapshot_membership(&snapshot)?;
     let newest_keys = match &mode {
@@ -427,11 +427,11 @@ async fn materialize_snapshot(
                     let (records, archive) = factory
                         .original(blobs, id, &snapshot.schema, manifest)
                         .await?;
-                    (Arc::new(records), archive)
+                    (TrackedArc::untracked(records), archive)
                 }
                 Materialization::Vectors(Some(cache)) => (
                     cache
-                        .load(
+                        .load_tracked(
                             blobs,
                             CheckpointKey {
                                 index: id.clone(),
@@ -534,13 +534,13 @@ async fn materialize_snapshot(
                             .keys(blobs, id, &snapshot.schema, manifest, keys)
                             .await?
                     };
-                    (Arc::new(records), None)
+                    (TrackedArc::untracked(records), None)
                 }
                 Materialization::Vectors(None) => {
                     let (records, _) = factory
                         .records(blobs, id, &snapshot.schema, manifest)
                         .await?;
-                    (Arc::new(records), None)
+                    (TrackedArc::untracked(records), None)
                 }
             };
             if let (Some(timing), Some(started)) = (timing.as_deref_mut(), started) {
@@ -548,7 +548,7 @@ async fn materialize_snapshot(
             }
             (manifest.indexed_through, records, archive)
         }
-        None => (0, Arc::new(BTreeMap::new()), None),
+        None => (0, TrackedArc::untracked(BTreeMap::new()), None),
     };
     snapshot
         .wal
@@ -570,7 +570,7 @@ async fn materialize_snapshot(
         && has_tail
     {
         let mut unresolved: BTreeSet<String> = keys.iter().map(|key| (*key).to_owned()).collect();
-        let mut records = Arc::unwrap_or_clone(base);
+        let mut records = base.unwrap_or_clone();
         let mut checkpoint_schema = (!records.is_empty()).then(|| snapshot.schema.clone());
         let summaries = cache
             .and_then(|c| c.wal_key_summaries.as_ref())
@@ -677,7 +677,7 @@ async fn materialize_snapshot(
             let (result, worker) = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 replay_worker(
-                    Vec::<Arc<wal_batch_budget::BudgetedWalBatch>>::new(),
+                    Vec::<TrackedArc<wal_batch_budget::BudgetedWalBatch>>::new(),
                     clock,
                     move |_| {
                         crate::validate_checkpoint_records(&schema, &records, indexed_through)?;
@@ -695,7 +695,7 @@ async fn materialize_snapshot(
                 timing.replay += started.elapsed();
             }
         }
-        return Ok((snapshot.cursor, Arc::new(records), None));
+        return Ok((snapshot.cursor, TrackedArc::untracked(records), None));
     }
     let batches = load_wal(blobs, id, &snapshot, *cache, budget, timing.as_deref_mut()).await?;
     if let Materialization::Original(Some(changed)) = mode {
@@ -725,7 +725,7 @@ async fn materialize_snapshot(
                 &snapshot,
                 batches.iter().map(|batch| batch.batch()),
                 indexed_through,
-                Arc::unwrap_or_clone(base),
+                base.unwrap_or_clone(),
             );
             #[cfg(test)]
             let result = replay_budget.complete_replay_for_test(result);
@@ -746,14 +746,17 @@ async fn materialize_snapshot(
     }
     Ok((
         cursor,
-        Arc::new(records),
+        TrackedArc::untracked(records),
         if has_tail { None } else { archive },
     ))
 }
 
 enum WalRead {
-    Live(Arc<wal_batch_budget::BudgetedWalBatch>, Option<usize>),
-    Cached(Arc<wal_batch_budget::BudgetedWalBatch>),
+    Live(
+        TrackedArc<wal_batch_budget::BudgetedWalBatch>,
+        Option<usize>,
+    ),
+    Cached(TrackedArc<wal_batch_budget::BudgetedWalBatch>),
     Fetched(bytes::Bytes, Option<WalFlightParticipant>),
 }
 
@@ -804,7 +807,7 @@ fn live_wal_verified_ref(
     cache: Option<&SnapshotCache>,
     key_ref: &WalKeyRef<'_>,
     owner: &SharedWalBatchBudget,
-) -> Option<Arc<wal_batch_budget::BudgetedWalBatch>> {
+) -> Option<TrackedArc<wal_batch_budget::BudgetedWalBatch>> {
     let live_wal = cache?.live_wal.as_ref()?;
     let entry = live_wal.get_ref(key_ref)?;
     let batch = entry.lock().expect("live WAL batch").batch.upgrade()?;
@@ -886,7 +889,7 @@ pub(super) async fn load_wal(
     cache: Option<&SnapshotCache>,
     budget: &SharedWalBatchBudget,
     timing: Option<&mut MaterializationTiming>,
-) -> Result<Vec<Arc<wal_batch_budget::BudgetedWalBatch>>> {
+) -> Result<Vec<TrackedArc<wal_batch_budget::BudgetedWalBatch>>> {
     load_wal_refs(
         blobs,
         id,
@@ -907,7 +910,7 @@ pub(super) async fn load_wal_refs(
     cache: Option<&SnapshotCache>,
     budget: &SharedWalBatchBudget,
     timing: Option<&mut MaterializationTiming>,
-) -> Result<Vec<Arc<wal_batch_budget::BudgetedWalBatch>>> {
+) -> Result<Vec<TrackedArc<wal_batch_budget::BudgetedWalBatch>>> {
     let calls = AtomicU64::new(0);
     let attempts = timing.is_some().then_some(&calls);
     // Ordered prefetch can issue sibling GETs before the consumer sees the
@@ -1027,7 +1030,7 @@ pub(super) async fn load_wal_refs(
                 }
                 batch
             } else {
-                Arc::new(budget.retain(batch, reference.object.bytes)?)
+                TrackedArc::untracked(budget.retain(batch, reference.object.bytes)?)
             };
             Ok(batch)
         };

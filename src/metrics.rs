@@ -27,8 +27,9 @@ mod tests;
 
 use collectors::{
     AnnQueryWorkspaceCollector, ConditionalOperationCollector, DecodedValueCollector,
-    ImmutableIoCollector, ProcessMemoryCollector, READER_PIN_LOCK_WAIT, READER_PIN_ROOT_UPDATE,
-    RegisteredImmutableIoCollector, SnapshotCacheCollector, SnapshotCacheStatsReporter,
+    ImmutableIoCollector, ProcessMemoryCollector, ProcessMemoryExtraCollector,
+    READER_PIN_LOCK_WAIT, READER_PIN_ROOT_UPDATE, RegisteredImmutableIoCollector,
+    SnapshotCacheCollector, SnapshotCacheOverheadCollector, SnapshotCacheStatsReporter,
     reader_pin_operation_label,
 };
 use filtered_queries::{FilteredQueryMetrics, FilteredQueryObservation};
@@ -50,6 +51,26 @@ const READER_PIN_OPERATIONS: [ReaderPinOperation; 3] = [
     ReaderPinOperation::Acquire,
     ReaderPinOperation::Renew,
     ReaderPinOperation::Release,
+];
+
+const DISK_CACHE_FADVISE_OPS: [&str; 8] = [
+    "write",
+    "read",
+    "range_read",
+    "wal_write",
+    "manifest_write",
+    "manifest_read",
+    "wal_read",
+    "legacy_verify",
+];
+
+const DISK_CACHE_BYPASS_REASONS: [&str; 6] = [
+    "dirty_budget",
+    "busy",
+    "oversized",
+    "over_capacity",
+    "reserve",
+    "rejected",
 ];
 
 #[derive(Clone)]
@@ -88,6 +109,12 @@ pub struct MetricsInner {
     checkpoint_storage_read_bytes_disk: IntCounter,
     checkpoint_disk_cache_events: IntCounterVec,
     pub(super) checkpoint_disk_cache_state: IntGaugeVec,
+    disk_cache_write_bytes: IntCounterVec,
+    disk_cache_dirty_bytes: IntGauge,
+    disk_cache_writeback_seconds: HistogramVec,
+    disk_cache_fadvise_bytes: IntCounterVec,
+    disk_cache_fadvise_errors: IntCounterVec,
+    disk_cache_insert_bypass: IntCounterVec,
     immutable_hedge_handles: [IntCounter; 5],
     build_page_reservations: IntCounterVec,
     build_page_state: IntGaugeVec,
@@ -309,11 +336,90 @@ impl Default for MetricsInner {
             "charged_bytes",
             "capacity_bytes",
             "reserve_bytes",
+            "metadata_bytes",
+            "ghost_entries",
         ] {
             checkpoint_disk_cache_state.with_label_values(&[kind]);
         }
         registry
             .register(Box::new(checkpoint_disk_cache_state.clone()))
+            .expect("unique metric");
+        let disk_cache_write_bytes = IntCounterVec::new(
+            Opts::new(
+                "s3search_disk_cache_write_bytes_total",
+                "Encoded ciphertext bytes written to disk cache by persistence mode.",
+            ),
+            &["mode"],
+        )
+        .expect("static metric descriptor");
+        let disk_cache_writeback_seconds = HistogramVec::new(
+            HistogramOpts::new(
+                "s3search_disk_cache_writeback_seconds",
+                "Duration of sync_data writeback and eviction advice per disk cache blob write.",
+            )
+            .buckets(vec![
+                0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0,
+            ]),
+            &["mode"],
+        )
+        .expect("static metric descriptor");
+        for mode in ["ephemeral", "persistent"] {
+            disk_cache_write_bytes.with_label_values(&[mode]);
+            disk_cache_writeback_seconds.with_label_values(&[mode]);
+        }
+        let disk_cache_dirty_bytes = IntGauge::new(
+            "s3search_disk_cache_dirty_bytes",
+            "In-flight encoded bytes reserved for asynchronous disk cache writes.",
+        )
+        .expect("static metric descriptor");
+        let disk_cache_fadvise_bytes = IntCounterVec::new(
+            Opts::new(
+                "s3search_disk_cache_fadvise_bytes_total",
+                "Bytes covered by successful POSIX_FADV_DONTNEED page-cache eviction advice.",
+            ),
+            &["operation"],
+        )
+        .expect("static metric descriptor");
+        let disk_cache_fadvise_errors = IntCounterVec::new(
+            Opts::new(
+                "s3search_disk_cache_fadvise_errors_total",
+                "Errors returned by POSIX_FADV_DONTNEED calls by disk cache operation.",
+            ),
+            &["operation"],
+        )
+        .expect("static metric descriptor");
+        for op in DISK_CACHE_FADVISE_OPS {
+            disk_cache_fadvise_bytes.with_label_values(&[op]);
+            disk_cache_fadvise_errors.with_label_values(&[op]);
+        }
+        let disk_cache_insert_bypass = IntCounterVec::new(
+            Opts::new(
+                "s3search_disk_cache_insert_bypass_total",
+                "Optional ciphertext disk-cache insertions bypassed by bounded admission reason.",
+            ),
+            &["reason"],
+        )
+        .expect("static metric descriptor");
+        for reason in DISK_CACHE_BYPASS_REASONS {
+            disk_cache_insert_bypass.with_label_values(&[reason]);
+        }
+        registry
+            .register(Box::new(disk_cache_write_bytes.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(disk_cache_dirty_bytes.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(disk_cache_writeback_seconds.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(disk_cache_fadvise_bytes.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(disk_cache_fadvise_errors.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(disk_cache_insert_bypass.clone()))
             .expect("unique metric");
         let build_page_reservations = IntCounterVec::new(
             Opts::new(
@@ -1033,9 +1139,20 @@ impl Default for MetricsInner {
                 snapshot_cache_reporter.clone(),
             )))
             .expect("unique metric");
+        registry
+            .register(Box::new(SnapshotCacheOverheadCollector::new(
+                snapshot_cache_reporter.clone(),
+            )))
+            .expect("unique metric");
         let process_memory_sampler = Arc::new(RwLock::new(None));
         registry
             .register(Box::new(ProcessMemoryCollector::new(
+                process_memory_sampler.clone(),
+                snapshot_cache_reporter.clone(),
+            )))
+            .expect("unique metric");
+        registry
+            .register(Box::new(ProcessMemoryExtraCollector::new(
                 process_memory_sampler.clone(),
                 snapshot_cache_reporter.clone(),
             )))
@@ -1144,6 +1261,12 @@ impl Default for MetricsInner {
             checkpoint_storage_read_bytes_disk,
             checkpoint_disk_cache_events,
             checkpoint_disk_cache_state,
+            disk_cache_write_bytes,
+            disk_cache_dirty_bytes,
+            disk_cache_writeback_seconds,
+            disk_cache_fadvise_bytes,
+            disk_cache_fadvise_errors,
+            disk_cache_insert_bypass,
             immutable_hedge_handles,
             build_page_reservations,
             build_page_state,
@@ -1479,11 +1602,59 @@ impl Metrics {
     pub(crate) fn set_checkpoint_disk_cache_gauge(&self, kind: &'static str, value: u64) {
         if matches!(
             kind,
-            "entries" | "charged_bytes" | "capacity_bytes" | "reserve_bytes"
+            "entries"
+                | "charged_bytes"
+                | "capacity_bytes"
+                | "reserve_bytes"
+                | "metadata_bytes"
+                | "ghost_entries"
         ) {
             self.checkpoint_disk_cache_state
                 .with_label_values(&[kind])
                 .set(i64::try_from(value).unwrap_or(i64::MAX));
+        }
+    }
+
+    pub(crate) fn observe_disk_cache_write(
+        &self,
+        mode: &'static str,
+        bytes: u64,
+        writeback: Duration,
+    ) {
+        if matches!(mode, "ephemeral" | "persistent") {
+            self.disk_cache_write_bytes
+                .with_label_values(&[mode])
+                .inc_by(bytes);
+            self.disk_cache_writeback_seconds
+                .with_label_values(&[mode])
+                .observe(writeback.as_secs_f64());
+        }
+    }
+
+    pub(crate) fn set_disk_cache_dirty_bytes(&self, bytes: u64) {
+        self.disk_cache_dirty_bytes
+            .set(i64::try_from(bytes).unwrap_or(i64::MAX));
+    }
+
+    pub(crate) fn observe_disk_cache_fadvise(&self, operation: &'static str, bytes: u64, ok: bool) {
+        if DISK_CACHE_FADVISE_OPS.contains(&operation) {
+            if ok {
+                self.disk_cache_fadvise_bytes
+                    .with_label_values(&[operation])
+                    .inc_by(bytes);
+            } else {
+                self.disk_cache_fadvise_errors
+                    .with_label_values(&[operation])
+                    .inc();
+            }
+        }
+    }
+
+    pub(crate) fn observe_disk_cache_insert_bypass(&self, reason: &'static str) {
+        if DISK_CACHE_BYPASS_REASONS.contains(&reason) {
+            self.disk_cache_insert_bypass
+                .with_label_values(&[reason])
+                .inc();
         }
     }
 
@@ -2070,6 +2241,7 @@ mod inner_unit_tests {
             cgroup_anon_bytes: 1_100,
             cgroup_file_bytes: 400,
             cgroup_inactive_file_bytes: 150,
+            ..Default::default()
         })));
         let bounded = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
         for (kind, expected) in [

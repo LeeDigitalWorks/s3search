@@ -10,7 +10,48 @@ use std::{
 };
 use tokio::sync::{OnceCell, Semaphore};
 
-type Loads<K, V> = Mutex<HashMap<K, Weak<OnceCell<Arc<V>>>, FastBuildHasher>>;
+type Loads<K, T> =
+    Mutex<HashMap<K, Weak<OnceCell<std::result::Result<T, SharedFlightError>>>, FastBuildHasher>>;
+type WalFlightLoads = Mutex<HashMap<WalKey, Weak<OnceCell<Arc<bytes::Bytes>>>, FastBuildHasher>>;
+
+#[derive(Clone)]
+enum SharedFlightError {
+    Invalid(String),
+    Corrupt(String),
+    Capacity(String),
+    Dependency(String),
+    Backend(Arc<dyn std::error::Error + Send + Sync>),
+}
+
+impl SharedFlightError {
+    fn from_error(err: &Error) -> Self {
+        match err {
+            Error::Invalid(msg) => Self::Invalid(msg.clone()),
+            Error::Corrupt(msg) => Self::Corrupt(msg.clone()),
+            Error::Capacity(msg) => Self::Capacity(msg.clone()),
+            Error::Dependency(msg) => Self::Dependency(msg.clone()),
+            Error::Json(err) => Self::Corrupt(err.to_string()),
+            Error::Index(err) => match err {
+                s3v_index::Error::Invalid(msg) => Self::Invalid(msg.clone()),
+                s3v_index::Error::Capacity(msg) => Self::Capacity(msg.clone()),
+                s3v_index::Error::Corrupt(msg) => Self::Corrupt(msg.clone()),
+                s3v_index::Error::Json(err) => Self::Corrupt(err.to_string()),
+                s3v_index::Error::Format(err) => Self::Corrupt(err.to_string()),
+            },
+            Error::Backend(src) => Self::Backend(Arc::clone(src)),
+        }
+    }
+
+    fn to_error(&self) -> Error {
+        match self {
+            Self::Invalid(msg) => Error::Invalid(msg.clone()),
+            Self::Corrupt(msg) => Error::Corrupt(msg.clone()),
+            Self::Capacity(msg) => Error::Capacity(msg.clone()),
+            Self::Dependency(msg) => Error::Dependency(msg.clone()),
+            Self::Backend(src) => Error::Backend(Arc::clone(src)),
+        }
+    }
+}
 
 // Size for multi-shard query fanout + concurrent clients (shards x L0/rerank fanout)
 // while underlying `centroid_reads` and `ImmutableIoBudget` enforce storage backpressure.
@@ -31,7 +72,7 @@ pub(crate) struct FlightTelemetrySnapshot {
 struct FlightTelemetry {
     overlaps: AtomicU64,
     overflows: AtomicU64,
-    timeouts: AtomicU64,
+    timeouts: Arc<AtomicU64>,
     active_waiters: AtomicU64,
     peak_waiters: AtomicU64,
 }
@@ -57,20 +98,20 @@ impl Drop for ActiveWaiterGuard<'_> {
     }
 }
 
-pub(super) struct CoalescedLoads<K, V> {
+pub(super) struct CoalescedLoads<K, T> {
     pub(super) participants: Semaphore,
-    loads: Loads<K, V>,
+    loads: Loads<K, T>,
     waiter_timeout: Duration,
     telemetry: FlightTelemetry,
 }
 
-impl<K, V> Default for CoalescedLoads<K, V> {
+impl<K, T> Default for CoalescedLoads<K, T> {
     fn default() -> Self {
         Self::new(DEFAULT_FLIGHT_PARTICIPANTS, DEFAULT_FLIGHT_WAITER_TIMEOUT)
     }
 }
 
-impl<K, V> CoalescedLoads<K, V> {
+impl<K, T> CoalescedLoads<K, T> {
     pub(super) fn new(max_participants: usize, waiter_timeout: Duration) -> Self {
         Self {
             participants: Semaphore::new(max_participants.max(1)),
@@ -80,19 +121,23 @@ impl<K, V> CoalescedLoads<K, V> {
         }
     }
 
+    pub(super) fn timeouts_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.telemetry.timeouts)
+    }
+
     #[cfg(test)]
     pub(super) fn telemetry(&self) -> FlightTelemetrySnapshot {
         self.telemetry.snapshot()
     }
 }
 
-impl<K: Eq + Hash + Clone, V> CoalescedLoads<K, V> {
+impl<K: Eq + Hash + Clone, T: Clone> CoalescedLoads<K, T> {
     pub(super) async fn get_or_init(
         &self,
         key: K,
         on_overlap: impl FnOnce(),
-        init: impl std::future::Future<Output = Result<Arc<V>>>,
-    ) -> Result<Arc<V>> {
+        init: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
         let Ok(_permit) = self.participants.try_acquire() else {
             self.telemetry.overflows.fetch_add(1, Relaxed);
             return Err(Error::Capacity(
@@ -100,32 +145,50 @@ impl<K: Eq + Hash + Clone, V> CoalescedLoads<K, V> {
             ));
         };
         let (flight, overlap) = checkpoint_flight(&self.loads, key);
+        let mut leader_error: Option<Error> = None;
+        let shared_init = || async {
+            match init.await {
+                Ok(value) => Ok(value),
+                Err(err) => {
+                    let shared = SharedFlightError::from_error(&err);
+                    leader_error = Some(err);
+                    Err(shared)
+                }
+            }
+        };
         if overlap {
             on_overlap();
             self.telemetry.overlaps.fetch_add(1, Relaxed);
             let active = self.telemetry.active_waiters.fetch_add(1, Relaxed) + 1;
             self.telemetry.peak_waiters.fetch_max(active, Relaxed);
             let _waiter = ActiveWaiterGuard(&self.telemetry);
-            return match tokio::time::timeout(self.waiter_timeout, flight.get_or_try_init(|| init))
+            return match tokio::time::timeout(self.waiter_timeout, flight.get_or_init(shared_init))
                 .await
             {
-                Ok(result) => result.map(Arc::clone),
+                Ok(Ok(value)) => Ok(value.clone()),
+                Ok(Err(shared)) => Err(leader_error.unwrap_or_else(|| shared.to_error())),
                 Err(_) => {
                     self.telemetry.timeouts.fetch_add(1, Relaxed);
-                    Err(Error::Dependency(
+                    Err(Error::Capacity(
                         "shared checkpoint load waiter timeout exceeded".into(),
                     ))
                 }
             };
         }
-        flight.get_or_try_init(|| init).await.map(Arc::clone)
+        match flight.get_or_init(shared_init).await {
+            Ok(value) => Ok(value.clone()),
+            Err(shared) => Err(leader_error.unwrap_or_else(|| shared.to_error())),
+        }
     }
 }
 
-fn checkpoint_flight<K: Eq + Hash, V>(
-    loads: &Loads<K, V>,
+fn checkpoint_flight<K: Eq + Hash, T>(
+    loads: &Loads<K, T>,
     key: K,
-) -> (Arc<OnceCell<Arc<V>>>, bool) {
+) -> (
+    Arc<OnceCell<std::result::Result<T, SharedFlightError>>>,
+    bool,
+) {
     let mut loads = loads.lock().expect("checkpoint loads");
     if loads.len() >= 32 {
         loads.retain(|_, flight| flight.strong_count() != 0);
@@ -140,10 +203,25 @@ fn checkpoint_flight<K: Eq + Hash, V>(
     }
 }
 
+fn wal_flight(loads: &WalFlightLoads, key: WalKey) -> Arc<OnceCell<Arc<bytes::Bytes>>> {
+    let mut loads = loads.lock().expect("wal loads");
+    if loads.len() >= 32 {
+        loads.retain(|_, flight| flight.strong_count() != 0);
+    }
+    let entry = loads.entry(key).or_default();
+    if let Some(flight) = entry.upgrade() {
+        flight
+    } else {
+        let flight = Arc::new(OnceCell::new());
+        *entry = Arc::downgrade(&flight);
+        flight
+    }
+}
+
 // Participants include initializers and waiters. Overflow follows ordinary store admission.
 pub(super) struct WalLoads {
     pub(super) participants: Semaphore,
-    pub(super) loads: Loads<WalKey, bytes::Bytes>,
+    pub(super) loads: WalFlightLoads,
     pub(super) fetch_slots: Option<Semaphore>,
 }
 
@@ -163,7 +241,7 @@ impl WalLoads {
                 .map_err(|_| Error::Capacity("WAL fetch admission".into()))?;
             return fetch.await;
         };
-        let (flight, _) = checkpoint_flight(&self.loads, key.clone());
+        let flight = wal_flight(&self.loads, key.clone());
         // OnceCell releases initialization on error or cancellation. A surviving
         // waiter can then issue its own authorized GET under its own deadline.
         let bytes = flight
@@ -188,14 +266,14 @@ impl WalLoads {
 
 #[derive(Default)]
 pub(super) struct LiveWalEntry {
-    pub(super) batch: Weak<wal_batch_budget::BudgetedWalBatch>,
+    pub(super) batch: super::WeakTrackedArc<wal_batch_budget::BudgetedWalBatch>,
     pub(super) flight: Weak<VerifiedWalFlight>,
 }
 
 #[derive(Default)]
 pub(super) struct VerifiedWalFlight {
     pub(super) payload: OnceCell<bytes::Bytes>,
-    pub(super) batch: OnceCell<Arc<wal_batch_budget::BudgetedWalBatch>>,
+    pub(super) batch: OnceCell<super::TrackedArc<wal_batch_budget::BudgetedWalBatch>>,
 }
 
 pub(super) struct WalFlightParticipant {

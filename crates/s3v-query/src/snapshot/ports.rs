@@ -605,6 +605,15 @@ pub trait ProtectedCheckpointView: Send + Sync {
     fn hierarchical_l0_count(&self) -> usize {
         0
     }
+    fn hierarchical_l1_encoded_bytes(&self, _l0: usize) -> Option<usize> {
+        None
+    }
+    fn delta_overlay_encoded_bytes(&self) -> usize {
+        0
+    }
+    fn checkpoint_directory_objects_bytes(&self) -> usize {
+        0
+    }
     fn has_delta_overlay(&self) -> bool {
         true
     }
@@ -848,7 +857,7 @@ impl SnapshotObserver for UnitObserver {
 impl QueryError {
     /// Retain a concrete root/backend error as a downcastable typed source.
     pub fn backend(source: impl std::error::Error + Send + Sync + 'static) -> Self {
-        Self::Backend(Box::new(source))
+        Self::Backend(std::sync::Arc::new(source))
     }
 }
 

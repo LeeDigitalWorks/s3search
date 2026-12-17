@@ -1,10 +1,12 @@
+#[cfg(test)]
+use super::ProtectedCandidateBatch;
 use super::{
     CachedCandidateBatch, CentroidPageData, CheckpointKey, CheckpointPageKey, CheckpointPageKeyRef,
     Error, FilteredQueryPlan, IndexId, MATERIALIZED_READ_CPU_WAIT, MaterializationTiming,
-    PhaseTimer, PreparedVectorQuery, ProtectedCandidateBatch, ProtectedCheckpointView,
-    ReadCpuPermit, Records, Result, SelectedRerankCandidate, SelectedRerankRequest,
-    SharedCentroidPageScratchBudget, SharedCompactWorkspaceBudget, SharedWalBatchBudget, Snapshot,
-    SnapshotCache, SnapshotRead, SnapshotReadRef, active_prepared_query, bounded_read_cpu_permit,
+    PhaseTimer, PreparedVectorQuery, ProtectedCheckpointView, ReadCpuPermit, Records, Result,
+    SelectedRerankCandidate, SelectedRerankRequest, SharedCentroidPageScratchBudget,
+    SharedCompactWorkspaceBudget, SharedWalBatchBudget, Snapshot, SnapshotCache, SnapshotRead,
+    SnapshotReadRef, TrackedArc, active_prepared_query, bounded_read_cpu_permit,
     centroid_page_budget, compact_workspace, read_cpu_permit, replay_cache, route_plan,
 };
 use futures::{FutureExt, StreamExt, TryStreamExt};
@@ -45,11 +47,14 @@ pub(super) static PRESCORE_FILTER_MASKS_APPLIED: std::sync::atomic::AtomicU64 =
 
 /// Scope whether compact rerank filtering uses lazy in-RAM derived columns (`Path B`/`Path C`)
 /// or baseline slab JSON evaluation (`Path A`) on the current task.
-pub(super) async fn with_derived_filter_columns<F>(enabled: bool, future: F) -> F::Output
+pub(super) fn with_derived_filter_columns<F>(
+    enabled: bool,
+    future: F,
+) -> impl std::future::Future<Output = F::Output>
 where
     F: std::future::Future,
 {
-    DERIVED_FILTER_COLUMNS.scope(enabled, future).await
+    DERIVED_FILTER_COLUMNS.scope(enabled, future)
 }
 
 pub(super) fn set_default_derived_filter_columns(enabled: bool) {
@@ -69,11 +74,14 @@ pub(super) fn derived_filter_columns_enabled() -> bool {
 
 /// Scope whether compact posting scoring uses pre-scoring exact eligible row masks (`Path C`)
 /// over already-resident `CachedRerankPage` entries on the current task.
-pub(super) async fn with_prescore_filter_masks<F>(enabled: bool, future: F) -> F::Output
+pub(super) fn with_prescore_filter_masks<F>(
+    enabled: bool,
+    future: F,
+) -> impl std::future::Future<Output = F::Output>
 where
     F: std::future::Future,
 {
-    PRESCORE_FILTER_MASKS.scope(enabled, future).await
+    PRESCORE_FILTER_MASKS.scope(enabled, future)
 }
 
 pub(super) fn set_default_prescore_filter_masks(enabled: bool) {
@@ -715,7 +723,7 @@ where
 }
 
 struct RetainedCentroidPage {
-    page: Arc<CentroidPageData>,
+    page: TrackedArc<CentroidPageData>,
     _reservation: centroid_page_budget::CentroidPageScratchReservation,
 }
 
@@ -728,7 +736,10 @@ impl std::ops::Deref for RetainedCentroidPage {
 }
 
 impl RetainedCentroidPage {
-    fn new(page: Arc<CentroidPageData>, scratch: &SharedCentroidPageScratchBudget) -> Result<Self> {
+    fn new(
+        page: TrackedArc<CentroidPageData>,
+        scratch: &SharedCentroidPageScratchBudget,
+    ) -> Result<Self> {
         let charge = page.scratch_charge;
         Ok(Self {
             page,
@@ -882,9 +893,10 @@ pub(super) async fn search_centroid_pages_overlay(
     cpu: Arc<Semaphore>,
     ranked: &[&s3v_index::centroid_blocks::Cluster],
     request: crate::CentroidQuery<'_>,
-    overlay: Arc<replay_cache::ReplayOverlay>,
+    overlay: impl Into<TrackedArc<replay_cache::ReplayOverlay>>,
     mut timing: Option<&mut MaterializationTiming>,
 ) -> Result<(Vec<crate::SearchHit>, Arc<Records>)> {
+    let overlay = overlay.into();
     let overlay_eligible = match request.filter {
         Some(filter) => overlay
             .records
@@ -1610,7 +1622,7 @@ fn verified_proven_cluster_page_rows(
 
 struct ScoredBatchItem {
     clusters: std::ops::Range<usize>,
-    batch: Arc<dyn ProtectedCandidateBatch>,
+    batch: TrackedArc<CachedCandidateBatch>,
 }
 
 struct CompactScoringScratch {
@@ -1662,7 +1674,7 @@ pub(super) struct CompactWaveScratch {
     ranked: Vec<(usize, f64)>,
     cluster_batch_pairs: Vec<(usize, usize, usize)>,
     batch_ranges: Vec<std::ops::Range<usize>>,
-    batch_items: Vec<(usize, Arc<dyn ProtectedCandidateBatch>)>,
+    batch_items: Vec<(usize, TrackedArc<CachedCandidateBatch>)>,
     misses: Vec<(ObjectRef, usize)>,
     nonempty: Vec<bool>,
     eligible_mask_words: Vec<u64>,
@@ -1708,6 +1720,76 @@ impl CompactWaveScratch {
             eligible_mask_scratch: Vec::new(),
             cluster_scratch_untouched: uses_tables,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn reserve_eligible_mask_words_for_test(&mut self, additional: usize) {
+        self.eligible_mask_words.reserve(additional);
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            .saturating_add(
+                self.scoring
+                    .f32_buf
+                    .capacity()
+                    .saturating_mul(size_of::<f32>()),
+            )
+            .saturating_add(self.scoring.tables.as_deref().map_or(0, |tables| {
+                size_of_val(tables).saturating_add(tables.heap_bytes())
+            }))
+            .saturating_add(
+                self.wave_nonempty
+                    .capacity()
+                    .saturating_mul(size_of::<usize>()),
+            )
+            .saturating_add(
+                self.targets
+                    .capacity()
+                    .saturating_mul(size_of::<SelectedClusterTarget>()),
+            )
+            .saturating_add(
+                self.scored_batches
+                    .capacity()
+                    .saturating_mul(size_of::<ScoredBatchItem>()),
+            )
+            .saturating_add(
+                self.ranked
+                    .capacity()
+                    .saturating_mul(size_of::<(usize, f64)>()),
+            )
+            .saturating_add(
+                self.cluster_batch_pairs
+                    .capacity()
+                    .saturating_mul(size_of::<(usize, usize, usize)>()),
+            )
+            .saturating_add(
+                self.batch_ranges
+                    .capacity()
+                    .saturating_mul(size_of::<std::ops::Range<usize>>()),
+            )
+            .saturating_add(
+                self.batch_items
+                    .capacity()
+                    .saturating_mul(size_of::<(usize, TrackedArc<CachedCandidateBatch>)>()),
+            )
+            .saturating_add(
+                self.misses
+                    .capacity()
+                    .saturating_mul(size_of::<(ObjectRef, usize)>()),
+            )
+            .saturating_add(self.nonempty.capacity().saturating_mul(size_of::<bool>()))
+            .saturating_add(
+                self.eligible_mask_words
+                    .capacity()
+                    .saturating_mul(size_of::<u64>()),
+            )
+            .saturating_add(
+                self.eligible_mask_scratch
+                    .capacity()
+                    .saturating_mul(size_of::<u64>()),
+            )
+            .saturating_add(self.cluster_scratch.retained_bytes())
     }
 
     pub(super) fn prepare_for_search(
@@ -1888,7 +1970,8 @@ impl CompactWaveScratch {
         &mut self,
         batch: Arc<dyn ProtectedCandidateBatch>,
     ) {
-        self.batch_items.push((0, batch));
+        self.batch_items
+            .push((0, TrackedArc::untracked(CachedCandidateBatch(batch))));
     }
 
     #[cfg(test)]
@@ -1911,6 +1994,11 @@ impl CompactWaveScratch {
             eligible_mask_ones: 0,
             proven_all_match_rows: None,
         });
+    }
+
+    #[cfg(test)]
+    pub(super) fn cluster_scratch_retained_bytes(&self) -> usize {
+        self.cluster_scratch.retained_bytes()
     }
 
     #[cfg(test)]
@@ -2155,7 +2243,7 @@ fn try_build_target_filter_mask(
     if first_r >= end_r {
         return Ok(None);
     }
-    let mut resident_pages: Vec<(usize, Arc<super::CachedRerankPage>)> =
+    let mut resident_pages: Vec<(usize, TrackedArc<super::CachedRerankPage>)> =
         Vec::with_capacity(end_r - first_r);
     for r in first_r..end_r {
         let Some(rerank_page) = cache.compact_rerank_pages.peek_ref(&CheckpointPageKeyRef {
@@ -2343,7 +2431,7 @@ fn score_compact_frame(
 #[allow(clippy::too_many_arguments)]
 fn prepare_compact_scoring_batch(
     scoring_scratch: &mut CompactWaveScratch,
-    ready_batches: &mut Vec<(usize, Arc<dyn ProtectedCandidateBatch>)>,
+    ready_batches: &mut Vec<(usize, TrackedArc<CachedCandidateBatch>)>,
     clusters: &[&s3v_index::centroid_blocks::Cluster],
     use_precomputed_dists: bool,
     coordinates: &[f64],
@@ -2366,8 +2454,8 @@ fn prepare_compact_scoring_batch(
     scoring_scratch.scored_batches.reserve(ready_batches.len());
     scoring_scratch.eligible_mask_words.clear();
     for (batch_idx, batch) in ready_batches.drain(..) {
-        let can_omit_center = can_omit_center_base && batch.supports_prepared_rabitq();
-        let colocated_slice = batch.colocated_rerank_slice();
+        let can_omit_center = can_omit_center_base && batch.0.supports_prepared_rabitq();
+        let colocated_slice = batch.0.colocated_rerank_slice();
         let start = scoring_scratch.targets.len();
         for &(_, index, page_idx) in
             &scoring_scratch.cluster_batch_pairs[scoring_scratch.batch_ranges[batch_idx].clone()]
@@ -2495,7 +2583,7 @@ fn spawn_compact_scoring_worker(
     q_rot_f32: Option<Arc<[f32]>>,
     cursor: u64,
     has_filter: bool,
-    overlay_ref: Arc<replay_cache::ReplayOverlay>,
+    overlay_ref: TrackedArc<replay_cache::ReplayOverlay>,
     #[cfg(test)] workspace: SharedCompactWorkspaceBudget,
 ) -> (
     tokio::sync::oneshot::Receiver<CompactScoringWorkerOutput>,
@@ -2549,7 +2637,7 @@ fn spawn_compact_scoring_worker(
                 }
                 if item_targets.len() == 1 {
                     let target = &item_targets[0];
-                    let Some(frame) = item.batch.frame_for_member(target.member)? else {
+                    let Some(frame) = item.batch.0.frame_for_member(target.member)? else {
                         return Err(Error::Corrupt(
                             "candidate bundle missing selected centroid".into(),
                         ));
@@ -2590,7 +2678,7 @@ fn spawn_compact_scoring_worker(
                     }
                     continue;
                 }
-                let frames = item.batch.frames(item_targets[0].member)?;
+                let frames = item.batch.0.frames(item_targets[0].member)?;
                 for target in item_targets {
                     let tables = scoring.fill_tables(
                         encoding,
@@ -2703,43 +2791,57 @@ async fn load_or_fetch_candidate_batch(
     reference: ObjectRef,
     batch_idx: usize,
     cpu: Option<crate::snapshot::CandidateDecodeBudget>,
-) -> Result<(usize, Arc<dyn ProtectedCandidateBatch>)> {
+) -> Result<(usize, TrackedArc<CachedCandidateBatch>)> {
+    if cache_candidates
+        && let Some(cached) = cache.compact_candidates.get_ref(&CheckpointPageKeyRef {
+            checkpoint: key,
+            object: &reference,
+        })
+    {
+        return Ok((batch_idx, cached));
+    }
     let page_key = CheckpointPageKey {
-        checkpoint: key.clone(),
+        checkpoint: cache.intern_checkpoint_key(key),
         object: reference.clone(),
     };
-    let cached = cache
-        .compact_candidate_loads
-        .get_or_init(page_key.clone(), || {}, async {
-            if cache_candidates && let Some(cached) = cache.compact_candidates.get(&page_key) {
-                return Ok(cached);
-            }
-            let batch = {
-                let _read = cache
-                    .centroid_reads
-                    .acquire()
-                    .await
-                    .expect("cache owns semaphore");
-                checkpoint
-                    .read_candidate_batch_with_cpu(blobs, &reference, encoding, cpu)
-                    .await?
-            };
-            cache.metrics.observe_compact_page_read("candidate");
-            let wrapped = CachedCandidateBatch(batch);
-            if cache_candidates {
-                let encoded_bytes = usize::try_from(reference.bytes).unwrap_or(usize::MAX);
-                let charge = wrapped
-                    .0
-                    .resident_bytes_estimate()
-                    .max(encoded_bytes)
-                    .max(1024);
-                Ok(cache.compact_candidates.remember(page_key, wrapped, charge))
-            } else {
-                Ok(Arc::new(wrapped))
-            }
-        })
-        .await?;
-    Ok((batch_idx, Arc::clone(&cached.0)))
+    let cached = cache.observe_hydration_result(
+        cache
+            .compact_candidate_loads
+            .get_or_init(page_key.clone(), || {}, async {
+                if cache_candidates && let Some(cached) = cache.compact_candidates.get(&page_key) {
+                    return Ok(cached);
+                }
+                let _hydration = cache
+                    .cold_hydration
+                    .acquire_leader(reference.bytes as usize)
+                    .await?;
+                let batch = {
+                    let _read = cache
+                        .centroid_reads
+                        .acquire()
+                        .await
+                        .expect("cache owns semaphore");
+                    checkpoint
+                        .read_candidate_batch_with_cpu(blobs, &reference, encoding, cpu)
+                        .await?
+                };
+                cache.metrics.observe_compact_page_read("candidate");
+                let wrapped = CachedCandidateBatch(batch);
+                if cache_candidates {
+                    let encoded_bytes = usize::try_from(reference.bytes).unwrap_or(usize::MAX);
+                    let charge = wrapped
+                        .0
+                        .resident_bytes_estimate()
+                        .max(encoded_bytes)
+                        .max(1024);
+                    Ok(cache.compact_candidates.remember(page_key, wrapped, charge))
+                } else {
+                    Ok(TrackedArc::untracked(wrapped))
+                }
+            })
+            .await,
+    )?;
+    Ok((batch_idx, cached))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2757,7 +2859,7 @@ pub(super) async fn search_compact_pages_timed(
     cluster_distances: &[f64],
     request: crate::CentroidQuery<'_>,
     rerank: Option<usize>,
-    overlay: Arc<replay_cache::ReplayOverlay>,
+    overlay: impl Into<TrackedArc<replay_cache::ReplayOverlay>>,
     timing: Option<&mut MaterializationTiming>,
 ) -> Result<(Vec<crate::SearchHit>, Arc<Records>)> {
     let (hits, records, _, _) = search_compact_pages_timed_with_truncation(
@@ -2796,10 +2898,11 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
     cluster_distances: &[f64],
     request: crate::CentroidQuery<'_>,
     rerank: Option<usize>,
-    overlay: Arc<replay_cache::ReplayOverlay>,
+    overlay: impl Into<TrackedArc<replay_cache::ReplayOverlay>>,
     mut timing: Option<&mut MaterializationTiming>,
 ) -> Result<(Vec<crate::SearchHit>, Arc<Records>, bool, bool)> {
     use s3v_index::{coordinates, squared_distance};
+    let overlay = overlay.into();
 
     let overlay_eligible = match request.filter {
         Some(filter) => overlay
@@ -3020,7 +3123,7 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                         object: reference,
                     };
                     if let Some(cached) = cache.compact_candidates.get_ref(&page_key) {
-                        scratch.batch_items.push((batch_idx, Arc::clone(&cached.0)));
+                        scratch.batch_items.push((batch_idx, cached));
                         continue;
                     }
                 }
@@ -3097,7 +3200,7 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                         }
                     })
                     .buffer_unordered(fetch_window);
-                let items: Vec<(usize, Arc<dyn ProtectedCandidateBatch>)> =
+                let items: Vec<(usize, TrackedArc<CachedCandidateBatch>)> =
                     fetched.try_collect().await?;
                 drop(fetch);
                 ready_batches.extend(items);
@@ -3213,7 +3316,7 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                     }
                 })
                 .buffer_unordered(fetch_window);
-            let mut next_ready: Vec<(usize, Arc<dyn ProtectedCandidateBatch>)> =
+            let mut next_ready: Vec<(usize, TrackedArc<CachedCandidateBatch>)> =
                 Vec::with_capacity(next_ready_cap);
             let mut fetched_done = false;
             let mut is_first_microbatch = true;
@@ -3491,7 +3594,7 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
     candidates.sort_unstable_by_key(|c| (c.cluster, c.ordinal));
 
     struct CachedRerankHit {
-        page: Arc<super::CachedRerankPage>,
+        page: TrackedArc<super::CachedRerankPage>,
         row: usize,
         inv_norm: Option<f64>,
         prevalidated: bool,
@@ -3549,7 +3652,7 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                         return Err(Error::Corrupt("duplicate compact candidate key".into()));
                     }
                     cached_hits.push(CachedRerankHit {
-                        page: Arc::clone(&cached),
+                        page: cached.clone(),
                         row,
                         inv_norm: cached.inv_norm_at(row),
                         prevalidated: cached.prevalidated(),
@@ -3570,7 +3673,7 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                 has_colocated || checkpoint.rerank_page_prefers_selective(reference)
             }) {
                 let owned_rerank_key = CheckpointPageKey {
-                    checkpoint: key.clone(),
+                    checkpoint: cache.intern_checkpoint_key(key),
                     object: rerank_object.clone(),
                 };
                 cache.admit_compact_rerank_full_load(&owned_rerank_key)
@@ -3623,72 +3726,82 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                     });
                 if let Some(rerank_object) = cache_object {
                     let rerank_key = CheckpointPageKey {
-                        checkpoint: key.clone(),
+                        checkpoint: cache.intern_checkpoint_key(key),
                         object: rerank_object.into_owned(),
                     };
-                    let cached = cache
-                        .compact_rerank_loads
-                        .get_or_init(rerank_key.clone(), || {}, async {
-                            if let Some(cached) = cache.compact_rerank_pages.get(&rerank_key) {
-                                return Ok(cached);
-                            }
-                            let mut page = if let Some(reference) = local {
-                                let list = if let Some(colocated) = colocated_rerank {
-                                    let colocated_store = ColocatedRerankStore {
-                                        inner: blobs,
-                                        expected: reference,
-                                        payload: colocated,
-                                    };
-                                    checkpoint
-                                        .read_rerank_page(&colocated_store, reference)
-                                        .await?
-                                } else {
-                                    let _read = cache
-                                        .centroid_reads
-                                        .acquire()
-                                        .await
-                                        .expect("cache owns semaphore");
-                                    checkpoint.read_rerank_page(blobs, reference).await?
-                                };
-                                for pair in list.windows(2) {
-                                    if pair[0].document.key >= pair[1].document.key {
-                                        return Err(Error::Corrupt(
-                                            "duplicate or unsorted key in compact rerank page"
-                                                .into(),
-                                        ));
-                                    }
+                    let cached = cache.observe_hydration_result(
+                        cache
+                            .compact_rerank_loads
+                            .get_or_init(rerank_key.clone(), || {}, async {
+                                if let Some(cached) = cache.compact_rerank_pages.get(&rerank_key) {
+                                    return Ok(cached);
                                 }
-                                super::CachedRerankPage::from_validated_sorted_vec(
-                                    list,
-                                    key.schema.metric,
-                                )
-                            } else {
-                                let records = {
-                                    let _read = cache
-                                        .centroid_reads
-                                        .acquire()
-                                        .await
-                                        .expect("cache owns semaphore");
-                                    checkpoint.read_page(blobs, ordinal).await?
+                                let mut page = if let Some(reference) = local {
+                                    let list = if let Some(colocated) = colocated_rerank {
+                                        let colocated_store = ColocatedRerankStore {
+                                            inner: blobs,
+                                            expected: reference,
+                                            payload: colocated,
+                                        };
+                                        checkpoint
+                                            .read_rerank_page(&colocated_store, reference)
+                                            .await?
+                                    } else {
+                                        let _hydration = cache
+                                            .cold_hydration
+                                            .acquire_leader(reference.bytes as usize)
+                                            .await?;
+                                        let _read = cache
+                                            .centroid_reads
+                                            .acquire()
+                                            .await
+                                            .expect("cache owns semaphore");
+                                        checkpoint.read_rerank_page(blobs, reference).await?
+                                    };
+                                    for pair in list.windows(2) {
+                                        if pair[0].document.key >= pair[1].document.key {
+                                            return Err(Error::Corrupt(
+                                                "duplicate or unsorted key in compact rerank page"
+                                                    .into(),
+                                            ));
+                                        }
+                                    }
+                                    super::CachedRerankPage::from_validated_sorted_vec(
+                                        list,
+                                        key.schema.metric,
+                                    )
+                                } else {
+                                    let _hydration = cache
+                                        .cold_hydration
+                                        .acquire_leader(rerank_key.object.bytes as usize)
+                                        .await?;
+                                    let records = {
+                                        let _read = cache
+                                            .centroid_reads
+                                            .acquire()
+                                            .await
+                                            .expect("cache owns semaphore");
+                                        checkpoint.read_page(blobs, ordinal).await?
+                                    };
+                                    super::CachedRerankPage::from_validated_records(
+                                        records,
+                                        key.schema.metric,
+                                    )
                                 };
-                                super::CachedRerankPage::from_validated_records(
-                                    records,
-                                    key.schema.metric,
-                                )
-                            };
-                            if cache.configured_budget > 0 {
-                                page.attach_derived_pool(
-                                    Arc::clone(&cache.byte_pool),
-                                    Some(Arc::clone(&cache.derived_filter_bytes)),
-                                );
-                            }
-                            cache.metrics.observe_compact_page_read("rerank");
-                            let charge = rerank_records_charge(&page);
-                            Ok(cache
-                                .compact_rerank_pages
-                                .remember(rerank_key, page, charge))
-                        })
-                        .await?;
+                                if cache.configured_budget > 0 {
+                                    page.attach_derived_pool(
+                                        Arc::clone(&cache.byte_pool),
+                                        Some(Arc::clone(&cache.derived_filter_bytes)),
+                                    );
+                                }
+                                cache.metrics.observe_compact_page_read("rerank");
+                                let charge = rerank_records_charge(&page);
+                                Ok(cache
+                                    .compact_rerank_pages
+                                    .remember(rerank_key, page, charge))
+                            })
+                            .await,
+                    )?;
                     let mut entries: Vec<DecodedRerankEntry> = Vec::with_capacity(candidates.len());
                     for candidate in candidates {
                         let Some(row) = cached.lookup_row(
@@ -3701,7 +3814,7 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
                             ));
                         };
                         entries.push(DecodedRerankEntry::Cached(CachedRerankHit {
-                            page: Arc::clone(&cached),
+                            page: cached.clone(),
                             row,
                             inv_norm: cached.inv_norm_at(row),
                             prevalidated: cached.prevalidated(),
@@ -4008,7 +4121,7 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
             matched.insert(hit.key.clone(), record);
         }
     } else {
-        let mut cached_by_key: HashMap<&str, (&Arc<super::CachedRerankPage>, usize)> =
+        let mut cached_by_key: HashMap<&str, (&TrackedArc<super::CachedRerankPage>, usize)> =
             HashMap::with_capacity(cached_hits.len());
         for cached in &cached_hits {
             cached_by_key.insert(cached.page.key_at(cached.row), (&cached.page, cached.row));
@@ -4108,8 +4221,9 @@ pub(super) async fn merge_delta_and_wal_overlay(
     cache: &SnapshotCache,
     key: &CheckpointKey,
     directory: &dyn ProtectedCheckpointView,
-    wal_overlay: Arc<replay_cache::ReplayOverlay>,
-) -> Result<Arc<replay_cache::ReplayOverlay>> {
+    wal_overlay: impl Into<TrackedArc<replay_cache::ReplayOverlay>>,
+) -> Result<TrackedArc<replay_cache::ReplayOverlay>> {
+    let wal_overlay = wal_overlay.into();
     let delta_overlay = cache.delta_overlay(blobs, directory, key).await?;
     if delta_overlay.changed.is_empty() && delta_overlay.records.is_empty() {
         return Ok(wal_overlay);
@@ -4127,7 +4241,10 @@ pub(super) async fn merge_delta_and_wal_overlay(
     for (doc_key, doc) in &wal_overlay.records {
         records.insert(doc_key.clone(), doc.clone());
     }
-    Ok(Arc::new(replay_cache::ReplayOverlay { changed, records }))
+    Ok(TrackedArc::untracked(replay_cache::ReplayOverlay {
+        changed,
+        records,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4217,7 +4334,7 @@ pub async fn search_centroid_snapshot_observed(
     let directory = match plan.and_then(|plan| plan.centroid_view(&key)) {
         Some(view) => view.as_ref(),
         None => {
-            loaded = cache.centroid_directory(blobs, &key).await?;
+            loaded = cache.centroid_directory_tracked(blobs, &key).await?;
             loaded.as_ref().as_ref()
         }
     };
@@ -4320,7 +4437,7 @@ pub async fn search_centroid_snapshot_observed(
         .map(Some);
     }
     let load = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.checkpoint_load));
-    let base = cache.load(blobs, key.clone()).await?;
+    let base = cache.load_tracked(blobs, key.clone()).await?;
     drop(load);
     if base.len() < s3v_index::MIN_RECORDS {
         cache
@@ -4337,7 +4454,7 @@ pub async fn search_centroid_snapshot_observed(
         active_prepared_query(snapshot.schema.metric, snapshot.schema.dimension, &vector);
     let (top_k, probes) = (request.top_k, request.probes);
     let existing = cache.centroids.get(&key);
-    let build_base = Arc::clone(&base);
+    let build_base = base.clone();
     let schema = snapshot.schema.clone();
     let (built, hits, candidates) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -7353,7 +7470,7 @@ mod colocated_rerank_tests {
         // Pre-warm cand-k0 in cache so Case 1 tests mixed hit + 5 misses pipelining!
         cache.compact_candidates.remember(
             CheckpointPageKey {
-                checkpoint: key.clone(),
+                checkpoint: Arc::new(key.clone()),
                 object: clusters[0].pages[0].clone(),
             },
             crate::snapshot::CachedCandidateBatch(Arc::clone(&batches["cand-k0"])),
@@ -7812,7 +7929,7 @@ mod colocated_rerank_tests {
         let preloaded = make_sized_batch(0, &doc("k0", vec![0.1, 0.0], 1), 2048);
         cache.compact_candidates.remember(
             CheckpointPageKey {
-                checkpoint: key.clone(),
+                checkpoint: Arc::new(key.clone()),
                 object: reference.clone(),
             },
             crate::snapshot::CachedCandidateBatch(Arc::clone(&preloaded)),
@@ -7849,7 +7966,7 @@ mod colocated_rerank_tests {
         .unwrap();
 
         assert_eq!(batch_idx, 7);
-        assert!(Arc::ptr_eq(&returned, &preloaded));
+        assert!(Arc::ptr_eq(&returned.0, &preloaded));
         assert_eq!(view.read_calls.load(Ordering::SeqCst), 0);
         assert_eq!(observer.candidate_reads(), 0);
         assert_eq!(cache.compact_candidates.bytes(), 2048);
@@ -7950,8 +8067,8 @@ mod colocated_rerank_tests {
             let (idx2, b2) = t2.await.unwrap().unwrap();
             assert_eq!(idx1, 1, "{case_name}");
             assert_eq!(idx2, 2, "{case_name}");
-            assert!(Arc::ptr_eq(&b1, &batch), "{case_name}");
-            assert!(Arc::ptr_eq(&b2, &batch), "{case_name}");
+            assert!(Arc::ptr_eq(&b1.0, &batch), "{case_name}");
+            assert!(Arc::ptr_eq(&b2.0, &batch), "{case_name}");
             assert_eq!(view.read_calls.load(Ordering::SeqCst), 1, "{case_name}");
             assert_eq!(observer.candidate_reads(), 1, "{case_name}");
             assert_eq!(
@@ -8012,7 +8129,7 @@ mod colocated_rerank_tests {
             .await
             .unwrap();
             assert_eq!(batch_idx, call_idx);
-            assert!(Arc::ptr_eq(&returned, &batch));
+            assert!(Arc::ptr_eq(&returned.0, &batch));
         }
         assert_eq!(view.read_calls.load(Ordering::SeqCst), 2);
         assert_eq!(observer.candidate_reads(), 2);
@@ -8020,7 +8137,7 @@ mod colocated_rerank_tests {
             cache
                 .compact_candidates
                 .get(&CheckpointPageKey {
-                    checkpoint: key.clone(),
+                    checkpoint: Arc::new(key.clone()),
                     object: uncached_ref,
                 })
                 .is_none()
@@ -8050,7 +8167,7 @@ mod colocated_rerank_tests {
             cache
                 .compact_candidates
                 .get(&CheckpointPageKey {
-                    checkpoint: key,
+                    checkpoint: Arc::new(key),
                     object: err_ref,
                 })
                 .is_none()
@@ -8273,7 +8390,7 @@ mod colocated_rerank_tests {
                 let obj = &cluster.pages[0];
                 warm_cache.compact_candidates.remember(
                     CheckpointPageKey {
-                        checkpoint: key.clone(),
+                        checkpoint: Arc::new(key.clone()),
                         object: obj.clone(),
                     },
                     crate::snapshot::CachedCandidateBatch(Arc::clone(&batches[&obj.key])),
@@ -8994,7 +9111,7 @@ mod colocated_rerank_tests {
                     Some(Arc::clone(&cache.derived_filter_bytes)),
                 );
                 let rerank_key = CheckpointPageKey {
-                    checkpoint: key.clone(),
+                    checkpoint: Arc::new(key.clone()),
                     object: rerank_ref,
                 };
                 cache.compact_rerank_pages.remember(rerank_key, page, 1024);
@@ -9466,7 +9583,7 @@ mod colocated_rerank_tests {
                     );
                     cache.compact_rerank_pages.remember(
                         CheckpointPageKey {
-                            checkpoint: ck.clone(),
+                            checkpoint: Arc::new(ck.clone()),
                             object: rr,
                         },
                         page,
@@ -9793,7 +9910,7 @@ mod colocated_rerank_tests {
         .with_candidate_decode_limit(1);
         cache.compact_candidates.remember(
             CheckpointPageKey {
-                checkpoint: key.clone(),
+                checkpoint: Arc::new(key.clone()),
                 object: clusters[0].pages[0].clone(),
             },
             CachedCandidateBatch(Arc::clone(&batches[&clusters[0].pages[0].key])),
@@ -10639,7 +10756,7 @@ mod colocated_rerank_tests {
             cache.share_checkpoint_loads(true);
             cache.compact_rerank_pages.remember(
                 CheckpointPageKey {
-                    checkpoint: key.clone(),
+                    checkpoint: Arc::new(key.clone()),
                     object: rerank_ref,
                 },
                 rpage,

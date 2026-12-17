@@ -20,6 +20,11 @@ pub struct ProcessMemorySample {
     pub cgroup_anon_bytes: u64,
     pub cgroup_file_bytes: u64,
     pub cgroup_inactive_file_bytes: u64,
+    pub cgroup_file_dirty_bytes: u64,
+    pub cgroup_file_writeback_bytes: u64,
+    pub cgroup_workingset_refault_file: u64,
+    pub cgroup_slab_reclaimable_bytes: u64,
+    pub cgroup_slab_unreclaimable_bytes: u64,
 }
 
 impl ProcessMemorySample {
@@ -96,12 +101,30 @@ pub(super) fn parse_cgroup_memory_current(text: &str) -> Option<u64> {
     text.trim().parse::<u64>().ok()
 }
 
-/// Parses `(anon, file, inactive_file)` from cgroup v2 `memory.stat` (with v1 `rss`/`cache` fallback).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(super) fn parse_cgroup_memory_stat(text: &str) -> (u64, u64, u64) {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct CgroupMemoryStatDetails {
+    pub anon: u64,
+    pub file: u64,
+    pub inactive_file: u64,
+    pub file_dirty: u64,
+    pub file_writeback: u64,
+    pub workingset_refault_file: u64,
+    pub slab_reclaimable: u64,
+    pub slab_unreclaimable: u64,
+}
+
+/// Parses detailed counters from cgroup v2 `memory.stat` (with v1 `rss`/`cache` fallback).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn parse_cgroup_memory_stat_detailed(text: &str) -> CgroupMemoryStatDetails {
     let mut anon = None;
     let mut file = None;
     let mut inactive_file = 0_u64;
+    let mut file_dirty = 0_u64;
+    let mut file_writeback = 0_u64;
+    let mut workingset_refault_file = 0_u64;
+    let mut slab_reclaimable = 0_u64;
+    let mut slab_unreclaimable = 0_u64;
     let mut v1_rss = None;
     let mut v1_cache = None;
     for line in text.lines() {
@@ -116,16 +139,33 @@ pub(super) fn parse_cgroup_memory_stat(text: &str) -> (u64, u64, u64) {
             "anon" => anon = Some(val),
             "file" => file = Some(val),
             "inactive_file" => inactive_file = val,
+            "file_dirty" => file_dirty = val,
+            "file_writeback" => file_writeback = val,
+            "workingset_refault_file" => workingset_refault_file = val,
+            "slab_reclaimable" => slab_reclaimable = val,
+            "slab_unreclaimable" => slab_unreclaimable = val,
             "rss" => v1_rss = Some(val),
             "cache" => v1_cache = Some(val),
             _ => {}
         }
     }
-    (
-        anon.or(v1_rss).unwrap_or(0),
-        file.or(v1_cache).unwrap_or(0),
+    CgroupMemoryStatDetails {
+        anon: anon.or(v1_rss).unwrap_or(0),
+        file: file.or(v1_cache).unwrap_or(0),
         inactive_file,
-    )
+        file_dirty,
+        file_writeback,
+        workingset_refault_file,
+        slab_reclaimable,
+        slab_unreclaimable,
+    }
+}
+
+/// Parses `(anon, file, inactive_file)` from cgroup v2 `memory.stat` (with v1 `rss`/`cache` fallback).
+#[cfg(test)]
+pub(super) fn parse_cgroup_memory_stat(text: &str) -> (u64, u64, u64) {
+    let details = parse_cgroup_memory_stat_detailed(text);
+    (details.anon, details.file, details.inactive_file)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -587,7 +627,7 @@ fn read_cgroup_metrics(
     dir: &std::path::Path,
     current_file: &str,
     limit_file: &str,
-) -> (u64, bool, u64, u64, u64, u64) {
+) -> (u64, bool, u64, CgroupMemoryStatDetails) {
     let parsed_current = read_bounded_utf8(&dir.join(current_file))
         .and_then(|text| parse_cgroup_memory_current(&text));
     let (cgroup_current_bytes, cgroup_current_known) = match parsed_current {
@@ -597,17 +637,14 @@ fn read_cgroup_metrics(
     let cgroup_limit_bytes = read_bounded_utf8(&dir.join(limit_file))
         .map(|text| parse_cgroup_memory_max(&text))
         .unwrap_or(0);
-    let (cgroup_anon_bytes, cgroup_file_bytes, cgroup_inactive_file_bytes) =
-        read_bounded_utf8(&dir.join("memory.stat"))
-            .map(|text| parse_cgroup_memory_stat(&text))
-            .unwrap_or((0, 0, 0));
+    let stat_details = read_bounded_utf8(&dir.join("memory.stat"))
+        .map(|text| parse_cgroup_memory_stat_detailed(&text))
+        .unwrap_or_default();
     (
         cgroup_current_bytes,
         cgroup_current_known,
         cgroup_limit_bytes,
-        cgroup_anon_bytes,
-        cgroup_file_bytes,
-        cgroup_inactive_file_bytes,
+        stat_details,
     )
 }
 
@@ -654,14 +691,8 @@ pub(super) fn sample_os_process_memory_from(
         return None;
     }
 
-    let (
-        cgroup_current_bytes,
-        cgroup_current_known,
-        cgroup_limit_bytes,
-        cgroup_anon_bytes,
-        cgroup_file_bytes,
-        cgroup_inactive_file_bytes,
-    ) = cgroup_metrics.unwrap_or((0, false, 0, 0, 0, 0));
+    let (cgroup_current_bytes, cgroup_current_known, cgroup_limit_bytes, stat_details) =
+        cgroup_metrics.unwrap_or((0, false, 0, CgroupMemoryStatDetails::default()));
 
     Some(ProcessMemorySample {
         rss_bytes,
@@ -670,9 +701,14 @@ pub(super) fn sample_os_process_memory_from(
         cgroup_current_bytes,
         cgroup_current_known,
         cgroup_limit_bytes,
-        cgroup_anon_bytes,
-        cgroup_file_bytes,
-        cgroup_inactive_file_bytes,
+        cgroup_anon_bytes: stat_details.anon,
+        cgroup_file_bytes: stat_details.file,
+        cgroup_inactive_file_bytes: stat_details.inactive_file,
+        cgroup_file_dirty_bytes: stat_details.file_dirty,
+        cgroup_file_writeback_bytes: stat_details.file_writeback,
+        cgroup_workingset_refault_file: stat_details.workingset_refault_file,
+        cgroup_slab_reclaimable_bytes: stat_details.slab_reclaimable,
+        cgroup_slab_unreclaimable_bytes: stat_details.slab_unreclaimable,
     })
 }
 
@@ -721,13 +757,24 @@ file 536870912
 kernel 1048576
 inactive_file 268435456
 active_file 268435456
+file_dirty 12582912
+file_writeback 4194304
+workingset_refault_file 91
+slab_reclaimable 33554432
+slab_unreclaimable 2097152
 ";
         let (cg_anon, cg_file, cg_inactive_file) = parse_cgroup_memory_stat(stat);
+        let detailed = parse_cgroup_memory_stat_detailed(stat);
         assert_eq!(current, 2_147_483_648);
         assert_eq!(limit, 4_294_967_296);
         assert_eq!(cg_anon, 1_610_612_736);
         assert_eq!(cg_file, 536_870_912);
         assert_eq!(cg_inactive_file, 268_435_456);
+        assert_eq!(detailed.file_dirty, 12_582_912);
+        assert_eq!(detailed.file_writeback, 4_194_304);
+        assert_eq!(detailed.workingset_refault_file, 91);
+        assert_eq!(detailed.slab_reclaimable, 33_554_432);
+        assert_eq!(detailed.slab_unreclaimable, 2_097_152);
 
         let sample = ProcessMemorySample {
             rss_bytes: rss,
@@ -739,6 +786,11 @@ active_file 268435456
             cgroup_anon_bytes: cg_anon,
             cgroup_file_bytes: cg_file,
             cgroup_inactive_file_bytes: cg_inactive_file,
+            cgroup_file_dirty_bytes: detailed.file_dirty,
+            cgroup_file_writeback_bytes: detailed.file_writeback,
+            cgroup_workingset_refault_file: detailed.workingset_refault_file,
+            cgroup_slab_reclaimable_bytes: detailed.slab_reclaimable,
+            cgroup_slab_unreclaimable_bytes: detailed.slab_unreclaimable,
         };
         assert_eq!(sample.cgroup_headroom_bytes(), 2_147_483_648);
         assert_eq!(sample.unaccounted_rss_bytes(500_000_000), rss - 500_000_000);

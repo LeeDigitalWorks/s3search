@@ -129,6 +129,18 @@ pub(crate) struct SnapshotCache {
     inner: snapshot::SnapshotCache,
 }
 
+fn is_root_capacity_error(err: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    matches!(err.downcast_ref::<Error>(), Some(Error::Capacity(_)))
+        || matches!(
+            err.downcast_ref::<s3v_objstore::Error>(),
+            Some(s3v_objstore::Error::Capacity(_))
+        )
+        || matches!(
+            err.downcast_ref::<s3v_commit::CommitError>(),
+            Some(s3v_commit::CommitError::Capacity(_))
+        )
+}
+
 impl SnapshotCache {
     #[cfg(test)]
     pub(crate) fn new(budget: usize, metrics: Arc<crate::metrics::Metrics>) -> Self {
@@ -140,14 +152,14 @@ impl SnapshotCache {
         metrics: Arc<crate::metrics::Metrics>,
         reuse_replay: bool,
     ) -> Self {
-        Self {
-            inner: snapshot::SnapshotCache::new_with_replay_cache(
-                budget,
-                Arc::new(crate::checkpoint::protected_view::RootCheckpointFactory),
-                Arc::new(super::metrics::QueryMetrics(metrics)),
-                reuse_replay,
-            ),
-        }
+        let mut inner = snapshot::SnapshotCache::new_with_replay_cache(
+            budget,
+            Arc::new(crate::checkpoint::protected_view::RootCheckpointFactory),
+            Arc::new(super::metrics::QueryMetrics(metrics)),
+            reuse_replay,
+        );
+        inner.set_backend_capacity_classifier(is_root_capacity_error);
+        Self { inner }
     }
 
     pub(crate) fn set_posting_cpu_wait_budget(&mut self, wait: std::time::Duration) {
@@ -203,13 +215,13 @@ impl SnapshotCache {
         bytes: usize,
         metrics: Arc<crate::metrics::Metrics>,
     ) -> Self {
-        Self {
-            inner: snapshot::SnapshotCache::new_uncached_with_verified_wal_reuse(
-                bytes,
-                Arc::new(crate::checkpoint::protected_view::RootCheckpointFactory),
-                Arc::new(super::metrics::QueryMetrics(metrics)),
-            ),
-        }
+        let mut inner = snapshot::SnapshotCache::new_uncached_with_verified_wal_reuse(
+            bytes,
+            Arc::new(crate::checkpoint::protected_view::RootCheckpointFactory),
+            Arc::new(super::metrics::QueryMetrics(metrics)),
+        );
+        inner.set_backend_capacity_classifier(is_root_capacity_error);
+        Self { inner }
     }
 
     pub(crate) fn set_ann_wal_loader_width(&mut self, width: usize) -> Result<()> {
@@ -425,6 +437,7 @@ impl SnapshotCache {
         self.inner
             .load(&RootQueryStore::new(store), key)
             .await
+            .map(|records| Arc::clone(records.as_arc()))
             .map_err(Error::from)
     }
 
@@ -437,6 +450,7 @@ impl SnapshotCache {
         self.inner
             .packed_manifest(&RootQueryStore::new(store), key)
             .await
+            .map(|manifest| Arc::clone(manifest.as_arc()))
             .map_err(Error::from)
     }
 
@@ -447,7 +461,7 @@ impl SnapshotCache {
         key: &CheckpointKey,
         checkpoint: &dyn ProtectedCheckpointView,
         ordinal: usize,
-    ) -> Result<Arc<Records>> {
+    ) -> Result<snapshot::TrackedArc<Records>> {
         self.inner
             .packed_page(&RootQueryStore::new(store), key, checkpoint, ordinal)
             .await
@@ -459,7 +473,7 @@ impl SnapshotCache {
         &self,
         store: &dyn BlobStore,
         key: &CheckpointKey,
-    ) -> Result<Arc<ProtectedView>> {
+    ) -> Result<snapshot::TrackedArc<ProtectedView>> {
         self.inner
             .centroid_directory(&RootQueryStore::new(store), key)
             .await
@@ -533,7 +547,7 @@ pub(crate) async fn materialize_vector_snapshot(
     cache: Option<&SnapshotCache>,
     budget: &SharedWalBatchBudget,
     timing: Option<&mut MaterializationTiming>,
-) -> Result<(u64, Arc<Records>)> {
+) -> Result<(u64, snapshot::TrackedArc<Records>)> {
     materialize_vector_snapshot_observed(blobs, id, snapshot, cpu, cache, budget, timing, None)
         .await
 }
@@ -548,7 +562,7 @@ pub(crate) async fn materialize_vector_snapshot_observed(
     budget: &SharedWalBatchBudget,
     timing: Option<&mut MaterializationTiming>,
     work: Option<&snapshot::QueryRouteWork>,
-) -> Result<(u64, Arc<Records>)> {
+) -> Result<(u64, snapshot::TrackedArc<Records>)> {
     snapshot::materialize_vector_snapshot(
         &RootQueryStore::new(blobs).with_route_work(work),
         &crate::checkpoint::protected_view::RootCheckpointFactory,
@@ -769,6 +783,427 @@ async fn search_compact_pages(
 
 // Keep the original storage-backed event sequence tests at this trust boundary.
 // Mechanically pure cache/flight limits are tested beside the query implementation.
+
+#[cfg(test)]
+mod backend_error_tests {
+    use super::*;
+    use crate::model::IndexSchema;
+    use s3v_query::QueryError;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    #[derive(Clone, Copy)]
+    enum BackendFailureMode {
+        RootCapacity,
+        ObjstoreCapacity,
+        CommitCapacity,
+        LayoutCapacity,
+        RootNotFound,
+        RootDependency,
+        RootObjectStorage,
+        ObjstoreObjectStorage,
+        RootObjectStorageInvalidPath,
+        RootObjectStorageBadSegment,
+        #[cfg(feature = "lexical-search")]
+        RootTextIndex,
+        #[cfg(feature = "lexical-search")]
+        RootTextIndexSchema,
+        #[cfg(feature = "lexical-search")]
+        RootTextIndexIo,
+        #[cfg(feature = "lexical-search")]
+        RootTextIndexAggregation,
+        #[cfg(feature = "lexical-search")]
+        RootTextIndexDeserialize,
+    }
+
+    struct CoalescingErrorFactory {
+        mode: BackendFailureMode,
+        calls: AtomicUsize,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl snapshot::ProtectedCheckpointFactory for CoalescingErrorFactory {
+        async fn original(
+            &self,
+            _: snapshot::SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &crate::model::ManifestRef,
+        ) -> s3v_query::Result<(Records, Option<TextArchiveData>)> {
+            unreachable!()
+        }
+
+        async fn records(
+            &self,
+            _: snapshot::SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &crate::model::ManifestRef,
+        ) -> s3v_query::Result<(Records, u64)> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            let err = match self.mode {
+                BackendFailureMode::RootCapacity => {
+                    QueryError::backend(Error::Capacity("root overloaded".into()))
+                }
+                BackendFailureMode::ObjstoreCapacity => {
+                    QueryError::backend(s3v_objstore::Error::Capacity("objstore overloaded".into()))
+                }
+                BackendFailureMode::CommitCapacity => QueryError::backend(
+                    s3v_commit::CommitError::Capacity("commit overloaded".into()),
+                ),
+                BackendFailureMode::LayoutCapacity => QueryError::backend(
+                    s3v_format::layout::LayoutError::Capacity("layout overloaded".into()),
+                ),
+                BackendFailureMode::RootNotFound => QueryError::backend(Error::NotFound),
+                BackendFailureMode::RootDependency => {
+                    QueryError::backend(Error::Dependency("s3 timeout".into()))
+                }
+                BackendFailureMode::RootObjectStorage => {
+                    QueryError::backend(Error::ObjectStorage {
+                        category: "checkpoint read",
+                        source: object_store::Error::Precondition {
+                            path: "v1/obj".into(),
+                            source: "etag mismatch".into(),
+                        },
+                    })
+                }
+                BackendFailureMode::ObjstoreObjectStorage => {
+                    QueryError::backend(s3v_objstore::Error::ObjectStorage {
+                        category: "range read",
+                        source: object_store::Error::NotModified {
+                            path: "v1/obj".into(),
+                            source: "unchanged".into(),
+                        },
+                    })
+                }
+                BackendFailureMode::RootObjectStorageInvalidPath => {
+                    QueryError::backend(Error::ObjectStorage {
+                        category: "path validation",
+                        source: object_store::Error::InvalidPath {
+                            source: object_store::path::Error::EmptySegment {
+                                path: "v1//obj".into(),
+                            },
+                        },
+                    })
+                }
+                BackendFailureMode::RootObjectStorageBadSegment => {
+                    QueryError::backend(Error::ObjectStorage {
+                        category: "path validation",
+                        source: object_store::Error::InvalidPath {
+                            source: object_store::path::Path::parse("v1/../obj").unwrap_err(),
+                        },
+                    })
+                }
+                #[cfg(feature = "lexical-search")]
+                BackendFailureMode::RootTextIndex => QueryError::backend(Error::TextIndex {
+                    source: tantivy::TantivyError::SystemError("index segment corrupt".into()),
+                }),
+                #[cfg(feature = "lexical-search")]
+                BackendFailureMode::RootTextIndexSchema => QueryError::backend(Error::TextIndex {
+                    source: tantivy::TantivyError::SchemaError("missing text field".into()),
+                }),
+                #[cfg(feature = "lexical-search")]
+                BackendFailureMode::RootTextIndexIo => QueryError::backend(Error::TextIndex {
+                    source: tantivy::TantivyError::IoError(Arc::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "tantivy io timeout",
+                    ))),
+                }),
+                #[cfg(feature = "lexical-search")]
+                BackendFailureMode::RootTextIndexAggregation => {
+                    QueryError::backend(Error::TextIndex {
+                        source: tantivy::TantivyError::AggregationError(
+                            tantivy::aggregation::AggregationError::InvalidRequest(
+                                "invalid agg".into(),
+                            ),
+                        ),
+                    })
+                }
+                #[cfg(feature = "lexical-search")]
+                BackendFailureMode::RootTextIndexDeserialize => {
+                    QueryError::backend(Error::TextIndex {
+                        source: tantivy::TantivyError::DeserializeError(
+                            tantivy::schema::document::DeserializeError::Custom("bad doc".into()),
+                        ),
+                    })
+                }
+            };
+            Err(err)
+        }
+
+        async fn keys(
+            &self,
+            _: snapshot::SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &crate::model::ManifestRef,
+            _: &BTreeSet<&str>,
+        ) -> s3v_query::Result<Records> {
+            unreachable!()
+        }
+
+        async fn page(
+            &self,
+            _: snapshot::SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &crate::model::ManifestRef,
+            _: &str,
+            _: usize,
+            _: &BTreeSet<&str>,
+        ) -> s3v_query::Result<Records> {
+            unreachable!()
+        }
+
+        async fn open_view(
+            &self,
+            _: snapshot::SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &crate::model::ManifestRef,
+        ) -> s3v_query::Result<ProtectedView> {
+            unreachable!()
+        }
+    }
+
+    struct UnusedRead;
+    #[async_trait::async_trait]
+    impl snapshot::SnapshotRead for UnusedRead {
+        async fn get(&self, _: &crate::model::ObjectRef) -> s3v_query::Result<bytes::Bytes> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn coalesced_loads_preserve_wrapped_root_errors_and_capacity_telemetry() {
+        let schema = crate::model::IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 4,
+            metric: crate::model::Metric::Cosine,
+        };
+        let key = CheckpointKey::new(
+            IndexId {
+                tenant: "t-err".into(),
+                index: "idx-err".into(),
+            },
+            schema,
+            crate::model::ManifestRef {
+                format_version: crate::model::FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 1,
+                object: crate::model::ObjectRef {
+                    key: "checkpoints/1/manifest".into(),
+                    sha256: "a".repeat(64),
+                    bytes: 128,
+                },
+            },
+        );
+
+        for (mode, expected_cap_count, expected_dep_count) in [
+            (BackendFailureMode::RootCapacity, 4u64, 0u64),
+            (BackendFailureMode::ObjstoreCapacity, 4, 0),
+            (BackendFailureMode::CommitCapacity, 4, 0),
+            (BackendFailureMode::LayoutCapacity, 4, 0),
+            (BackendFailureMode::RootNotFound, 0, 4),
+            (BackendFailureMode::RootDependency, 0, 4),
+            (BackendFailureMode::RootObjectStorage, 0, 4),
+            (BackendFailureMode::ObjstoreObjectStorage, 0, 4),
+            (BackendFailureMode::RootObjectStorageInvalidPath, 0, 4),
+            (BackendFailureMode::RootObjectStorageBadSegment, 0, 4),
+            #[cfg(feature = "lexical-search")]
+            (BackendFailureMode::RootTextIndex, 0, 4),
+            #[cfg(feature = "lexical-search")]
+            (BackendFailureMode::RootTextIndexSchema, 0, 4),
+            #[cfg(feature = "lexical-search")]
+            (BackendFailureMode::RootTextIndexIo, 0, 4),
+            #[cfg(feature = "lexical-search")]
+            (BackendFailureMode::RootTextIndexAggregation, 0, 4),
+            #[cfg(feature = "lexical-search")]
+            (BackendFailureMode::RootTextIndexDeserialize, 0, 4),
+        ] {
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let factory = Arc::new(CoalescingErrorFactory {
+                mode,
+                calls: AtomicUsize::new(0),
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            });
+            let metrics = Arc::new(crate::metrics::Metrics::default());
+            let mut inner = snapshot::SnapshotCache::new_with_replay_cache(
+                64 * 1024,
+                factory.clone(),
+                Arc::new(super::super::metrics::QueryMetrics(metrics)),
+                false,
+            );
+            inner.share_checkpoint_loads(true);
+            inner.set_backend_capacity_classifier(is_root_capacity_error);
+
+            let mut leader = Box::pin(inner.load(&UnusedRead, key.clone()));
+            assert!(futures::poll!(&mut leader).is_pending());
+
+            let mut waiters = Vec::new();
+            for _ in 0..3 {
+                let mut waiter = Box::pin(inner.load(&UnusedRead, key.clone()));
+                assert!(futures::poll!(&mut waiter).is_pending());
+                waiters.push(waiter);
+            }
+
+            release.notify_waiters();
+            let leader_err = Error::from(leader.await.unwrap_err());
+            let mut all_errors = vec![leader_err];
+            for waiter in waiters {
+                all_errors.push(Error::from(waiter.await.unwrap_err()));
+            }
+            assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
+
+            for err in &all_errors {
+                match mode {
+                    BackendFailureMode::RootCapacity
+                    | BackendFailureMode::ObjstoreCapacity
+                    | BackendFailureMode::CommitCapacity
+                    | BackendFailureMode::LayoutCapacity => {
+                        assert!(
+                            matches!(err, Error::Capacity(_)),
+                            "expected Error::Capacity, got {err:?}"
+                        );
+                    }
+                    BackendFailureMode::RootNotFound => {
+                        assert!(
+                            matches!(err, Error::NotFound),
+                            "expected Error::NotFound, got {err:?}"
+                        );
+                    }
+                    BackendFailureMode::RootDependency => {
+                        assert!(
+                            matches!(err, Error::Dependency(_)),
+                            "expected Error::Dependency, got {err:?}"
+                        );
+                    }
+                    BackendFailureMode::RootObjectStorage => {
+                        assert!(
+                            matches!(
+                                err,
+                                Error::ObjectStorage {
+                                    category: "checkpoint read",
+                                    source: object_store::Error::Precondition { .. },
+                                }
+                            ),
+                            "expected Error::ObjectStorage(Precondition), got {err:?}"
+                        );
+                    }
+                    BackendFailureMode::ObjstoreObjectStorage => {
+                        assert!(
+                            matches!(
+                                err,
+                                Error::ObjectStorage {
+                                    category: "range read",
+                                    source: object_store::Error::NotModified { .. },
+                                }
+                            ),
+                            "expected Error::ObjectStorage(NotModified), got {err:?}"
+                        );
+                    }
+                    BackendFailureMode::RootObjectStorageInvalidPath => {
+                        assert!(
+                            matches!(
+                                err,
+                                Error::ObjectStorage {
+                                    category: "path validation",
+                                    source: object_store::Error::InvalidPath {
+                                        source: object_store::path::Error::EmptySegment { .. },
+                                    },
+                                }
+                            ),
+                            "expected Error::ObjectStorage(InvalidPath::EmptySegment), got {err:?}"
+                        );
+                    }
+                    BackendFailureMode::RootObjectStorageBadSegment => {
+                        assert!(
+                            matches!(
+                                err,
+                                Error::ObjectStorage {
+                                    category: "path validation",
+                                    source: object_store::Error::InvalidPath {
+                                        source: object_store::path::Error::BadSegment { .. },
+                                    },
+                                }
+                            ),
+                            "expected Error::ObjectStorage(InvalidPath::BadSegment), got {err:?}"
+                        );
+                    }
+                    #[cfg(feature = "lexical-search")]
+                    BackendFailureMode::RootTextIndex => {
+                        assert!(
+                            matches!(
+                                err,
+                                Error::TextIndex {
+                                    source: tantivy::TantivyError::SystemError(_),
+                                }
+                            ),
+                            "expected Error::TextIndex(SystemError), got {err:?}"
+                        );
+                    }
+                    #[cfg(feature = "lexical-search")]
+                    BackendFailureMode::RootTextIndexSchema => {
+                        assert!(
+                            matches!(
+                                err,
+                                Error::TextIndex {
+                                    source: tantivy::TantivyError::SchemaError(_),
+                                }
+                            ),
+                            "expected Error::TextIndex(SchemaError), got {err:?}"
+                        );
+                    }
+                    #[cfg(feature = "lexical-search")]
+                    BackendFailureMode::RootTextIndexIo => {
+                        assert!(
+                            matches!(
+                                err,
+                                Error::TextIndex {
+                                    source: tantivy::TantivyError::IoError(_),
+                                }
+                            ),
+                            "expected Error::TextIndex(IoError), got {err:?}"
+                        );
+                    }
+                    #[cfg(feature = "lexical-search")]
+                    BackendFailureMode::RootTextIndexAggregation => {
+                        assert!(
+                            matches!(
+                                err,
+                                Error::TextIndex {
+                                    source: tantivy::TantivyError::AggregationError(_),
+                                }
+                            ),
+                            "expected Error::TextIndex(AggregationError), got {err:?}"
+                        );
+                    }
+                    #[cfg(feature = "lexical-search")]
+                    BackendFailureMode::RootTextIndexDeserialize => {
+                        assert!(
+                            matches!(
+                                err,
+                                Error::TextIndex {
+                                    source: tantivy::TantivyError::DeserializeError(_),
+                                }
+                            ),
+                            "expected Error::TextIndex(DeserializeError), got {err:?}"
+                        );
+                    }
+                }
+            }
+            let stats = inner.stats();
+            assert_eq!(stats.hydration_capacity_failures, expected_cap_count);
+            assert_eq!(stats.hydration_dependency_failures, expected_dep_count);
+        }
+    }
+}
 
 #[cfg(test)]
 mod cache_tests;

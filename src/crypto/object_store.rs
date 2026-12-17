@@ -182,6 +182,27 @@ impl s3v_objstore::StorageObserver for crate::metrics::Metrics {
         crate::metrics::Metrics::set_checkpoint_disk_cache_gauge(self, kind, value);
     }
 
+    fn observe_disk_cache_write(
+        &self,
+        mode: &'static str,
+        bytes: u64,
+        writeback: std::time::Duration,
+    ) {
+        crate::metrics::Metrics::observe_disk_cache_write(self, mode, bytes, writeback);
+    }
+
+    fn set_disk_cache_dirty_bytes(&self, bytes: u64) {
+        crate::metrics::Metrics::set_disk_cache_dirty_bytes(self, bytes);
+    }
+
+    fn observe_disk_cache_fadvise(&self, operation: &'static str, bytes: u64, ok: bool) {
+        crate::metrics::Metrics::observe_disk_cache_fadvise(self, operation, bytes, ok);
+    }
+
+    fn observe_disk_cache_insert_bypass(&self, reason: &'static str) {
+        crate::metrics::Metrics::observe_disk_cache_insert_bypass(self, reason);
+    }
+
     fn observe_immutable_hedge(&self, outcome: s3v_objstore::HedgeOutcome) {
         crate::metrics::Metrics::observe_immutable_hedge(self, outcome);
     }

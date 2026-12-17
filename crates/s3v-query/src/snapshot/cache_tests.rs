@@ -650,7 +650,10 @@ mod wal_batch_lifetime {
                 .await
                 .unwrap();
             assert_eq!(point[0].request_id, refs[0].request_id);
-            assert_eq!(Arc::strong_count(&point[0]), if slots == 4 { 3 } else { 2 });
+            assert_eq!(
+                Arc::strong_count(point[0].as_arc()),
+                if slots == 4 { 3 } else { 2 }
+            );
             assert_eq!(store.reads.load(Ordering::SeqCst), 6);
             drop(point);
 
@@ -676,6 +679,152 @@ mod wal_batch_lifetime {
             drop((previous, current));
             assert_eq!(budget.reserved_bytes(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn load_wal_retains_tracked_guards_across_eviction() {
+        let fixture = WalFixture::new("evicted-wal");
+        let store = WalStore::new(&[&fixture]);
+        let budget = SharedWalBatchBudget::new(Arc::new(UnitObserver));
+        let cache = SnapshotCache::new_with_replay_cache(
+            128 * 1024,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+            false,
+        );
+
+        let first = load_wal(
+            &store,
+            &fixture.id,
+            &fixture.snapshot,
+            Some(&cache),
+            &budget,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.len(), 1);
+        let loaded_stats = cache.stats();
+        assert!(loaded_stats.total_bytes > 0);
+        assert_eq!(loaded_stats.pinned_bytes, 0);
+
+        let second = load_wal(
+            &store,
+            &fixture.id,
+            &fixture.snapshot,
+            Some(&cache),
+            &budget,
+            None,
+        )
+        .await
+        .unwrap();
+        drop(first);
+
+        assert!(cache.evict_tenant(&fixture.id.tenant) >= 1);
+        let while_held = cache.stats();
+        assert_eq!(while_held.total_bytes, 0);
+        assert!(while_held.pinned_bytes > 0);
+        assert_eq!(while_held.pinned_bytes, while_held.live_bytes);
+
+        drop(second);
+        let after_drop = cache.stats();
+        assert_eq!(after_drop.pinned_bytes, 0);
+        assert_eq!(after_drop.live_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn live_wal_reuse_after_wal_eviction_retains_tracked_guard_until_reuser_drops() {
+        let first_fix = WalFixture::new("live-evict-a");
+        let filler_fix = WalFixture::new("live-evict-b");
+        let store = WalStore::new(&[&first_fix, &filler_fix]);
+        let budget = SharedWalBatchBudget::new(Arc::new(UnitObserver));
+        let mut cache = SnapshotCache::new_with_replay_cache(
+            128 * 1024,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+            false,
+        );
+        cache.enable_verified_wal_decode_reuse();
+        assert!(cache.live_wal.is_some());
+
+        // Reader 1 loads and holds `first_fix`, installing it in both `wal` and `live_wal`.
+        let reader1 = load_wal(
+            &store,
+            &first_fix.id,
+            &first_fix.snapshot,
+            Some(&cache),
+            &budget,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+        let charge_per_batch = cache.wal.live_bytes();
+        assert!(charge_per_batch > 0);
+
+        // Force LRU eviction of `first_fix` from `cache.wal` while `reader1` and `live_wal` still track it.
+        let filler_key = WalKey {
+            index: filler_fix.id.clone(),
+            schema: filler_fix.snapshot.schema.clone(),
+            reference: filler_fix.snapshot.wal[0].clone(),
+        };
+        let filler_batch = crate::decode_wal_payload(
+            &filler_fix.id,
+            &filler_fix.snapshot.schema,
+            &filler_fix.snapshot.wal[0],
+            &filler_fix.payload,
+        )
+        .unwrap();
+        let evicting_charge = cache.wal.budget;
+        let _filler = cache.wal.remember_with_budget(
+            filler_key,
+            budget
+                .retain(filler_batch, filler_fix.snapshot.wal[0].object.bytes)
+                .unwrap(),
+            evicting_charge,
+            cache.wal.budget,
+            None,
+        );
+        let evicted_key = WalKey {
+            index: first_fix.id.clone(),
+            schema: first_fix.snapshot.schema.clone(),
+            reference: first_fix.snapshot.wal[0].clone(),
+        };
+        assert!(cache.wal.get(&evicted_key).is_none());
+
+        // Reader 2 hits `live_wal` (0 additional store GETs) and upgrades WeakTrackedArc.
+        let reader2 = load_wal(
+            &store,
+            &first_fix.id,
+            &first_fix.snapshot,
+            Some(&cache),
+            &budget,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+
+        // Keep filler alive in cache while reader2 also reads from `live_wal`.
+        let filler_wal_bytes = cache.wal.live_bytes() - charge_per_batch;
+        let stats_before_drop = cache.stats();
+        let filler_resident_bytes = stats_before_drop.total_bytes;
+        assert!(filler_resident_bytes > 0);
+
+        // Reader 1 and filler drop; Reader 2 alone must keep the evicted batch pinned & live.
+        drop((reader1, _filler));
+        let while_reader2_holds = cache.stats();
+        assert!(cache.wal.get(&evicted_key).is_none());
+        assert_eq!(while_reader2_holds.total_bytes, filler_resident_bytes);
+        assert!(while_reader2_holds.pinned_bytes >= charge_per_batch);
+        assert!(while_reader2_holds.live_bytes >= filler_resident_bytes + charge_per_batch);
+        assert_eq!(cache.wal.live_bytes(), filler_wal_bytes + charge_per_batch);
+
+        drop(reader2);
+        let after_reader2_drop = cache.stats();
+        assert_eq!(after_reader2_drop.pinned_bytes, 0);
+        assert_eq!(cache.wal.live_bytes(), filler_wal_bytes);
+        assert_eq!(after_reader2_drop.live_bytes, filler_resident_bytes);
     }
 
     #[tokio::test]
@@ -825,7 +974,7 @@ mod wal_batch_lifetime {
                 release.send(()).unwrap();
                 let first = leader.await.unwrap();
                 let second = follower.await.unwrap();
-                assert!(Arc::ptr_eq(&first[0], &second[0]));
+                assert!(TrackedArc::ptr_eq(&first[0], &second[0]));
                 assert_eq!(store.reads.load(Ordering::SeqCst), 2);
                 second
             };
@@ -946,7 +1095,7 @@ mod wal_batch_lifetime {
         };
         let first = read().await.unwrap();
         let second = read().await.unwrap();
-        assert!(Arc::ptr_eq(&first[0], &second[0]));
+        assert!(TrackedArc::ptr_eq(&first[0], &second[0]));
         assert_eq!(store.reads.load(Ordering::SeqCst), 1);
         assert_eq!(owner.reserved_bytes(), fixture.cost());
         drop((first, second));
@@ -1014,7 +1163,7 @@ mod wal_batch_lifetime {
         assert_eq!(cache.wal.bytes(), 0);
         release.send(()).unwrap();
         let completed = first.await.unwrap();
-        assert!(Arc::ptr_eq(&live[0], &completed[0]));
+        assert!(TrackedArc::ptr_eq(&live[0], &completed[0]));
         assert_eq!(first_timing.wal_retention.decoded_batches, 0);
         assert_eq!(first_timing.wal_retention.live_hits_after_fetch, 1);
         let mut timing = MaterializationTiming::default();
@@ -1028,7 +1177,7 @@ mod wal_batch_lifetime {
         )
         .await
         .unwrap();
-        assert!(Arc::ptr_eq(&live[0], &early[0]));
+        assert!(TrackedArc::ptr_eq(&live[0], &early[0]));
         assert_eq!(
             (
                 timing.wal_blob_fetches,
@@ -1074,7 +1223,7 @@ mod wal_batch_lifetime {
         let separate =
             SharedWalBatchBudget::with_capacity(fixture.cost(), Arc::new(UnitObserver)).unwrap();
         let independent = read(&separate).await.unwrap();
-        assert!(!Arc::ptr_eq(&independent[0], &live[0]));
+        assert!(!TrackedArc::ptr_eq(&independent[0], &live[0]));
         assert_eq!(separate.reserved_bytes(), fixture.cost());
         drop((independent, live, completed, early));
         assert_eq!((owner.reserved_bytes(), separate.reserved_bytes()), (0, 0));
@@ -1155,7 +1304,7 @@ mod wal_batch_lifetime {
         )
         .await
         .unwrap();
-        assert!(Arc::ptr_eq(&batches[0], &second_load[0]));
+        assert!(TrackedArc::ptr_eq(&batches[0], &second_load[0]));
         assert_eq!(budget.reserved_bytes(), capacity);
         assert_eq!(store.reads.load(Ordering::SeqCst), 1);
         let replayed = crate::replay_borrowed(
@@ -1231,7 +1380,7 @@ mod wal_batch_lifetime {
         )
         .await
         .unwrap();
-        assert!(Arc::ptr_eq(&batches[0], &hit[0]));
+        assert!(TrackedArc::ptr_eq(&batches[0], &hit[0]));
         assert_eq!(owner.reserved_bytes(), cost);
         assert!(budget.shares_decoded_value_budget(&owner));
         assert_eq!(store.reads.load(Ordering::SeqCst), 1);
@@ -1256,7 +1405,7 @@ mod wal_batch_lifetime {
         )
         .await
         .unwrap();
-        assert!(Arc::ptr_eq(&second_batches[0], &second_hit[0]));
+        assert!(TrackedArc::ptr_eq(&second_batches[0], &second_hit[0]));
         assert_eq!(store.reads.load(Ordering::SeqCst), 2);
         assert_eq!(owner.reserved_bytes(), cost * 2);
         let first_key = WalKey {
@@ -1379,7 +1528,7 @@ mod wal_batch_lifetime {
         }
     }
 
-    type ReplayFuture<'a> = futures::future::BoxFuture<'a, Result<(u64, Arc<Records>)>>;
+    type ReplayFuture<'a> = futures::future::BoxFuture<'a, Result<(u64, TrackedArc<Records>)>>;
 
     async fn wait_for_replay(
         control: ReplayControl,
@@ -1635,7 +1784,7 @@ fn wal_retention_records_bypass_reuse_and_eviction() {
 async fn coalesced_checkpoint_loads_enforce_participant_cap_timeout_and_telemetry() {
     use tokio::sync::Notify;
 
-    let loads = CoalescedLoads::<u64, u64>::new(3, Duration::from_millis(50));
+    let loads = CoalescedLoads::<u64, Arc<u64>>::new(3, Duration::from_millis(50));
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
 
@@ -1667,8 +1816,8 @@ async fn coalesced_checkpoint_loads_enforce_participant_cap_timeout_and_telemetr
     assert_eq!(snap.peak_waiters, 2);
 
     // Waiters time out cleanly after waiter_timeout while leader is still blocked.
-    assert!(matches!(follower1.await, Err(Error::Dependency(_))));
-    assert!(matches!(follower2.await, Err(Error::Dependency(_))));
+    assert!(matches!(follower1.await, Err(Error::Capacity(_))));
+    assert!(matches!(follower2.await, Err(Error::Capacity(_))));
     let after_timeout = loads.telemetry();
     assert_eq!(after_timeout.timeouts, 2);
     assert_eq!(after_timeout.active_waiters, 0);
@@ -1693,6 +1842,11 @@ async fn sharded_read_cache_preserves_exact_accounting_and_per_tenant_lru_under_
         }
         fn index_id(&self) -> &IndexId {
             &self.id
+        }
+    }
+    impl super::read_cache::CacheKeyCharge for ScopedKey {
+        fn heap_bytes(&self) -> usize {
+            self.id.tenant.capacity() + self.id.index.capacity()
         }
     }
 
@@ -1800,6 +1954,11 @@ fn read_cache_concurrent_fast_path_and_eviction_inserts_converge_under_tight_bud
         }
         fn index_id(&self) -> &IndexId {
             &self.id
+        }
+    }
+    impl super::read_cache::CacheKeyCharge for ScopedKey {
+        fn heap_bytes(&self) -> usize {
+            self.id.tenant.capacity() + self.id.index.capacity()
         }
     }
 
@@ -1946,7 +2105,7 @@ fn snapshot_cache_scales_compact_and_directory_entry_caps_with_budget() {
         };
         let ckpt = CheckpointKey::new(idx_id, schema.clone(), manifest);
         let page_key = CheckpointPageKey {
-            checkpoint: ckpt.clone(),
+            checkpoint: Arc::new(ckpt.clone()),
             object: ObjectRef {
                 key: format!("checkpoints/{i}/page"),
                 sha256: "b".into(),
@@ -1965,7 +2124,7 @@ fn snapshot_cache_scales_compact_and_directory_entry_caps_with_budget() {
         );
         cache.hierarchical_l1_partitions.remember(
             HierarchicalPartitionKey {
-                checkpoint: ckpt.clone(),
+                checkpoint: Arc::new(ckpt.clone()),
                 l0: 0,
             },
             HierarchicalL1Partition::new(0, Vec::new(), None, false),
@@ -2024,7 +2183,7 @@ fn wave5_read_cache_hit_microbench() {
     let make_keys = |count: usize| -> Vec<CheckpointPageKey> {
         (0..count)
             .map(|i| CheckpointPageKey {
-                checkpoint: CheckpointKey::new(
+                checkpoint: Arc::new(CheckpointKey::new(
                     IndexId {
                         tenant: format!("tenant-{}", i % 4),
                         index: format!("idx-{:04}", i % 16),
@@ -2045,7 +2204,7 @@ fn wave5_read_cache_hit_microbench() {
                             bytes: 4096,
                         },
                     },
-                ),
+                )),
                 object: ObjectRef {
                     key: format!(
                         "v1/tenants/tenant-{}/indexes/idx-{:04}/checkpoints/00000000-0000-4000-8000-{:012x}/l1-postings/0/{i}/0",
@@ -2282,6 +2441,11 @@ fn read_cache_scan_resistant_per_tenant_invariants_remain_exact() {
             &self.id
         }
     }
+    impl super::read_cache::CacheKeyCharge for ScopedKey {
+        fn heap_bytes(&self) -> usize {
+            self.id.tenant.capacity() + self.id.index.capacity()
+        }
+    }
 
     let mut cache = ReadCache::<ScopedKey, u64>::with_capacity(1_000, 16);
     cache.set_per_tenant_budget(Some(500));
@@ -2335,6 +2499,11 @@ async fn read_cache_scan_resistant_per_tenant_concurrent_warm_reads_preserve_inv
         }
         fn index_id(&self) -> &IndexId {
             &self.id
+        }
+    }
+    impl super::read_cache::CacheKeyCharge for ScopedKey {
+        fn heap_bytes(&self) -> usize {
+            self.id.tenant.capacity() + self.id.index.capacity()
         }
     }
 
@@ -2506,7 +2675,7 @@ fn snapshot_cache_enforces_aggregate_budget_across_modes_and_subcaches() {
                 };
                 let ckpt = CheckpointKey::new(id.clone(), schema.clone(), manifest);
                 let page_key = CheckpointPageKey {
-                    checkpoint: ckpt.clone(),
+                    checkpoint: Arc::new(ckpt.clone()),
                     object: ObjectRef {
                         key: format!("checkpoints/{i}/page"),
                         sha256: format!("{i:064x}"),
@@ -2526,7 +2695,7 @@ fn snapshot_cache_enforces_aggregate_budget_across_modes_and_subcaches() {
                 );
                 cache.hierarchical_l1_partitions.remember(
                     HierarchicalPartitionKey {
-                        checkpoint: ckpt.clone(),
+                        checkpoint: Arc::new(ckpt.clone()),
                         l0: 0,
                     },
                     HierarchicalL1Partition::new(0, Vec::new(), None, false),
@@ -2644,6 +2813,11 @@ fn read_cache_scan_resistant_concurrent_shared_reads_promotions_evictions_and_bu
         }
         fn index_id(&self) -> &IndexId {
             &self.id
+        }
+    }
+    impl super::read_cache::CacheKeyCharge for ScopedKey {
+        fn heap_bytes(&self) -> usize {
+            self.id.tenant.capacity() + self.id.index.capacity()
         }
     }
 
@@ -2869,7 +3043,7 @@ fn wave8_read_cache_concurrent_hits_microbench() {
     };
     let keys: Vec<CheckpointPageKey> = (0..64usize)
         .map(|i| CheckpointPageKey {
-            checkpoint: CheckpointKey::new(
+            checkpoint: Arc::new(CheckpointKey::new(
                 IndexId {
                     tenant: format!("tenant-{}", i % 4),
                     index: format!("idx-{:04}", i % 16),
@@ -2890,7 +3064,7 @@ fn wave8_read_cache_concurrent_hits_microbench() {
                         bytes: 4096,
                     },
                 },
-            ),
+            )),
             object: ObjectRef {
                 key: format!(
                     "v1/tenants/tenant-{}/indexes/idx-{:04}/checkpoints/00000000-0000-4000-8000-{:012x}/l1-postings/0/{i}/0",
@@ -2976,7 +3150,7 @@ fn wave11_read_cache_borrowed_key_microbench() {
     };
     let keys: Vec<CheckpointPageKey> = (0..64usize)
         .map(|i| CheckpointPageKey {
-            checkpoint: CheckpointKey::new(
+            checkpoint: Arc::new(CheckpointKey::new(
                 IndexId {
                     tenant: format!("tenant-{}", i % 4),
                     index: format!("idx-{:04}", i % 16),
@@ -2997,7 +3171,7 @@ fn wave11_read_cache_borrowed_key_microbench() {
                         bytes: 4096,
                     },
                 },
-            ),
+            )),
             object: ObjectRef {
                 key: format!(
                     "v1/tenants/tenant-{}/indexes/idx-{:04}/checkpoints/00000000-0000-4000-8000-{:012x}/l1-postings/0/{i}/0",
@@ -3101,7 +3275,7 @@ fn borrowed_cache_keys_match_owned_hashes_and_equivalence() {
         (&ckpt_b, &obj_2, &ckpt_a, &obj_1),
     ] {
         let owned_page = CheckpointPageKey {
-            checkpoint: ckpt.clone(),
+            checkpoint: Arc::new(ckpt.clone()),
             object: obj.clone(),
         };
         let borrowed_page = CheckpointPageKeyRef {
@@ -3133,7 +3307,7 @@ fn borrowed_cache_keys_match_owned_hashes_and_equivalence() {
         (&ckpt_b, 42usize, &ckpt_a, 7usize),
     ] {
         let owned_part = HierarchicalPartitionKey {
-            checkpoint: ckpt.clone(),
+            checkpoint: Arc::new(ckpt.clone()),
             l0,
         };
         let borrowed_part = HierarchicalPartitionKeyRef {
@@ -3210,7 +3384,7 @@ fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes(
         let obj_miss = make_object("miss");
 
         let owned_hot = CheckpointPageKey {
-            checkpoint: ckpt_a.clone(),
+            checkpoint: Arc::new(ckpt_a.clone()),
             object: obj_hot.clone(),
         };
         let borrowed_hot = CheckpointPageKeyRef {
@@ -3218,7 +3392,7 @@ fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes(
             object: &obj_hot,
         };
         let owned_cold = CheckpointPageKey {
-            checkpoint: ckpt_a.clone(),
+            checkpoint: Arc::new(ckpt_a.clone()),
             object: obj_cold.clone(),
         };
         let borrowed_cold = CheckpointPageKeyRef {
@@ -3226,7 +3400,7 @@ fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes(
             object: &obj_cold,
         };
         let owned_miss = CheckpointPageKey {
-            checkpoint: ckpt_a.clone(),
+            checkpoint: Arc::new(ckpt_a.clone()),
             object: obj_miss.clone(),
         };
         let borrowed_miss = CheckpointPageKeyRef {
@@ -3254,7 +3428,7 @@ fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes(
             assert_eq!(freq, 1);
         }
         let v2 = cache.get_ref(&borrowed_hot).unwrap();
-        assert!(Arc::ptr_eq(&v1, &v2));
+        assert!(TrackedArc::ptr_eq(&v1, &v2));
         {
             let stripe = cache.stripes[cache_stripe_index(&owned_hot)].read();
             let (freq, _) = stripe
@@ -3264,7 +3438,7 @@ fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes(
             assert_eq!(freq, 2);
         }
         let v3 = cache.get_ref(&borrowed_hot).unwrap();
-        assert!(Arc::ptr_eq(&v1, &v3));
+        assert!(TrackedArc::ptr_eq(&v1, &v3));
         {
             let stripe = cache.stripes[cache_stripe_index(&owned_hot)].read();
             let (freq, _) = stripe
@@ -3275,10 +3449,10 @@ fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes(
         }
         let owned_val = cache.get(&owned_hot).unwrap();
         let borrowed_val = cache.get_ref(&borrowed_hot).unwrap();
-        assert!(Arc::ptr_eq(&owned_val, &borrowed_val));
+        assert!(TrackedArc::ptr_eq(&owned_val, &borrowed_val));
         let (owned_c_val, owned_charge) = cache.get_charged(&owned_hot).unwrap();
         let (borrowed_c_val, borrowed_charge) = cache.get_charged_ref(&borrowed_hot).unwrap();
-        assert!(Arc::ptr_eq(&owned_c_val, &borrowed_c_val));
+        assert!(TrackedArc::ptr_eq(&owned_c_val, &borrowed_c_val));
         assert_eq!(owned_charge, 100);
         assert_eq!(borrowed_charge, 100);
 
@@ -3286,7 +3460,7 @@ fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes(
         if per_tenant.is_some() {
             let obj_b = make_object("tenant-b");
             let owned_b = CheckpointPageKey {
-                checkpoint: ckpt_b.clone(),
+                checkpoint: Arc::new(ckpt_b.clone()),
                 object: obj_b.clone(),
             };
             let borrowed_b = CheckpointPageKeyRef {
@@ -3305,7 +3479,7 @@ fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes(
             let obj_new = make_object("new");
             cache.remember(
                 CheckpointPageKey {
-                    checkpoint: ckpt_a.clone(),
+                    checkpoint: Arc::new(ckpt_a.clone()),
                     object: obj_new,
                 },
                 "val-new".into(),
@@ -3324,7 +3498,7 @@ fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes(
         cache.set_per_tenant_budget(per_tenant);
 
         let owned_hot = HierarchicalPartitionKey {
-            checkpoint: ckpt_a.clone(),
+            checkpoint: Arc::new(ckpt_a.clone()),
             l0: 3,
         };
         let borrowed_hot = HierarchicalPartitionKeyRef {
@@ -3332,7 +3506,7 @@ fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes(
             l0: 3,
         };
         let owned_cold = HierarchicalPartitionKey {
-            checkpoint: ckpt_a.clone(),
+            checkpoint: Arc::new(ckpt_a.clone()),
             l0: 9,
         };
         let borrowed_cold = HierarchicalPartitionKeyRef {
@@ -3340,7 +3514,7 @@ fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes(
             l0: 9,
         };
         let owned_miss = HierarchicalPartitionKey {
-            checkpoint: ckpt_a.clone(),
+            checkpoint: Arc::new(ckpt_a.clone()),
             l0: 99,
         };
         let borrowed_miss = HierarchicalPartitionKeyRef {
@@ -3367,7 +3541,7 @@ fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes(
             assert_eq!(freq, 1);
         }
         let v2 = cache.get_ref(&borrowed_hot).unwrap();
-        assert!(Arc::ptr_eq(&v1, &v2));
+        assert!(TrackedArc::ptr_eq(&v1, &v2));
         {
             let stripe = cache.stripes[cache_stripe_index(&owned_hot)].read();
             let (freq, _) = stripe
@@ -3377,7 +3551,7 @@ fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes(
             assert_eq!(freq, 2);
         }
         let v3 = cache.get_ref(&borrowed_hot).unwrap();
-        assert!(Arc::ptr_eq(&v1, &v3));
+        assert!(TrackedArc::ptr_eq(&v1, &v3));
         {
             let stripe = cache.stripes[cache_stripe_index(&owned_hot)].read();
             let (freq, _) = stripe
@@ -3388,16 +3562,16 @@ fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes(
         }
         let owned_val = cache.get(&owned_hot).unwrap();
         let borrowed_val = cache.get_ref(&borrowed_hot).unwrap();
-        assert!(Arc::ptr_eq(&owned_val, &borrowed_val));
+        assert!(TrackedArc::ptr_eq(&owned_val, &borrowed_val));
         let (owned_c_val, owned_charge) = cache.get_charged(&owned_hot).unwrap();
         let (borrowed_c_val, borrowed_charge) = cache.get_charged_ref(&borrowed_hot).unwrap();
-        assert!(Arc::ptr_eq(&owned_c_val, &borrowed_c_val));
+        assert!(TrackedArc::ptr_eq(&owned_c_val, &borrowed_c_val));
         assert_eq!(owned_charge, 100);
         assert_eq!(borrowed_charge, 100);
 
         if per_tenant.is_some() {
             let owned_b = HierarchicalPartitionKey {
-                checkpoint: ckpt_b.clone(),
+                checkpoint: Arc::new(ckpt_b.clone()),
                 l0: 1,
             };
             let borrowed_b = HierarchicalPartitionKeyRef {
@@ -3414,7 +3588,7 @@ fn read_cache_get_ref_and_get_charged_ref_parity_in_shared_and_per_tenant_modes(
 
             cache.remember(
                 HierarchicalPartitionKey {
-                    checkpoint: ckpt_a.clone(),
+                    checkpoint: Arc::new(ckpt_a.clone()),
                     l0: 10,
                 },
                 "part-10".into(),
@@ -3466,26 +3640,26 @@ fn snapshot_cache_borrowed_probe_helpers_hit_cached_entries() {
     assert!(cache.cached_hierarchical_l1_partition(&ckpt, 5).is_none());
     let inserted_part = cache.hierarchical_l1_partitions.remember(
         HierarchicalPartitionKey {
-            checkpoint: ckpt.clone(),
+            checkpoint: Arc::new(ckpt.clone()),
             l0: 5,
         },
         HierarchicalL1Partition::new(5, Vec::new(), None, false),
         1024,
     );
     let hit_part = cache.cached_hierarchical_l1_partition(&ckpt, 5).unwrap();
-    assert!(Arc::ptr_eq(&inserted_part, &hit_part));
+    assert!(TrackedArc::ptr_eq(&inserted_part, &hit_part));
 
     assert!(cache.cached_centroid_page(&ckpt, &page_ref).is_none());
     let inserted_page = cache.centroid_pages.remember(
         CheckpointPageKey {
-            checkpoint: ckpt.clone(),
+            checkpoint: Arc::new(ckpt.clone()),
             object: page_ref.clone(),
         },
         CentroidPageData::from_records(Vec::new(), 128),
         1024,
     );
     let hit_page = cache.cached_centroid_page(&ckpt, &page_ref).unwrap();
-    assert!(Arc::ptr_eq(&inserted_page, &hit_page));
+    assert!(TrackedArc::ptr_eq(&inserted_page, &hit_page));
 }
 
 #[test]
@@ -3932,6 +4106,11 @@ fn read_cache_off_lock_eviction_drop_reenters_same_stripe_without_deadlock() {
             &self.id
         }
     }
+    impl super::read_cache::CacheKeyCharge for ScopedKey {
+        fn heap_bytes(&self) -> usize {
+            self.id.tenant.capacity() + self.id.index.capacity()
+        }
+    }
 
     enum CacheHandle {
         Weak(Weak<ReadCache<ScopedKey, ReenteringDrop>>),
@@ -3939,7 +4118,7 @@ fn read_cache_off_lock_eviction_drop_reenters_same_stripe_without_deadlock() {
     }
 
     impl CacheHandle {
-        fn get(&self, key: &ScopedKey) -> Option<Arc<ReenteringDrop>> {
+        fn get(&self, key: &ScopedKey) -> Option<TrackedArc<ReenteringDrop>> {
             match self {
                 Self::Weak(w) => w.upgrade().and_then(|c| c.get(key)),
                 Self::Cloned(c) => c.get(key),
@@ -3951,7 +4130,7 @@ fn read_cache_off_lock_eviction_drop_reenters_same_stripe_without_deadlock() {
             key: ScopedKey,
             val: ReenteringDrop,
             charge: usize,
-        ) -> Option<Arc<ReenteringDrop>> {
+        ) -> Option<TrackedArc<ReenteringDrop>> {
             match self {
                 Self::Weak(w) => w.upgrade().map(|c| c.remember(key, val, charge)),
                 Self::Cloned(c) => Some(c.remember(key, val, charge)),
@@ -4224,6 +4403,11 @@ fn stripe_slot_len_stays_exact_across_mutations_unwind_and_concurrency() {
             &self.id
         }
     }
+    impl super::read_cache::CacheKeyCharge for ScopedKey {
+        fn heap_bytes(&self) -> usize {
+            self.id.tenant.capacity() + self.id.index.capacity()
+        }
+    }
 
     let make_key = |tenant: &str, index: &str, seq: u64| ScopedKey {
         id: IndexId {
@@ -4372,6 +4556,11 @@ fn lock_free_empty_stripe_skip_avoids_locking_empty_stripes() {
         }
         fn index_id(&self) -> &IndexId {
             &self.id
+        }
+    }
+    impl super::read_cache::CacheKeyCharge for ScopedKey {
+        fn heap_bytes(&self) -> usize {
+            self.id.tenant.capacity() + self.id.index.capacity()
         }
     }
 
@@ -4848,7 +5037,7 @@ fn object_ref_fast_hash_preserves_owned_and_borrowed_key_contracts() {
     // CheckpointPointKey / CheckpointPointKeyRef, even under colliding fast hashes.
     let page_cache = ReadCache::<CheckpointPageKey, String>::with_capacity(64 * 1024, 32);
     let owned_page = CheckpointPageKey {
-        checkpoint: ckpt.clone(),
+        checkpoint: Arc::new(ckpt.clone()),
         object: obj_base.clone(),
     };
     let borrowed_page = CheckpointPageKeyRef {
@@ -4920,7 +5109,7 @@ fn object_ref_fast_hash_preserves_owned_and_borrowed_key_contracts() {
 
     // Owned vs borrowed parity for HierarchicalPartitionKey / HierarchicalPartitionKeyRef.
     let owned_part = HierarchicalPartitionKey {
-        checkpoint: ckpt.clone(),
+        checkpoint: Arc::new(ckpt.clone()),
         l0: 7,
     };
     let borrowed_part = HierarchicalPartitionKeyRef {
@@ -5503,7 +5692,7 @@ fn snapshot_cache_byte_pool_evicts_bulk_before_metadata_and_allows_elastic_ann_g
         )
     };
     let make_page_key = |i: usize, kind: &str| CheckpointPageKey {
-        checkpoint: make_ckpt(i),
+        checkpoint: Arc::new(make_ckpt(i)),
         object: ObjectRef {
             key: format!("checkpoints/{i}/{kind}"),
             sha256: format!("{i:064x}"),
@@ -5547,7 +5736,7 @@ fn snapshot_cache_byte_pool_evicts_bulk_before_metadata_and_allows_elastic_ann_g
         );
         fresh.hierarchical_l1_partitions.remember(
             HierarchicalPartitionKey {
-                checkpoint: ckpt,
+                checkpoint: Arc::new(ckpt),
                 l0: 0,
             },
             HierarchicalL1Partition::new(0, Vec::new(), None, false),
@@ -5643,7 +5832,7 @@ fn snapshot_cache_byte_pool_evicts_rerank_before_bulk_before_metadata() {
         )
     };
     let make_page_key = |i: usize, kind: &str| CheckpointPageKey {
-        checkpoint: make_ckpt(i),
+        checkpoint: Arc::new(make_ckpt(i)),
         object: ObjectRef {
             key: format!("checkpoints/{i}/{kind}"),
             sha256: format!("{i:064x}"),
@@ -5835,7 +6024,7 @@ fn snapshot_cache_stats_and_reporter_match_subcache_bytes() {
         },
     );
     let page_key = CheckpointPageKey {
-        checkpoint: ckpt.clone(),
+        checkpoint: Arc::new(ckpt.clone()),
         object: ObjectRef {
             key: "checkpoints/0/cand".into(),
             sha256: "c".repeat(64),
@@ -6611,7 +6800,7 @@ fn snapshot_cache_protects_rerank_floor_and_recovers_after_filtered_bulk_burst()
     let entry_charge = 8 * 1024;
     for i in 0..16 {
         let key = CheckpointPageKey {
-            checkpoint: ckpt.clone(),
+            checkpoint: Arc::new(ckpt.clone()),
             object: ObjectRef {
                 key: format!("rerank/hot-{i}"),
                 sha256: format!("{i:064x}"),
@@ -6633,7 +6822,7 @@ fn snapshot_cache_protects_rerank_floor_and_recovers_after_filtered_bulk_burst()
     );
     for i in 0..24 {
         let pk = HierarchicalPartitionKey {
-            checkpoint: ckpt.clone(),
+            checkpoint: Arc::new(ckpt.clone()),
             l0: i,
         };
         let part = super::HierarchicalL1Partition::new(i, Vec::new(), None, false);
@@ -6643,7 +6832,7 @@ fn snapshot_cache_protects_rerank_floor_and_recovers_after_filtered_bulk_burst()
     }
     for i in 0..16 {
         let pk = CheckpointPageKey {
-            checkpoint: ckpt.clone(),
+            checkpoint: Arc::new(ckpt.clone()),
             object: ObjectRef {
                 key: format!("cand/flood-{i}"),
                 sha256: format!("{:064x}", 100 + i),
@@ -6677,7 +6866,7 @@ fn snapshot_cache_protects_rerank_floor_and_recovers_after_filtered_bulk_burst()
     assert!(cache.compact_rerank_pages.bytes() <= entry_charge * 2);
     for i in 100..112 {
         let key = CheckpointPageKey {
-            checkpoint: ckpt.clone(),
+            checkpoint: Arc::new(ckpt.clone()),
             object: ObjectRef {
                 key: format!("rerank/recover-{i}"),
                 sha256: format!("{i:064x}"),
@@ -7679,7 +7868,7 @@ async fn compact_search_path_c_prescore_masks_match_path_a_and_b_across_encoding
             );
             cache.compact_rerank_pages.remember(
                 CheckpointPageKey {
-                    checkpoint: ckpt_key.clone(),
+                    checkpoint: Arc::new(ckpt_key.clone()),
                     object: rref.clone(),
                 },
                 rpage,
@@ -7793,7 +7982,7 @@ async fn compact_search_path_c_prescore_masks_match_path_a_and_b_across_encoding
         let corrupt_charge = corrupt_page.resident_bytes_estimate();
         cache.compact_rerank_pages.remember(
             CheckpointPageKey {
-                checkpoint: ckpt_key.clone(),
+                checkpoint: Arc::new(ckpt_key.clone()),
                 object: corrupt_ref,
             },
             corrupt_page,
@@ -8093,7 +8282,7 @@ async fn compact_search_path_c_preserves_path_b_expansion_budget_with_zero_match
         );
         cache.compact_rerank_pages.remember(
             CheckpointPageKey {
-                checkpoint: ckpt_key.clone(),
+                checkpoint: Arc::new(ckpt_key.clone()),
                 object: c0.rerank_pages[0].clone(),
             },
             rpage,
@@ -8103,7 +8292,7 @@ async fn compact_search_path_c_preserves_path_b_expansion_budget_with_zero_match
             let batch = encode_batch(&center0, &docs0, false);
             cache.compact_candidates.remember(
                 CheckpointPageKey {
-                    checkpoint: ckpt_key.clone(),
+                    checkpoint: Arc::new(ckpt_key.clone()),
                     object: c0.pages[0].clone(),
                 },
                 super::read_cache::CachedCandidateBatch(batch),
@@ -8581,7 +8770,7 @@ fn borrowed_key_refs_match_owned_hash_and_key_equivalent() {
 
     // 2. CheckpointPagePartsRef <-> CheckpointPageKey
     let owned_page = CheckpointPageKey {
-        checkpoint: owned_ckpt.clone(),
+        checkpoint: Arc::new(owned_ckpt.clone()),
         object: base_page_obj.clone(),
     };
     let page_parts_ref = CheckpointPagePartsRef {
@@ -8599,35 +8788,35 @@ fn borrowed_key_refs_match_owned_hash_and_key_equivalent() {
         (
             "checkpoint.tenant",
             CheckpointPageKey {
-                checkpoint: ckpt_mismatches[0].1.clone(),
+                checkpoint: Arc::new(ckpt_mismatches[0].1.clone()),
                 object: base_page_obj.clone(),
             },
         ),
         (
             "checkpoint.index",
             CheckpointPageKey {
-                checkpoint: ckpt_mismatches[1].1.clone(),
+                checkpoint: Arc::new(ckpt_mismatches[1].1.clone()),
                 object: base_page_obj.clone(),
             },
         ),
         (
             "checkpoint.schema.metric",
             CheckpointPageKey {
-                checkpoint: ckpt_mismatches[4].1.clone(),
+                checkpoint: Arc::new(ckpt_mismatches[4].1.clone()),
                 object: base_page_obj.clone(),
             },
         ),
         (
             "checkpoint.manifest.generation",
             CheckpointPageKey {
-                checkpoint: ckpt_mismatches[6].1.clone(),
+                checkpoint: Arc::new(ckpt_mismatches[6].1.clone()),
                 object: base_page_obj.clone(),
             },
         ),
         (
             "checkpoint.manifest.object.sha256",
             CheckpointPageKey {
-                checkpoint: ckpt_mismatches[9].1.clone(),
+                checkpoint: Arc::new(ckpt_mismatches[9].1.clone()),
                 object: base_page_obj.clone(),
             },
         ),
@@ -8781,7 +8970,7 @@ fn read_cache_borrowed_peek_methods_preserve_clock_and_eviction_order() {
             },
         };
         CheckpointPageKey {
-            checkpoint: CheckpointKey::new(index, schema, manifest),
+            checkpoint: Arc::new(CheckpointKey::new(index, schema, manifest)),
             object: ObjectRef {
                 key: format!("page-{page_num}"),
                 sha256: format!("{page_num:016x}{:048x}", 0),
@@ -8976,7 +9165,7 @@ fn snapshot_cache_borrowed_residency_and_filter_empty_table_driven() {
     cache.packed_manifests.remember(ckpt_a.clone(), None, 1024);
     cache.packed_pages.remember(
         CheckpointPageKey {
-            checkpoint: ckpt_a.clone(),
+            checkpoint: Arc::new(ckpt_a.clone()),
             object: page_hit.clone(),
         },
         Records::new(),
@@ -9514,7 +9703,7 @@ fn hierarchical_l1_partitions_metadata_tier_survives_compact_pressure() {
         )
     };
     let make_page_key = |i: usize, kind: &str| CheckpointPageKey {
-        checkpoint: make_ckpt(i),
+        checkpoint: Arc::new(make_ckpt(i)),
         object: ObjectRef {
             key: format!("checkpoints/{i}/{kind}"),
             sha256: format!("{i:064x}"),
@@ -9538,7 +9727,7 @@ fn hierarchical_l1_partitions_metadata_tier_survives_compact_pressure() {
         );
         cache.hierarchical_l1_partitions.remember(
             HierarchicalPartitionKey {
-                checkpoint: ckpt,
+                checkpoint: Arc::new(ckpt),
                 l0: 0,
             },
             HierarchicalL1Partition::new(0, Vec::new(), None, false),
@@ -9694,7 +9883,7 @@ fn read_cache_capped_pool_eviction_finds_fitting_cold_victim_outside_preferred_b
         },
     );
     let make_key = |label: &str| CheckpointPageKey {
-        checkpoint: ckpt.clone(),
+        checkpoint: Arc::new(ckpt.clone()),
         object: ObjectRef {
             key: format!("checkpoints/0/rerank/{label}"),
             sha256: format!("{label:0<64}"),
@@ -9786,7 +9975,7 @@ fn compact_rerank_full_load_admission_tracks_pool_pressure_and_evictions() {
 
     let make_page_key =
         |tenant: &str, idx_num: usize, page: &str, schema: &IndexSchema| CheckpointPageKey {
-            checkpoint: CheckpointKey::new(
+            checkpoint: Arc::new(CheckpointKey::new(
                 IndexId {
                     tenant: tenant.into(),
                     index: format!("idx-{idx_num:03}"),
@@ -9802,7 +9991,7 @@ fn compact_rerank_full_load_admission_tracks_pool_pressure_and_evictions() {
                         bytes: 128,
                     },
                 },
-            ),
+            )),
             object: ObjectRef {
                 key: format!("checkpoints/{idx_num}/l1-rerank/{page}"),
                 sha256: format!("{idx_num:064x}"),
@@ -9847,7 +10036,7 @@ fn compact_rerank_full_load_admission_tracks_pool_pressure_and_evictions() {
     assert!(pool_only_cache.admit_compact_rerank_full_load(&odd_under));
 
     pool_only_cache.checkpoints.remember(
-        make_page_key("t-fill", 2, "c1", &schema).checkpoint,
+        (*make_page_key("t-fill", 2, "c1", &schema).checkpoint).clone(),
         Records::new(),
         1,
     );
@@ -9979,7 +10168,7 @@ fn borrowed_peek_checkpoint_page_microbenchmark() {
                 if p % 2 == 0 {
                     cache.remember(
                         CheckpointPageKey {
-                            checkpoint: ckpt.clone(),
+                            checkpoint: Arc::new(ckpt.clone()),
                             object: obj.clone(),
                         },
                         p,
@@ -9998,7 +10187,7 @@ fn borrowed_peek_checkpoint_page_microbenchmark() {
     for (ckpt, pages) in &shards {
         for obj in pages {
             let owned = CheckpointPageKey {
-                checkpoint: ckpt.clone(),
+                checkpoint: Arc::new(ckpt.clone()),
                 object: obj.clone(),
             };
             if cache.peek(black_box(&owned)) {
@@ -10100,7 +10289,7 @@ fn snapshot_cache_byte_pool_caps_metadata_tier_at_three_eighths_and_allows_metad
         )
     };
     let make_page_key = |i: usize, kind: &str| CheckpointPageKey {
-        checkpoint: make_ckpt(i),
+        checkpoint: Arc::new(make_ckpt(i)),
         object: ObjectRef {
             key: format!("checkpoints/{i}/{kind}"),
             sha256: format!("{i:064x}"),
@@ -10138,7 +10327,7 @@ fn snapshot_cache_byte_pool_caps_metadata_tier_at_three_eighths_and_allows_metad
         );
         cache.hierarchical_l1_partitions.remember(
             HierarchicalPartitionKey {
-                checkpoint: ckpt,
+                checkpoint: Arc::new(ckpt),
                 l0: 0,
             },
             HierarchicalL1Partition::new(0, Vec::new(), None, false),
@@ -10167,7 +10356,7 @@ fn snapshot_cache_byte_pool_caps_metadata_tier_at_three_eighths_and_allows_metad
         );
         cache.hierarchical_l1_partitions.remember(
             HierarchicalPartitionKey {
-                checkpoint: ckpt,
+                checkpoint: Arc::new(ckpt),
                 l0: 0,
             },
             HierarchicalL1Partition::new(0, Vec::new(), None, false),
@@ -10256,7 +10445,7 @@ fn snapshot_cache_byte_pool_caps_metadata_tier_at_three_eighths_and_allows_metad
         );
         hetero.hierarchical_l1_partitions.remember(
             HierarchicalPartitionKey {
-                checkpoint: ckpt,
+                checkpoint: Arc::new(ckpt),
                 l0: 0,
             },
             HierarchicalL1Partition::new(0, Vec::new(), None, false),
@@ -10267,7 +10456,7 @@ fn snapshot_cache_byte_pool_caps_metadata_tier_at_three_eighths_and_allows_metad
     for i in 0..8usize {
         hetero.hierarchical_l1_partitions.remember(
             HierarchicalPartitionKey {
-                checkpoint: make_ckpt(400 + i),
+                checkpoint: Arc::new(make_ckpt(400 + i)),
                 l0: 1,
             },
             HierarchicalL1Partition::new(1, Vec::new(), None, false),
@@ -10459,7 +10648,7 @@ fn directory_pool_tier_survives_hierarchical_l1_churn_and_evicts_l1_first_near_c
         )
     };
     let make_page_key = |i: usize, kind: &str| CheckpointPageKey {
-        checkpoint: make_ckpt(i),
+        checkpoint: Arc::new(make_ckpt(i)),
         object: ObjectRef {
             key: format!("checkpoints/{i}/{kind}"),
             sha256: format!("{i:064x}"),
@@ -10554,7 +10743,7 @@ fn directory_pool_tier_survives_hierarchical_l1_churn_and_evicts_l1_first_near_c
         let mut initial_l1_keys = Vec::with_capacity(case.initial_l1_entries);
         for i in 0..case.initial_l1_entries {
             let l1_key = HierarchicalPartitionKey {
-                checkpoint: make_ckpt(300 + i),
+                checkpoint: Arc::new(make_ckpt(300 + i)),
                 l0: 0,
             };
             cache.hierarchical_l1_partitions.remember(
@@ -10570,7 +10759,7 @@ fn directory_pool_tier_survives_hierarchical_l1_churn_and_evicts_l1_first_near_c
         let mut churn_keys = Vec::with_capacity(case.churn_l1_entries);
         for i in 0..case.churn_l1_entries {
             let l1_key = HierarchicalPartitionKey {
-                checkpoint: make_ckpt(400 + i),
+                checkpoint: Arc::new(make_ckpt(400 + i)),
                 l0: 1,
             };
             cache.hierarchical_l1_partitions.remember(
@@ -10660,7 +10849,7 @@ fn directory_pool_tier_survives_hierarchical_l1_churn_and_evicts_l1_first_near_c
         for i in 0..9usize {
             cache.hierarchical_l1_partitions.remember(
                 HierarchicalPartitionKey {
-                    checkpoint: make_ckpt(910 + i),
+                    checkpoint: Arc::new(make_ckpt(910 + i)),
                     l0: 0,
                 },
                 HierarchicalL1Partition::new(0, Vec::new(), None, false),
@@ -10792,7 +10981,7 @@ fn directory_pool_tier_survives_hierarchical_l1_churn_and_evicts_l1_first_near_c
         for i in 0..case.l1_entries {
             cache.hierarchical_l1_partitions.remember(
                 HierarchicalPartitionKey {
-                    checkpoint: make_ckpt(1400 + i),
+                    checkpoint: Arc::new(make_ckpt(1400 + i)),
                     l0: 0,
                 },
                 HierarchicalL1Partition::new(0, Vec::new(), None, false),
@@ -10868,4 +11057,1919 @@ fn directory_pool_tier_survives_hierarchical_l1_churn_and_evicts_l1_first_near_c
             case.name
         );
     }
+}
+
+#[test]
+fn read_cache_live_pinned_key_and_table_bytes_track_evicted_caller_arcs() {
+    use super::read_cache::{CacheKeyCharge, PrehashedLru};
+    use s3v_proto::{Metric, model::FORMAT_VERSION};
+
+    let empty_lru: PrehashedLru<CheckpointPageKey, Vec<u8>> = PrehashedLru::default();
+    assert_eq!(empty_lru.allocated_bytes(), 0);
+
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 8,
+        metric: Metric::Cosine,
+    };
+    let ckpt = Arc::new(CheckpointKey::new(
+        IndexId {
+            tenant: "tenant-live-accounting".into(),
+            index: "index-live-accounting".into(),
+        },
+        schema,
+        ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 10,
+            object: ObjectRef {
+                key: "checkpoints/1/manifest".into(),
+                sha256: "a".repeat(64),
+                bytes: 256,
+            },
+        },
+    ));
+    let k1 = CheckpointPageKey {
+        checkpoint: Arc::clone(&ckpt),
+        object: ObjectRef {
+            key: "checkpoints/1/page-1".into(),
+            sha256: "1".repeat(64),
+            bytes: 600,
+        },
+    };
+    let k2 = CheckpointPageKey {
+        checkpoint: Arc::clone(&ckpt),
+        object: ObjectRef {
+            key: "checkpoints/1/page-2".into(),
+            sha256: "2".repeat(64),
+            bytes: 600,
+        },
+    };
+
+    let cache = ReadCache::<CheckpointPageKey, Vec<u8>>::with_capacity(1_024, 4);
+    assert_eq!(cache.resident_bytes(), 0);
+    assert_eq!(cache.live_bytes(), 0);
+    assert_eq!(cache.pinned_bytes(), 0);
+    assert_eq!(cache.key_bytes(), 0);
+    assert_eq!(cache.table_bytes(), 0);
+
+    let held1 = cache.remember(k1.clone(), vec![1u8; 64], 600);
+    assert_eq!(cache.resident_bytes(), 600);
+    assert_eq!(cache.live_bytes(), 600);
+    assert_eq!(cache.pinned_bytes(), 0);
+    assert_eq!(
+        cache.key_bytes(),
+        size_of::<CheckpointPageKey>().saturating_add(k1.heap_bytes())
+    );
+    assert!(cache.table_bytes() > 0);
+
+    // Inserting k2 evicts k1 from residency while caller still holds `held1`.
+    let held2 = cache.remember(k2.clone(), vec![2u8; 64], 600);
+    assert!(!cache.peek(&k1));
+    assert!(cache.peek(&k2));
+    assert_eq!(cache.resident_bytes(), 600);
+    assert_eq!(cache.live_bytes(), 1_200);
+    assert_eq!(cache.pinned_bytes(), 600);
+    assert_eq!(
+        cache.key_bytes(),
+        size_of::<CheckpointPageKey>().saturating_add(k2.heap_bytes())
+    );
+
+    let held1_clone = held1.clone();
+    drop(held1);
+    assert_eq!(cache.live_bytes(), 1_200);
+    assert_eq!(cache.pinned_bytes(), 600);
+
+    drop(held1_clone);
+    assert_eq!(cache.resident_bytes(), 600);
+    assert_eq!(cache.live_bytes(), 600);
+    assert_eq!(cache.pinned_bytes(), 0);
+
+    let k3 = CheckpointPageKey {
+        checkpoint: Arc::clone(&ckpt),
+        object: ObjectRef {
+            key: "checkpoints/1/page-3".into(),
+            sha256: "3".repeat(64),
+            bytes: 700,
+        },
+    };
+    let held3 = cache.remember(k3.clone(), vec![3u8; 64], 700);
+    assert!(!cache.peek(&k2));
+    assert!(cache.peek(&k3));
+    assert_eq!(cache.resident_bytes(), 700);
+    assert_eq!(cache.live_bytes(), 1_300);
+    assert_eq!(cache.pinned_bytes(), 600);
+    drop(held2);
+    assert_eq!(cache.live_bytes(), 700);
+    assert_eq!(cache.pinned_bytes(), 0);
+
+    assert_eq!(cache.evict_tenant("tenant-live-accounting"), 1);
+    assert_eq!(cache.resident_bytes(), 0);
+    assert_eq!(cache.key_bytes(), 0);
+    assert_eq!(cache.live_bytes(), 700);
+    assert_eq!(cache.pinned_bytes(), 700);
+    drop(held3);
+    assert_eq!(cache.live_bytes(), 0);
+    assert_eq!(cache.pinned_bytes(), 0);
+}
+
+#[test]
+fn checkpoint_key_interner_deduplicates_live_keys_and_prunes_dead_weaks() {
+    use s3v_proto::{Metric, model::FORMAT_VERSION};
+
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 8,
+        metric: Metric::Cosine,
+    };
+    let make_key = |seq: u64| {
+        CheckpointKey::new(
+            IndexId {
+                tenant: "tenant-intern".into(),
+                index: "idx-intern".into(),
+            },
+            schema.clone(),
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: seq,
+                indexed_through: seq,
+                object: ObjectRef {
+                    key: format!("checkpoints/{seq}/manifest"),
+                    sha256: format!("{seq:064x}"),
+                    bytes: 128,
+                },
+            },
+        )
+    };
+
+    let cache = SnapshotCache::new(64 * 1024, Arc::new(NoopFactory), Arc::new(UnitObserver));
+    let k0 = make_key(0);
+    let first = cache.intern_checkpoint_key(&k0);
+    let second = cache.intern_checkpoint_key(&k0);
+    assert!(Arc::ptr_eq(&first, &second));
+
+    // Intern 70 temporary keys without holding strong references so cleanup triggers at len >= 64.
+    for seq in 1..=70u64 {
+        let _ephemeral = cache.intern_checkpoint_key(&make_key(seq));
+    }
+    let retained_count = cache.checkpoint_key_interner.len();
+    assert!(
+        retained_count < 64,
+        "expected dead-weak cleanup to prune expired keys below 64, got {retained_count}"
+    );
+    let third = cache.intern_checkpoint_key(&k0);
+    assert!(Arc::ptr_eq(&first, &third));
+
+    // Verify SnapshotCacheStats reflects live, pinned, key, and table bytes across held evicted values.
+    let page_key_a = CheckpointPageKey {
+        checkpoint: Arc::clone(&first),
+        object: ObjectRef {
+            key: "checkpoints/0/p0".into(),
+            sha256: "a".repeat(64),
+            bytes: 4_000,
+        },
+    };
+    let page_key_b = CheckpointPageKey {
+        checkpoint: Arc::clone(&first),
+        object: ObjectRef {
+            key: "checkpoints/0/p1".into(),
+            sha256: "b".repeat(64),
+            bytes: 4_000,
+        },
+    };
+    let charge = cache.packed_pages.budget * 3 / 4;
+    assert!(charge > 0);
+    let held = cache
+        .packed_pages
+        .remember(page_key_a, Records::new(), charge);
+    let stats_hot = cache.stats();
+    assert_eq!(stats_hot.total_bytes, charge);
+    assert_eq!(stats_hot.live_bytes, charge);
+    assert_eq!(stats_hot.pinned_bytes, 0);
+    assert!(stats_hot.key_bytes > 0);
+    assert!(stats_hot.table_bytes > 0);
+
+    let _held_b = cache
+        .packed_pages
+        .remember(page_key_b, Records::new(), charge);
+    let stats_pinned = cache.stats();
+    assert_eq!(stats_pinned.total_bytes, charge);
+    assert_eq!(stats_pinned.live_bytes, charge * 2);
+    assert_eq!(stats_pinned.pinned_bytes, charge);
+
+    drop(held);
+    let stats_after_drop = cache.stats();
+    assert_eq!(stats_after_drop.live_bytes, charge);
+    assert_eq!(stats_after_drop.pinned_bytes, 0);
+}
+
+#[derive(Clone, Copy)]
+enum TestFlightErrKind {
+    Dependency,
+    Corrupt,
+    Capacity,
+    Invalid,
+}
+
+fn make_test_flight_error(kind: TestFlightErrKind, msg: &str) -> Error {
+    match kind {
+        TestFlightErrKind::Dependency => Error::Dependency(msg.into()),
+        TestFlightErrKind::Corrupt => Error::Corrupt(msg.into()),
+        TestFlightErrKind::Capacity => Error::Capacity(msg.into()),
+        TestFlightErrKind::Invalid => Error::Invalid(msg.into()),
+    }
+}
+
+fn assert_test_flight_error(err: &Error, expected_kind: TestFlightErrKind, expected_msg: &str) {
+    match (expected_kind, err) {
+        (TestFlightErrKind::Dependency, Error::Dependency(msg))
+        | (TestFlightErrKind::Corrupt, Error::Corrupt(msg))
+        | (TestFlightErrKind::Capacity, Error::Capacity(msg))
+        | (TestFlightErrKind::Invalid, Error::Invalid(msg)) => {
+            assert_eq!(msg, expected_msg);
+        }
+        (_, other) => panic!("unexpected error variant for {expected_msg}: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn coalesced_loads_share_exact_leader_errors_handle_cancellation_and_timeout_capacity() {
+    use super::flights::CoalescedLoads;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    for (case_idx, (kind, msg)) in [
+        (TestFlightErrKind::Dependency, "upstream timeout"),
+        (TestFlightErrKind::Corrupt, "bad checksum"),
+        (TestFlightErrKind::Capacity, "pool full"),
+        (TestFlightErrKind::Invalid, "bad schema"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let loads = CoalescedLoads::<u64, Arc<u64>>::new(8, Duration::from_secs(1));
+        let init_calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let key = case_idx as u64;
+
+        let mut leader = Box::pin(loads.get_or_init(key, || {}, {
+            let init_calls = Arc::clone(&init_calls);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            async move {
+                init_calls.fetch_add(1, Ordering::SeqCst);
+                entered.notify_waiters();
+                release.notified().await;
+                Err(make_test_flight_error(kind, msg))
+            }
+        }));
+        assert!(futures::poll!(&mut leader).is_pending());
+
+        let mut waiters = Vec::new();
+        for _ in 0..4 {
+            let init_calls = Arc::clone(&init_calls);
+            let mut fut = Box::pin(loads.get_or_init(key, || {}, async move {
+                init_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new(999))
+            }));
+            assert!(futures::poll!(&mut fut).is_pending());
+            waiters.push(fut);
+        }
+
+        release.notify_waiters();
+        let leader_err = leader.await.unwrap_err();
+        assert_test_flight_error(&leader_err, kind, msg);
+        for waiter in waiters {
+            let waiter_err = waiter.await.unwrap_err();
+            assert_test_flight_error(&waiter_err, kind, msg);
+        }
+        assert_eq!(init_calls.load(Ordering::SeqCst), 1);
+
+        // Error is not permanently poisoned: a fresh call retries cleanly.
+        let recovered = loads
+            .get_or_init(key, || {}, async move { Ok(Arc::new(123)) })
+            .await
+            .unwrap();
+        assert_eq!(*recovered, 123);
+    }
+
+    // Leader cancellation while waiter is waiting lets surviving waiter run initializer once.
+    {
+        let loads = CoalescedLoads::<u64, Arc<u64>>::new(4, Duration::from_secs(1));
+        let entered = Arc::new(Notify::new());
+        let gate = Arc::new(Notify::new());
+        let mut leader = Box::pin(loads.get_or_init(7, || {}, {
+            let entered = Arc::clone(&entered);
+            let gate = Arc::clone(&gate);
+            async move {
+                entered.notify_waiters();
+                gate.notified().await;
+                Ok(Arc::new(1))
+            }
+        }));
+        assert!(futures::poll!(&mut leader).is_pending());
+
+        let mut survivor = Box::pin(loads.get_or_init(7, || {}, async { Ok(Arc::new(42)) }));
+        assert!(futures::poll!(&mut survivor).is_pending());
+
+        drop(leader);
+        assert_eq!(*survivor.await.unwrap(), 42);
+    }
+
+    // Waiter timeout returns Error::Capacity and bumps SnapshotCache flight timeout counter.
+    let cache = SnapshotCache::new(64 * 1024, Arc::new(NoopFactory), Arc::new(UnitObserver));
+    cache
+        .packed_manifest_loads
+        .timeouts_handle()
+        .fetch_add(2, Ordering::SeqCst);
+    assert_eq!(cache.stats().hydration_flight_timeouts, 2);
+}
+
+struct FailingFactory {
+    dependency_err: bool,
+}
+
+#[async_trait::async_trait]
+impl ProtectedCheckpointFactory for FailingFactory {
+    async fn original(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &IndexId,
+        _: &IndexSchema,
+        _: &ManifestRef,
+    ) -> Result<(Records, Option<TextArchiveData>)> {
+        unreachable!()
+    }
+    async fn records(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &IndexId,
+        _: &IndexSchema,
+        _: &ManifestRef,
+    ) -> Result<(Records, u64)> {
+        if self.dependency_err {
+            Err(Error::Dependency("s3 timeout".into()))
+        } else {
+            Err(Error::Capacity("s3 overloaded".into()))
+        }
+    }
+    async fn keys(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &IndexId,
+        _: &IndexSchema,
+        _: &ManifestRef,
+        _: &BTreeSet<&str>,
+    ) -> Result<Records> {
+        unreachable!()
+    }
+    async fn page(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &IndexId,
+        _: &IndexSchema,
+        _: &ManifestRef,
+        _: &str,
+        _: usize,
+        _: &BTreeSet<&str>,
+    ) -> Result<Records> {
+        unreachable!()
+    }
+    async fn open_view(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &IndexId,
+        _: &IndexSchema,
+        _: &ManifestRef,
+    ) -> Result<ProtectedView> {
+        unreachable!()
+    }
+}
+
+struct EmptySnapshotRead;
+
+#[async_trait::async_trait]
+impl SnapshotRead for EmptySnapshotRead {
+    async fn get(&self, reference: &ObjectRef) -> Result<bytes::Bytes> {
+        Err(Error::Corrupt(format!("missing {}", reference.key)))
+    }
+}
+
+#[tokio::test]
+async fn cold_hydration_budget_isolates_metadata_bounds_bytes_and_tracks_failures() {
+    use super::cache::ColdHydrationBudget;
+    use s3v_proto::{Metric, model::FORMAT_VERSION};
+
+    let budget = ColdHydrationBudget::with_test_limits(2, 2, 1_024, Duration::from_millis(25));
+    assert_eq!(budget.encoded_bytes.limit(), 1_024);
+    assert_eq!(budget.encoded_bytes.metadata_reserve_bytes(), 256);
+    assert_eq!(budget.encoded_bytes.non_metadata_limit(), 768);
+    let odd_budget = ColdHydrationBudget::with_test_limits(1, 1, 5, Duration::from_millis(10));
+    assert_eq!(odd_budget.encoded_bytes.metadata_reserve_bytes(), 2);
+    assert_eq!(odd_budget.encoded_bytes.non_metadata_limit(), 3);
+
+    // Saturate candidate leaders; metadata reserve must remain independently available.
+    let _l1 = budget.acquire_leader(100).await.unwrap();
+    let _l2 = budget.acquire_leader(100).await.unwrap();
+    let leader_exhausted = budget.acquire_leader(100).await;
+    assert!(matches!(leader_exhausted, Err(Error::Capacity(_))));
+
+    let m1 = budget.acquire_metadata(100).await.unwrap();
+    let m2 = budget.acquire_metadata(100).await.unwrap();
+    let meta_exhausted = budget.acquire_metadata(100).await;
+    assert!(matches!(meta_exhausted, Err(Error::Capacity(_))));
+    drop((m1, m2));
+    drop((_l1, _l2));
+    assert_eq!(budget.encoded_bytes.used(), 0);
+    assert_eq!(budget.encoded_bytes.non_metadata_used(), 0);
+
+    // Saturating 100% of non_metadata_limit bytes via acquire_leader still leaves
+    // metadata_reserve_bytes exclusively available to acquire_metadata.
+    let full_non_meta = budget.acquire_leader(768).await.unwrap();
+    assert_eq!(budget.encoded_bytes.non_metadata_used(), 768);
+    assert_eq!(budget.encoded_bytes.used(), 768);
+    let leader_byte_exhausted = budget.acquire_leader(1).await;
+    assert!(matches!(leader_byte_exhausted, Err(Error::Capacity(_))));
+    let meta_headroom_one = budget.acquire_metadata(1).await.unwrap();
+    let meta_headroom_rest = budget.acquire_metadata(255).await.unwrap();
+    assert_eq!(budget.encoded_bytes.used(), 1_024);
+    assert_eq!(budget.encoded_bytes.non_metadata_used(), 768);
+    drop((meta_headroom_one, meta_headroom_rest, full_non_meta));
+    assert_eq!(budget.encoded_bytes.used(), 0);
+    assert_eq!(budget.encoded_bytes.non_metadata_used(), 0);
+
+    // Bounded encoded byte budget enforces capacity timeout and admits single oversized object cleanly.
+    let b1 = budget.acquire_leader(600).await.unwrap();
+    assert_eq!(budget.encoded_bytes.used(), 600);
+    let b_exhausted = budget.acquire_leader(600).await;
+    assert!(matches!(b_exhausted, Err(Error::Capacity(_))));
+    drop(b1);
+    assert_eq!(budget.encoded_bytes.used(), 0);
+
+    let oversized_leader = budget.acquire_leader(4_096).await.unwrap();
+    assert_eq!(budget.encoded_bytes.used(), 768);
+    assert_eq!(budget.encoded_bytes.non_metadata_used(), 768);
+    drop(oversized_leader);
+    assert_eq!(budget.encoded_bytes.used(), 0);
+
+    let oversized_meta = budget.acquire_metadata(4_096).await.unwrap();
+    assert_eq!(budget.encoded_bytes.used(), 1_024);
+    assert_eq!(budget.encoded_bytes.non_metadata_used(), 0);
+    drop(oversized_meta);
+    assert_eq!(budget.encoded_bytes.used(), 0);
+
+    // SnapshotCache records dependency vs capacity failures accurately in stats.
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 8,
+        metric: Metric::Cosine,
+    };
+    let ckpt = CheckpointKey::new(
+        IndexId {
+            tenant: "t-err".into(),
+            index: "idx-err".into(),
+        },
+        schema,
+        ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 1,
+            object: ObjectRef {
+                key: "checkpoints/1/manifest".into(),
+                sha256: "a".repeat(64),
+                bytes: 256,
+            },
+        },
+    );
+    let blobs = EmptySnapshotRead;
+
+    let dep_cache = SnapshotCache::new(
+        64 * 1024,
+        Arc::new(FailingFactory {
+            dependency_err: true,
+        }),
+        Arc::new(UnitObserver),
+    );
+    assert!(matches!(
+        dep_cache.load(&blobs, ckpt.clone()).await,
+        Err(Error::Dependency(_))
+    ));
+    let dep_stats = dep_cache.stats();
+    assert_eq!(dep_stats.hydration_dependency_failures, 1);
+    assert_eq!(dep_stats.hydration_capacity_failures, 0);
+
+    let cap_cache = SnapshotCache::new(
+        64 * 1024,
+        Arc::new(FailingFactory {
+            dependency_err: false,
+        }),
+        Arc::new(UnitObserver),
+    );
+    assert!(matches!(
+        cap_cache.load(&blobs, ckpt).await,
+        Err(Error::Capacity(_))
+    ));
+    let cap_stats = cap_cache.stats();
+    assert_eq!(cap_stats.hydration_capacity_failures, 1);
+    assert_eq!(cap_stats.hydration_dependency_failures, 0);
+}
+
+#[derive(Debug)]
+struct CustomBackendCapacityError(&'static str);
+
+impl std::fmt::Display for CustomBackendCapacityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for CustomBackendCapacityError {}
+
+#[derive(Debug)]
+struct CustomBackendOtherError(&'static str);
+
+impl std::fmt::Display for CustomBackendOtherError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for CustomBackendOtherError {}
+
+fn is_custom_backend_capacity(err: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    err.downcast_ref::<CustomBackendCapacityError>().is_some()
+}
+
+#[tokio::test]
+async fn coalesced_loads_preserve_wrapped_backend_errors_and_classifier_telemetry() {
+    use super::flights::CoalescedLoads;
+    use s3v_format::layout::LayoutError;
+    use s3v_proto::{Metric, model::FORMAT_VERSION};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let loads = CoalescedLoads::<u64, Arc<u64>>::new(8, Duration::from_secs(1));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let init_calls = Arc::new(AtomicUsize::new(0));
+
+    let mut leader = Box::pin(loads.get_or_init(11, || {}, {
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        let init_calls = Arc::clone(&init_calls);
+        async move {
+            init_calls.fetch_add(1, Ordering::SeqCst);
+            entered.notify_waiters();
+            release.notified().await;
+            Err(Error::backend(LayoutError::Capacity("layout busy".into())))
+        }
+    }));
+    assert!(futures::poll!(&mut leader).is_pending());
+
+    let mut waiters = Vec::new();
+    for _ in 0..3 {
+        let mut fut = Box::pin(loads.get_or_init(11, || {}, async {
+            unreachable!("overlapping waiter must not execute init")
+        }));
+        assert!(futures::poll!(&mut fut).is_pending());
+        waiters.push(fut);
+    }
+
+    release.notify_waiters();
+    let leader_err = leader.await.unwrap_err();
+    assert!(matches!(
+        leader_err,
+        Error::Backend(ref src)
+            if matches!(
+                src.downcast_ref::<LayoutError>(),
+                Some(LayoutError::Capacity(msg)) if msg == "layout busy"
+            )
+    ));
+    for waiter in waiters {
+        let waiter_err = waiter.await.unwrap_err();
+        assert!(matches!(
+            waiter_err,
+            Error::Backend(ref src)
+                if matches!(
+                    src.downcast_ref::<LayoutError>(),
+                    Some(LayoutError::Capacity(msg)) if msg == "layout busy"
+                )
+        ));
+    }
+    assert_eq!(init_calls.load(Ordering::SeqCst), 1);
+
+    let mut cache = SnapshotCache::new(64 * 1024, Arc::new(NoopFactory), Arc::new(UnitObserver));
+    cache.set_backend_capacity_classifier(is_custom_backend_capacity);
+
+    let custom_cap: Result<()> = Err(Error::backend(CustomBackendCapacityError("custom 429")));
+    assert!(cache.observe_hydration_result(custom_cap).is_err());
+    let layout_cap: Result<()> = Err(Error::backend(LayoutError::Capacity("layout 429".into())));
+    assert!(cache.observe_hydration_result(layout_cap).is_err());
+    let other_dep: Result<()> = Err(Error::backend(CustomBackendOtherError("transient 503")));
+    assert!(cache.observe_hydration_result(other_dep).is_err());
+
+    let stats = cache.stats();
+    assert_eq!(stats.hydration_capacity_failures, 2);
+    assert_eq!(stats.hydration_dependency_failures, 1);
+
+    // Unused test helper type check.
+    let _schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 4,
+        metric: Metric::Cosine,
+    };
+}
+
+struct ColdHydrationMeterView {
+    obj: ObjectRef,
+    l1_bytes: u64,
+    delta_bytes: u64,
+    dir_bytes: u64,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    centroid_reads: std::sync::atomic::AtomicUsize,
+    fail_centroid: bool,
+}
+
+#[async_trait::async_trait]
+impl ProtectedCheckpointView for ColdHydrationMeterView {
+    fn packed(&self) -> bool {
+        true
+    }
+    fn page_count(&self) -> usize {
+        0
+    }
+    fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+        false
+    }
+    fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+        CanonicalPageIdentity {
+            object: std::borrow::Cow::Borrowed(&self.obj),
+            watermark: 1,
+            first: "",
+            last: "",
+            bytes: 0,
+            summary: None,
+        }
+    }
+    fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+        None
+    }
+    fn hierarchical_l1_encoded_bytes(&self, l0: usize) -> Option<usize> {
+        (l0 == 0).then_some(self.l1_bytes as usize)
+    }
+    fn delta_overlay_encoded_bytes(&self) -> usize {
+        self.delta_bytes as usize
+    }
+    fn checkpoint_directory_objects_bytes(&self) -> usize {
+        self.dir_bytes as usize
+    }
+    async fn with_centroid_coordinates(
+        &self,
+        _: SnapshotReadRef<'_>,
+    ) -> Result<Option<ProtectedView>> {
+        self.entered.notify_waiters();
+        self.release.notified().await;
+        Ok(None)
+    }
+    async fn load_hierarchical_l1_partition(
+        &self,
+        _: SnapshotReadRef<'_>,
+        l0: usize,
+    ) -> Result<Arc<HierarchicalL1Partition>> {
+        self.entered.notify_waiters();
+        self.release.notified().await;
+        Ok(Arc::new(HierarchicalL1Partition::new(
+            l0,
+            Vec::new(),
+            None,
+            false,
+        )))
+    }
+    async fn load_delta_overlay(
+        &self,
+        _: SnapshotReadRef<'_>,
+    ) -> Result<(BTreeSet<String>, Records)> {
+        self.entered.notify_waiters();
+        self.release.notified().await;
+        Ok((BTreeSet::new(), BTreeMap::new()))
+    }
+    async fn load_delta_overlay_for_keys(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &BTreeSet<&str>,
+    ) -> Result<(BTreeSet<String>, Records)> {
+        self.entered.notify_waiters();
+        self.release.notified().await;
+        Ok((BTreeSet::new(), BTreeMap::new()))
+    }
+    fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+        None
+    }
+    async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+        unreachable!()
+    }
+    async fn read_centroid_page(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &ObjectRef,
+    ) -> Result<CentroidPageData> {
+        unreachable!()
+    }
+    async fn read_centroid_page_with_budget(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &ObjectRef,
+        _: &SharedDecodedCentroidPageBudget,
+    ) -> Result<CentroidPageData> {
+        self.centroid_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.entered.notify_waiters();
+        self.release.notified().await;
+        if self.fail_centroid {
+            return Err(Error::backend(CustomBackendCapacityError("centroid 429")));
+        }
+        Ok(CentroidPageData::from_records(Vec::new(), 128))
+    }
+    async fn read_rerank_page(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &ObjectRef,
+    ) -> Result<Vec<VersionedDocument>> {
+        unreachable!()
+    }
+    async fn read_page_with_workspace(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: usize,
+        _: &SharedCompactWorkspaceBudget,
+    ) -> Result<CompactPageRecords> {
+        unreachable!()
+    }
+    async fn read_rerank_page_with_workspace(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &ObjectRef,
+        _: &SharedCompactWorkspaceBudget,
+    ) -> Result<CompactPageRecords> {
+        unreachable!()
+    }
+    async fn read_candidate_batch(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &ObjectRef,
+        _: s3v_index::Encoding,
+    ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn cold_hydration_accounts_l1_delta_and_directory_object_bytes_without_deadlock() {
+    use s3v_proto::{Metric, model::FORMAT_VERSION};
+
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 4,
+        metric: Metric::Cosine,
+    };
+    let ckpt = CheckpointKey::new(
+        IndexId {
+            tenant: "t-cold".into(),
+            index: "idx-cold".into(),
+        },
+        schema.clone(),
+        ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 1,
+            object: ObjectRef {
+                key: "checkpoints/1/manifest".into(),
+                sha256: "a".repeat(64),
+                bytes: 256,
+            },
+        },
+    );
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let view: ProtectedView = Arc::new(ColdHydrationMeterView {
+        obj: ObjectRef {
+            key: "checkpoints/1/page".into(),
+            sha256: "b".repeat(64),
+            bytes: 128,
+        },
+        l1_bytes: 512,
+        delta_bytes: 384,
+        dir_bytes: 1_024,
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        centroid_reads: std::sync::atomic::AtomicUsize::new(0),
+        fail_centroid: false,
+    });
+    let cache = SnapshotCache::new(128 * 1024, Arc::new(NoopFactory), Arc::new(UnitObserver));
+    let blobs = EmptySnapshotRead;
+
+    // 1. hierarchical_l1_partition reserves view.hierarchical_l1_encoded_bytes(0).
+    let l1_fut = cache.hierarchical_l1_partition(&blobs, view.as_ref(), &ckpt, 0);
+    let mut l1_fut = Box::pin(l1_fut);
+    assert!(futures::poll!(&mut l1_fut).is_pending());
+    assert_eq!(cache.cold_hydration.encoded_bytes.used(), 512);
+    assert_eq!(cache.cold_hydration.encoded_bytes.non_metadata_used(), 0);
+    release.notify_waiters();
+    l1_fut.await.unwrap();
+    assert_eq!(cache.cold_hydration.encoded_bytes.used(), 0);
+
+    // 2. delta_overlay reserves view.delta_overlay_encoded_bytes().
+    let delta_fut = cache.delta_overlay(&blobs, view.as_ref(), &ckpt);
+    let mut delta_fut = Box::pin(delta_fut);
+    assert!(futures::poll!(&mut delta_fut).is_pending());
+    assert_eq!(cache.cold_hydration.encoded_bytes.used(), 384);
+    assert_eq!(cache.cold_hydration.encoded_bytes.non_metadata_used(), 384);
+    release.notify_waiters();
+    delta_fut.await.unwrap();
+    assert_eq!(cache.cold_hydration.encoded_bytes.used(), 0);
+
+    // 3. delta_overlay_for_keys (uncached branch) also reserves delta_overlay_encoded_bytes().
+    cache.evict_tenant("t-cold");
+    let keys = BTreeSet::from(["k1"]);
+    let delta_keys_fut = cache.delta_overlay_for_keys(&blobs, view.as_ref(), &ckpt, &keys);
+    let mut delta_keys_fut = Box::pin(delta_keys_fut);
+    assert!(futures::poll!(&mut delta_keys_fut).is_pending());
+    assert_eq!(cache.cold_hydration.encoded_bytes.used(), 384);
+    assert_eq!(cache.cold_hydration.encoded_bytes.non_metadata_used(), 384);
+    release.notify_waiters();
+    delta_keys_fut.await.unwrap();
+    assert_eq!(cache.cold_hydration.encoded_bytes.used(), 0);
+
+    // 4. centroid_directory_from_view(Some(view)) reserves checkpoint_directory_objects_bytes().
+    let dir_fut = cache.centroid_directory_from_view(&blobs, &ckpt, Some(Arc::clone(&view)));
+    let mut dir_fut = Box::pin(dir_fut);
+    assert!(futures::poll!(&mut dir_fut).is_pending());
+    assert_eq!(cache.cold_hydration.encoded_bytes.used(), 1_024);
+    assert_eq!(cache.cold_hydration.encoded_bytes.non_metadata_used(), 0);
+    release.notify_waiters();
+    dir_fut.await.unwrap();
+    assert_eq!(cache.cold_hydration.encoded_bytes.used(), 0);
+
+    // 5. centroid_directory_from_view(None) reserves manifest bytes for open_canonical_view
+    //    and then reserves checkpoint_directory_objects_bytes for with_centroid_coordinates.
+    struct TwoPhaseFactory {
+        canonical_entered: Arc<tokio::sync::Notify>,
+        canonical_release: Arc<tokio::sync::Notify>,
+        view: ProtectedView,
+    }
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointFactory for TwoPhaseFactory {
+        async fn original(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, Option<TextArchiveData>)> {
+            unreachable!()
+        }
+        async fn records(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, u64)> {
+            unreachable!()
+        }
+        async fn keys(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &str,
+            _: usize,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn open_view(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<ProtectedView> {
+            unreachable!("cold path should open canonical view first")
+        }
+        async fn open_canonical_view(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<ProtectedView> {
+            self.canonical_entered.notify_waiters();
+            self.canonical_release.notified().await;
+            Ok(Arc::clone(&self.view))
+        }
+    }
+    let canonical_entered = Arc::new(tokio::sync::Notify::new());
+    let canonical_release = Arc::new(tokio::sync::Notify::new());
+    let two_phase_cache = SnapshotCache::new(
+        128 * 1024,
+        Arc::new(TwoPhaseFactory {
+            canonical_entered: Arc::clone(&canonical_entered),
+            canonical_release: Arc::clone(&canonical_release),
+            view: Arc::clone(&view),
+        }),
+        Arc::new(UnitObserver),
+    );
+    let mut cold_dir_fut =
+        Box::pin(two_phase_cache.centroid_directory_from_view(&blobs, &ckpt, None));
+    assert!(futures::poll!(&mut cold_dir_fut).is_pending());
+    assert_eq!(two_phase_cache.cold_hydration.encoded_bytes.used(), 256);
+    assert_eq!(
+        two_phase_cache
+            .cold_hydration
+            .encoded_bytes
+            .non_metadata_used(),
+        0
+    );
+    canonical_release.notify_waiters();
+    assert!(futures::poll!(&mut cold_dir_fut).is_pending());
+    assert_eq!(two_phase_cache.cold_hydration.encoded_bytes.used(), 1_024);
+    assert_eq!(
+        two_phase_cache
+            .cold_hydration
+            .encoded_bytes
+            .non_metadata_used(),
+        0
+    );
+    release.notify_waiters();
+    cold_dir_fut.await.unwrap();
+    assert_eq!(two_phase_cache.cold_hydration.encoded_bytes.used(), 0);
+
+    // 6. open_canonical_view reads of external record_directory/centroid_directory chunks
+    //    charge ColdByteBudget through BudgetedSnapshotRead during each chunk download.
+    let manifest_chunk_obj = ObjectRef {
+        key: "checkpoints/chunked/manifest".into(),
+        sha256: "1".repeat(64),
+        bytes: 128,
+    };
+    let rec_dir_chunk = ObjectRef {
+        key: "checkpoints/chunked/record-dir/0".into(),
+        sha256: "2".repeat(64),
+        bytes: 400,
+    };
+    let cent_dir_chunk = ObjectRef {
+        key: "checkpoints/chunked/centroid-dir/0".into(),
+        sha256: "3".repeat(64),
+        bytes: 500,
+    };
+    let chunk_ckpt = CheckpointKey::new(
+        IndexId {
+            tenant: "t-chunk".into(),
+            index: "idx-chunk".into(),
+        },
+        schema,
+        ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 2,
+            indexed_through: 2,
+            object: manifest_chunk_obj.clone(),
+        },
+    );
+    struct ChunkStore {
+        rec_chunk: ObjectRef,
+        cent_chunk: ObjectRef,
+        gate_key: String,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait::async_trait]
+    impl SnapshotRead for ChunkStore {
+        async fn get(&self, reference: &ObjectRef) -> Result<bytes::Bytes> {
+            if reference.key == self.gate_key {
+                self.entered.notify_waiters();
+                self.release.notified().await;
+            }
+            if reference.key == self.rec_chunk.key || reference.key == self.cent_chunk.key {
+                return Ok(bytes::Bytes::from_static(b"chunk"));
+            }
+            Ok(bytes::Bytes::from_static(b"manifest"))
+        }
+    }
+    struct ChunkReadingFactory {
+        rec_chunk: ObjectRef,
+        cent_chunk: ObjectRef,
+        view: ProtectedView,
+    }
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointFactory for ChunkReadingFactory {
+        async fn original(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, Option<TextArchiveData>)> {
+            unreachable!()
+        }
+        async fn records(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, u64)> {
+            unreachable!()
+        }
+        async fn keys(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &str,
+            _: usize,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn open_view(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<ProtectedView> {
+            unreachable!()
+        }
+        async fn open_canonical_view(
+            &self,
+            store: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            manifest: &ManifestRef,
+        ) -> Result<ProtectedView> {
+            let _ = store.get(&manifest.object).await?;
+            let _ = store.get(&self.rec_chunk).await?;
+            let _ = store.get(&self.cent_chunk).await?;
+            Ok(Arc::clone(&self.view))
+        }
+    }
+    let chunk_entered = Arc::new(tokio::sync::Notify::new());
+    let chunk_release = Arc::new(tokio::sync::Notify::new());
+    let zero_coords_release = Arc::new(tokio::sync::Notify::new());
+    zero_coords_release.notify_one();
+    let zero_coords_view: ProtectedView = Arc::new(ColdHydrationMeterView {
+        obj: manifest_chunk_obj.clone(),
+        l1_bytes: 0,
+        delta_bytes: 0,
+        dir_bytes: 0,
+        entered: Arc::new(tokio::sync::Notify::new()),
+        release: zero_coords_release,
+        centroid_reads: std::sync::atomic::AtomicUsize::new(0),
+        fail_centroid: false,
+    });
+    let chunk_cache = SnapshotCache::new(
+        128 * 1024,
+        Arc::new(ChunkReadingFactory {
+            rec_chunk: rec_dir_chunk.clone(),
+            cent_chunk: cent_dir_chunk.clone(),
+            view: zero_coords_view,
+        }),
+        Arc::new(UnitObserver),
+    );
+    let chunk_store = ChunkStore {
+        rec_chunk: rec_dir_chunk,
+        cent_chunk: cent_dir_chunk.clone(),
+        gate_key: cent_dir_chunk.key,
+        entered: Arc::clone(&chunk_entered),
+        release: Arc::clone(&chunk_release),
+    };
+    let mut chunk_fut =
+        Box::pin(chunk_cache.centroid_directory_from_view(&chunk_store, &chunk_ckpt, None));
+    assert!(futures::poll!(&mut chunk_fut).is_pending());
+    assert_eq!(chunk_cache.cold_hydration.encoded_bytes.used(), 500);
+    assert_eq!(
+        chunk_cache.cold_hydration.encoded_bytes.non_metadata_used(),
+        0
+    );
+    chunk_release.notify_waiters();
+    chunk_fut.await.unwrap();
+    assert_eq!(chunk_cache.cold_hydration.encoded_bytes.used(), 0);
+
+    // 7. When share_checkpoint_loads is disabled, packed_manifest, packed_record_manifest,
+    //    canonical_view_for_planning, and packed_page still reserve ColdByteBudget.
+    struct UnsharedFactory {
+        rec_chunk: ObjectRef,
+        view: ProtectedView,
+    }
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointFactory for UnsharedFactory {
+        async fn original(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, Option<TextArchiveData>)> {
+            unreachable!()
+        }
+        async fn records(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, u64)> {
+            unreachable!()
+        }
+        async fn keys(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &str,
+            _: usize,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn open_view(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<ProtectedView> {
+            unreachable!()
+        }
+        async fn open_canonical_view(
+            &self,
+            store: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            manifest: &ManifestRef,
+        ) -> Result<ProtectedView> {
+            let _ = store.get(&manifest.object).await?;
+            let _ = store.get(&self.rec_chunk).await?;
+            Ok(Arc::clone(&self.view))
+        }
+        async fn open_record_view(
+            &self,
+            store: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            manifest: &ManifestRef,
+        ) -> Result<ProtectedView> {
+            let _ = store.get(&manifest.object).await?;
+            let _ = store.get(&self.rec_chunk).await?;
+            Ok(Arc::clone(&self.view))
+        }
+    }
+    struct UnsharedPageView {
+        obj: ObjectRef,
+    }
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointView for UnsharedPageView {
+        fn packed(&self) -> bool {
+            false
+        }
+        fn page_count(&self) -> usize {
+            1
+        }
+        fn page_key_bounds(&self, _: usize) -> (&str, &str) {
+            ("a", "z")
+        }
+        fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+            false
+        }
+        fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+            CanonicalPageIdentity {
+                object: std::borrow::Cow::Borrowed(&self.obj),
+                watermark: 1,
+                first: "a",
+                last: "z",
+                bytes: self.obj.bytes,
+                summary: None,
+            }
+        }
+        fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+            None
+        }
+        fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+            None
+        }
+        async fn read_page(&self, store: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+            let _ = store.get(&self.obj).await?;
+            Ok(Records::new())
+        }
+        async fn read_centroid_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_centroid_page_with_budget(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedDecodedCentroidPageBudget,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_rerank_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<Vec<VersionedDocument>> {
+            unreachable!()
+        }
+        async fn read_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: usize,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_rerank_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_candidate_batch(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: s3v_index::Encoding,
+        ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+            unreachable!()
+        }
+    }
+    let unshared_entered = Arc::new(tokio::sync::Notify::new());
+    let unshared_release = Arc::new(tokio::sync::Notify::new());
+    let rec_only = ObjectRef {
+        key: "checkpoints/unshared/record-dir/0".into(),
+        sha256: "4".repeat(64),
+        bytes: 333,
+    };
+    let page_only = ObjectRef {
+        key: "checkpoints/unshared/page-0".into(),
+        sha256: "5".repeat(64),
+        bytes: 222,
+    };
+    let unshared_view: ProtectedView = Arc::new(UnsharedPageView {
+        obj: page_only.clone(),
+    });
+    let unshared_cache = SnapshotCache::new(
+        128 * 1024,
+        Arc::new(UnsharedFactory {
+            rec_chunk: rec_only.clone(),
+            view: Arc::clone(&unshared_view),
+        }),
+        Arc::new(UnitObserver),
+    );
+    assert!(!unshared_cache.share_checkpoint_loads);
+    assert!(!unshared_cache.cache_packed_pages);
+    let unshared_chunk_store = ChunkStore {
+        rec_chunk: rec_only.clone(),
+        cent_chunk: page_only,
+        gate_key: rec_only.key.clone(),
+        entered: Arc::clone(&unshared_entered),
+        release: Arc::clone(&unshared_release),
+    };
+    for phase in 0..3 {
+        let mut fut = match phase {
+            0 => Box::pin(async {
+                unshared_cache
+                    .packed_manifest(&unshared_chunk_store, chunk_ckpt.clone())
+                    .await
+                    .map(|_| ())
+            }) as futures::future::BoxFuture<'_, Result<()>>,
+            1 => Box::pin(async {
+                unshared_cache
+                    .packed_record_manifest(&unshared_chunk_store, chunk_ckpt.clone())
+                    .await
+                    .map(|_| ())
+            }),
+            _ => Box::pin(async {
+                unshared_cache
+                    .canonical_view_for_planning(&unshared_chunk_store, &chunk_ckpt)
+                    .await
+                    .map(|_| ())
+            }),
+        };
+        let poll = futures::poll!(&mut fut);
+        assert!(
+            poll.is_pending(),
+            "phase {phase} should be pending, got {poll:?}"
+        );
+        assert_eq!(unshared_cache.cold_hydration.encoded_bytes.used(), 333);
+        unshared_release.notify_waiters();
+        fut.await.unwrap();
+        assert_eq!(unshared_cache.cold_hydration.encoded_bytes.used(), 0);
+    }
+    let page_gate_store = ChunkStore {
+        rec_chunk: rec_only,
+        cent_chunk: unshared_view.page_identity(0).object.into_owned(),
+        gate_key: "checkpoints/unshared/page-0".into(),
+        entered: Arc::clone(&unshared_entered),
+        release: Arc::clone(&unshared_release),
+    };
+    let mut page_fut = Box::pin(unshared_cache.packed_page(
+        &page_gate_store,
+        &chunk_ckpt,
+        unshared_view.as_ref(),
+        0,
+    ));
+    assert!(futures::poll!(&mut page_fut).is_pending());
+    assert_eq!(unshared_cache.cold_hydration.encoded_bytes.used(), 222);
+    assert_eq!(
+        unshared_cache
+            .cold_hydration
+            .encoded_bytes
+            .non_metadata_used(),
+        222
+    );
+    unshared_release.notify_waiters();
+    page_fut.await.unwrap();
+    assert_eq!(unshared_cache.cold_hydration.encoded_bytes.used(), 0);
+}
+
+#[tokio::test]
+async fn centroid_page_coalesces_concurrent_cold_reads_and_shares_errors() {
+    use s3v_proto::{Metric, model::FORMAT_VERSION};
+    use std::sync::atomic::Ordering;
+
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 4,
+        metric: Metric::Cosine,
+    };
+    let ckpt = CheckpointKey::new(
+        IndexId {
+            tenant: "t-cp".into(),
+            index: "idx-cp".into(),
+        },
+        schema,
+        ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 1,
+            object: ObjectRef {
+                key: "checkpoints/1/manifest".into(),
+                sha256: "c".repeat(64),
+                bytes: 256,
+            },
+        },
+    );
+    let reference = ObjectRef {
+        key: "checkpoints/1/centroid-page-0".into(),
+        sha256: "d".repeat(64),
+        bytes: 512,
+    };
+
+    // Success path: concurrent callers issue a single read and share the TrackedArc.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let view = Arc::new(ColdHydrationMeterView {
+        obj: reference.clone(),
+        l1_bytes: 0,
+        delta_bytes: 0,
+        dir_bytes: 0,
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        centroid_reads: std::sync::atomic::AtomicUsize::new(0),
+        fail_centroid: false,
+    });
+    let cache = SnapshotCache::new(128 * 1024, Arc::new(NoopFactory), Arc::new(UnitObserver));
+    let blobs = EmptySnapshotRead;
+
+    let mut f1 = Box::pin(cache.centroid_page(&blobs, view.as_ref(), &ckpt, reference.clone()));
+    assert!(futures::poll!(&mut f1).is_pending());
+    let mut f2 = Box::pin(cache.centroid_page(&blobs, view.as_ref(), &ckpt, reference.clone()));
+    assert!(futures::poll!(&mut f2).is_pending());
+    assert_eq!(cache.cold_hydration.encoded_bytes.used(), 512);
+    release.notify_waiters();
+    let (r1, r2) = tokio::join!(f1, f2);
+    let p1 = r1.unwrap();
+    let p2 = r2.unwrap();
+    assert!(TrackedArc::ptr_eq(&p1, &p2));
+    assert_eq!(view.centroid_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(cache.cold_hydration.encoded_bytes.used(), 0);
+
+    // Error path: concurrent waiters share wrapped error and increment capacity telemetry once.
+    let mut err_cache =
+        SnapshotCache::new(128 * 1024, Arc::new(NoopFactory), Arc::new(UnitObserver));
+    err_cache.set_backend_capacity_classifier(is_custom_backend_capacity);
+    let err_view = Arc::new(ColdHydrationMeterView {
+        obj: reference.clone(),
+        l1_bytes: 0,
+        delta_bytes: 0,
+        dir_bytes: 0,
+        entered: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::clone(&release),
+        centroid_reads: std::sync::atomic::AtomicUsize::new(0),
+        fail_centroid: true,
+    });
+    let mut e1 =
+        Box::pin(err_cache.centroid_page(&blobs, err_view.as_ref(), &ckpt, reference.clone()));
+    assert!(futures::poll!(&mut e1).is_pending());
+    let mut e2 = Box::pin(err_cache.centroid_page(&blobs, err_view.as_ref(), &ckpt, reference));
+    assert!(futures::poll!(&mut e2).is_pending());
+    release.notify_waiters();
+    let (res1, res2) = tokio::join!(e1, e2);
+    let err1 = match res1 {
+        Ok(_) => panic!("expected error"),
+        Err(err) => err,
+    };
+    let err2 = match res2 {
+        Ok(_) => panic!("expected error"),
+        Err(err) => err,
+    };
+    assert!(matches!(
+        err1,
+        Error::Backend(ref src) if src.downcast_ref::<CustomBackendCapacityError>().is_some()
+    ));
+    assert!(matches!(
+        err2,
+        Error::Backend(ref src) if src.downcast_ref::<CustomBackendCapacityError>().is_some()
+    ));
+    assert_eq!(err_view.centroid_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(err_cache.stats().hydration_capacity_failures, 2);
+}
+
+struct StubRecordsAndViewFactory {
+    obj: ObjectRef,
+}
+
+#[async_trait::async_trait]
+impl ProtectedCheckpointFactory for StubRecordsAndViewFactory {
+    async fn original(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &IndexId,
+        _: &IndexSchema,
+        _: &ManifestRef,
+    ) -> Result<(Records, Option<TextArchiveData>)> {
+        unreachable!()
+    }
+    async fn records(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &IndexId,
+        _: &IndexSchema,
+        _: &ManifestRef,
+    ) -> Result<(Records, u64)> {
+        let mut records = Records::new();
+        records.insert(
+            "k".into(),
+            VersionedDocument {
+                sequence: 1,
+                document: Document {
+                    key: "k".into(),
+                    vector: vec![1.0, 0.0, 0.0, 0.0],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            },
+        );
+        Ok((records, 256))
+    }
+    async fn keys(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &IndexId,
+        _: &IndexSchema,
+        _: &ManifestRef,
+        _: &BTreeSet<&str>,
+    ) -> Result<Records> {
+        unreachable!()
+    }
+    async fn page(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &IndexId,
+        _: &IndexSchema,
+        _: &ManifestRef,
+        _: &str,
+        _: usize,
+        _: &BTreeSet<&str>,
+    ) -> Result<Records> {
+        unreachable!()
+    }
+    async fn open_view(
+        &self,
+        _: SnapshotReadRef<'_>,
+        _: &IndexId,
+        _: &IndexSchema,
+        _: &ManifestRef,
+    ) -> Result<ProtectedView> {
+        Ok(Arc::new(TestSummaryView {
+            packed: true,
+            has_delta: Some(false),
+            pages: Vec::new(),
+            obj: self.obj.clone(),
+        }))
+    }
+}
+
+#[tokio::test]
+async fn public_tracked_arcs_and_interner_key_bytes_stay_accurate_across_eviction() {
+    use s3v_proto::{Metric, model::FORMAT_VERSION};
+
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 4,
+        metric: Metric::Cosine,
+    };
+    let make_ckpt = |tenant: &str, idx: &str, seq: u64| {
+        CheckpointKey::new(
+            IndexId {
+                tenant: tenant.into(),
+                index: idx.into(),
+            },
+            schema.clone(),
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: seq,
+                indexed_through: seq,
+                object: ObjectRef {
+                    key: format!("checkpoints/{seq}/manifest"),
+                    sha256: format!("{seq:064x}"),
+                    bytes: 256,
+                },
+            },
+        )
+    };
+    let obj = ObjectRef {
+        key: "checkpoints/1/page".into(),
+        sha256: "e".repeat(64),
+        bytes: 128,
+    };
+    let cache = SnapshotCache::new(
+        256 * 1024,
+        Arc::new(StubRecordsAndViewFactory { obj: obj.clone() }),
+        Arc::new(UnitObserver),
+    );
+    let blobs = EmptySnapshotRead;
+
+    let ckpt_a = make_ckpt("t-pinned", "idx-a", 1);
+    let ckpt_b = make_ckpt("t-pinned", "idx-b", 2);
+
+    let held_records = cache.load(&blobs, ckpt_a.clone()).await.unwrap();
+    let held_dir = cache.centroid_directory(&blobs, &ckpt_a).await.unwrap();
+    let interned = cache.intern_checkpoint_key(&ckpt_b);
+    let page = cache.centroid_pages.remember(
+        CheckpointPageKey {
+            checkpoint: Arc::clone(&interned),
+            object: obj,
+        },
+        CentroidPageData::from_records(Vec::new(), 64),
+        512,
+    );
+    drop(interned);
+
+    let before_evict = cache.stats();
+    assert!(before_evict.total_bytes > 0);
+    assert_eq!(before_evict.pinned_bytes, 0);
+    assert!(cache.checkpoint_key_interner.key_bytes() > 0);
+    assert!(before_evict.key_bytes >= cache.checkpoint_key_interner.key_bytes());
+
+    // Evicting tenant drops resident bytes to 0 while held TrackedArcs remain pinned.
+    assert!(cache.evict_tenant("t-pinned") >= 3);
+    let while_held = cache.stats();
+    assert_eq!(while_held.total_bytes, 0);
+    assert_eq!(while_held.pinned_bytes, while_held.live_bytes);
+    assert!(while_held.pinned_bytes > 0);
+    assert_eq!(cache.checkpoint_key_interner.len(), 0);
+    assert_eq!(cache.checkpoint_key_interner.key_bytes(), 0);
+
+    // Dropping one TrackedArc and unwrap_or_clone on the other releases all pinned/live bytes.
+    drop(held_dir);
+    let after_dir_drop = cache.stats();
+    assert!(after_dir_drop.pinned_bytes > 0);
+    assert!(after_dir_drop.pinned_bytes < while_held.pinned_bytes);
+
+    let owned_records = held_records.unwrap_or_clone();
+    assert_eq!(owned_records.len(), 1);
+    drop(page);
+    let after_all_drop = cache.stats();
+    assert_eq!(after_all_drop.live_bytes, 0);
+    assert_eq!(after_all_drop.pinned_bytes, 0);
+    assert_eq!(after_all_drop.key_bytes, 0);
+
+    // Verify evict_index and evict_indexes also prune dead interner entries.
+    let ckpt_c = make_ckpt("t-idx", "idx-c", 3);
+    let ckpt_d = make_ckpt("t-idx", "idx-d", 4);
+    let interned_c = cache.intern_checkpoint_key(&ckpt_c);
+    let interned_d = cache.intern_checkpoint_key(&ckpt_d);
+    let mut page_obj = ObjectRef {
+        key: "checkpoints/3/page".into(),
+        sha256: "f".repeat(64),
+        bytes: 64,
+    };
+    cache.centroid_pages.remember(
+        CheckpointPageKey {
+            checkpoint: Arc::clone(&interned_c),
+            object: page_obj.clone(),
+        },
+        CentroidPageData::from_records(Vec::new(), 64),
+        512,
+    );
+    page_obj.key = "checkpoints/4/page".into();
+    cache.centroid_pages.remember(
+        CheckpointPageKey {
+            checkpoint: Arc::clone(&interned_d),
+            object: page_obj,
+        },
+        CentroidPageData::from_records(Vec::new(), 64),
+        512,
+    );
+    drop((interned_c, interned_d));
+    assert_eq!(cache.checkpoint_key_interner.len(), 2);
+
+    assert_eq!(cache.evict_index(&ckpt_c.index), 1);
+    assert_eq!(cache.checkpoint_key_interner.len(), 1);
+    let id_set = std::collections::HashSet::from([&ckpt_d.index]);
+    assert_eq!(cache.evict_indexes(&id_set), 1);
+    assert_eq!(cache.checkpoint_key_interner.len(), 0);
+    assert_eq!(cache.checkpoint_key_interner.key_bytes(), 0);
+    assert_eq!(cache.stats().key_bytes, 0);
+}
+
+#[tokio::test]
+async fn packed_page_and_empty_tail_materialization_retain_tracked_guards_across_eviction() {
+    use s3v_proto::{Metric, model::FORMAT_VERSION};
+
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Euclidean,
+    };
+    let mut page_records = Records::new();
+    page_records.insert(
+        "doc-1".into(),
+        VersionedDocument {
+            sequence: 1,
+            document: Document {
+                key: "doc-1".into(),
+                vector: vec![1.0, 0.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        },
+    );
+    struct PackedPageFactory {
+        page_obj: ObjectRef,
+        records: Records,
+    }
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointFactory for PackedPageFactory {
+        async fn original(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, Option<TextArchiveData>)> {
+            unreachable!()
+        }
+        async fn records(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, u64)> {
+            Ok((self.records.clone(), self.page_obj.bytes))
+        }
+        async fn keys(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &str,
+            _: usize,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn open_view(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<ProtectedView> {
+            Ok(Arc::new(PackedPageTestView {
+                obj: self.page_obj.clone(),
+                records: self.records.clone(),
+            }))
+        }
+    }
+    struct PackedPageTestView {
+        obj: ObjectRef,
+        records: Records,
+    }
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointView for PackedPageTestView {
+        fn packed(&self) -> bool {
+            true
+        }
+        fn page_count(&self) -> usize {
+            1
+        }
+        fn page_key_bounds(&self, _: usize) -> (&str, &str) {
+            ("doc-1", "doc-1")
+        }
+        fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+            true
+        }
+        fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+            CanonicalPageIdentity {
+                object: std::borrow::Cow::Borrowed(&self.obj),
+                watermark: 1,
+                first: "doc-1",
+                last: "doc-1",
+                bytes: self.obj.bytes,
+                summary: None,
+            }
+        }
+        fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+            None
+        }
+        fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+            None
+        }
+        async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+            Ok(self.records.clone())
+        }
+        async fn read_centroid_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_centroid_page_with_budget(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedDecodedCentroidPageBudget,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_rerank_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<Vec<VersionedDocument>> {
+            unreachable!()
+        }
+        async fn read_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: usize,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_rerank_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_candidate_batch(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: s3v_index::Encoding,
+        ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+            unreachable!()
+        }
+    }
+
+    let page_obj = ObjectRef {
+        key: "checkpoints/1/page-0".into(),
+        sha256: "d".repeat(64),
+        bytes: 256,
+    };
+    let manifest_ref = ManifestRef {
+        format_version: FORMAT_VERSION,
+        generation: 1,
+        indexed_through: 1,
+        object: ObjectRef {
+            key: "checkpoints/1/manifest".into(),
+            sha256: "c".repeat(64),
+            bytes: 128,
+        },
+    };
+    let id = IndexId {
+        tenant: "t-retained".into(),
+        index: "idx-retained".into(),
+    };
+    let ckpt = CheckpointKey::new(id.clone(), schema.clone(), manifest_ref.clone());
+    let factory = Arc::new(PackedPageFactory {
+        page_obj: page_obj.clone(),
+        records: page_records.clone(),
+    });
+    let mut cache = SnapshotCache::new(512 * 1024, factory.clone(), Arc::new(UnitObserver));
+    cache.cache_packed_pages = true;
+    let blobs = EmptySnapshotRead;
+    let view = PackedPageTestView {
+        obj: page_obj,
+        records: page_records,
+    };
+
+    let held_page = cache.packed_page(&blobs, &ckpt, &view, 0).await.unwrap();
+    let wal_budget = SharedWalBatchBudget::new(Arc::new(UnitObserver));
+    let snapshot = Snapshot {
+        schema,
+        cursor: 1,
+        wal_floor: 1,
+        manifest: Some(manifest_ref),
+        slot_cut: None,
+        wal: Vec::new(),
+    };
+    let cpu = Arc::new(Semaphore::new(2));
+    let (_, held_materialized) = materialize_vector_snapshot(
+        &blobs,
+        factory.as_ref(),
+        &id,
+        snapshot,
+        cpu,
+        Some(&cache),
+        &wal_budget,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert!(cache.evict_tenant("t-retained") >= 2);
+    let evicted = cache.stats();
+    assert_eq!(evicted.total_bytes, 0);
+    assert!(evicted.pinned_bytes > 0);
+    assert_eq!(evicted.pinned_bytes, evicted.live_bytes);
+
+    drop(held_page);
+    let after_page = cache.stats();
+    assert!(after_page.pinned_bytes > 0);
+    assert!(after_page.pinned_bytes < evicted.pinned_bytes);
+
+    drop(held_materialized);
+    let after_all = cache.stats();
+    assert_eq!(after_all.pinned_bytes, 0);
+    assert_eq!(after_all.live_bytes, 0);
 }

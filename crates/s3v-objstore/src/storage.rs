@@ -144,19 +144,19 @@ fn current_snapshot_pending_wait() -> Option<Duration> {
 
 /// Allow snapshot selection to wait briefly per immutable GET for shared pending
 /// capacity. Foreground and checkpoint callers share the same bounded waiters.
-pub async fn with_snapshot_pending_wait<T>(wait: Duration, future: impl Future<Output = T>) -> T {
-    if wait.is_zero() {
-        future.await
+pub fn with_snapshot_pending_wait<T>(
+    wait: Duration,
+    future: impl Future<Output = T>,
+) -> impl Future<Output = T> {
+    let overrides = if wait.is_zero() {
+        IoContext::default()
     } else {
-        scope_io_context(
-            IoContext {
-                snapshot_pending_wait: Some(wait),
-                ..Default::default()
-            },
-            future,
-        )
-        .await
-    }
+        IoContext {
+            snapshot_pending_wait: Some(wait),
+            ..Default::default()
+        }
+    };
+    scope_io_context(overrides, future)
 }
 
 /// Limit reserved admission to canonical WAL slots read by this checkpoint job.
@@ -589,6 +589,16 @@ pub trait StorageObserver: Send + Sync {
 
     fn observe_checkpoint_disk_cache(&self, _operation: &'static str, _outcome: &'static str) {}
     fn set_checkpoint_disk_cache_gauge(&self, _kind: &'static str, _value: u64) {}
+    fn observe_disk_cache_write(
+        &self,
+        _mode: &'static str,
+        _bytes: u64,
+        _writeback: std::time::Duration,
+    ) {
+    }
+    fn set_disk_cache_dirty_bytes(&self, _bytes: u64) {}
+    fn observe_disk_cache_fadvise(&self, _operation: &'static str, _bytes: u64, _ok: bool) {}
+    fn observe_disk_cache_insert_bypass(&self, _reason: &'static str) {}
     fn observe_immutable_hedge(&self, _outcome: HedgeOutcome) {}
 
     /// Observe only local active-permit acquisition, not provider execution or
@@ -610,6 +620,7 @@ pub trait StorageReadObserver: Send + Sync {
 
 pub struct ObjectStoreBlob {
     backend: Arc<dyn ObjectStore>,
+    foreground_backend: Option<Arc<dyn ObjectStore>>,
     conditional_backend: Arc<dyn ObjectStore>,
     conditional_blobs: bool,
     spaces_etags: bool,
@@ -730,6 +741,7 @@ impl ObjectStoreBlob {
         conditional: Arc<dyn ObjectStore>,
     ) -> Self {
         self.backend = reads;
+        self.foreground_backend = None;
         self.conditional_backend = conditional;
         self
     }
@@ -811,6 +823,7 @@ impl ObjectStoreBlob {
         let io_budget = ImmutableIoBudget::default();
         Self {
             conditional_backend: Arc::clone(&backend),
+            foreground_backend: None,
             conditional_blobs: false,
             spaces_etags: false,
             backend,
@@ -857,6 +870,7 @@ impl ObjectStoreBlob {
         let io_budget = ImmutableIoBudget::with_concurrency(concurrency)?;
         Ok(Self {
             conditional_backend: Arc::clone(&backend),
+            foreground_backend: None,
             conditional_blobs: false,
             spaces_etags: false,
             backend,
@@ -1002,6 +1016,7 @@ impl ObjectStoreBlob {
     pub fn for_inventory(&self) -> Self {
         Self {
             backend: self.backend.clone(),
+            foreground_backend: self.foreground_backend.clone(),
             conditional_backend: self.conditional_backend.clone(),
             conditional_blobs: self.conditional_blobs,
             spaces_etags: self.spaces_etags,

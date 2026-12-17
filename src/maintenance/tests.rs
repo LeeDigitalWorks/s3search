@@ -1390,7 +1390,7 @@ async fn quiet_query_progresses_after_hot_waiters_cancel_and_expire() {
         .unwrap_err();
     assert!(matches!(
         error,
-        Error::Dependency(message) if message == "object read deadline exceeded"
+        Error::Capacity(message) if message == "object read admission exhausted"
     ));
     assert_eq!(budget.active_owner().available_permits(), 0);
     assert_eq!(budget.pending_owner().available_permits(), 1);
@@ -1555,7 +1555,7 @@ async fn quiet_query_progresses_while_hot_waiters_cancel_and_expire() {
         .unwrap_err();
     assert!(matches!(
         error,
-        Error::Dependency(message) if message == "object read deadline exceeded"
+        Error::Capacity(message) if message == "object read admission exhausted"
     ));
     assert_eq!(budget.active_owner().available_permits(), 0);
     assert_eq!(budget.pending_owner().available_permits(), 1);

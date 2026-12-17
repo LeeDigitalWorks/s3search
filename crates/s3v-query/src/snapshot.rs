@@ -6,7 +6,7 @@ use s3v_proto::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     hash::{Hash, Hasher},
-    sync::{Arc, Mutex, Weak, atomic::Ordering::Relaxed},
+    sync::{Arc, Mutex, atomic::Ordering::Relaxed},
     time::Duration,
 };
 #[cfg(test)]
@@ -93,12 +93,13 @@ pub(crate) use prepared_query::active_prepared_query;
 pub use prepared_query::{
     PreparedVectorQuery, with_prepared_vector_query, with_skip_matched_records,
 };
-pub use read_cache::{CacheScope, CheckpointKey};
 pub(in crate::snapshot) use read_cache::{
-    CachedCandidateBatch, CachedRerankPage, CheckpointPageKey, CheckpointPageKeyRef,
-    CheckpointPointKey, CheckpointPointKeyRef, FilteredPage, FilteredPageKey, LiveWalBatches,
-    ReadCache, ResetEvictingFlag, WalKey,
+    CacheKeyCharge, CachedCandidateBatch, CachedRerankPage, CheckpointKeyInterner,
+    CheckpointPageKey, CheckpointPageKeyRef, CheckpointPointKey, CheckpointPointKeyRef,
+    FilteredPage, FilteredPageKey, LiveWalBatches, ReadCache, ResetEvictingFlag, WalKey,
+    WeakTrackedArc,
 };
+pub use read_cache::{CacheScope, CheckpointKey, TrackedArc};
 #[cfg(test)]
 pub(in crate::snapshot) use read_cache::{READ_CACHE_STRIPES, cache_stripe_index};
 pub use route_plan::{
@@ -133,15 +134,16 @@ pub struct SnapshotCache {
     metrics: Arc<dyn SnapshotObserver>,
     configured_budget: usize,
     byte_pool: Arc<read_cache::SharedSnapshotBytePool>,
+    checkpoint_key_interner: CheckpointKeyInterner,
     per_tenant_budget: Option<usize>,
     checkpoints: ReadCache<CheckpointKey, Records>,
-    checkpoint_loads: CoalescedLoads<CheckpointKey, Records>,
+    checkpoint_loads: CoalescedLoads<CheckpointKey, TrackedArc<Records>>,
     share_checkpoint_loads: bool,
     cache_packed_pages: bool,
     packed_manifests: ReadCache<CheckpointKey, Option<ProtectedView>>,
-    packed_manifest_loads: CoalescedLoads<CheckpointKey, Option<ProtectedView>>,
+    packed_manifest_loads: CoalescedLoads<CheckpointKey, TrackedArc<Option<ProtectedView>>>,
     packed_pages: ReadCache<CheckpointPageKey, Records>,
-    packed_page_loads: CoalescedLoads<CheckpointPageKey, Records>,
+    packed_page_loads: CoalescedLoads<CheckpointPageKey, TrackedArc<Records>>,
     packed_point_records: ReadCache<CheckpointPointKey, Option<Arc<VersionedDocument>>>,
     wal_loads: Option<WalLoads>,
     live_wal: Option<LiveWalBatches>,
@@ -156,25 +158,32 @@ pub struct SnapshotCache {
     replayed: Option<ReadCache<replay_cache::ReplayKey, replay_cache::ReplayOverlay>>,
     centroids: ReadCache<CheckpointKey, s3v_index::Centroids>,
     centroid_directories: ReadCache<CheckpointKey, ProtectedView>,
-    centroid_directory_loads: CoalescedLoads<CheckpointKey, ProtectedView>,
+    centroid_directory_loads: CoalescedLoads<CheckpointKey, TrackedArc<ProtectedView>>,
     centroid_pages: ReadCache<CheckpointPageKey, CentroidPageData>,
+    centroid_page_loads: CoalescedLoads<CheckpointPageKey, TrackedArc<CentroidPageData>>,
     compact_candidates: ReadCache<CheckpointPageKey, CachedCandidateBatch>,
-    compact_candidate_loads: CoalescedLoads<CheckpointPageKey, CachedCandidateBatch>,
+    compact_candidate_loads: CoalescedLoads<CheckpointPageKey, TrackedArc<CachedCandidateBatch>>,
     compact_rerank_pages: ReadCache<CheckpointPageKey, CachedRerankPage>,
     derived_filter_bytes: Arc<std::sync::atomic::AtomicUsize>,
-    compact_rerank_loads: CoalescedLoads<CheckpointPageKey, CachedRerankPage>,
+    compact_rerank_loads: CoalescedLoads<CheckpointPageKey, TrackedArc<CachedRerankPage>>,
     compact_rerank_two_hit: parking_lot::Mutex<lru::LruCache<CheckpointPageKey, u8>>,
     compact_wave_scratch: parking_lot::Mutex<Vec<compact_search::CompactWaveScratch>>,
+    compact_wave_scratch_bytes: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) columnar_rerank_indexes: ColumnarRerankIndexCache,
     hierarchical_l1_partitions: ReadCache<HierarchicalPartitionKey, HierarchicalL1Partition>,
     hierarchical_l1_partition_loads:
-        CoalescedLoads<HierarchicalPartitionKey, HierarchicalL1Partition>,
+        CoalescedLoads<HierarchicalPartitionKey, TrackedArc<HierarchicalL1Partition>>,
     delta_overlays: ReadCache<CheckpointKey, replay_cache::ReplayOverlay>,
-    delta_overlay_loads: CoalescedLoads<CheckpointKey, replay_cache::ReplayOverlay>,
+    delta_overlay_loads: CoalescedLoads<CheckpointKey, TrackedArc<replay_cache::ReplayOverlay>>,
     centroid_page_scratch: SharedCentroidPageScratchBudget,
     decoded_centroid_pages: SharedDecodedCentroidPageBudget,
     centroid_reads: Semaphore,
     centroid_read_window: usize,
+    cold_hydration: cache::ColdHydrationBudget,
+    backend_capacity_classifier:
+        Option<fn(&(dyn std::error::Error + Send + Sync + 'static)) -> bool>,
+    hydration_capacity_failures: Arc<std::sync::atomic::AtomicU64>,
+    hydration_dependency_failures: Arc<std::sync::atomic::AtomicU64>,
     candidate_decode: Arc<Semaphore>,
     candidate_decode_limit: usize,
     centroid_scoring_cpu_wait: Duration,
@@ -202,7 +211,7 @@ mod tenant_scope_tests;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct HierarchicalPartitionKey {
-    pub(super) checkpoint: CheckpointKey,
+    pub(super) checkpoint: Arc<CheckpointKey>,
     pub(super) l0: usize,
 }
 
@@ -213,6 +222,12 @@ impl CacheScope for HierarchicalPartitionKey {
 
     fn index_id(&self) -> &IndexId {
         &self.checkpoint.index
+    }
+}
+
+impl CacheKeyCharge for HierarchicalPartitionKey {
+    fn heap_bytes(&self) -> usize {
+        0
     }
 }
 
@@ -233,7 +248,7 @@ impl Hash for HierarchicalPartitionKeyRef<'_> {
 impl read_cache::KeyEquivalent<HierarchicalPartitionKey> for HierarchicalPartitionKeyRef<'_> {
     #[inline]
     fn equivalent(&self, key: &HierarchicalPartitionKey) -> bool {
-        self.checkpoint == &key.checkpoint && self.l0 == key.l0
+        self.checkpoint == key.checkpoint.as_ref() && self.l0 == key.l0
     }
 
     #[inline]

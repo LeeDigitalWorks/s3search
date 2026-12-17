@@ -5,6 +5,10 @@ use std::collections::BTreeMap;
 struct Observations {
     events: Mutex<BTreeMap<(&'static str, &'static str), usize>>,
     gauges: Mutex<BTreeMap<&'static str, u64>>,
+    writes: Mutex<Vec<(&'static str, u64, Duration)>>,
+    dirty_bytes: Mutex<Vec<u64>>,
+    fadvise: Mutex<Vec<(&'static str, u64, bool)>>,
+    bypasses: Mutex<Vec<&'static str>>,
 }
 
 impl StorageObserver for Observations {
@@ -23,6 +27,31 @@ impl StorageObserver for Observations {
     fn set_checkpoint_disk_cache_gauge(&self, kind: &'static str, value: u64) {
         self.gauges.lock().unwrap().insert(kind, value);
     }
+
+    fn observe_disk_cache_write(
+        &self,
+        mode: &'static str,
+        bytes: u64,
+        writeback: std::time::Duration,
+    ) {
+        self.writes.lock().unwrap().push((mode, bytes, writeback));
+    }
+
+    fn set_disk_cache_dirty_bytes(&self, bytes: u64) {
+        self.dirty_bytes.lock().unwrap().push(bytes);
+    }
+
+    fn observe_disk_cache_fadvise(&self, operation: &'static str, bytes: u64, ok: bool) {
+        self.fadvise.lock().unwrap().push((operation, bytes, ok));
+    }
+
+    fn observe_disk_cache_insert_bypass(&self, reason: &'static str) {
+        self.bypasses.lock().unwrap().push(reason);
+    }
+}
+
+fn digest_key(sha256: &str) -> DigestKey {
+    policy::parse_digest_hex(sha256).unwrap()
 }
 
 fn fixture(bytes: &'static [u8]) -> (ObjectRef, Bytes) {
@@ -371,7 +400,7 @@ async fn capacity_busy_corrupt_and_missing_outcomes_are_bounded() {
         .lock()
         .unwrap()
         .entries
-        .peek(&first.sha256)
+        .peek(&digest_key(&first.sha256))
         .unwrap()
         .file
         .to_path_buf();
@@ -529,8 +558,8 @@ async fn persistent_disk_cache_survives_restart_cleans_orphans_and_rejects_corru
             shrunk.get(&second_ref).await,
             CacheReadOutcome::Hit(second_bytes)
         );
-        assert!(!entry_blob_path(&entries_dir, &first_ref.sha256, 1).exists());
-        assert!(entry_blob_path(&entries_dir, &second_ref.sha256, 2).exists());
+        assert!(!entry_blob_path(&entries_dir, &digest_key(&first_ref.sha256), 1).exists());
+        assert!(entry_blob_path(&entries_dir, &digest_key(&second_ref.sha256), 2).exists());
     }
 
     // Tampering with manifest.v1 invalidates the manifest cleanly and cleans old blobs.
@@ -879,29 +908,6 @@ async fn pread_concurrent_parallel_reads_succeed_with_identical_bytes() {
     }
 }
 
-#[test]
-fn sequential_fadvise_threshold_checks_boundaries() {
-    let cases = [
-        ("zero_bytes", 0, false),
-        ("one_byte", 1, false),
-        (
-            "just_below_threshold",
-            FADVISE_SEQUENTIAL_MIN_BYTES - 1,
-            false,
-        ),
-        ("at_threshold", FADVISE_SEQUENTIAL_MIN_BYTES, true),
-        (
-            "just_above_threshold",
-            FADVISE_SEQUENTIAL_MIN_BYTES + 1,
-            true,
-        ),
-        ("u64_max", u64::MAX, true),
-    ];
-    for (case_name, len, expected) in cases {
-        assert_eq!(should_advise_sequential(len), expected, "{case_name}");
-    }
-}
-
 #[tokio::test]
 async fn pread_large_object_above_fadvise_threshold_returns_exact_bytes() {
     let root = tempfile::tempdir().unwrap();
@@ -910,8 +916,7 @@ async fn pread_large_object_above_fadvise_threshold_returns_exact_bytes() {
         minimum_available_bytes: 0,
     };
     let cache = CiphertextCache::new(root.path(), limits, None).unwrap();
-    let (reference, expected) =
-        sized_ciphertext_fixture(FADVISE_SEQUENTIAL_MIN_BYTES as usize + 17, 0x91);
+    let (reference, expected) = sized_ciphertext_fixture(128 * 1024 + 17, 0x91);
     assert_eq!(
         cache.insert(&reference, expected.clone()).await,
         CacheWriteOutcome::Stored
@@ -925,7 +930,7 @@ fn parse_manifest_zero_copy_checksum_accepts_valid_and_rejects_corrupt() {
         ManifestEntry {
             queue: policy::ManifestQueue::S3Main,
             hits: 2,
-            digest: "a".repeat(64),
+            digest: [0xaa; 32],
             charge: MIN_ENTRY_CHARGE,
             generation: 7,
             stored_bytes: Some(MIN_ENTRY_CHARGE - 17),
@@ -934,7 +939,7 @@ fn parse_manifest_zero_copy_checksum_accepts_valid_and_rejects_corrupt() {
         ManifestEntry {
             queue: policy::ManifestQueue::S3Small,
             hits: 0,
-            digest: "b".repeat(64),
+            digest: [0xbb; 32],
             charge: MIN_ENTRY_CHARGE * 2,
             generation: 8,
             stored_bytes: Some(MIN_ENTRY_CHARGE + 123),
@@ -992,17 +997,17 @@ fn s3_fifo_remember_duplicate_non_lru_digest_does_not_evict_unrelated_ghost_entr
     let mut fifo = policy::S3Fifo::new(10 * 4096);
     assert_eq!(fifo.main_target(), 16_384 + 20_480);
 
-    let digest_a = "a".repeat(64);
-    let digest_b = "b".repeat(64);
+    let digest_a = [0xaa; 32];
+    let digest_b = [0xbb; 32];
 
-    fifo.remember(digest_a.clone(), 16_384);
-    fifo.remember(digest_b.clone(), 20_480);
+    fifo.remember(digest_a, 16_384);
+    fifo.remember(digest_b, 20_480);
     assert_eq!(fifo.ghost_bytes(), 36_864);
     assert_eq!(fifo.ghost_len(), 2);
 
     // Re-remembering non-LRU digest B at a full ghost budget must remove B's
     // prior charge before capacity trimming so A is not evicted.
-    fifo.remember(digest_b.clone(), 20_480);
+    fifo.remember(digest_b, 20_480);
     assert_eq!(fifo.ghost_charge(&digest_a), Some(16_384));
     assert_eq!(fifo.ghost_charge(&digest_b), Some(20_480));
     assert_eq!(fifo.ghost_len(), 2);
@@ -1205,13 +1210,14 @@ async fn persistent_reload_rejects_offline_truncated_or_extended_blobs_and_suppo
         let (legacy_w_ext_ref, legacy_w_ext_bytes) = sized_ciphertext_fixture(4620, 0x68);
         let (legacy_w_flip_ref, legacy_w_flip_bytes) = sized_ciphertext_fixture(4630, 0x69);
 
-        let m_path = entry_blob_path(&entries_dir, &legacy_m_ref.sha256, 1);
-        let m_zero_path = entry_blob_path(&entries_dir, &legacy_m_zero_ref.sha256, 2);
-        let m_ext_path = entry_blob_path(&entries_dir, &legacy_m_ext_ref.sha256, 3);
-        let w_path = entry_blob_path(&entries_dir, &legacy_w_ref.sha256, 4);
-        let w_trunc_path = entry_blob_path(&entries_dir, &legacy_w_trunc_ref.sha256, 5);
-        let w_ext_path = entry_blob_path(&entries_dir, &legacy_w_ext_ref.sha256, 6);
-        let w_flip_path = entry_blob_path(&entries_dir, &legacy_w_flip_ref.sha256, 7);
+        let m_path = entry_blob_path(&entries_dir, &digest_key(&legacy_m_ref.sha256), 1);
+        let m_zero_path = entry_blob_path(&entries_dir, &digest_key(&legacy_m_zero_ref.sha256), 2);
+        let m_ext_path = entry_blob_path(&entries_dir, &digest_key(&legacy_m_ext_ref.sha256), 3);
+        let w_path = entry_blob_path(&entries_dir, &digest_key(&legacy_w_ref.sha256), 4);
+        let w_trunc_path =
+            entry_blob_path(&entries_dir, &digest_key(&legacy_w_trunc_ref.sha256), 5);
+        let w_ext_path = entry_blob_path(&entries_dir, &digest_key(&legacy_w_ext_ref.sha256), 6);
+        let w_flip_path = entry_blob_path(&entries_dir, &digest_key(&legacy_w_flip_ref.sha256), 7);
 
         std::fs::write(&m_path, &legacy_m_bytes).unwrap();
         std::fs::write(&m_zero_path, b"").unwrap();
@@ -1361,7 +1367,7 @@ async fn persistent_reload_rejects_offline_truncated_or_extended_blobs_and_suppo
         let (_, parsed_manifest) = persistence::parse_manifest(manifest_body.as_bytes())
             .expect("manifest checksum valid; malformed rows skipped");
         assert_eq!(parsed_manifest.len(), 1);
-        assert_eq!(parsed_manifest[0].digest, valid_digest);
+        assert_eq!(parsed_manifest[0].digest, digest_key(&valid_digest));
         assert_eq!(parsed_manifest[0].stored_bytes, Some(max_object));
 
         let ok_wal_digest = "f".repeat(64);
@@ -1503,7 +1509,8 @@ async fn retained_digest_bindings_survive_eviction_and_clear_on_modern_reinsert(
 
         let legacy_bytes = payload_for(0x44);
         let legacy_ref = ref_for("k/legacy", &legacy_bytes);
-        let legacy_blob = persistence::entry_blob_path(&entries_dir, &legacy_ref.sha256, 1);
+        let legacy_blob =
+            persistence::entry_blob_path(&entries_dir, &digest_key(&legacy_ref.sha256), 1);
         std::fs::write(&legacy_blob, &legacy_bytes).unwrap();
         let charge = legacy_ref.bytes.next_multiple_of(MIN_ENTRY_CHARGE);
         let mut legacy_manifest = format!(
@@ -1581,12 +1588,12 @@ async fn retained_digest_bindings_survive_eviction_and_clear_on_modern_reinsert(
 fn restore_manifest_unconditionally_clears_persisted_header_digest() {
     let mut entries = policy::Entries::new(MIN_ENTRY_CHARGE * 8);
     let root = tempfile::tempdir().unwrap();
-    let digest = "a".repeat(64);
+    let digest = [0xaa; 32];
     entries.restore_manifest(
         policy::ManifestEntry {
             queue: policy::ManifestQueue::S3Small,
             hits: 1,
-            digest: digest.clone(),
+            digest,
             charge: MIN_ENTRY_CHARGE * 2,
             generation: 1,
             stored_bytes: Some(5120),
@@ -1695,9 +1702,12 @@ fn legacy_reload_deduplicates_and_bounds_physical_verification_across_manifest_w
         let (removed_ref, removed_bytes) = fixture(0x22);
         let (flipped_ref, flipped_bytes) = fixture(0x33);
 
-        let valid_path = persistence::entry_blob_path(&entries_dir, &valid_ref.sha256, 1);
-        let removed_path = persistence::entry_blob_path(&entries_dir, &removed_ref.sha256, 2);
-        let flipped_path = persistence::entry_blob_path(&entries_dir, &flipped_ref.sha256, 3);
+        let valid_path =
+            persistence::entry_blob_path(&entries_dir, &digest_key(&valid_ref.sha256), 1);
+        let removed_path =
+            persistence::entry_blob_path(&entries_dir, &digest_key(&removed_ref.sha256), 2);
+        let flipped_path =
+            persistence::entry_blob_path(&entries_dir, &digest_key(&flipped_ref.sha256), 3);
         std::fs::write(&valid_path, &valid_bytes).unwrap();
         std::fs::write(&removed_path, &removed_bytes).unwrap();
         let mut bad_bytes = flipped_bytes.to_vec();
@@ -1745,15 +1755,26 @@ fn legacy_reload_deduplicates_and_bounds_physical_verification_across_manifest_w
             &wal_path,
             MIN_ENTRY_CHARGE * 64,
             1024,
+            None,
         )
         .unwrap();
 
         assert_eq!(verify_calls, 2);
-        let surviving = state.entries.peek(&valid_ref.sha256).unwrap();
+        let surviving = state.entries.peek(&digest_key(&valid_ref.sha256)).unwrap();
         assert!(surviving.digest_verified);
         assert_eq!(surviving.stored_bytes, Some(valid_ref.bytes));
-        assert!(state.entries.peek(&removed_ref.sha256).is_none());
-        assert!(state.entries.peek(&flipped_ref.sha256).is_none());
+        assert!(
+            state
+                .entries
+                .peek(&digest_key(&removed_ref.sha256))
+                .is_none()
+        );
+        assert!(
+            state
+                .entries
+                .peek(&digest_key(&flipped_ref.sha256))
+                .is_none()
+        );
         assert!(valid_path.exists());
         assert!(!removed_path.exists());
         assert!(!flipped_path.exists());
@@ -1769,8 +1790,10 @@ fn legacy_reload_deduplicates_and_bounds_physical_verification_across_manifest_w
 
         let (evicted_ref, evicted_bytes) = fixture(0x44);
         let (survivor_ref, survivor_bytes) = fixture(0x55);
-        let evicted_path = persistence::entry_blob_path(&entries_dir, &evicted_ref.sha256, 1);
-        let survivor_path = persistence::entry_blob_path(&entries_dir, &survivor_ref.sha256, 2);
+        let evicted_path =
+            persistence::entry_blob_path(&entries_dir, &digest_key(&evicted_ref.sha256), 1);
+        let survivor_path =
+            persistence::entry_blob_path(&entries_dir, &digest_key(&survivor_ref.sha256), 2);
         std::fs::write(&evicted_path, &evicted_bytes).unwrap();
         std::fs::write(&survivor_path, &survivor_bytes).unwrap();
 
@@ -1794,12 +1817,21 @@ fn legacy_reload_deduplicates_and_bounds_physical_verification_across_manifest_w
             &wal_path,
             charge,
             1024,
+            None,
         )
         .unwrap();
 
         assert_eq!(verify_calls, 1);
-        assert!(state.entries.peek(&evicted_ref.sha256).is_none());
-        let survivor = state.entries.peek(&survivor_ref.sha256).unwrap();
+        assert!(
+            state
+                .entries
+                .peek(&digest_key(&evicted_ref.sha256))
+                .is_none()
+        );
+        let survivor = state
+            .entries
+            .peek(&digest_key(&survivor_ref.sha256))
+            .unwrap();
         assert!(survivor.digest_verified);
         assert!(!evicted_path.exists());
         assert!(survivor_path.exists());
@@ -1955,6 +1987,7 @@ async fn disk_range_backend_partial_error_and_invalid_later_range() {
             &seek_lock,
             case.specs,
             &bytes_read,
+            None,
         )
         .unwrap_err();
         assert!(
@@ -2053,17 +2086,17 @@ fn write_manifest_atomic_and_load_persistent_state_round_trip() {
     let (ref_wal, bytes_wal) = make_blob(0x33, 4096);
 
     std::fs::write(
-        persistence::entry_blob_path(&entries_dir, &ref_a.sha256, 1),
+        persistence::entry_blob_path(&entries_dir, &digest_key(&ref_a.sha256), 1),
         &bytes_a,
     )
     .unwrap();
     std::fs::write(
-        persistence::entry_blob_path(&entries_dir, &ref_b.sha256, 2),
+        persistence::entry_blob_path(&entries_dir, &digest_key(&ref_b.sha256), 2),
         &bytes_b,
     )
     .unwrap();
     std::fs::write(
-        persistence::entry_blob_path(&entries_dir, &ref_wal.sha256, 5),
+        persistence::entry_blob_path(&entries_dir, &digest_key(&ref_wal.sha256), 5),
         &bytes_wal,
     )
     .unwrap();
@@ -2074,7 +2107,7 @@ fn write_manifest_atomic_and_load_persistent_state_round_trip() {
         policy::ManifestEntry {
             queue: policy::ManifestQueue::S3Small,
             hits: 1,
-            digest: ref_a.sha256.clone(),
+            digest: digest_key(&ref_a.sha256),
             charge: MIN_ENTRY_CHARGE,
             generation: 1,
             stored_bytes: Some(ref_a.bytes),
@@ -2083,7 +2116,7 @@ fn write_manifest_atomic_and_load_persistent_state_round_trip() {
         policy::ManifestEntry {
             queue: policy::ManifestQueue::S3Main,
             hits: 2,
-            digest: ref_b.sha256.clone(),
+            digest: digest_key(&ref_b.sha256),
             charge: MIN_ENTRY_CHARGE * 2,
             generation: 2,
             stored_bytes: Some(ref_b.bytes),
@@ -2093,14 +2126,14 @@ fn write_manifest_atomic_and_load_persistent_state_round_trip() {
 
     let manifest_path = cache_dir.join(MANIFEST_FILE);
     let wal_path = cache_dir.join(MANIFEST_WAL_FILE);
-    persistence::write_manifest_atomic(&cache_dir, &manifest_path, 10, &snapshot).unwrap();
+    persistence::write_manifest_atomic(&cache_dir, &manifest_path, 10, &snapshot, None).unwrap();
 
     let wal_op = WalOp::Insert {
         op_seq: 11,
         entry: policy::ManifestEntry {
             queue: policy::ManifestQueue::S3Small,
             hits: 0,
-            digest: ref_wal.sha256.clone(),
+            digest: digest_key(&ref_wal.sha256),
             charge: MIN_ENTRY_CHARGE,
             generation: 5,
             stored_bytes: Some(ref_wal.bytes),
@@ -2116,32 +2149,534 @@ fn write_manifest_atomic_and_load_persistent_state_round_trip() {
         &wal_path,
         MIN_ENTRY_CHARGE * 16,
         1024,
+        None,
     )
     .unwrap();
 
     assert_eq!(state.entries.len(), 3);
+    state.entries.assert_metadata_accounting_parity();
     assert_eq!(state.charged, MIN_ENTRY_CHARGE * 4);
     assert_eq!(state.next_op_seq, 12);
     assert_eq!(next_gen, 6);
 
-    let res_a = state.entries.peek(&ref_a.sha256).unwrap();
+    let res_a = state.entries.peek(&digest_key(&ref_a.sha256)).unwrap();
     assert!(!res_a.digest_verified);
     assert_eq!(res_a.stored_bytes, Some(ref_a.bytes));
     assert_eq!(res_a.header_sha256, None);
     assert_eq!(res_a.charge, MIN_ENTRY_CHARGE);
     assert_eq!(res_a.generation, 1);
 
-    let res_b = state.entries.peek(&ref_b.sha256).unwrap();
+    let res_b = state.entries.peek(&digest_key(&ref_b.sha256)).unwrap();
     assert!(!res_b.digest_verified);
     assert_eq!(res_b.stored_bytes, Some(ref_b.bytes));
     assert_eq!(res_b.header_sha256, None);
     assert_eq!(res_b.charge, MIN_ENTRY_CHARGE * 2);
     assert_eq!(res_b.generation, 2);
 
-    let res_wal = state.entries.peek(&ref_wal.sha256).unwrap();
+    let res_wal = state.entries.peek(&digest_key(&ref_wal.sha256)).unwrap();
     assert!(!res_wal.digest_verified);
     assert_eq!(res_wal.stored_bytes, Some(ref_wal.bytes));
     assert_eq!(res_wal.header_sha256, None);
     assert_eq!(res_wal.charge, MIN_ENTRY_CHARGE);
     assert_eq!(res_wal.generation, 5);
+}
+
+#[tokio::test]
+async fn ephemeral_and_persistent_start_insert_run_writeback_fadvise_and_dirty_budget_bypass() {
+    for (mode_name, persistent) in [("ephemeral", false), ("persistent", true)] {
+        let root = tempfile::tempdir().unwrap();
+        let obs = Arc::new(Observations::default());
+        let mut cache = CiphertextCache::new_with_options(
+            root.path(),
+            CheckpointDiskCacheLimits {
+                capacity_bytes: MIN_ENTRY_CHARGE * 16,
+                minimum_available_bytes: 0,
+            },
+            Some(obs.clone()),
+            4,
+            persistent,
+        )
+        .unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = tokio::sync::mpsc::unbounded_channel();
+        Arc::get_mut(&mut cache)
+            .unwrap()
+            .gate_writes_for_test(entered_tx, release_rx);
+
+        let (reference, bytes) = sized_ciphertext_fixture(5000, 0x41);
+        let handle = cache.start_insert(&reference, bytes.clone(), None).unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("insert must reach write_gate after finish_blob_write");
+
+        // While the write is in flight, dirty bytes are tracked and exceed-budget inserts bypass cleanly.
+        assert_eq!(
+            cache.pending_write_bytes.load(Ordering::Acquire),
+            bytes.len() as u64,
+            "{mode_name}"
+        );
+        assert!(
+            obs.dirty_bytes
+                .lock()
+                .unwrap()
+                .contains(&(bytes.len() as u64)),
+            "{mode_name}"
+        );
+        cache
+            .pending_write_bytes
+            .store(MAX_PENDING_DISK_WRITE_BYTES - 10, Ordering::Release);
+        let (bypass_ref, bypass_bytes) = sized_ciphertext_fixture(64, 0x42);
+        let bypass = cache.start_insert(&bypass_ref, bypass_bytes, None);
+        assert!(
+            matches!(bypass, Err(CacheWriteOutcome::Busy)),
+            "{mode_name}"
+        );
+        assert_eq!(
+            obs.bypasses.lock().unwrap().as_slice(),
+            &["dirty_budget"],
+            "{mode_name}"
+        );
+        cache
+            .pending_write_bytes
+            .store(bytes.len() as u64, Ordering::Release);
+
+        drop(release_tx);
+        assert_eq!(handle.await.unwrap(), CacheWriteOutcome::Stored);
+        cache.idle().await;
+        assert_eq!(
+            cache.pending_write_bytes.load(Ordering::Acquire),
+            0,
+            "{mode_name}"
+        );
+        assert_eq!(
+            obs.dirty_bytes.lock().unwrap().last().copied(),
+            Some(0),
+            "{mode_name}"
+        );
+        assert!(
+            obs.writes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|&(mode, n, _)| mode == mode_name && n == bytes.len() as u64),
+            "{mode_name}"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let expected_aligned = (bytes.len() as u64).next_multiple_of(super::kernel_page_size());
+            assert!(
+                obs.fadvise
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|&(op, n, ok)| op == "write" && n == expected_aligned && ok),
+                "{mode_name}"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(obs.fadvise.lock().unwrap().is_empty(), "{mode_name}");
+    }
+
+    // Verify oversized, over_capacity, busy, and reserve bypass reasons.
+    let root = tempfile::tempdir().unwrap();
+    let obs = Arc::new(Observations::default());
+    let mut cache = CiphertextCache::new(
+        root.path(),
+        CheckpointDiskCacheLimits {
+            capacity_bytes: MIN_ENTRY_CHARGE - 1,
+            minimum_available_bytes: 0,
+        },
+        Some(obs.clone()),
+    )
+    .unwrap();
+    let (small_ref, small_bytes) = sized_ciphertext_fixture(128, 0x43);
+    assert_eq!(
+        cache.insert(&small_ref, small_bytes.clone()).await,
+        CacheWriteOutcome::OverCapacity
+    );
+
+    Arc::get_mut(&mut cache).unwrap().limits.capacity_bytes = MIN_ENTRY_CHARGE * 8;
+    Arc::get_mut(&mut cache)
+        .unwrap()
+        .limits
+        .minimum_available_bytes = u64::MAX;
+    assert_eq!(
+        cache.insert(&small_ref, small_bytes.clone()).await,
+        CacheWriteOutcome::Reserve
+    );
+
+    Arc::get_mut(&mut cache)
+        .unwrap()
+        .limits
+        .minimum_available_bytes = 0;
+    let occupied = cache.operations.clone().try_acquire_many_owned(8).unwrap();
+    assert_eq!(
+        cache.insert(&small_ref, small_bytes).await,
+        CacheWriteOutcome::Busy
+    );
+    drop(occupied);
+
+    let mut oversized_raw = vec![0x55; MAX_OBJECT_BYTES + 1];
+    oversized_raw[..4].copy_from_slice(b"S3SE");
+    let oversized_bytes = Bytes::from(oversized_raw);
+    let oversized_ref = ObjectRef {
+        key: "k/oversized".to_owned(),
+        bytes: oversized_bytes.len() as u64,
+        sha256: checksum(&oversized_bytes),
+    };
+    assert_eq!(
+        cache.insert(&oversized_ref, oversized_bytes).await,
+        CacheWriteOutcome::Oversized
+    );
+
+    let bypasses = obs.bypasses.lock().unwrap().clone();
+    assert_eq!(
+        bypasses,
+        vec!["over_capacity", "reserve", "busy", "oversized"]
+    );
+}
+
+#[tokio::test]
+async fn get_verified_and_verify_legacy_blob_content_run_fadvise_on_success_and_error() {
+    let root = tempfile::tempdir().unwrap();
+    let obs = Arc::new(Observations::default());
+    let cache = CiphertextCache::new(
+        root.path(),
+        CheckpointDiskCacheLimits {
+            capacity_bytes: MIN_ENTRY_CHARGE * 8,
+            minimum_available_bytes: 0,
+        },
+        Some(obs.clone()),
+    )
+    .unwrap();
+
+    let (reference, expected) = sized_ciphertext_fixture(5000, 0x61);
+    assert_eq!(
+        cache.insert(&reference, expected.clone()).await,
+        CacheWriteOutcome::Stored
+    );
+
+    // Tamper payload so checksum verification fails after read; fadvise("read", ...) still runs.
+    let cached_path = cache.cached_file(&reference).unwrap();
+    let mut tampered = expected.to_vec();
+    tampered[64] ^= 0xff;
+    std::fs::write(&cached_path, tampered).unwrap();
+    obs.fadvise.lock().unwrap().clear();
+    assert_eq!(cache.get(&reference).await, CacheReadOutcome::Corrupt);
+    #[cfg(target_os = "linux")]
+    let expected_aligned = (expected.len() as u64).next_multiple_of(super::kernel_page_size());
+    #[cfg(target_os = "linux")]
+    assert!(
+        obs.fadvise
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|&(op, n, ok)| op == "read" && n == expected_aligned && ok)
+    );
+    #[cfg(not(target_os = "linux"))]
+    assert!(obs.fadvise.lock().unwrap().is_empty());
+
+    // Direct legacy verification also runs fadvise on both valid and corrupt/mismatched blobs.
+    let legacy_path = root.path().join("legacy.blob");
+    let (legacy_ref, legacy_bytes) = sized_ciphertext_fixture(4500, 0x62);
+    std::fs::write(&legacy_path, &legacy_bytes).unwrap();
+    let legacy_digest = digest_key(&legacy_ref.sha256);
+    let charge = legacy_ref.bytes.next_multiple_of(MIN_ENTRY_CHARGE);
+    obs.fadvise.lock().unwrap().clear();
+    assert!(persistence::verify_legacy_blob_content(
+        &legacy_path,
+        legacy_ref.bytes,
+        &legacy_digest,
+        charge,
+        Some(obs.as_ref()),
+    ));
+    #[cfg(target_os = "linux")]
+    let legacy_aligned = legacy_ref.bytes.next_multiple_of(super::kernel_page_size());
+    #[cfg(target_os = "linux")]
+    assert!(
+        obs.fadvise
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|&(op, n, ok)| op == "legacy_verify" && n == legacy_aligned && ok)
+    );
+    #[cfg(not(target_os = "linux"))]
+    assert!(obs.fadvise.lock().unwrap().is_empty());
+
+    let mut corrupt_legacy = legacy_bytes.to_vec();
+    corrupt_legacy[10] ^= 0xaa;
+    std::fs::write(&legacy_path, corrupt_legacy).unwrap();
+    obs.fadvise.lock().unwrap().clear();
+    assert!(!persistence::verify_legacy_blob_content(
+        &legacy_path,
+        legacy_ref.bytes,
+        &legacy_digest,
+        charge,
+        Some(obs.as_ref()),
+    ));
+    #[cfg(target_os = "linux")]
+    assert!(
+        obs.fadvise
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|&(op, n, ok)| op == "legacy_verify" && n == legacy_aligned && ok)
+    );
+    #[cfg(not(target_os = "linux"))]
+    assert!(obs.fadvise.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn s3_fifo_digest_keys_ghost_cap_metadata_gauges_and_persistent_recovery() {
+    let valid_hex = "0123456789abcdef".repeat(4);
+    let parsed = policy::parse_digest_hex(&valid_hex).expect("valid lowercase 64-hex");
+    assert_eq!(policy::format_digest_hex(&parsed), valid_hex);
+    assert!(policy::parse_digest_hex(&valid_hex.to_ascii_uppercase()).is_none());
+    assert!(policy::parse_digest_hex(&"a".repeat(63)).is_none());
+    assert!(policy::parse_digest_hex(&"g".repeat(64)).is_none());
+
+    // Entries ghost metadata cap evicts oldest ghost entries and accounts for metadata bytes.
+    let mut entries = policy::Entries::new(MIN_ENTRY_CHARGE * 16);
+    entries.set_max_ghost_metadata_bytes(policy::GHOST_SLOT_METADATA_BYTES * 2);
+    let root = tempfile::tempdir().unwrap();
+    let d1 = [0x11; 32];
+    let d2 = [0x22; 32];
+    let d3 = [0x33; 32];
+    let d4 = [0x44; 32];
+    for (idx, d) in [d1, d2, d3, d4].into_iter().enumerate() {
+        entries.insert(
+            d,
+            policy::Resident::new(
+                policy::CachedFile::Persistent(root.path().join(format!("blob-{idx}"))),
+                4096,
+                None,
+                MIN_ENTRY_CHARGE,
+                idx as u64 + 1,
+            ),
+        );
+    }
+    let meta_with_residents = entries.estimated_metadata_bytes();
+    assert!(meta_with_residents > 0);
+    for _ in 0..4 {
+        let _ = entries.evict();
+    }
+    assert_eq!(entries.ghost_len(), 2);
+    assert_eq!(
+        entries.estimated_metadata_bytes(),
+        policy::GHOST_SLOT_METADATA_BYTES * 2
+    );
+    // Oldest two ghost entries (d1, d2) were evicted; d3 & d4 remain and reinsert into Main.
+    let q1 = entries.insert(
+        d1,
+        policy::Resident::new(
+            policy::CachedFile::Persistent(root.path().join("re-1")),
+            4096,
+            None,
+            MIN_ENTRY_CHARGE,
+            10,
+        ),
+    );
+    assert_eq!(q1, policy::ManifestQueue::S3Small);
+    let q3 = entries.insert(
+        d3,
+        policy::Resident::new(
+            policy::CachedFile::Persistent(root.path().join("re-3")),
+            4096,
+            None,
+            MIN_ENTRY_CHARGE,
+            11,
+        ),
+    );
+    assert_eq!(q3, policy::ManifestQueue::S3Main);
+
+    // Invalid/non-canonical hex ObjectRef fails closed without hitting or inserting.
+    let cache_root = tempfile::tempdir().unwrap();
+    let obs = Arc::new(Observations::default());
+    let cache = CiphertextCache::new_with_options(
+        cache_root.path(),
+        CheckpointDiskCacheLimits {
+            capacity_bytes: MIN_ENTRY_CHARGE * 3,
+            minimum_available_bytes: 0,
+        },
+        Some(obs.clone()),
+        2,
+        true,
+    )
+    .unwrap();
+    let bad_ref = ObjectRef {
+        key: "k/bad".to_owned(),
+        bytes: 64,
+        sha256: "A".repeat(64),
+    };
+    assert!(!cache.contains(&bad_ref));
+    assert!(!cache.contains_digest(&bad_ref));
+    assert_eq!(cache.get(&bad_ref).await, CacheReadOutcome::Miss);
+    assert!(matches!(
+        cache.start_insert(&bad_ref, Bytes::from_static(b"S3SE-bad"), None),
+        Err(CacheWriteOutcome::Rejected)
+    ));
+
+    // Inserting past small-queue capacity populates ghost_entries and metadata_bytes gauges,
+    // and persistent restart recovers residents and gauges identically.
+    let mut stored_refs = Vec::new();
+    for tag in 1u8..=5 {
+        let (reference, bytes) = sized_ciphertext_fixture(MIN_ENTRY_CHARGE as usize, tag);
+        assert_eq!(
+            cache.insert(&reference, bytes.clone()).await,
+            CacheWriteOutcome::Stored
+        );
+        stored_refs.push((reference, bytes));
+    }
+    let gauges = obs.gauges.lock().unwrap().clone();
+    assert!(gauges["metadata_bytes"] > 0);
+    assert!(gauges["ghost_entries"] > 0);
+    assert!(cache.contains_digest(&stored_refs[4].0));
+    drop(cache);
+
+    let obs_restarted = Arc::new(Observations::default());
+    let restarted = CiphertextCache::new_with_options(
+        cache_root.path(),
+        CheckpointDiskCacheLimits {
+            capacity_bytes: MIN_ENTRY_CHARGE * 3,
+            minimum_available_bytes: 0,
+        },
+        Some(obs_restarted.clone()),
+        2,
+        true,
+    )
+    .unwrap();
+    let restarted_gauges = obs_restarted.gauges.lock().unwrap().clone();
+    assert_eq!(restarted_gauges["entries"], 3);
+    assert!(restarted_gauges["metadata_bytes"] > 0);
+    assert_eq!(restarted_gauges["ghost_entries"], 0);
+    for (reference, bytes) in &stored_refs[2..] {
+        assert_eq!(
+            restarted.get(reference).await,
+            CacheReadOutcome::Hit(bytes.clone())
+        );
+    }
+}
+
+#[test]
+fn pending_write_guard_restores_dirty_bytes_when_observer_panics() {
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    struct PanickingDirtyObserver {
+        panic_on_nonzero: AtomicBool,
+        panic_on_zero: AtomicBool,
+    }
+
+    impl StorageObserver for PanickingDirtyObserver {
+        fn observe_checkpoint_upload(&self, _bytes: u64) {}
+        fn observe_checkpoint_storage_read(&self, _source: &'static str, _bytes: u64) {}
+        fn observe_checkpoint_disk_cache(&self, _operation: &'static str, _outcome: &'static str) {}
+        fn set_checkpoint_disk_cache_gauge(&self, _kind: &'static str, _value: u64) {}
+        fn set_disk_cache_dirty_bytes(&self, bytes: u64) {
+            if bytes > 0 && self.panic_on_nonzero.load(AtomicOrdering::SeqCst) {
+                panic!("simulated observer panic during acquire");
+            }
+            if bytes == 0 && self.panic_on_zero.load(AtomicOrdering::SeqCst) {
+                panic!("simulated observer panic during drop");
+            }
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let observer = Arc::new(PanickingDirtyObserver {
+        panic_on_nonzero: AtomicBool::new(true),
+        panic_on_zero: AtomicBool::new(true),
+    });
+    let cache = CiphertextCache::new(
+        root.path(),
+        CheckpointDiskCacheLimits {
+            capacity_bytes: MIN_ENTRY_CHARGE * 4,
+            minimum_available_bytes: 0,
+        },
+        Some(observer.clone()),
+    )
+    .unwrap();
+
+    // Panic inside `observe_dirty_bytes()` during `try_acquire` unwinds through the already
+    // constructed `PendingWriteGuard`, cleanly restoring `pending_write_bytes` to 0 without
+    // aborting even if `Drop` also hits a panicking observer.
+    let acquire_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        PendingWriteGuard::try_acquire(&cache, 4096)
+    }));
+    assert!(acquire_res.is_err());
+    assert_eq!(cache.pending_write_bytes.load(Ordering::Acquire), 0);
+
+    // Succeed on acquire, panic on drop: `pending_write_bytes` still returns cleanly to 0.
+    observer
+        .panic_on_nonzero
+        .store(false, AtomicOrdering::SeqCst);
+    let guard = PendingWriteGuard::try_acquire(&cache, 8192).expect("acquire must succeed");
+    assert_eq!(cache.pending_write_bytes.load(Ordering::Acquire), 8192);
+    drop(guard);
+    assert_eq!(cache.pending_write_bytes.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn acquire_busy_slot_passes_permit_directly_into_disk_reads() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = CiphertextCache::new_with_options(
+        root.path(),
+        CheckpointDiskCacheLimits {
+            capacity_bytes: MIN_ENTRY_CHARGE * 4,
+            minimum_available_bytes: 0,
+        },
+        None,
+        1,
+        false,
+    )
+    .unwrap();
+    let (reference, encoded) = sized_ciphertext_fixture(4096, 0x7a);
+    let header_sha = Some([0x55; 32]);
+    assert_eq!(
+        cache
+            .start_insert(&reference, encoded.clone(), header_sha)
+            .unwrap()
+            .await
+            .unwrap(),
+        CacheWriteOutcome::Stored
+    );
+    cache.idle().await;
+
+    // Expired deadline returns None immediately.
+    let held = cache.operations.clone().try_acquire_owned().unwrap();
+    let expired_deadline = tokio::time::Instant::now() - Duration::from_millis(1);
+    assert!(cache.acquire_busy_slot(expired_deadline).await.is_none());
+
+    // Poll `acquire_busy_slot` until parked, release `held`, and pass the resulting single
+    // permit directly into `get_verified_with_permit` and `open_for_range_reads_with_permit`
+    // with zero spare permits available.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut slot_fut = std::pin::pin!(cache.acquire_busy_slot(deadline));
+    assert!(futures::poll!(&mut slot_fut).is_pending());
+    drop(held);
+    let permit = slot_fut
+        .await
+        .expect("acquire_busy_slot must yield the released permit");
+    assert_eq!(cache.operations.available_permits(), 0);
+    assert!(matches!(
+        cache.get_verified_with_permit(&reference, permit).await,
+        VerifiedCacheRead::Hit { ref bytes, .. } if bytes == &encoded
+    ));
+    assert_eq!(cache.operations.available_permits(), 1);
+
+    let held = cache.operations.clone().try_acquire_owned().unwrap();
+    let mut slot_fut = std::pin::pin!(cache.acquire_busy_slot(deadline));
+    assert!(futures::poll!(&mut slot_fut).is_pending());
+    drop(held);
+    let permit = slot_fut
+        .await
+        .expect("acquire_busy_slot must yield the released permit for range open");
+    assert_eq!(cache.operations.available_permits(), 0);
+    assert!(matches!(
+        cache
+            .open_for_range_reads_with_permit(&reference, true, permit)
+            .await,
+        super::OpenRangeReadOutcome::Hit(_)
+    ));
+    assert_eq!(cache.operations.available_permits(), 1);
 }

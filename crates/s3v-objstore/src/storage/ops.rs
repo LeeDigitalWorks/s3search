@@ -164,6 +164,21 @@ pub struct PrefixListingPage {
     pub has_more: bool,
 }
 
+async fn read_verified_disk_with_busy_wait(
+    disk: &Arc<ciphertext_cache::CiphertextCache>,
+    reference: &ObjectRef,
+    busy_deadline: tokio::time::Instant,
+) -> VerifiedCacheRead {
+    let outcome = disk.get_verified(reference).await;
+    if matches!(outcome, VerifiedCacheRead::Busy)
+        && disk.contains_digest(reference)
+        && let Some(permit) = disk.acquire_busy_slot(busy_deadline).await
+    {
+        return disk.get_verified_with_permit(reference, permit).await;
+    }
+    outcome
+}
+
 impl ObjectStoreBlob {
     /// Read exact original encrypted bytes without minting mutation or copy
     /// authority. Envelope framing and original index/path are checked; callers
@@ -399,11 +414,11 @@ impl ObjectStoreBlob {
     async fn delete_aged_path(&self, path: &Path, now_ms: u64) -> Result<()> {
         let deadline = tokio::time::Instant::now() + self.timeout;
         let _admission = self.delete_admission(deadline).await?;
+        let _permit = self
+            .acquire_active_at(deadline)
+            .await
+            .map_err(|error| error.into_error(|| Error::UnknownOutcome))?;
         tokio::time::timeout_at(deadline, async {
-            let _permit = self
-                .acquire_active_at(deadline)
-                .await
-                .map_err(|error| error.into_error(|| Error::UnknownOutcome))?;
             let key_lock = self.writes.acquire(path.as_ref());
             let _write = immutable_write_lock(key_lock.mutex()).await;
             let meta = match self.backend.head(path).await {
@@ -435,12 +450,10 @@ impl ObjectStoreBlob {
         let path = deletion_path(id, reference)?;
         let _admission = self.try_pending_admission()?;
         let deadline = tokio::time::Instant::now() + self.timeout;
+        let _permit = self.acquire_active_at(deadline).await.map_err(|error| {
+            error.into_error(|| Error::Capacity("object read admission exhausted".into()))
+        })?;
         tokio::time::timeout_at(deadline, async {
-            let _permit = self.acquire_active_at(deadline).await.map_err(|error| {
-                error.into_error(|| {
-                    Error::Dependency("encrypted ciphertext read deadline exceeded".into())
-                })
-            })?;
             let encoded = self.read_encoded_once(&path).await?;
             if let Some(bytes) = &encoded {
                 self.validate_recovered_ciphertext(id, reference, bytes)?;
@@ -457,11 +470,20 @@ impl ObjectStoreBlob {
         }
     }
 
+    pub(super) fn cold_read_backend(&self) -> &Arc<dyn ObjectStore> {
+        if current_pending_lane() == PendingLane::Query {
+            self.foreground_backend.as_ref().unwrap_or(&self.backend)
+        } else {
+            &self.backend
+        }
+    }
+
     async fn read_encoded(
         &self,
         path: &Path,
         expected_bytes: Option<u64>,
     ) -> Result<Option<Bytes>> {
+        let backend = self.cold_read_backend();
         let foreground_query = matches!(
             current_io_owner(),
             Some(IoOwner::HotQuery | IoOwner::QuietQuery | IoOwner::PointRead)
@@ -471,10 +493,10 @@ impl ObjectStoreBlob {
             .filter(|_| foreground_query)
             .and_then(|delay| self.hedge_policy.effective_delay(delay, expected_bytes))
         else {
-            return self.read_encoded_once(path).await;
+            return self.read_encoded_once_on(backend, path).await;
         };
         self.hedge_policy.record_eligible();
-        let primary = self.read_encoded_once(path);
+        let primary = self.read_encoded_once_on(backend, path);
         tokio::pin!(primary);
         tokio::select! {
             res = &mut primary => return res,
@@ -500,7 +522,7 @@ impl ObjectStoreBlob {
         };
         let hedge = async move {
             let _permit = hedge_permit;
-            self.read_encoded_once(path).await
+            self.read_encoded_once_on(backend, path).await
         };
         tokio::pin!(hedge);
         enum HedgeWinner {
@@ -538,8 +560,16 @@ impl ObjectStoreBlob {
     }
 
     async fn read_encoded_once(&self, path: &Path) -> Result<Option<Bytes>> {
+        self.read_encoded_once_on(&self.backend, path).await
+    }
+
+    async fn read_encoded_once_on(
+        &self,
+        backend: &Arc<dyn ObjectStore>,
+        path: &Path,
+    ) -> Result<Option<Bytes>> {
         let mut timer = ProviderTimer::at(ProviderCall::ImmutableRead, path.as_ref());
-        let response = match self.backend.get(path).await {
+        let response = match backend.get(path).await {
             Ok(response) => response,
             Err(object_store::Error::NotFound { .. }) => return Ok(None),
             Err(error) => {
@@ -642,10 +672,10 @@ impl ObjectStoreBlob {
         deadline: tokio::time::Instant,
         _admission: Tracked<PendingPermit>,
     ) -> Result<Option<(ObjectRef, Bytes)>> {
+        let _permit = self.acquire_active_at(deadline).await.map_err(|error| {
+            error.into_error(|| Error::Capacity("object read admission exhausted".into()))
+        })?;
         tokio::time::timeout_at(deadline, async {
-            let _permit = self.acquire_active_at(deadline).await.map_err(|error| {
-                error.into_error(|| Error::Dependency("slot object read deadline exceeded".into()))
-            })?;
             let Some(encoded) = self.read_encoded_once(&path).await? else {
                 return Ok(None);
             };
@@ -686,8 +716,11 @@ impl ObjectStoreBlob {
         );
     }
 
+    #[cfg(test)]
     pub(super) async fn read_committed(&self, path: &Path, reference: &ObjectRef) -> Result<Bytes> {
-        self.read_committed_inner(path, reference, true).await
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        self.read_committed_inner(path, reference, true, deadline, None)
+            .await
     }
 
     async fn read_committed_inner(
@@ -695,6 +728,8 @@ impl ObjectStoreBlob {
         path: &Path,
         reference: &ObjectRef,
         try_disk: bool,
+        deadline: tokio::time::Instant,
+        busy_deadline: Option<tokio::time::Instant>,
     ) -> Result<Bytes> {
         let protected_checkpoint =
             self.codec.is_some() && reference.key.split('/').nth(5) == Some("checkpoints");
@@ -704,7 +739,11 @@ impl ObjectStoreBlob {
             None
         };
         if try_disk && let Some(disk) = disk {
-            match disk.get_verified(reference).await {
+            let busy_deadline = busy_deadline
+                .unwrap_or_else(|| ciphertext_cache::CiphertextCache::busy_wait_deadline(deadline));
+            let read_outcome =
+                read_verified_disk_with_busy_wait(disk, reference, busy_deadline).await;
+            match read_outcome {
                 VerifiedCacheRead::Hit {
                     bytes: encoded,
                     resident_id,
@@ -907,11 +946,11 @@ impl ObjectStoreBlob {
             ));
         }
         let path = checked_path(&prepared.reference.key)?;
+        let _permit = self
+            .acquire_active_at(deadline)
+            .await
+            .map_err(|error| error.into_error(|| Error::UnknownOutcome))?;
         tokio::time::timeout_at(deadline, async {
-            let _permit = self
-                .acquire_active_at(deadline)
-                .await
-                .map_err(|error| error.into_error(|| Error::UnknownOutcome))?;
             let key_lock = self.writes.acquire(path.as_ref());
             let _write = immutable_write_lock(key_lock.mutex()).await;
             self.publish_prepared_locked(&_permit, &_write, &prepared, &path, create_first)
@@ -983,11 +1022,11 @@ impl BlobStore for ObjectStoreBlob {
         let path = deletion_path(id, reference)?;
         let deadline = tokio::time::Instant::now() + self.timeout;
         let _admission = self.delete_admission(deadline).await?;
+        let _permit = self
+            .acquire_active_at(deadline)
+            .await
+            .map_err(|error| error.into_error(|| Error::UnknownOutcome))?;
         tokio::time::timeout_at(deadline, async {
-            let _permit = self
-                .acquire_active_at(deadline)
-                .await
-                .map_err(|error| error.into_error(|| Error::UnknownOutcome))?;
             // Unique immutable namespaces are never reused after retirement.
             // Publication waits for the active permit before this mutex, matching deletion.
             let key_lock = self.writes.acquire(path.as_ref());
@@ -1066,11 +1105,13 @@ impl BlobStore for ObjectStoreBlob {
         let deadline = tokio::time::Instant::now() + self.timeout;
         let _admission = self.get_admission(deadline, &reference.key).await?;
         let path = validate_object_ref_for_read(reference)?;
+        let _permit = self.acquire_active_at(deadline).await.map_err(|error| {
+            error.into_error(|| Error::Capacity("object read admission exhausted".into()))
+        })?;
         tokio::time::timeout_at(deadline, async {
-            let _permit = self.acquire_active_at(deadline).await.map_err(|error| {
-                error.into_error(|| Error::Dependency("object read deadline exceeded".into()))
-            })?;
-            let encoded = self.read_committed(&path, reference).await?;
+            let encoded = self
+                .read_committed_inner(&path, reference, true, deadline, None)
+                .await?;
             self.decrypt_committed_payload(&reference.key, encoded, deadline)
                 .await
         })
@@ -1118,10 +1159,10 @@ impl BlobStore for ObjectStoreBlob {
         let deadline = tokio::time::Instant::now() + self.timeout;
         let _admission = self.get_admission(deadline, &reference.key).await?;
         let path = validate_object_ref_for_read(reference)?;
+        let _permit = self.acquire_active_at(deadline).await.map_err(|error| {
+            error.into_error(|| Error::Capacity("object read admission exhausted".into()))
+        })?;
         tokio::time::timeout_at(deadline, async {
-            let _permit = self.acquire_active_at(deadline).await.map_err(|error| {
-                error.into_error(|| Error::Dependency("object read deadline exceeded".into()))
-            })?;
             let protected_checkpoint =
                 self.codec.is_some() && reference.key.split('/').nth(5) == Some("checkpoints");
             let disk = if protected_checkpoint {
@@ -1129,18 +1170,26 @@ impl BlobStore for ObjectStoreBlob {
             } else {
                 None
             };
+            let busy_deadline =
+                disk.map(|_| ciphertext_cache::CiphertextCache::busy_wait_deadline(deadline));
             let mut try_whole_disk_get = self.codec.is_none();
             let mut allow_remote_sparse = true;
             let mut expected_header_sha256: Option<[u8; 32]> = None;
             let mut legacy_resident_id: Option<u64> = None;
-            if let (Some(disk), Some(codec)) = (disk, &self.codec) {
-                match disk
-                    .open_for_range_reads(
-                        reference,
-                        codec.requires_verified_header_for_disk_ranges(),
-                    )
-                    .await
+            if let (Some(disk), Some(codec), Some(busy_deadline)) =
+                (disk, &self.codec, busy_deadline)
+            {
+                let require_header = codec.requires_verified_header_for_disk_ranges();
+                let mut open_outcome = disk.open_for_range_reads(reference, require_header).await;
+                if matches!(open_outcome, OpenRangeReadOutcome::Busy(_))
+                    && disk.contains_digest(reference)
+                    && let Some(permit) = disk.acquire_busy_slot(busy_deadline).await
                 {
+                    open_outcome = disk
+                        .open_for_range_reads_with_permit(reference, require_header, permit)
+                        .await;
+                }
+                match open_outcome {
                     OpenRangeReadOutcome::Hit(disk_backend) => {
                         expected_header_sha256 = disk_backend.header_sha256();
                         let context = encryption_context(&reference.key)?;
@@ -1247,8 +1296,13 @@ impl BlobStore for ObjectStoreBlob {
                     }
                 }
             }
-            if try_whole_disk_get && let Some(disk) = disk {
-                match disk.get_verified(reference).await {
+            if try_whole_disk_get
+                && let Some(disk) = disk
+                && let Some(busy_deadline) = busy_deadline
+            {
+                let read_outcome =
+                    read_verified_disk_with_busy_wait(disk, reference, busy_deadline).await;
+                match read_outcome {
                     VerifiedCacheRead::Hit {
                         bytes: encoded,
                         resident_id,
@@ -1288,7 +1342,7 @@ impl BlobStore for ObjectStoreBlob {
             }
             if allow_remote_sparse && let Some(codec) = &self.codec {
                 let context = encryption_context(&reference.key)?;
-                let encoded_store = CountingReadStore::new(Arc::clone(&self.backend));
+                let encoded_store = CountingReadStore::new(Arc::clone(self.cold_read_backend()));
                 if let Some(slices) = codec
                     .decrypt_ranges_with_deadline(
                         &context,
@@ -1313,7 +1367,13 @@ impl BlobStore for ObjectStoreBlob {
                 }
             }
             let encoded = self
-                .read_committed_inner(&path, reference, !try_whole_disk_get)
+                .read_committed_inner(
+                    &path,
+                    reference,
+                    !try_whole_disk_get,
+                    deadline,
+                    busy_deadline,
+                )
                 .await?;
             let plaintext = self
                 .decrypt_committed_payload(&reference.key, encoded, deadline)

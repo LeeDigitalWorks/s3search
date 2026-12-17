@@ -1,7 +1,8 @@
 //! Protected 2-level hierarchical IVF query execution over lazy L1 partitions.
 use super::{
     CheckpointKey, HierarchicalL1Partition, ProtectedCheckpointView, Records, SnapshotCache,
-    SnapshotReadRef, compact_search, compact_workspace, replay_cache::ReplayOverlay, route_plan,
+    SnapshotReadRef, TrackedArc, compact_search, compact_workspace, replay_cache::ReplayOverlay,
+    route_plan,
 };
 use crate::{CentroidQuery, Result, SearchHit, snapshot::MaterializationTiming};
 use futures::{FutureExt, StreamExt, TryStreamExt};
@@ -22,19 +23,25 @@ tokio::task_local! {
 }
 
 /// Scope an explicit hierarchical `L0` probe count for `search_centroid_snapshot*` calls.
-pub async fn with_hierarchical_l0_probes<F>(l0_probes: usize, future: F) -> F::Output
+pub fn with_hierarchical_l0_probes<F>(
+    l0_probes: usize,
+    future: F,
+) -> impl std::future::Future<Output = F::Output>
 where
     F: std::future::Future,
 {
-    HIERARCHICAL_L0_PROBES.scope(l0_probes, future).await
+    HIERARCHICAL_L0_PROBES.scope(l0_probes, future)
 }
 
 /// Scope an explicit `compact_rerank` limit for unfiltered or filtered hierarchical snapshot searches.
-pub async fn with_compact_rerank_override<F>(rerank: usize, future: F) -> F::Output
+pub fn with_compact_rerank_override<F>(
+    rerank: usize,
+    future: F,
+) -> impl std::future::Future<Output = F::Output>
 where
     F: std::future::Future,
 {
-    COMPACT_RERANK_OVERRIDE.scope(rerank, future).await
+    COMPACT_RERANK_OVERRIDE.scope(rerank, future)
 }
 
 pub(super) fn active_l0_probes(explicit: Option<usize>) -> usize {
@@ -67,7 +74,7 @@ pub async fn search_hierarchical_snapshot(
         schema: snapshot.schema.clone(),
         manifest,
     };
-    let directory = cache.centroid_directory(blobs, &key).await?;
+    let directory = cache.centroid_directory_tracked(blobs, &key).await?;
     if !directory.has_hierarchical_l0_centers() {
         return Ok(None);
     }
@@ -272,7 +279,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                 initial_distances.as_deref().unwrap_or(&[]),
                 request,
                 rerank_limit,
-                Arc::clone(&overlay),
+                overlay.clone(),
                 timing.as_deref_mut(),
             )
             .await?;
@@ -305,7 +312,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                     initial_distances.as_deref().unwrap_or(&[]),
                     request,
                     expanded_rerank,
-                    Arc::clone(&overlay),
+                    overlay.clone(),
                     timing.as_deref_mut(),
                 )
                 .await?;
@@ -318,7 +325,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                 );
             }
             if best_hits.len() < request.top_k && next_l0 < l0_order.len() {
-                let empty_overlay = Arc::new(ReplayOverlay {
+                let empty_overlay = TrackedArc::untracked(ReplayOverlay {
                     changed: overlay.changed.clone(),
                     records: Records::new(),
                 });
@@ -362,7 +369,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                         wave_distances.as_deref().unwrap_or(&[]),
                         wave_request,
                         expanded_rerank,
-                        Arc::clone(&empty_overlay),
+                        empty_overlay.clone(),
                         timing.as_deref_mut(),
                     )
                     .await?;
@@ -394,13 +401,13 @@ pub(super) async fn search_hierarchical_snapshot_observed(
         cpu.clone(),
         &initial_clusters,
         request,
-        Arc::clone(&overlay),
+        overlay.clone(),
         timing.as_deref_mut(),
     )
     .await?;
 
     if request.filter.is_some() && best_hits.len() < request.top_k && next_l0 < l0_order.len() {
-        let empty_overlay = Arc::new(ReplayOverlay {
+        let empty_overlay = TrackedArc::untracked(ReplayOverlay {
             changed: overlay.changed.clone(),
             records: Records::new(),
         });
@@ -432,7 +439,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                 cpu.clone(),
                 &wave_clusters,
                 wave_request,
-                Arc::clone(&empty_overlay),
+                empty_overlay.clone(),
                 timing.as_deref_mut(),
             )
             .await?;
@@ -588,7 +595,7 @@ async fn load_l1_partitions(
     directory: &dyn ProtectedCheckpointView,
     key: &CheckpointKey,
     ordinals: &[usize],
-) -> Result<Vec<Arc<HierarchicalL1Partition>>> {
+) -> Result<Vec<TrackedArc<HierarchicalL1Partition>>> {
     if ordinals.is_empty() {
         return Ok(Vec::new());
     }
@@ -620,7 +627,7 @@ type EligibleClusterSelection<'a> = (
 );
 
 fn collect_eligible_clusters<'a>(
-    partitions: &'a [Arc<HierarchicalL1Partition>],
+    partitions: &'a [TrackedArc<HierarchicalL1Partition>],
     filter: Option<&s3v_filter::Filter>,
 ) -> Vec<&'a Cluster> {
     let total_clusters: usize = partitions.iter().map(|p| p.clusters.len()).sum();
@@ -724,7 +731,7 @@ fn flat_partition_distances(
 }
 
 fn collect_eligible_clusters_with_rotations<'a>(
-    partitions: &'a [Arc<HierarchicalL1Partition>],
+    partitions: &'a [TrackedArc<HierarchicalL1Partition>],
     rotation_dim: usize,
     coordinates: &[f64],
     prepared_f32: Option<&[f32]>,
@@ -1957,7 +1964,7 @@ mod tests {
         };
         let coords = vec![0.3_f64; 16];
         let q_f32: Vec<f32> = coords.iter().map(|&v| v as f32).collect();
-        let partitions = [partition];
+        let partitions = [TrackedArc::from(partition)];
 
         // 2/12 clusters match (<= 25%): exercises FlatCentersF32 subset distance kernel.
         let (sel_clusters, _, _, sel_dists) = collect_eligible_clusters_with_rotations(

@@ -1645,7 +1645,7 @@ mod tests {
         for obj in &ann_objs {
             cache_ann_warm.centroid_pages.remember(
                 CheckpointPageKey {
-                    checkpoint: key.clone(),
+                    checkpoint: Arc::new(key.clone()),
                     object: obj.clone(),
                 },
                 CentroidPageData::from_records(Vec::new(), 64),
@@ -1676,7 +1676,7 @@ mod tests {
         for (obj, _) in &packed_objs {
             cache_packed_warm.packed_pages.remember(
                 CheckpointPageKey {
-                    checkpoint: key.clone(),
+                    checkpoint: Arc::new(key.clone()),
                     object: obj.clone(),
                 },
                 Records::new(),
@@ -1726,7 +1726,7 @@ mod tests {
         for (l0, compact_obj) in compact_objs.iter().enumerate() {
             cache_hier.hierarchical_l1_partitions.remember(
                 HierarchicalPartitionKey {
-                    checkpoint: key.clone(),
+                    checkpoint: Arc::new(key.clone()),
                     l0,
                 },
                 HierarchicalL1Partition::new(
@@ -1740,7 +1740,7 @@ mod tests {
         }
         cache_hier.compact_candidates.remember(
             CheckpointPageKey {
-                checkpoint: key.clone(),
+                checkpoint: Arc::new(key),
                 object: compact_objs[0].clone(),
             },
             CachedCandidateBatch(Arc::new(PlannerMockCandidateBatch)),
@@ -2333,7 +2333,7 @@ mod tests {
         );
         warm_clustered_cache.packed_pages.remember(
             CheckpointPageKey {
-                checkpoint: clustered_key,
+                checkpoint: Arc::new(clustered_key),
                 object: clustered_pages[0].0.clone(),
             },
             super::super::Records::new(),
@@ -2433,7 +2433,7 @@ mod tests {
         for (obj, _) in &scattered_pages {
             both_warm_cache.packed_pages.remember(
                 CheckpointPageKey {
-                    checkpoint: scattered_key.clone(),
+                    checkpoint: Arc::new(scattered_key.clone()),
                     object: obj.clone(),
                 },
                 super::super::Records::new(),
@@ -2443,7 +2443,7 @@ mod tests {
         for obj in &ann_objs {
             both_warm_cache.centroid_pages.remember(
                 CheckpointPageKey {
-                    checkpoint: scattered_key.clone(),
+                    checkpoint: Arc::new(scattered_key.clone()),
                     object: obj.clone(),
                 },
                 super::super::CentroidPageData::from_records(Vec::new(), 64),

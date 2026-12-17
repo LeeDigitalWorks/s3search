@@ -40,6 +40,26 @@ impl CacheScope for ReplayKey {
     }
 }
 
+impl CacheKeyCharge for ReplayKey {
+    fn heap_bytes(&self) -> usize {
+        let mut bytes = self
+            .checkpoint
+            .heap_bytes()
+            .saturating_add(self.cut.cut_id.capacity())
+            .saturating_add(self.cut.object.key.capacity())
+            .saturating_add(self.cut.object.sha256.capacity())
+            .saturating_add(self.wal.capacity().saturating_mul(size_of::<WalRef>()));
+        for member in &self.wal {
+            bytes = bytes
+                .saturating_add(member.object.key.capacity())
+                .saturating_add(member.object.sha256.capacity())
+                .saturating_add(member.digest.capacity())
+                .saturating_add(member.request_id.capacity());
+        }
+        bytes
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ReplayOverlay {
     pub(super) changed: BTreeSet<String>,
@@ -121,7 +141,7 @@ impl SnapshotCache {
         snapshot: &Snapshot,
         budget: &SharedWalBatchBudget,
         mut timing: Option<&mut MaterializationTiming>,
-    ) -> Result<Arc<ReplayOverlay>> {
+    ) -> Result<TrackedArc<ReplayOverlay>> {
         let watermark = checkpoint.manifest.indexed_through;
         let tail_start = snapshot
             .wal
@@ -161,7 +181,7 @@ impl SnapshotCache {
                 cache.find_max_by(
                     |prior, _| key.extends(prior),
                     |prior| prior.cursor,
-                    |prior, value| (prior.cursor, prior.wal.len(), Arc::clone(value)),
+                    |prior, value| (prior.cursor, prior.wal.len(), value.clone()),
                 )
             });
         let (from, refs, prior) = match prefix {
@@ -212,6 +232,6 @@ impl SnapshotCache {
             let charge = key.charge(&overlay);
             return Ok(cache.remember(key, overlay, charge));
         }
-        Ok(Arc::new(overlay))
+        Ok(TrackedArc::untracked(overlay))
     }
 }

@@ -186,6 +186,213 @@ impl Collector for ProcessMemoryCollector {
     }
 }
 
+fn fixed_label_counter_u64_samples(
+    state: &IntCounterVec,
+    label_name: &str,
+    values: &[(&str, u64)],
+) -> Vec<MetricFamily> {
+    let mut families = state.collect();
+    assert_eq!(families.len(), 1, "one initialized counter family");
+    for metric in families[0].mut_metric() {
+        let key = metric
+            .get_label()
+            .iter()
+            .find(|label| label.name() == label_name)
+            .map(|label| label.value())
+            .expect("fixed counter samples require target label");
+        let value = values
+            .iter()
+            .find(|(candidate, _)| *candidate == key)
+            .map(|(_, value)| *value)
+            .expect("fixed counter sample label must have a supplied value");
+        metric.set_counter(prometheus::proto::Counter {
+            value: Some(value as f64),
+            ..Default::default()
+        });
+    }
+    families
+}
+
+pub(super) struct SnapshotCacheOverheadCollector {
+    reporter: Arc<RwLock<Option<SnapshotCacheStatsReporter>>>,
+    overhead: IntGaugeVec,
+    hydration_failures: IntCounterVec,
+}
+
+impl SnapshotCacheOverheadCollector {
+    pub(super) fn new(reporter: Arc<RwLock<Option<SnapshotCacheStatsReporter>>>) -> Self {
+        let overhead = IntGaugeVec::new(
+            Opts::new(
+                "s3search_snapshot_cache_overhead_bytes",
+                "Logical live, pinned, key, hash-table and scratch byte ownership across SnapshotCache instances.",
+            ),
+            &["kind"],
+        )
+        .expect("static snapshot cache overhead metric descriptor");
+        for kind in ["live", "pinned", "key", "table", "scratch"] {
+            overhead.with_label_values(&[kind]);
+        }
+        let hydration_failures = IntCounterVec::new(
+            Opts::new(
+                "s3search_hydration_failures_total",
+                "Cold snapshot hydration failures grouped by capacity, dependency, or flight timeout reason.",
+            ),
+            &["reason"],
+        )
+        .expect("static hydration failures metric descriptor");
+        for reason in ["capacity", "dependency", "flight_timeout"] {
+            hydration_failures.with_label_values(&[reason]);
+        }
+        Self {
+            reporter,
+            overhead,
+            hydration_failures,
+        }
+    }
+}
+
+impl Collector for SnapshotCacheOverheadCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        let mut descs = self.overhead.desc();
+        descs.extend(self.hydration_failures.desc());
+        descs
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let reporter = self
+            .reporter
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned());
+        let stats = reporter.map_or_else(SnapshotCacheStats::default, |report| report());
+        let mut families = fixed_gauge_samples(
+            &self.overhead,
+            &[
+                ("live", stats.live_bytes),
+                ("pinned", stats.pinned_bytes),
+                ("key", stats.key_bytes),
+                ("table", stats.table_bytes),
+                ("scratch", stats.scratch_retained_bytes),
+            ],
+        );
+        families.extend(fixed_label_counter_u64_samples(
+            &self.hydration_failures,
+            "reason",
+            &[
+                ("capacity", stats.hydration_capacity_failures),
+                ("dependency", stats.hydration_dependency_failures),
+                ("flight_timeout", stats.hydration_flight_timeouts),
+            ],
+        ));
+        families
+    }
+}
+
+pub(super) struct ProcessMemoryExtraCollector {
+    sampler: Arc<RwLock<Option<ProcessMemorySampler>>>,
+    cache_reporter: Arc<RwLock<Option<SnapshotCacheStatsReporter>>>,
+    extra: IntGaugeVec,
+    refaults: IntCounterVec,
+}
+
+impl ProcessMemoryExtraCollector {
+    pub(super) fn new(
+        sampler: Arc<RwLock<Option<ProcessMemorySampler>>>,
+        cache_reporter: Arc<RwLock<Option<SnapshotCacheStatsReporter>>>,
+    ) -> Self {
+        let extra = IntGaugeVec::new(
+            Opts::new(
+                "s3search_process_memory_extra_bytes",
+                "Additional cgroup v2 page-cache/slab details and anonymous memory minus live pooled allocations.",
+            ),
+            &["kind"],
+        )
+        .expect("static process memory extra metric descriptor");
+        for kind in [
+            "cgroup_file_dirty",
+            "cgroup_file_writeback",
+            "cgroup_slab_reclaimable",
+            "cgroup_slab_unreclaimable",
+            "rss_anon_minus_live_pool",
+        ] {
+            extra.with_label_values(&[kind]);
+        }
+        let refaults = IntCounterVec::new(
+            Opts::new(
+                "s3search_process_memory_refaults_total",
+                "Cgroup v2 workingset refault counts.",
+            ),
+            &["kind"],
+        )
+        .expect("static process memory refaults metric descriptor");
+        refaults.with_label_values(&["file"]);
+        Self {
+            sampler,
+            cache_reporter,
+            extra,
+            refaults,
+        }
+    }
+}
+
+impl Collector for ProcessMemoryExtraCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        let mut descs = self.extra.desc();
+        descs.extend(self.refaults.desc());
+        descs
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let sampler = self
+            .sampler
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned());
+        let (sample, anon_minus_live) = match sampler {
+            None => (ProcessMemorySample::default(), 0),
+            Some(sample_fn) => {
+                let sample = sample_fn();
+                let cache_reporter = self
+                    .cache_reporter
+                    .read()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().cloned());
+                let accounted_live = cache_reporter.map_or(0_u64, |report| {
+                    let s = report();
+                    (s.live_bytes as u64)
+                        .saturating_add(s.key_bytes as u64)
+                        .saturating_add(s.table_bytes as u64)
+                        .saturating_add(s.scratch_retained_bytes as u64)
+                });
+                let anon_minus_live = sample.rss_anon_bytes.saturating_sub(accounted_live);
+                (sample, anon_minus_live)
+            }
+        };
+        let mut families = fixed_gauge_u64_samples(
+            &self.extra,
+            &[
+                ("cgroup_file_dirty", sample.cgroup_file_dirty_bytes),
+                ("cgroup_file_writeback", sample.cgroup_file_writeback_bytes),
+                (
+                    "cgroup_slab_reclaimable",
+                    sample.cgroup_slab_reclaimable_bytes,
+                ),
+                (
+                    "cgroup_slab_unreclaimable",
+                    sample.cgroup_slab_unreclaimable_bytes,
+                ),
+                ("rss_anon_minus_live_pool", anon_minus_live),
+            ],
+        );
+        families.extend(fixed_label_counter_u64_samples(
+            &self.refaults,
+            "kind",
+            &[("file", sample.cgroup_workingset_refault_file)],
+        ));
+        families
+    }
+}
+
 pub(super) struct SnapshotCacheCollector {
     reporter: Arc<RwLock<Option<SnapshotCacheStatsReporter>>>,
     state: IntGaugeVec,

@@ -773,7 +773,7 @@ async fn immutable_io_wait_metrics_follow_shared_owner_outcomes() {
     tokio::time::advance(Duration::from_secs(30)).await;
     assert!(matches!(
         queued.await,
-        Err(s3v_objstore::Error::Dependency(message)) if message == "object read deadline exceeded"
+        Err(s3v_objstore::Error::Capacity(message)) if message == "object read admission exhausted"
     ));
     let after = wait_samples(&metrics);
     assert_wait_delta(&before, &after, "deadline", 1, 30.0);

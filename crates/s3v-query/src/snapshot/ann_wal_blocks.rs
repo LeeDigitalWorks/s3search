@@ -21,7 +21,7 @@ struct Block {
     refs: Box<[WalRef]>,
     charge: usize,
     loading: tokio::sync::Mutex<()>,
-    ready: Mutex<Vec<Weak<BudgetedWalBatch>>>,
+    ready: Mutex<Vec<WeakTrackedArc<BudgetedWalBatch>>>,
 }
 
 impl AnnWalBlocks {
@@ -74,7 +74,7 @@ impl AnnWalBlocks {
                     .iter()
                     .map(|r| {
                         size_of::<WalRef>()
-                            + size_of::<Weak<BudgetedWalBatch>>()
+                            + size_of::<WeakTrackedArc<BudgetedWalBatch>>()
                             + r.object.key.len()
                             + r.object.sha256.len()
                             + r.digest.len()
@@ -108,7 +108,7 @@ impl SnapshotCache {
         refs: &[WalRef],
         budget: &SharedWalBatchBudget,
         mut timing: Option<&mut MaterializationTiming>,
-    ) -> Result<Vec<Arc<BudgetedWalBatch>>> {
+    ) -> Result<Vec<TrackedArc<BudgetedWalBatch>>> {
         let Some(pool) = self.ann_wal_blocks.as_ref().filter(|p| {
             p.owner.shares_budget_with(budget) && refs.iter().all(|r| r.slot.is_some_and(|s| s > 0))
         }) else {
@@ -158,7 +158,7 @@ impl SnapshotCache {
                 if ready.is_empty() {
                     None
                 } else {
-                    ready.iter().map(Weak::upgrade).collect()
+                    ready.iter().map(WeakTrackedArc::upgrade).collect()
                 }
             };
             if let Some(shared) = shared {
@@ -185,7 +185,7 @@ impl SnapshotCache {
                 )
                 .await?;
                 *block.ready.lock().expect("ANN WAL weak values") =
-                    loaded.iter().map(Arc::downgrade).collect();
+                    loaded.iter().map(TrackedArc::downgrade).collect();
                 result.extend(loaded);
             }
             if let Some(t) = &mut trace {

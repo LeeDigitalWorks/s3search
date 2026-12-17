@@ -158,6 +158,245 @@ impl From<s3v_format::layout::LayoutError> for Error {
     }
 }
 
+#[derive(Debug)]
+struct SharedErrorMessage(String);
+
+impl std::fmt::Display for SharedErrorMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SharedErrorMessage {}
+
+fn clone_object_store_error(error: &object_store::Error) -> object_store::Error {
+    let boxed = |source: &dyn std::error::Error| {
+        Box::new(SharedErrorMessage(source.to_string()))
+            as Box<dyn std::error::Error + Send + Sync + 'static>
+    };
+    match error {
+        object_store::Error::Generic { store, source } => object_store::Error::Generic {
+            store,
+            source: boxed(source.as_ref()),
+        },
+        object_store::Error::NotFound { path, source } => object_store::Error::NotFound {
+            path: path.clone(),
+            source: boxed(source.as_ref()),
+        },
+        object_store::Error::NotSupported { source } => object_store::Error::NotSupported {
+            source: boxed(source.as_ref()),
+        },
+        object_store::Error::AlreadyExists { path, source } => object_store::Error::AlreadyExists {
+            path: path.clone(),
+            source: boxed(source.as_ref()),
+        },
+        object_store::Error::Precondition { path, source } => object_store::Error::Precondition {
+            path: path.clone(),
+            source: boxed(source.as_ref()),
+        },
+        object_store::Error::NotModified { path, source } => object_store::Error::NotModified {
+            path: path.clone(),
+            source: boxed(source.as_ref()),
+        },
+        object_store::Error::NotImplemented {
+            operation,
+            implementer,
+        } => object_store::Error::NotImplemented {
+            operation: operation.clone(),
+            implementer: implementer.clone(),
+        },
+        object_store::Error::PermissionDenied { path, source } => {
+            object_store::Error::PermissionDenied {
+                path: path.clone(),
+                source: boxed(source.as_ref()),
+            }
+        }
+        object_store::Error::Unauthenticated { path, source } => {
+            object_store::Error::Unauthenticated {
+                path: path.clone(),
+                source: boxed(source.as_ref()),
+            }
+        }
+        object_store::Error::UnknownConfigurationKey { store, key } => {
+            object_store::Error::UnknownConfigurationKey {
+                store,
+                key: key.clone(),
+            }
+        }
+        object_store::Error::InvalidPath { source } => clone_path_error(source).map_or_else(
+            || object_store::Error::Generic {
+                store: "object_store",
+                source: boxed(source),
+            },
+            |cloned| object_store::Error::InvalidPath { source: cloned },
+        ),
+        // `tokio::task::JoinError` and future non-exhaustive variants do not expose cloneable state.
+        other => object_store::Error::Generic {
+            store: "object_store",
+            source: boxed(other),
+        },
+    }
+}
+
+fn clone_path_error(error: &object_store::path::Error) -> Option<object_store::path::Error> {
+    match error {
+        object_store::path::Error::EmptySegment { path } => {
+            Some(object_store::path::Error::EmptySegment { path: path.clone() })
+        }
+        object_store::path::Error::InvalidPath { path } => {
+            Some(object_store::path::Error::InvalidPath { path: path.clone() })
+        }
+        object_store::path::Error::PrefixMismatch { path, prefix } => {
+            Some(object_store::path::Error::PrefixMismatch {
+                path: path.clone(),
+                prefix: prefix.clone(),
+            })
+        }
+        object_store::path::Error::NonUnicode { path, source } => {
+            Some(object_store::path::Error::NonUnicode {
+                path: path.clone(),
+                source: *source,
+            })
+        }
+        object_store::path::Error::Canonicalize { path, source } => {
+            Some(object_store::path::Error::Canonicalize {
+                path: path.clone(),
+                source: std::io::Error::new(source.kind(), source.to_string()),
+            })
+        }
+        object_store::path::Error::BadSegment { path, .. } => {
+            match object_store::path::Path::parse(path) {
+                Err(err @ object_store::path::Error::BadSegment { .. }) => Some(err),
+                _ => None,
+            }
+        }
+        // Future non-exhaustive variants or un-reconstructible bad segments fall back to Generic.
+        _ => None,
+    }
+}
+
+fn clone_root_error(error: &Error) -> Error {
+    match error {
+        Error::Invalid(message) => Error::Invalid(message.clone()),
+        Error::NotFound => Error::NotFound,
+        Error::AlreadyExists => Error::AlreadyExists,
+        Error::Unauthorized => Error::Unauthorized,
+        Error::Unsupported(message) => Error::Unsupported(message),
+        Error::Fenced => Error::Fenced,
+        Error::IdempotencyConflict => Error::IdempotencyConflict,
+        Error::GenerationConflict => Error::GenerationConflict,
+        Error::LeaseExpired => Error::LeaseExpired,
+        Error::QuotaExceeded(category) => Error::QuotaExceeded(category),
+        Error::PolicyDenied => Error::PolicyDenied,
+        Error::RecoveryProtected => Error::RecoveryProtected,
+        Error::Capacity(message) => Error::Capacity(message.clone()),
+        Error::Corrupt(message) => Error::Corrupt(message.clone()),
+        Error::Dependency(message) => Error::Dependency(message.clone()),
+        #[cfg(feature = "lexical-search")]
+        Error::TextIndex { source } => Error::TextIndex {
+            source: source.clone(),
+        },
+        Error::ObjectStorage { category, source } => Error::ObjectStorage {
+            category,
+            source: clone_object_store_error(source),
+        },
+        Error::UnknownOutcome => Error::UnknownOutcome,
+        Error::Json(error) => Error::Json(serde::de::Error::custom(error.to_string())),
+    }
+}
+
+fn clone_objstore_error(error: &s3v_objstore::Error) -> Error {
+    match error {
+        s3v_objstore::Error::Invalid(message) => Error::Invalid(message.clone()),
+        s3v_objstore::Error::Unauthorized => Error::Unauthorized,
+        s3v_objstore::Error::Capacity(message) => Error::Capacity(message.clone()),
+        s3v_objstore::Error::Corrupt(message) => Error::Corrupt(message.clone()),
+        s3v_objstore::Error::Dependency(message) => Error::Dependency(message.clone()),
+        s3v_objstore::Error::IdempotencyConflict => Error::IdempotencyConflict,
+        s3v_objstore::Error::UnknownOutcome => Error::UnknownOutcome,
+        s3v_objstore::Error::ObjectStorage { category, source } => Error::ObjectStorage {
+            category,
+            source: clone_object_store_error(source),
+        },
+        s3v_objstore::Error::Cipher(source) => clone_known_backend_source(source.as_ref())
+            .unwrap_or_else(|| Error::Dependency("object cipher operation failed".into())),
+    }
+}
+
+fn clone_commit_error(error: &s3v_commit::CommitError) -> Error {
+    match error {
+        s3v_commit::CommitError::Invalid(message) => Error::Invalid(message.clone()),
+        s3v_commit::CommitError::NotFound => Error::NotFound,
+        s3v_commit::CommitError::AlreadyExists => Error::AlreadyExists,
+        s3v_commit::CommitError::Unauthorized => Error::Unauthorized,
+        s3v_commit::CommitError::Fenced => Error::Fenced,
+        s3v_commit::CommitError::GenerationConflict => Error::GenerationConflict,
+        s3v_commit::CommitError::LeaseExpired => Error::LeaseExpired,
+        s3v_commit::CommitError::RecoveryProtected => Error::RecoveryProtected,
+        s3v_commit::CommitError::QuotaExceeded(category) => Error::QuotaExceeded(category),
+        s3v_commit::CommitError::Capacity(message) => Error::Capacity(message.clone()),
+        s3v_commit::CommitError::Corrupt(message) => Error::Corrupt(message.clone()),
+        s3v_commit::CommitError::Dependency(message) => Error::Dependency(message.clone()),
+        s3v_commit::CommitError::IdempotencyConflict => Error::IdempotencyConflict,
+        s3v_commit::CommitError::Inspection(source) => clone_known_backend_source(source.as_ref())
+            .unwrap_or_else(|| Error::Dependency("closed retirement inspection failed".into())),
+        s3v_commit::CommitError::UnknownOutcome => Error::UnknownOutcome,
+        s3v_commit::CommitError::Json(error) => {
+            Error::Json(serde::de::Error::custom(error.to_string()))
+        }
+        s3v_commit::CommitError::Object(error) => clone_objstore_error(error),
+    }
+}
+
+fn clone_layout_error(error: &s3v_format::layout::LayoutError) -> Error {
+    match error {
+        s3v_format::layout::LayoutError::Invalid(message) => Error::Invalid(message.clone()),
+        s3v_format::layout::LayoutError::Corrupt(message) => Error::Corrupt(message.clone()),
+        s3v_format::layout::LayoutError::Capacity(message) => Error::Capacity(message.clone()),
+        s3v_format::layout::LayoutError::Unauthorized => Error::Unauthorized,
+    }
+}
+
+fn clone_known_backend_source(
+    source: &(dyn std::error::Error + Send + Sync + 'static),
+) -> Option<Error> {
+    if let Some(error) = source.downcast_ref::<Error>() {
+        return Some(clone_root_error(error));
+    }
+    if let Some(error) = source.downcast_ref::<s3v_commit::CommitError>() {
+        return Some(clone_commit_error(error));
+    }
+    if let Some(error) = source.downcast_ref::<s3v_objstore::Error>() {
+        return Some(clone_objstore_error(error));
+    }
+    source
+        .downcast_ref::<s3v_format::layout::LayoutError>()
+        .map(clone_layout_error)
+}
+
+fn owned_or_clone_error_from_backend_source(
+    mut source: std::sync::Arc<dyn std::error::Error + Send + Sync + 'static>,
+) -> Error {
+    if let Some(unique) = std::sync::Arc::get_mut(&mut source) {
+        if let Some(error) = unique.downcast_mut::<Error>() {
+            return std::mem::replace(error, Error::NotFound);
+        }
+        if let Some(error) = unique.downcast_mut::<s3v_commit::CommitError>() {
+            return std::mem::replace(error, s3v_commit::CommitError::Invalid(String::new()))
+                .into();
+        }
+        if let Some(error) = unique.downcast_mut::<s3v_objstore::Error>() {
+            return std::mem::replace(error, s3v_objstore::Error::Invalid(String::new())).into();
+        }
+        if let Some(error) = unique.downcast_mut::<s3v_format::layout::LayoutError>() {
+            return std::mem::replace(error, s3v_format::layout::LayoutError::Unauthorized).into();
+        }
+    }
+    // Unknown foreign providers may return endpoint/credential text.
+    clone_known_backend_source(source.as_ref())
+        .unwrap_or_else(|| Error::Dependency("query backend operation failed".into()))
+}
+
 impl From<s3v_query::QueryError> for Error {
     fn from(error: s3v_query::QueryError) -> Self {
         match error {
@@ -167,20 +406,9 @@ impl From<s3v_query::QueryError> for Error {
             s3v_query::QueryError::Dependency(message) => Error::Dependency(message),
             s3v_query::QueryError::Json(error) => Error::Json(error),
             s3v_query::QueryError::Index(error) => Error::from(error),
-            s3v_query::QueryError::Backend(source) => match source.downcast::<Error>() {
-                Ok(error) => *error,
-                Err(source) => match source.downcast::<s3v_commit::CommitError>() {
-                    Ok(error) => (*error).into(),
-                    Err(source) => match source.downcast::<s3v_objstore::Error>() {
-                        Ok(error) => (*error).into(),
-                        Err(source) => match source.downcast::<s3v_format::layout::LayoutError>() {
-                            Ok(error) => (*error).into(),
-                            // Unknown foreign providers may return endpoint/credential text.
-                            Err(_) => Error::Dependency("query backend operation failed".into()),
-                        },
-                    },
-                },
-            },
+            s3v_query::QueryError::Backend(source) => {
+                owned_or_clone_error_from_backend_source(source)
+            }
         }
     }
 }

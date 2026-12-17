@@ -399,9 +399,14 @@ impl FlatCentersF32 {
         self.estimated_bytes()
     }
 
-    /// Deterministic `f64` fallback ranking from stored `f32` centers when `f32` scoring
-    /// overflows or a caller passes non-finite/degenerate coordinates.
-    pub fn rank_f64_fallback(&self, metric: Metric, vector: &[f32], top_k: usize) -> Vec<usize> {
+    /// Deterministic `f64` fallback ranking returning `(ordinal, squared_distance)` pairs
+    /// from stored `f32` centers when `f32` scoring overflows or inputs are degenerate.
+    pub fn rank_f64_fallback_with_distances(
+        &self,
+        metric: Metric,
+        vector: &[f32],
+        top_k: usize,
+    ) -> Vec<(usize, f64)> {
         if self.count == 0 || top_k == 0 {
             return Vec::new();
         }
@@ -410,7 +415,7 @@ impl FlatCentersF32 {
             || vector.len() != self.dimension
             || vector.iter().any(|x| !x.is_finite())
         {
-            return (0..keep).collect();
+            return (0..keep).map(|idx| (idx, f64::INFINITY)).collect();
         }
         let query = safe_query_coordinates(metric, vector);
         let mut ranked: Vec<(usize, f64)> = (0..self.count)
@@ -427,7 +432,16 @@ impl FlatCentersF32 {
             ranked.truncate(keep);
         }
         ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        ranked.into_iter().map(|(idx, _)| idx).collect()
+        ranked
+    }
+
+    /// Deterministic `f64` fallback ranking from stored `f32` centers when `f32` scoring
+    /// overflows or a caller passes non-finite/degenerate coordinates.
+    pub fn rank_f64_fallback(&self, metric: Metric, vector: &[f32], top_k: usize) -> Vec<usize> {
+        self.rank_f64_fallback_with_distances(metric, vector, top_k)
+            .into_iter()
+            .map(|(idx, _)| idx)
+            .collect()
     }
 
     /// Ranks centers against `vector`, returning up to `top_k` ordinals sorted by `(dist, ordinal)`.

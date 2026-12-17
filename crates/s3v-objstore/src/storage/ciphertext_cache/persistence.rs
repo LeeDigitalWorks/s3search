@@ -1,6 +1,9 @@
 use super::{
-    MIN_ENTRY_CHARGE, State,
-    policy::{CachedFile, Entries, ManifestEntry, ManifestQueue},
+    MIN_ENTRY_CHARGE, State, StorageObserver,
+    policy::{
+        CachedFile, DigestKey, Entries, ManifestEntry, ManifestQueue, format_digest_hex,
+        parse_digest_hex,
+    },
 };
 use s3v_format::layout::{MAX_OBJECT_BYTES, checksum};
 use std::{
@@ -30,7 +33,7 @@ pub(super) enum WalOp {
     },
     Remove {
         op_seq: u64,
-        digest: String,
+        digest: DigestKey,
         generation: u64,
     },
 }
@@ -47,45 +50,6 @@ impl WalOp {
 pub(super) struct ManifestWriter {
     pub(super) wal_ops: usize,
     pub(super) wal_bytes: usize,
-}
-
-fn is_valid_hex_digest(digest: &str) -> bool {
-    digest.len() == 64
-        && digest
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn encode_hex_32(bytes: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-fn parse_hex_32(raw: &str) -> Option<[u8; 32]> {
-    if !is_valid_hex_digest(raw) {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    let bytes = raw.as_bytes();
-    for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
-        let hi = hex_nibble(chunk[0])?;
-        let lo = hex_nibble(chunk[1])?;
-        out[idx] = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
 }
 
 fn parse_optional_entry_meta<'a>(
@@ -116,13 +80,13 @@ fn parse_optional_entry_meta<'a>(
         None
     } else {
         stored_bytes?;
-        Some(parse_hex_32(header_raw)?)
+        Some(parse_digest_hex(header_raw)?)
     };
     Some((stored_bytes, header_sha256))
 }
 
-pub(super) fn entry_blob_path(entries_dir: &Path, digest: &str, generation: u64) -> PathBuf {
-    entries_dir.join(format!("{digest}-{generation}.blob"))
+pub(super) fn entry_blob_path(entries_dir: &Path, digest: &DigestKey, generation: u64) -> PathBuf {
+    entries_dir.join(format!("{}-{generation}.blob", format_digest_hex(digest)))
 }
 
 pub(super) fn sync_dir(dir: &Path) {
@@ -154,7 +118,7 @@ pub(super) fn encode_manifest(snapshot_seq: u64, snapshot: &[ManifestEntry]) -> 
         payload.push('\t');
         payload.push_str(&entry.hits.to_string());
         payload.push('\t');
-        payload.push_str(&entry.digest);
+        payload.push_str(&format_digest_hex(&entry.digest));
         payload.push('\t');
         payload.push_str(&entry.charge.to_string());
         payload.push('\t');
@@ -167,7 +131,7 @@ pub(super) fn encode_manifest(snapshot_seq: u64, snapshot: &[ManifestEntry]) -> 
         }
         payload.push('\t');
         if let Some(header_sha256) = entry.header_sha256.as_ref() {
-            payload.push_str(&encode_hex_32(header_sha256));
+            payload.push_str(&format_digest_hex(header_sha256));
         } else {
             payload.push('-');
         }
@@ -185,9 +149,7 @@ pub(super) fn parse_manifest(bytes: &[u8]) -> Option<(u64, Vec<ManifestEntry>)> 
     let without_trailing_newline = text.strip_suffix('\n')?;
     let (body_and_nl, checksum_line) = without_trailing_newline.rsplit_once('\n')?;
     let expected_checksum = checksum_line.strip_prefix("SHA256\t")?;
-    if !is_valid_hex_digest(expected_checksum) {
-        return None;
-    }
+    parse_digest_hex(expected_checksum)?;
     let body_with_nl_len = body_and_nl.len() + 1;
     if checksum(&bytes[..body_with_nl_len]) != expected_checksum {
         return None;
@@ -206,11 +168,13 @@ pub(super) fn parse_manifest(bytes: &[u8]) -> Option<(u64, Vec<ManifestEntry>)> 
         let digest = parts.next()?;
         let charge = parts.next()?.parse::<u64>().ok()?;
         let generation = parts.next()?.parse::<u64>().ok()?;
-        if !is_valid_hex_digest(digest)
-            || charge == 0
-            || !charge.is_multiple_of(MIN_ENTRY_CHARGE)
-            || generation == 0
-        {
+        let Some(digest) = parse_digest_hex(digest) else {
+            if charge == 0 || !charge.is_multiple_of(MIN_ENTRY_CHARGE) || generation == 0 {
+                continue;
+            }
+            continue;
+        };
+        if charge == 0 || !charge.is_multiple_of(MIN_ENTRY_CHARGE) || generation == 0 {
             continue;
         }
         let Some((stored_bytes, header_sha256)) = parse_optional_entry_meta(parts, charge) else {
@@ -219,7 +183,7 @@ pub(super) fn parse_manifest(bytes: &[u8]) -> Option<(u64, Vec<ManifestEntry>)> 
         parsed.push(ManifestEntry {
             queue,
             hits,
-            digest: digest.to_owned(),
+            digest,
             charge,
             generation,
             stored_bytes,
@@ -238,12 +202,12 @@ pub(super) fn encode_wal_op(op: &WalOp) -> String {
             let header = entry
                 .header_sha256
                 .as_ref()
-                .map_or_else(|| "-".to_owned(), encode_hex_32);
+                .map_or_else(|| "-".to_owned(), format_digest_hex);
             format!(
                 "+\t{op_seq}\t{}\t{}\t{}\t{}\t{}\t{stored}\t{header}",
                 entry.queue.code(),
                 entry.hits,
-                entry.digest,
+                format_digest_hex(&entry.digest),
                 entry.charge,
                 entry.generation,
             )
@@ -252,7 +216,7 @@ pub(super) fn encode_wal_op(op: &WalOp) -> String {
             op_seq,
             digest,
             generation,
-        } => format!("-\t{op_seq}\t{digest}\t{generation}"),
+        } => format!("-\t{op_seq}\t{}\t{generation}", format_digest_hex(digest)),
     };
     let tag = &checksum(line.as_bytes())[..16];
     line.push('\t');
@@ -298,7 +262,7 @@ pub(super) fn parse_wal_lines(bytes: &[u8]) -> (Vec<WalOp>, bool) {
                     truncated = true;
                     break;
                 };
-                let Some(digest) = parts.next() else {
+                let Some(digest) = parts.next().and_then(parse_digest_hex) else {
                     truncated = true;
                     break;
                 };
@@ -310,11 +274,7 @@ pub(super) fn parse_wal_lines(bytes: &[u8]) -> (Vec<WalOp>, bool) {
                     truncated = true;
                     break;
                 };
-                if !is_valid_hex_digest(digest)
-                    || charge == 0
-                    || !charge.is_multiple_of(MIN_ENTRY_CHARGE)
-                    || generation == 0
-                {
+                if charge == 0 || !charge.is_multiple_of(MIN_ENTRY_CHARGE) || generation == 0 {
                     truncated = true;
                     break;
                 }
@@ -328,7 +288,7 @@ pub(super) fn parse_wal_lines(bytes: &[u8]) -> (Vec<WalOp>, bool) {
                     entry: ManifestEntry {
                         queue,
                         hits,
-                        digest: digest.to_owned(),
+                        digest,
                         charge,
                         generation,
                         stored_bytes,
@@ -341,7 +301,7 @@ pub(super) fn parse_wal_lines(bytes: &[u8]) -> (Vec<WalOp>, bool) {
                     truncated = true;
                     break;
                 };
-                let Some(digest) = parts.next() else {
+                let Some(digest) = parts.next().and_then(parse_digest_hex) else {
                     truncated = true;
                     break;
                 };
@@ -349,13 +309,13 @@ pub(super) fn parse_wal_lines(bytes: &[u8]) -> (Vec<WalOp>, bool) {
                     truncated = true;
                     break;
                 };
-                if parts.next().is_some() || !is_valid_hex_digest(digest) || generation == 0 {
+                if parts.next().is_some() || generation == 0 {
                     truncated = true;
                     break;
                 }
                 ops.push(WalOp::Remove {
                     op_seq,
-                    digest: digest.to_owned(),
+                    digest,
                     generation,
                 });
             }
@@ -369,12 +329,12 @@ pub(super) fn parse_wal_lines(bytes: &[u8]) -> (Vec<WalOp>, bool) {
 }
 
 fn cached_blob_file_len(
-    meta_cache: &mut HashMap<(String, u64), Option<u64>>,
+    meta_cache: &mut HashMap<(DigestKey, u64), Option<u64>>,
     entries_dir: &Path,
-    digest: &str,
+    digest: &DigestKey,
     generation: u64,
 ) -> Option<u64> {
-    let key = (digest.to_owned(), generation);
+    let key = (*digest, generation);
     if let Some(&cached) = meta_cache.get(&key) {
         return cached;
     }
@@ -397,11 +357,12 @@ fn reloaded_blob_metadata_bytes(entry: &ManifestEntry, file_len: u64) -> Option<
     }
 }
 
-fn verify_legacy_blob_content(
+pub(super) fn verify_legacy_blob_content(
     blob_path: &Path,
     expected_len: u64,
-    digest: &str,
+    digest: &DigestKey,
     charge: u64,
+    metrics: Option<&dyn StorageObserver>,
 ) -> bool {
     if expected_len == 0
         || expected_len > MAX_OBJECT_BYTES as u64
@@ -418,15 +379,18 @@ fn verify_legacy_blob_content(
     if !meta.is_file() || meta.len() != expected_len {
         return false;
     }
+    super::advise_random(&file);
     let mut bytes = Vec::with_capacity(expected_len as usize);
-    if file
+    let read_res = (&file)
         .take(expected_len.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
+        .read_to_end(&mut bytes);
+    super::advise_dont_need(&file, 0, expected_len, metrics, "legacy_verify");
+    if read_res.is_err() {
         return false;
     }
-    bytes.len() as u64 == expected_len && bytes.starts_with(b"S3SE") && checksum(&bytes) == digest
+    bytes.len() as u64 == expected_len
+        && bytes.starts_with(b"S3SE")
+        && parse_digest_hex(&checksum(&bytes)) == Some(*digest)
 }
 
 pub(super) fn write_manifest_atomic(
@@ -434,6 +398,7 @@ pub(super) fn write_manifest_atomic(
     manifest_path: &Path,
     snapshot_seq: u64,
     snapshot: &[ManifestEntry],
+    metrics: Option<&dyn StorageObserver>,
 ) -> std::io::Result<()> {
     let encoded = encode_manifest(snapshot_seq, snapshot);
     let mut file = tempfile::Builder::new()
@@ -442,7 +407,13 @@ pub(super) fn write_manifest_atomic(
     file.write_all(&encoded)?;
     file.flush()?;
     file.as_file().sync_all()?;
-    super::advise_dont_need(file.as_file(), 0, encoded.len() as u64);
+    super::advise_dont_need(
+        file.as_file(),
+        0,
+        encoded.len() as u64,
+        metrics,
+        "manifest_write",
+    );
     file.persist(manifest_path).map_err(|err| err.error)?;
     sync_dir(root);
     Ok(())
@@ -455,6 +426,7 @@ pub(super) fn load_persistent_state(
     wal_path: &Path,
     capacity_bytes: u64,
     max_entries: usize,
+    metrics: Option<&dyn StorageObserver>,
 ) -> std::io::Result<(State, u64)> {
     let mut legacy_verify_calls = 0usize;
     load_persistent_state_inner(
@@ -464,6 +436,7 @@ pub(super) fn load_persistent_state(
         wal_path,
         capacity_bytes,
         max_entries,
+        metrics,
         &mut legacy_verify_calls,
     )
 }
@@ -476,6 +449,7 @@ pub(super) fn load_persistent_state_counting(
     wal_path: &Path,
     capacity_bytes: u64,
     max_entries: usize,
+    metrics: Option<&dyn StorageObserver>,
 ) -> std::io::Result<(State, u64, usize)> {
     let mut legacy_verify_calls = 0usize;
     let (state, next_gen) = load_persistent_state_inner(
@@ -485,11 +459,13 @@ pub(super) fn load_persistent_state_counting(
         wal_path,
         capacity_bytes,
         max_entries,
+        metrics,
         &mut legacy_verify_calls,
     )?;
     Ok((state, next_gen, legacy_verify_calls))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_persistent_state_inner(
     root: &Path,
     entries_dir: &Path,
@@ -497,6 +473,7 @@ fn load_persistent_state_inner(
     wal_path: &Path,
     capacity_bytes: u64,
     max_entries: usize,
+    metrics: Option<&dyn StorageObserver>,
     legacy_verify_calls: &mut usize,
 ) -> std::io::Result<(State, u64)> {
     std::fs::create_dir_all(entries_dir)?;
@@ -510,7 +487,7 @@ fn load_persistent_state_inner(
             let read_res = (&file)
                 .take((MAX_MANIFEST_BYTES as u64).saturating_add(1))
                 .read_to_end(&mut bytes);
-            super::advise_dont_need(&file, 0, bytes.len() as u64);
+            super::advise_dont_need(&file, 0, bytes.len() as u64, metrics, "manifest_read");
             read_res?;
             if bytes.len() > MAX_MANIFEST_BYTES {
                 let _ = std::fs::remove_file(manifest_path);
@@ -534,8 +511,8 @@ fn load_persistent_state_inner(
     let mut max_gen = 0u64;
     let mut entries = Entries::new(capacity_bytes);
     let mut charged = 0u64;
-    let mut meta_cache: HashMap<(String, u64), Option<u64>> = HashMap::new();
-    let mut legacy_candidates: BTreeSet<String> = BTreeSet::new();
+    let mut meta_cache: HashMap<(DigestKey, u64), Option<u64>> = HashMap::new();
+    let mut legacy_candidates: BTreeSet<DigestKey> = BTreeSet::new();
 
     for mut entry in parsed_entries {
         max_gen = max_gen.max(entry.generation);
@@ -562,7 +539,7 @@ fn load_persistent_state_inner(
             needs_compact = true;
         }
         if is_legacy {
-            legacy_candidates.insert(entry.digest.clone());
+            legacy_candidates.insert(entry.digest);
         } else {
             legacy_candidates.remove(&entry.digest);
         }
@@ -578,7 +555,7 @@ fn load_persistent_state_inner(
                 let read_res = (&file)
                     .take((WAL_COMPACT_BYTES as u64).saturating_mul(2))
                     .read_to_end(&mut wal_bytes);
-                super::advise_dont_need(&file, 0, wal_bytes.len() as u64);
+                super::advise_dont_need(&file, 0, wal_bytes.len() as u64, metrics, "wal_read");
                 read_res?;
                 let (ops, truncated) = parse_wal_lines(&wal_bytes);
                 if truncated || wal_bytes.is_empty() || !ops.is_empty() {
@@ -630,7 +607,7 @@ fn load_persistent_state_inner(
                                 charged -= old.charge;
                             }
                             if is_legacy {
-                                legacy_candidates.insert(entry.digest.clone());
+                                legacy_candidates.insert(entry.digest);
                             } else {
                                 legacy_candidates.remove(&entry.digest);
                             }
@@ -705,7 +682,7 @@ fn load_persistent_state_inner(
             continue;
         };
         *legacy_verify_calls += 1;
-        if verify_legacy_blob_content(&blob_path, expected_len, &digest, charge) {
+        if verify_legacy_blob_content(&blob_path, expected_len, &digest, charge, metrics) {
             if let Some(resident) = entries.peek_mut(&digest) {
                 resident.digest_verified = true;
             }
@@ -735,7 +712,7 @@ fn load_persistent_state_inner(
     }
 
     if needs_compact || manifest_broken {
-        write_manifest_atomic(root, manifest_path, max_op_seq, &snapshot)?;
+        write_manifest_atomic(root, manifest_path, max_op_seq, &snapshot, metrics)?;
         let _ = std::fs::remove_file(wal_path);
         sync_dir(root);
     }

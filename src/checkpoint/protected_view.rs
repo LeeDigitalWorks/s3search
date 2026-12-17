@@ -601,6 +601,12 @@ impl RootCheckpointView {
     }
 }
 
+fn sum_object_bytes(refs: &[ObjectRef]) -> usize {
+    refs.iter().fold(0usize, |acc, reference| {
+        acc.saturating_add(usize::try_from(reference.bytes).unwrap_or(usize::MAX))
+    })
+}
+
 async fn read_record_only_manifest(
     store: &QueryStore<'_>,
     id: &IndexId,
@@ -981,6 +987,65 @@ macro_rules! impl_protected_view {
                     .hierarchical_ivf
                     .as_ref()
                     .map_or(0, |directory| directory.l0_count)
+            }
+
+            fn hierarchical_l1_encoded_bytes(&self, l0: usize) -> Option<usize> {
+                self.checkpoint
+                    .hierarchical_ivf
+                    .as_ref()
+                    .and_then(|directory| directory.l1_partitions.get(l0))
+                    .map(|reference| usize::try_from(reference.bytes).unwrap_or(usize::MAX))
+            }
+
+            fn delta_overlay_encoded_bytes(&self) -> usize {
+                self.checkpoint
+                    .delta_segments
+                    .as_deref()
+                    .map_or(0, |deltas| {
+                        deltas.iter().fold(0usize, |acc, seg| {
+                            let tomb = seg.tombstones.as_ref().map_or(0usize, |reference| {
+                                usize::try_from(reference.bytes).unwrap_or(usize::MAX)
+                            });
+                            let pages = sum_object_bytes(&seg.records_pages);
+                            acc.saturating_add(tomb).saturating_add(pages)
+                        })
+                    })
+            }
+
+            fn checkpoint_directory_objects_bytes(&self) -> usize {
+                let centroid_dir = if self.checkpoint.centroids.is_none() {
+                    self.checkpoint
+                        .centroid_directory
+                        .as_deref()
+                        .map_or(0usize, sum_object_bytes)
+                } else {
+                    0
+                };
+                let scaled_centers = self
+                    .checkpoint
+                    .scaled_flat
+                    .as_ref()
+                    .filter(|_| {
+                        self.checkpoint.centroids.is_none()
+                            || self
+                                .checkpoint
+                                .centroids
+                                .as_deref()
+                                .and_then(|clusters| clusters.first())
+                                .is_some_and(|cluster| cluster.center.is_empty())
+                    })
+                    .map_or(0usize, |dir| sum_object_bytes(&dir.centers));
+                let l0_centers = self
+                    .checkpoint
+                    .hierarchical_ivf
+                    .as_ref()
+                    .filter(|_| {
+                        self.l0_centers_f32.is_none() && self.checkpoint.l0_centers_cache.is_none()
+                    })
+                    .map_or(0usize, |dir| sum_object_bytes(&dir.l0_centers));
+                centroid_dir
+                    .saturating_add(scaled_centers)
+                    .saturating_add(l0_centers)
             }
 
             async fn load_hierarchical_l1_partition(
@@ -3921,5 +3986,87 @@ mod tests {
         .unwrap();
         assert_eq!(recovered.frames(0).unwrap().len(), 1);
         assert_eq!(cpu.available_permits(), 1);
+    }
+
+    #[test]
+    fn root_checkpoint_view_exposes_cold_hydration_encoded_byte_sizes() {
+        let id = IndexId {
+            tenant: "t-bytes".into(),
+            index: "idx-bytes".into(),
+        };
+        let schema = IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: 4,
+            metric: crate::model::Metric::Cosine,
+        };
+        let obj = |name: &str, bytes: u64| ObjectRef {
+            key: format!("v1/tenants/t-bytes/indexes/idx-bytes/checkpoints/c1/{name}"),
+            sha256: "a".repeat(64),
+            bytes,
+        };
+        let checkpoint = super::super::Checkpoint {
+            format_version: super::super::TREE_MANIFEST_VERSION,
+            index: id,
+            schema,
+            indexed_through: 10,
+            records_pages: Vec::new(),
+            record_page_ranges: None,
+            text_files: Vec::new(),
+            centroids: None,
+            scaled_flat: None,
+            page_watermarks: None,
+            lexical_pack: None,
+            record_directory: None,
+            centroid_directory: Some(vec![obj("centroid-dir/0", 700), obj("centroid-dir/1", 300)]),
+            lexical_packs: None,
+            hierarchical_ivf: Some(super::super::hierarchical_ivf::HierarchicalIvfDirectory {
+                recipe: 1,
+                training: Default::default(),
+                l0_centers: vec![obj("l0-centers/0", 450)],
+                l0_count: 2,
+                l1_partitions: vec![obj("l1/0", 1_200), obj("l1/1", 1_500)],
+                center_f32: true,
+                compact_encoding: None,
+                local_rerank: false,
+                columnar_rerank: None,
+                l1_partition_watermarks: Vec::new(),
+            }),
+            delta_segments: Some(vec![super::super::delta_segments::DeltaSegmentRef {
+                segment: 0,
+                base_through: 8,
+                through: 10,
+                records_pages: vec![obj("delta/p0", 220), obj("delta/p1", 180)],
+                record_page_ranges: Vec::new(),
+                tombstones: Some(obj("delta/tomb", 90)),
+                record_count: 2,
+                tombstone_count: 1,
+            }]),
+            l0_centers_cache: None,
+        };
+        let view = RootCheckpointView::new(checkpoint.clone());
+        assert_eq!(view.hierarchical_l1_encoded_bytes(0), Some(1_200));
+        assert_eq!(view.hierarchical_l1_encoded_bytes(1), Some(1_500));
+        assert_eq!(view.hierarchical_l1_encoded_bytes(2), None);
+        assert_eq!(view.delta_overlay_encoded_bytes(), 490);
+        assert_eq!(view.checkpoint_directory_objects_bytes(), 1_450);
+
+        let training = serde_json::to_value(s3v_index::FlatTrainingOptions {
+            target_posting_bytes: 1024,
+            samples_per_centroid: 4,
+            max_distance_coordinates: 1024,
+            seed: 1,
+        })
+        .unwrap();
+        let mut scaled_checkpoint = checkpoint;
+        scaled_checkpoint.scaled_flat = Some(
+            serde_json::from_value(serde_json::json!({
+                "recipe": 2,
+                "training": training,
+                "centers": [obj("scaled/centers-0", 600)],
+            }))
+            .unwrap(),
+        );
+        let scaled_view = RootCheckpointView::new(scaled_checkpoint);
+        assert_eq!(scaled_view.checkpoint_directory_objects_bytes(), 2_050);
     }
 }

@@ -141,6 +141,18 @@ fn ordinary_retry_config() -> RetryConfig {
     }
 }
 
+fn foreground_read_retry_config() -> RetryConfig {
+    RetryConfig {
+        max_retries: 1,
+        retry_timeout: Duration::from_secs(4),
+        backoff: BackoffConfig {
+            init_backoff: Duration::from_millis(25),
+            max_backoff: Duration::from_millis(150),
+            base: 2.0,
+        },
+    }
+}
+
 fn conditional_retry_config() -> RetryConfig {
     RetryConfig {
         max_retries: 0,
@@ -224,6 +236,12 @@ impl ObjectStoreBlob {
             pool_max_idle_per_host,
             pool_idle_timeout,
         );
+        let foreground_options = build_client_options(
+            allow_http,
+            S3_ATTEMPT_TIMEOUT,
+            pool_max_idle_per_host,
+            pool_idle_timeout,
+        );
         let conditional_options = build_client_options(
             allow_http,
             S3_CONDITIONAL_TIMEOUT,
@@ -245,12 +263,19 @@ impl ObjectStoreBlob {
             .with_retry(conditional_retry_config())
             .build()
             .map_err(dependency)?;
+        let foreground_backend = builder
+            .clone()
+            .with_client_options(foreground_options)
+            .with_retry(foreground_read_retry_config())
+            .build()
+            .map_err(dependency)?;
         let backend = builder
             .with_client_options(ordinary_options)
             .with_retry(ordinary_retry_config())
             .build()
             .map_err(dependency)?;
         let mut store = Self::new(Arc::new(backend));
+        store.foreground_backend = Some(Arc::new(foreground_backend));
         store.conditional_backend = Arc::new(conditional_backend);
         store.spaces_etags = spaces_host_prefix(&normalized).is_some();
         Ok(store)
@@ -268,6 +293,12 @@ mod tests {
         assert_eq!(ordinary.retry_timeout, Duration::from_secs(8));
         assert_eq!(S3_ATTEMPT_TIMEOUT, Duration::from_secs(3));
         assert!(ordinary.retry_timeout > S3_ATTEMPT_TIMEOUT);
+
+        let foreground = foreground_read_retry_config();
+        assert_eq!(foreground.max_retries, 1);
+        assert_eq!(foreground.retry_timeout, Duration::from_secs(4));
+        assert_eq!(foreground.backoff.init_backoff, Duration::from_millis(25));
+        assert_eq!(foreground.backoff.max_backoff, Duration::from_millis(150));
 
         let conditional = conditional_retry_config();
         assert_eq!(conditional.max_retries, 0);

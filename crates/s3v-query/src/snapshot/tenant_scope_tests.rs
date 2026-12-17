@@ -208,7 +208,7 @@ fn page_key(cp: CheckpointKey, page: usize) -> CheckpointPageKey {
             sha256: "d".repeat(64),
             bytes: 64,
         },
-        checkpoint: cp,
+        checkpoint: Arc::new(cp),
     }
 }
 
