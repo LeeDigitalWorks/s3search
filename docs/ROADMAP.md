@@ -20,7 +20,7 @@
 
 - **Hierarchical IVF, Quantization & Columnar Execution:** Sharded tree manifests, 2-level hierarchical IVF, `RaBitQ` / `ExRaBitQ` (`2`-bit / `4`-bit) / `Int8` / `OneBit` quantization, `S3VR\x01` columnar rerank codecs, `S3CB\x01` colocated cluster blocks, chunk-authenticated `S3SE` byte-range decryption with persisted range descriptors, persistent posting-aligned filter indexes (`S3PF\x01`), two-stage late metadata materialization, adaptive cache/wave policies, Tantivy BM25 + RRF/linear fusion, and encrypted NVMe L2 S3-FIFO disk caching.
 
-- **Horizontal Scale & Maintenance:** `K`-shard logical routing (`<= 1,024`), per-tenant multi-bucket striping, linearizable strong-read coalescing, predecessor-fenced `GlobalReadTree` pruning with incremental delta updates, localized `L1` partition splits, resumable paginated orphan scanning, persisted shard lexical stats, operational Tokio runtime isolation, `S3QB\x01` binary vector query ingress, `hint_cache_warm`, and residency-aware reader affinity.
+- **Horizontal Scale & Maintenance:** `K`-shard logical routing (`<= 4,096`), zstd-framed `ObjectCatalog` & streamed `GlobalReadTree` pruning with incremental delta updates, per-tenant multi-bucket striping, linearizable strong-read coalescing, localized `L1` partition splits, resumable paginated orphan scanning, persisted shard lexical stats, operational Tokio runtime isolation, `S3QB\x01` binary vector query ingress, `hint_cache_warm`, Weighted Fair Queuing admission & reconciliation, and residency-aware adaptive reader selection.
 
 - **Composition & Shared-Ingress Overlays:** Public `RuntimeHooks` / `RuntimeBuilder` binary embedding plus `base`, `single-worker`, and [`shared-gateway`](../kubernetes/overlays/shared-gateway/kustomization.yaml) Kubernetes manifests.
 
@@ -32,7 +32,7 @@
 
 - **Query & Schema Polish:** Vectorless (BM25-only) namespaces, phrase and fuzzy lexical query operators, and online schema evolution.
 
-- **High-Shard Scaling & Online Rebalancing:** Expand sharded routing, tenant catalogs, and global tree manifests beyond `1,024` shards (to `4,096+` shards) with versioned virtual-partition rebalancing.
+- **Online Virtual-Partition Rebalancing:** Versioned virtual-partition live shard split/merge rebalancing across multi-thousand-shard (`<= 4,096`) deployments.
 
 - **Security & Post-Quantum Hardening:** Dynamic AWS KMS STS/IRSA credential rotation, `S3SE` `alg_id = 2` hybrid `ML-KEM-1024 + AES-256-GCM` key wrapping, and upstream TLS 1.3 minimum floors.
 

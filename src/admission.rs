@@ -577,6 +577,7 @@ impl LocalAdmission {
     pub fn with_wfq(self, wfq_config: WfqConfig) -> AdmissionResult<Self> {
         if wfq_config.shared_foreground_concurrency == 0
             || wfq_config.default_reserved_concurrency > wfq_config.shared_foreground_concurrency
+            || wfq_config.reclaim_hold.is_zero()
             || (wfq_config.shared_excess_units_per_window > 0
                 && wfq_config.shared_excess_burst == 0)
             || (wfq_config.shared_excess_units_per_window == 0
@@ -3027,6 +3028,49 @@ mod retry_tests {
         assert!(
             a_excess_wins >= 4 && b_excess_wins >= 4,
             "returning idle tenant must rebase and share fairly: a={a_excess_wins}, b={b_excess_wins}"
+        );
+    }
+
+    #[test]
+    fn wfq_rejects_zero_reclaim_hold_at_configuration_boundary() {
+        let clock = Arc::new(Clock::default());
+        let base = || {
+            LocalAdmission::new(
+                AdmissionConfig {
+                    cell: "fixture".into(),
+                    process: uuid::Uuid::new_v4().to_string(),
+                    tenants: vec!["tenant-a".into(), "tenant-b".into()],
+                    tenant_foreground_concurrency: 2,
+                    tenant_maintenance_concurrency: 1,
+                    refresh_concurrency: 4,
+                    clock_uncertainty: Duration::from_secs(1),
+                },
+                clock.clone(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            base()
+                .with_wfq(WfqConfig {
+                    shared_foreground_concurrency: 2,
+                    default_reserved_concurrency: 1,
+                    reclaim_hold: Duration::ZERO,
+                    shared_excess_units_per_window: 0,
+                    shared_excess_burst: 0,
+                })
+                .err(),
+            Some(AdmissionError::InvalidInput)
+        );
+        assert!(
+            base()
+                .with_wfq(WfqConfig {
+                    shared_foreground_concurrency: 2,
+                    default_reserved_concurrency: 1,
+                    reclaim_hold: Duration::from_nanos(1),
+                    shared_excess_units_per_window: 0,
+                    shared_excess_burst: 0,
+                })
+                .is_ok()
         );
     }
 }

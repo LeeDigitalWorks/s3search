@@ -198,7 +198,7 @@ class NativeOpenApiContractTests(unittest.TestCase):
             ["accepted", "already_warm", "in_flight", "skipped"],
         )
         shard_cnt = warm_schema["properties"]["shard_count"]
-        self.assertEqual((shard_cnt["minimum"], shard_cnt["maximum"]), (1, 1024))
+        self.assertEqual((shard_cnt["minimum"], shard_cnt["maximum"]), (1, 4096))
         shards_sched = warm_schema["properties"]["shards_scheduled"]
         self.assertEqual((shards_sched["minimum"], shards_sched["maximum"]), (0, 32))
 
