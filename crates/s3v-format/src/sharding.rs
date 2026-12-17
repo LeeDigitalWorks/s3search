@@ -5,10 +5,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Maximum number of physical shards permitted for one sharded logical index.
-pub const MAX_LOGICAL_SHARDS: usize = 1024;
+pub const MAX_LOGICAL_SHARDS: usize = 4096;
 
 /// Maximum shard capacity stored inline inside [`ShardBitSet`] without heap allocation.
-pub const INLINE_SHARD_BITSET_BITS: usize = MAX_LOGICAL_SHARDS;
+pub const INLINE_SHARD_BITSET_BITS: usize = 1024;
 
 const INLINE_SHARD_BITSET_WORDS: usize = INLINE_SHARD_BITSET_BITS / 64;
 const _: () = assert!(INLINE_SHARD_BITSET_WORDS * 64 == INLINE_SHARD_BITSET_BITS);
@@ -20,11 +20,11 @@ pub const MAX_VIRTUAL_PARTITIONS: usize = 16_384;
 pub const DEFAULT_VIRTUAL_PARTITIONS: usize = 4_096;
 
 /// Tenant catalog resource ceiling across buckets and shards for scale layout analysis.
-pub const TENANT_CATALOG_RESOURCE_LIMIT: usize = 4_096;
+pub const TENANT_CATALOG_RESOURCE_LIMIT: usize = 12_288;
 
 /// Canonical static validation message for out-of-range logical shard counts.
-pub const INVALID_LOGICAL_SHARD_COUNT_MESSAGE: &str = "shard_count must be 1..=1024";
-const _: () = assert!(MAX_LOGICAL_SHARDS == 1024);
+pub const INVALID_LOGICAL_SHARD_COUNT_MESSAGE: &str = "shard_count must be 1..=4096";
+const _: () = assert!(MAX_LOGICAL_SHARDS == 4096);
 
 /// Validates that `count` lies within `1..=MAX_LOGICAL_SHARDS`, returning `Ok(count)`
 /// or a canonical range error message.
@@ -1264,18 +1264,20 @@ mod tests {
 
     #[test]
     fn max_logical_shards_matches_contract() {
-        assert_eq!(MAX_LOGICAL_SHARDS, 1024);
+        assert_eq!(MAX_LOGICAL_SHARDS, 4096);
     }
 
     #[test]
     fn validate_logical_shard_count_enforces_exact_boundaries() {
         let expected_err = format!("shard_count must be 1..={MAX_LOGICAL_SHARDS}");
         assert_eq!(expected_err, INVALID_LOGICAL_SHARD_COUNT_MESSAGE);
-        for invalid in [0usize, 1025, usize::MAX] {
+        for invalid in [0usize, 4097, usize::MAX] {
             let err = validate_logical_shard_count(invalid).unwrap_err();
             assert_eq!(err, expected_err, "invalid shard_count={invalid}");
         }
-        for valid in [1usize, 511, 512, 513, 768, 1023, 1024] {
+        for valid in [
+            1usize, 511, 512, 513, 768, 1023, 1024, 1025, 2048, 4095, 4096,
+        ] {
             assert_eq!(
                 validate_logical_shard_count(valid).unwrap(),
                 valid,
@@ -1469,7 +1471,7 @@ mod tests {
     fn virtual_partition_map_validation_enforces_exact_bounds() {
         assert_eq!(MAX_VIRTUAL_PARTITIONS, 16_384);
         assert_eq!(DEFAULT_VIRTUAL_PARTITIONS, 4_096);
-        assert_eq!(TENANT_CATALOG_RESOURCE_LIMIT, 4_096);
+        assert_eq!(TENANT_CATALOG_RESOURCE_LIMIT, 12_288);
 
         let valid_min = VirtualPartitionMap::uniform(1, 1, ShardRouting::KeyHash).unwrap();
         valid_min.validate().unwrap();
@@ -1492,7 +1494,7 @@ mod tests {
         assert_eq!(valid_max.owners().len(), MAX_VIRTUAL_PARTITIONS);
 
         assert!(VirtualPartitionMap::uniform(0, 16, ShardRouting::KeyHash).is_err());
-        assert!(VirtualPartitionMap::uniform(1025, 16, ShardRouting::KeyHash).is_err());
+        assert!(VirtualPartitionMap::uniform(4097, 16, ShardRouting::KeyHash).is_err());
         assert!(VirtualPartitionMap::uniform(4, 0, ShardRouting::KeyHash).is_err());
         assert!(VirtualPartitionMap::uniform(4, 3, ShardRouting::KeyHash).is_err());
         assert!(VirtualPartitionMap::uniform(4, 6, ShardRouting::KeyHash).is_err());
@@ -1524,7 +1526,7 @@ mod tests {
                 .is_err()
         );
         assert!(
-            VirtualPartitionMap::from_parts(1, 1025, 4, ShardRouting::KeyHash, vec![0, 1, 2, 3])
+            VirtualPartitionMap::from_parts(1, 4097, 4, ShardRouting::KeyHash, vec![0, 1, 2, 3])
                 .is_err()
         );
         assert!(
@@ -1590,7 +1592,7 @@ mod tests {
         for bad_json in [
             r#"{"map_version":0,"shard_count":4,"pin_shard_count":4,"routing":"key_hash","owners":[0,1,2,3]}"#,
             r#"{"map_version":1,"shard_count":0,"pin_shard_count":1,"routing":"key_hash","owners":[0]}"#,
-            r#"{"map_version":1,"shard_count":1025,"pin_shard_count":4,"routing":"key_hash","owners":[0,1,2,3]}"#,
+            r#"{"map_version":1,"shard_count":4097,"pin_shard_count":4,"routing":"key_hash","owners":[0,1,2,3]}"#,
             r#"{"map_version":1,"shard_count":4,"pin_shard_count":0,"routing":"key_hash","owners":[0,1,2,3]}"#,
             r#"{"map_version":1,"shard_count":4,"pin_shard_count":5,"routing":"key_hash","owners":[0,1,2,3]}"#,
             r#"{"map_version":1,"shard_count":4,"pin_shard_count":4,"routing":"key_hash","owners":[0,1,2]}"#,
@@ -1674,7 +1676,7 @@ mod tests {
         assert_eq!(plan_768.moves(), map_512.diff(plan_768.next_map()).unwrap());
 
         assert!(map_512.plan_expand(512).is_err());
-        assert!(map_512.plan_expand(1025).is_err());
+        assert!(map_512.plan_expand(4097).is_err());
         assert!(plan.next_map().diff(&map_512).is_err());
     }
 
@@ -1892,7 +1894,7 @@ mod tests {
 
         assert!(split.next_map().plan_rebalance_balanced(0).is_err());
         assert!(split.next_map().plan_rebalance_balanced(3).is_err());
-        assert!(split.next_map().plan_rebalance_balanced(1025).is_err());
+        assert!(split.next_map().plan_rebalance_balanced(4097).is_err());
     }
 
     #[test]
@@ -2033,7 +2035,7 @@ mod tests {
         // Reject from_shard >= MAX_LOGICAL_SHARDS.
         let oob_from_shard_json = serde_json::json!({
             "next_map": next_map_4vp,
-            "moves": [{"virtual_partition": 1, "from_shard": 1024, "to_shard": 1}]
+            "moves": [{"virtual_partition": 1, "from_shard": 4096, "to_shard": 1}]
         })
         .to_string();
         assert!(serde_json::from_str::<RebalancePlan>(&oob_from_shard_json).is_err());
@@ -2152,8 +2154,8 @@ mod tests {
         for (shards, expected_vps, exceeds_oss, exceeds_catalog) in [
             (512usize, 7_812_500_u64, false, false),
             (1_024, 3_906_250, false, false),
-            (2_048, 1_953_125, true, false),
-            (4_096, 976_563, true, true),
+            (2_048, 1_953_125, false, false),
+            (4_096, 976_563, false, false),
         ] {
             let est = estimate_scale_layout(&ScaleLayoutSpec {
                 total_vectors: 4_000_000_000,
@@ -2181,7 +2183,7 @@ mod tests {
         for (shards, expected_vps, exceeds_oss) in [
             (512usize, 3_906_250_u64, false),
             (1_024, 1_953_125, false),
-            (2_048, 976_563, true),
+            (2_048, 976_563, false),
         ] {
             let est = estimate_scale_layout(&ScaleLayoutSpec {
                 total_vectors: 2_000_000_000,
@@ -2206,8 +2208,8 @@ mod tests {
         for (shards, expected_vps, exceeds_oss, exceeds_catalog) in [
             (512usize, 7_812_500_u64, false, false),
             (1_024, 3_906_250, false, false),
-            (2_048, 1_953_125, true, false),
-            (4_096, 976_563, true, true),
+            (2_048, 1_953_125, false, false),
+            (4_096, 976_563, false, false),
         ] {
             let est = estimate_scale_layout(&ScaleLayoutSpec {
                 total_vectors: 4_000_000_000,

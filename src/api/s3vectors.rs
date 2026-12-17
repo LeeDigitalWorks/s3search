@@ -2344,7 +2344,7 @@ mod shard_count_tests {
         assert_eq!(bkt_resp.status, 200);
         let calls_before = catalog.create_calls.load(Ordering::SeqCst);
 
-        for invalid_count in [0usize, 1025] {
+        for invalid_count in [0usize, 4097] {
             let body = serde_json::to_vec(&json!({
                 "vectorBucketName": "bkt-a",
                 "indexName": format!("bad-idx-{invalid_count}"),
@@ -2382,7 +2382,7 @@ mod shard_count_tests {
             "rejected shard_count must not publish index state"
         );
 
-        for valid_count in [511usize, 512, 513, 768, 1023, 1024] {
+        for valid_count in [511usize, 512, 513, 768, 1023, 1024, 1025, 2048, 4096] {
             let principal = Principal::local(format!("s3v-ok-{valid_count}")).unwrap();
             let bkt = api
                 .dispatch(&principal, "CreateVectorBucket", &create_bucket)

@@ -62,7 +62,7 @@ pub const MAX_HIERARCHICAL_L1_CENTER_OBJECTS: usize =
 pub const MAX_HIERARCHICAL_TOTAL_PAGES: usize = MAX_TREE_PACKED_RECORD_PAGES;
 pub const MAX_L1_DELTA_SEGMENTS: usize = 16;
 pub const MAX_L1_DELTA_PAGES_PER_SEGMENT: usize = 256;
-pub const MAX_GLOBAL_TREE_SHARD_REP_OBJECTS: usize = 64;
+pub const MAX_GLOBAL_TREE_SHARD_REP_OBJECTS: usize = 256;
 
 /// Layout failure categories needed by the root storage/error compatibility facade.
 ///

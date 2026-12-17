@@ -1063,8 +1063,8 @@ components:
         shard_count:
           type: integer
           minimum: 1
-          maximum: 1024
-          description: Optional logical shard count (`1..=1024`); defaults to the server's configured `indexing.default_index_shards` when omitted.
+          maximum: 4096
+          description: Optional logical shard count (`1..=4096`); defaults to the server's configured `indexing.default_index_shards` when omitted.
         shard_routing:
           $ref: "#/components/schemas/ShardRouting"
     NamespaceDescriptor:
@@ -1094,8 +1094,8 @@ components:
         shard_count:
           type: integer
           minimum: 1
-          maximum: 1024
-          description: Number of physical shards backing this logical namespace (`1..=1024`).
+          maximum: 4096
+          description: Number of physical shards backing this logical namespace (`1..=4096`).
         shard_routing:
           $ref: "#/components/schemas/ShardRouting"
     CacheWarmStatus:
@@ -1113,7 +1113,7 @@ components:
         shard_count:
           type: integer
           minimum: 1
-          maximum: 1024
+          maximum: 4096
         shards_scheduled:
           type: integer
           minimum: 0

@@ -2569,6 +2569,7 @@ dependencies = [
  "tokio",
  "uuid",
  "zeroize",
+ "zstd",
 ]
 
 [[package]]

@@ -7,6 +7,7 @@ use s3v_proto::IndexId;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::{Cursor, Read},
     sync::Arc,
     time::Duration,
 };
@@ -28,6 +29,11 @@ fn cas_retry_backoff(attempt: usize) -> Duration {
 
 use s3v_format::TENANT_CATALOG_RESOURCE_LIMIT as MAX_TENANT_RESOURCES;
 const MAX_RETAINED_RETIRED_RECEIPTS: usize = 64;
+const CATALOG_CAS_PAYLOAD_LIMIT: usize = s3v_proto::MAX_BATCH_BYTES - 16;
+const CATALOG_ZSTD_MAGIC: &[u8; 5] = b"S3CZ\x01";
+const CATALOG_ZSTD_HEADER_BYTES: usize = CATALOG_ZSTD_MAGIC.len() + std::mem::size_of::<u32>();
+const MAX_CATALOG_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+const CATALOG_ZSTD_LEVEL: i32 = 3;
 
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
@@ -180,8 +186,66 @@ impl CatalogState {
             .ok_or(CatalogError::NotFound)
     }
 
+    fn encode_cas_payload(&self) -> CatalogResult<Bytes> {
+        let encoded = serde_json::to_vec(self).map_err(|_| CatalogError::Corrupt)?;
+        if encoded.len() <= CATALOG_CAS_PAYLOAD_LIMIT {
+            return Ok(Bytes::from(encoded));
+        }
+        if encoded.len() > MAX_CATALOG_UNCOMPRESSED_BYTES {
+            return Err(CatalogError::Capacity);
+        }
+        let uncompressed_len = u32::try_from(encoded.len()).map_err(|_| CatalogError::Capacity)?;
+        let compressed = zstd::bulk::compress(&encoded, CATALOG_ZSTD_LEVEL)
+            .map_err(|_| CatalogError::Corrupt)?;
+        let mut framed = Vec::with_capacity(CATALOG_ZSTD_HEADER_BYTES + compressed.len());
+        framed.extend_from_slice(CATALOG_ZSTD_MAGIC);
+        framed.extend_from_slice(&uncompressed_len.to_le_bytes());
+        framed.extend_from_slice(&compressed);
+        if framed.len() > CATALOG_CAS_PAYLOAD_LIMIT {
+            return Err(CatalogError::Capacity);
+        }
+        Ok(Bytes::from(framed))
+    }
+
     fn decode(tenant: &str, bytes: &[u8]) -> CatalogResult<Self> {
-        let state: Self = serde_json::from_slice(bytes).map_err(|_| CatalogError::Corrupt)?;
+        let state: Self = if bytes.starts_with(b"{") {
+            serde_json::from_slice(bytes).map_err(|_| CatalogError::Corrupt)?
+        } else if bytes.starts_with(CATALOG_ZSTD_MAGIC) {
+            if bytes.len() <= CATALOG_ZSTD_HEADER_BYTES {
+                return Err(CatalogError::Corrupt);
+            }
+            let len_bytes: [u8; 4] = bytes[CATALOG_ZSTD_MAGIC.len()..CATALOG_ZSTD_HEADER_BYTES]
+                .try_into()
+                .map_err(|_| CatalogError::Corrupt)?;
+            let uncompressed_len = u32::from_le_bytes(len_bytes) as usize;
+            if uncompressed_len == 0 || uncompressed_len > MAX_CATALOG_UNCOMPRESSED_BYTES {
+                return Err(CatalogError::Corrupt);
+            }
+            let compressed = &bytes[CATALOG_ZSTD_HEADER_BYTES..];
+            let decoder = zstd::stream::read::Decoder::new(Cursor::new(compressed))
+                .map_err(|_| CatalogError::Corrupt)?
+                .single_frame();
+            let mut decompressed = Vec::with_capacity(uncompressed_len);
+            let mut limited = decoder.take((uncompressed_len + 1) as u64);
+            limited
+                .read_to_end(&mut decompressed)
+                .map_err(|_| CatalogError::Corrupt)?;
+            if decompressed.len() != uncompressed_len || !decompressed.starts_with(b"{") {
+                return Err(CatalogError::Corrupt);
+            }
+            let mut reader = limited.into_inner().finish();
+            let mut trailing = [0u8; 1];
+            if reader
+                .read(&mut trailing)
+                .map_err(|_| CatalogError::Corrupt)?
+                != 0
+            {
+                return Err(CatalogError::Corrupt);
+            }
+            serde_json::from_slice(&decompressed).map_err(|_| CatalogError::Corrupt)?
+        } else {
+            return Err(CatalogError::Corrupt);
+        };
         if state.version != VERSION
             || state.tenant != tenant
             || state.revision == 0
@@ -776,11 +840,7 @@ impl ObjectCatalog {
                 Change::Unchanged(result) => return Ok(result),
             };
             state.revision = next_revision(state.revision)?;
-            let encoded = serde_json::to_vec(&state).map_err(|_| CatalogError::Corrupt)?;
-            if encoded.len() > s3v_proto::MAX_BATCH_BYTES - 16 {
-                return Err(CatalogError::Capacity);
-            }
-            let data = Bytes::from(encoded);
+            let data = state.encode_cas_payload()?;
             if self
                 .state
                 .write(&id, KIND, prior.as_ref(), data)
@@ -2412,7 +2472,7 @@ mod tests {
 
     #[tokio::test]
     async fn hash_tag_routing_persists_conflicts_and_tenant_supports_multiple_512_shard_indexes() {
-        assert_eq!(MAX_TENANT_RESOURCES, 4096);
+        assert_eq!(MAX_TENANT_RESOURCES, 12_288);
         let legacy_json = r#"{
             "bucket": "bucket",
             "name": "legacy-idx",
@@ -2638,8 +2698,8 @@ mod tests {
 
     #[tokio::test]
     async fn sharded_1024_cas_payload_size_and_tenant_resource_budget_with_retirement() {
-        assert_eq!(s3v_format::MAX_LOGICAL_SHARDS, 1024);
-        assert_eq!(MAX_TENANT_RESOURCES, 4096);
+        assert_eq!(s3v_format::MAX_LOGICAL_SHARDS, 4096);
+        assert_eq!(MAX_TENANT_RESOURCES, 12_288);
         let max_cas_bytes = s3v_proto::MAX_BATCH_BYTES - 16;
         let schema = IndexSchema {
             version: 1,
@@ -2764,13 +2824,14 @@ mod tests {
         }
         assert_eq!(catalog.read(tenant).await.unwrap().deleted_indexes.len(), 2);
 
-        // Seed Active + Initializing entries across 3 extra buckets (each <= MAX_CATALOG_ITEMS=1024)
-        // so resource_count() = 4 buckets + 1 (active_idx) + 3066 (Active/Initializing) + 2 (pending) = 3073,
-        // meaning a new 1,024-shard index requires 3073 + 1024 = 4097 > MAX_TENANT_RESOURCES (4096).
+        // Seed Active + Initializing entries across 11 extra buckets (each <= MAX_CATALOG_ITEMS=1024)
+        // so resource_count() = 12 buckets + 1 (active_idx) + 11250 (Active/Initializing) + 2 (pending) = 11265,
+        // meaning a new 1,024-shard index requires 11265 + 1024 = 12289 > MAX_TENANT_RESOURCES (12288).
         catalog
             .change(tenant, |state| {
-                for (b_idx, count) in [(0usize, 1024usize), (1, 1024), (2, 1018)] {
-                    let b_name = format!("fill-bkt-{b_idx}");
+                for b_idx in 0..11usize {
+                    let count = if b_idx < 10 { 1024usize } else { 1010usize };
+                    let b_name = format!("fill-bkt-{b_idx:02}");
                     let mut indexes = BTreeMap::new();
                     for j in 0..count {
                         let idx_name = format!("fill-{b_idx}-{j:04}");
@@ -2822,7 +2883,7 @@ mod tests {
             .unwrap();
 
         let state_before_overflow = catalog.read(tenant).await.unwrap();
-        assert_eq!(state_before_overflow.resource_count(), 3073);
+        assert_eq!(state_before_overflow.resource_count(), 11_265);
         assert!(matches!(
             catalog
                 .create_sharded_index(tenant, "bucket", "overflow-1024", &schema, Vec::new(), 1024)
@@ -2835,15 +2896,15 @@ mod tests {
             "rejected capacity overflow must not mutate catalog revision"
         );
 
-        // Drain the final pending secondary shard [1023]: resource_count drops 3073 -> 3072,
-        // allowing a 1,024-shard creation at exact 3072 + 1024 == 4096 == MAX_TENANT_RESOURCES.
+        // Drain the final pending secondary shard [1023]: resource_count drops 11265 -> 11264,
+        // allowing a 1,024-shard creation at exact 11264 + 1024 == 12288 == MAX_TENANT_RESOURCES.
         catalog
             .complete_index_retirement(tenant, &retired_idx.effective_shards()[1023])
             .await
             .unwrap();
         let state_after_drain = catalog.read(tenant).await.unwrap();
         assert_eq!(state_after_drain.deleted_indexes.len(), 1);
-        assert_eq!(state_after_drain.resource_count(), 3072);
+        assert_eq!(state_after_drain.resource_count(), 11_264);
         let fits_after_drain = catalog
             .create_sharded_index(
                 tenant,
@@ -2991,18 +3052,19 @@ mod tests {
                 .unwrap();
             assert_eq!(rec.shard_count(), 1024);
         }
-        // Populate 3 fill buckets (1024 + 1024 + 1019) -> 1 + 2 + 3 + 3067 = 3073 resources
-        // while remaining comfortably below MAX_BATCH_BYTES - 16 even under concurrent mutations.
-        for b_idx in 0..3 {
+        // Populate 11 fill buckets (10 * 1024 + 1011) -> 1 + 2 + 11 + 11251 = 11265 resources
+        // while staying within MAX_BATCH_BYTES - 16 via S3CZ\x01 compression under concurrent mutations.
+        for b_idx in 0..11 {
             catalog
-                .create_bucket(tenant, &format!("fill-bkt-{b_idx}"))
+                .create_bucket(tenant, &format!("fill-bkt-{b_idx:02}"))
                 .await
                 .unwrap();
         }
         catalog
             .change(tenant, |state| {
-                for (b_idx, count) in [(0usize, 1024usize), (1, 1024), (2, 1019)] {
-                    let b_name = format!("fill-bkt-{b_idx}");
+                for b_idx in 0..11usize {
+                    let count = if b_idx < 10 { 1024usize } else { 1011usize };
+                    let b_name = format!("fill-bkt-{b_idx:02}");
                     let indexes = &mut state.buckets.get_mut(&b_name).unwrap().indexes;
                     for j in 0..count {
                         let idx_name = format!("fill-{b_idx}-{j:04}");
@@ -3036,7 +3098,7 @@ mod tests {
             .unwrap();
 
         let seeded_state = catalog.read(tenant).await.unwrap();
-        assert_eq!(seeded_state.resource_count(), 3073);
+        assert_eq!(seeded_state.resource_count(), 11_265);
 
         // Concurrent bucket and multi-shard index mutations contend on the same tenant catalog CAS object.
         let mut futs = Vec::new();
@@ -3074,9 +3136,9 @@ mod tests {
         assert_eq!(added_entries, 8);
 
         let after_cas = catalog.read(tenant).await.unwrap();
-        assert_eq!(after_cas.resource_count(), 3073 + 8);
+        assert_eq!(after_cas.resource_count(), 11_265 + 8);
         assert!(after_cas.resource_count() < MAX_TENANT_RESOURCES);
-        let encoded_bytes = serde_json::to_vec(&after_cas).unwrap().len();
+        let encoded_bytes = after_cas.encode_cas_payload().unwrap().len();
         assert!(
             encoded_bytes < s3v_proto::MAX_BATCH_BYTES - 16,
             "CAS payload size {encoded_bytes} approached limit"
@@ -3109,7 +3171,7 @@ mod tests {
             .await
             .unwrap();
         let after_delete = catalog.read(tenant).await.unwrap();
-        assert_eq!(after_delete.resource_count(), 3073 + 8 + 63);
+        assert_eq!(after_delete.resource_count(), 11_265 + 8 + 63);
         for shard_id in retired.effective_shards() {
             catalog
                 .complete_index_retirement(tenant, shard_id)
@@ -3117,7 +3179,7 @@ mod tests {
                 .unwrap();
         }
         let after_retire = catalog.read(tenant).await.unwrap();
-        assert!(after_retire.resource_count() <= 3073 + 8);
+        assert!(after_retire.resource_count() <= 11_265 + 8);
         assert_eq!(
             catalog
                 .create_sharded_index(
@@ -3280,5 +3342,318 @@ mod tests {
         assert_eq!(bucket.indexes["idx-1024"].record.shard_count(), 1024);
         assert_eq!(bucket.indexes["idx-16"].record.shard_count(), 16);
         assert_eq!(final_state.resource_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn catalog_4096_shard_counts_and_12288_resource_budget() {
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+        let pool_16: Vec<String> = (0..16).map(|i| format!("b-{i:02}")).collect();
+
+        // Table-driven shard count boundaries across 1,024 / 1,025 / 2,048 / 4,096 / 4,097.
+        for (shard_count, expect_ok) in [
+            (1024usize, true),
+            (1025, true),
+            (2048, true),
+            (4096, true),
+            (4097, false),
+        ] {
+            let backend = Arc::new(InMemory::new());
+            let metadata = Arc::new(
+                s3v_commit::ObjectMetadata::new(backend.clone(), "shards4k", None).unwrap(),
+            );
+            let catalog = ObjectCatalog::new(backend.clone(), "shards4k", None, metadata.clone())
+                .unwrap()
+                .with_bucket_pool(pool_16.clone());
+            let tenant = "tenant-4k";
+            catalog.create_bucket(tenant, "bucket").await.unwrap();
+            let res = catalog
+                .create_sharded_index_with_routing(
+                    tenant,
+                    "bucket",
+                    "idx-4k",
+                    &schema,
+                    Vec::new(),
+                    shard_count,
+                    ShardRouting::HashTag,
+                )
+                .await;
+            if expect_ok {
+                let rec = res.unwrap_or_else(|e| {
+                    panic!("shard_count={shard_count} should succeed, got {e:?}")
+                });
+                assert_eq!(rec.shard_count(), shard_count);
+                assert_eq!(rec.shard_buckets.len(), shard_count);
+                let reopened = ObjectCatalog::new(backend, "shards4k", None, metadata).unwrap();
+                let reloaded = reopened
+                    .get_index(tenant, "bucket", "idx-4k")
+                    .await
+                    .unwrap();
+                assert_eq!(reloaded.shard_count(), shard_count);
+                assert_eq!(reloaded.shard_ids, rec.shard_ids);
+            } else {
+                assert!(
+                    matches!(res, Err(CatalogError::Invalid(_))),
+                    "shard_count={shard_count} should fail with Invalid, got {res:?}"
+                );
+            }
+        }
+
+        // Exact 12,288 vs 12,289 resource capacity boundary.
+        let backend = Arc::new(InMemory::new());
+        let metadata =
+            Arc::new(s3v_commit::ObjectMetadata::new(backend.clone(), "cap12k", None).unwrap());
+        let catalog = ObjectCatalog::new(backend.clone(), "cap12k", None, metadata.clone())
+            .unwrap()
+            .with_bucket_pool(pool_16);
+        let tenant = "tenant-12k";
+        for b_idx in 0..12usize {
+            catalog
+                .create_bucket(tenant, &format!("bkt-{b_idx:02}"))
+                .await
+                .unwrap();
+        }
+        // 12 buckets + 12,275 indexes = 12,287 resources; 12,288th succeeds, 12,289th fails.
+        catalog
+            .change(tenant, |state| {
+                let mut remaining = 12_275usize;
+                for b_idx in 0..12usize {
+                    let b_name = format!("bkt-{b_idx:02}");
+                    let count = remaining.min(MAX_CATALOG_ITEMS);
+                    remaining -= count;
+                    let indexes = &mut state.buckets.get_mut(&b_name).unwrap().indexes;
+                    for j in 0..count {
+                        let idx_name = format!("idx-{b_idx:02}-{j:04}");
+                        let id = IndexId {
+                            tenant: tenant.into(),
+                            index: uuid::Uuid::new_v4().simple().to_string(),
+                        };
+                        indexes.insert(
+                            idx_name.clone(),
+                            CatalogIndex {
+                                record: IndexRecord {
+                                    bucket: b_name.clone(),
+                                    name: idx_name,
+                                    id,
+                                    shard_ids: Vec::new(),
+                                    shard_buckets: Vec::new(),
+                                    shard_routing: ShardRouting::HashTag,
+                                    schema: schema.clone(),
+                                    created_at_ms: 1,
+                                    non_filterable_metadata_keys: Vec::new(),
+                                    tags: BTreeMap::new(),
+                                },
+                                phase: IndexPhase::Active,
+                            },
+                        );
+                    }
+                }
+                Ok(Change::Store(()))
+            })
+            .await
+            .unwrap();
+
+        let state_12287 = catalog.read(tenant).await.unwrap();
+        assert_eq!(state_12287.resource_count(), 12_287);
+
+        let at_limit = catalog
+            .create_sharded_index(tenant, "bkt-11", "idx-12288", &schema, Vec::new(), 1)
+            .await
+            .unwrap();
+        assert_eq!(at_limit.name, "idx-12288");
+
+        let state_12288 = catalog.read(tenant).await.unwrap();
+        assert_eq!(state_12288.resource_count(), 12_288);
+        let raw_json_12k = serde_json::to_vec(&state_12288).unwrap();
+        let cas_payload_12k = state_12288.encode_cas_payload().unwrap();
+        println!(
+            "12,288 IndexRecords: raw_json={} bytes, S3CZv1={} bytes (limit={})",
+            raw_json_12k.len(),
+            cas_payload_12k.len(),
+            CATALOG_CAS_PAYLOAD_LIMIT
+        );
+        assert!(raw_json_12k.len() > CATALOG_CAS_PAYLOAD_LIMIT);
+        assert!(cas_payload_12k.starts_with(CATALOG_ZSTD_MAGIC));
+        assert!(cas_payload_12k.len() <= CATALOG_CAS_PAYLOAD_LIMIT);
+
+        assert!(matches!(
+            catalog
+                .create_sharded_index(tenant, "bkt-11", "idx-12289", &schema, Vec::new(), 1)
+                .await,
+            Err(CatalogError::Capacity)
+        ));
+
+        // Reopen and verify full S3CZ\x01 round-trip via ObjectCatalog::load.
+        let reopened = ObjectCatalog::new(backend, "cap12k", None, metadata).unwrap();
+        let reloaded = reopened.read(tenant).await.unwrap();
+        assert_eq!(reloaded.resource_count(), 12_288);
+        assert_eq!(
+            reloaded.buckets["bkt-11"].indexes["idx-12288"].record.id,
+            at_limit.id
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_two_4096_shard_indexes_compressed_size_and_zstd_framing_validation() {
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 128,
+            metric: Metric::Cosine,
+        };
+        let pool_16: Vec<String> = (0..16).map(|i| format!("b-{i:02}")).collect();
+        let backend = Arc::new(InMemory::new());
+        let metadata =
+            Arc::new(s3v_commit::ObjectMetadata::new(backend.clone(), "two4k", None).unwrap());
+        let catalog = ObjectCatalog::new(backend.clone(), "two4k", None, metadata.clone())
+            .unwrap()
+            .with_bucket_pool(pool_16);
+        let tenant = "tenant-two-4k";
+        catalog.create_bucket(tenant, "bucket").await.unwrap();
+
+        for i in 0..2 {
+            let rec = catalog
+                .create_sharded_index_with_routing(
+                    tenant,
+                    "bucket",
+                    &format!("idx-4k-{i}"),
+                    &schema,
+                    vec!["nf_a".into(), "nf_b".into()],
+                    4096,
+                    ShardRouting::HashTag,
+                )
+                .await
+                .unwrap();
+            assert_eq!(rec.shard_count(), 4096);
+        }
+        let state_two = catalog.read(tenant).await.unwrap();
+        let raw_two = serde_json::to_vec(&state_two).unwrap();
+        let cas_two = state_two.encode_cas_payload().unwrap();
+        println!(
+            "2x 4,096-shard indexes: raw_json={} bytes, cas_payload={} bytes (limit={})",
+            raw_two.len(),
+            cas_two.len(),
+            CATALOG_CAS_PAYLOAD_LIMIT
+        );
+        assert!(cas_two.len() <= CATALOG_CAS_PAYLOAD_LIMIT);
+
+        // Delete one 4,096-shard index so 4,096 active shards + 4,096 pending retired entries
+        // exceed plain JSON CAS ceiling and exercise S3CZ\x01 compression on real CAS writes.
+        let retiring = catalog
+            .get_index(tenant, "bucket", "idx-4k-1")
+            .await
+            .unwrap();
+        for shard_id in retiring.effective_shards() {
+            metadata.create_index(shard_id, &schema).await.unwrap();
+        }
+        catalog
+            .guarded_delete_index(tenant, "bucket", "idx-4k-1", &retiring.id)
+            .await
+            .unwrap();
+        let state = catalog.read(tenant).await.unwrap();
+        let raw_json = serde_json::to_vec(&state).unwrap();
+        let cas_payload = state.encode_cas_payload().unwrap();
+        println!(
+            "1x 4,096 active + 1x 4,096 retired: raw_json={} bytes, S3CZv1={} bytes (limit={})",
+            raw_json.len(),
+            cas_payload.len(),
+            CATALOG_CAS_PAYLOAD_LIMIT
+        );
+        assert!(raw_json.len() > CATALOG_CAS_PAYLOAD_LIMIT);
+        assert!(cas_payload.starts_with(CATALOG_ZSTD_MAGIC));
+        assert!(cas_payload.len() <= CATALOG_CAS_PAYLOAD_LIMIT);
+
+        // Small catalog stays plain JSON for 100% rollback compatibility.
+        let small = CatalogState::empty("small-tenant").unwrap();
+        let mut small_mut = small;
+        small_mut.revision = 1;
+        let small_payload = small_mut.encode_cas_payload().unwrap();
+        assert!(small_payload.starts_with(b"{"));
+        let decoded_legacy = CatalogState::decode("small-tenant", &small_payload).unwrap();
+        assert_eq!(decoded_legacy.revision, 1);
+
+        // S3CZ\x01 round-trip.
+        let decoded_zstd = CatalogState::decode(tenant, &cas_payload).unwrap();
+        assert_eq!(decoded_zstd.revision, state.revision);
+        assert_eq!(
+            decoded_zstd.buckets["bucket"].indexes["idx-4k-0"]
+                .record
+                .shard_ids,
+            state.buckets["bucket"].indexes["idx-4k-0"].record.shard_ids
+        );
+
+        // Malformed / truncated / oversized / bomb S3CZ\x01 inputs must fail closed with Corrupt.
+        let valid_json = serde_json::to_vec(&small_mut).unwrap();
+        let valid_compressed = zstd::bulk::compress(&valid_json, CATALOG_ZSTD_LEVEL).unwrap();
+
+        let mut wrong_smaller_len = Vec::new();
+        wrong_smaller_len.extend_from_slice(CATALOG_ZSTD_MAGIC);
+        wrong_smaller_len.extend_from_slice(&((valid_json.len() - 1) as u32).to_le_bytes());
+        wrong_smaller_len.extend_from_slice(&valid_compressed);
+
+        let mut wrong_larger_len = Vec::new();
+        wrong_larger_len.extend_from_slice(CATALOG_ZSTD_MAGIC);
+        wrong_larger_len.extend_from_slice(&((valid_json.len() + 1) as u32).to_le_bytes());
+        wrong_larger_len.extend_from_slice(&valid_compressed);
+
+        let mut zero_len = Vec::new();
+        zero_len.extend_from_slice(CATALOG_ZSTD_MAGIC);
+        zero_len.extend_from_slice(&0u32.to_le_bytes());
+        zero_len.extend_from_slice(&valid_compressed);
+
+        let mut over_max_len = Vec::new();
+        over_max_len.extend_from_slice(CATALOG_ZSTD_MAGIC);
+        over_max_len
+            .extend_from_slice(&((MAX_CATALOG_UNCOMPRESSED_BYTES + 1) as u32).to_le_bytes());
+        over_max_len.extend_from_slice(&valid_compressed);
+
+        let mut trailing_garbage = Vec::new();
+        trailing_garbage.extend_from_slice(CATALOG_ZSTD_MAGIC);
+        trailing_garbage.extend_from_slice(&(valid_json.len() as u32).to_le_bytes());
+        trailing_garbage.extend_from_slice(&valid_compressed);
+        trailing_garbage.extend_from_slice(b"extra");
+
+        let empty_zstd_frame = zstd::bulk::compress(&[], CATALOG_ZSTD_LEVEL).unwrap();
+        let mut trailing_second_frame = Vec::new();
+        trailing_second_frame.extend_from_slice(CATALOG_ZSTD_MAGIC);
+        trailing_second_frame.extend_from_slice(&(valid_json.len() as u32).to_le_bytes());
+        trailing_second_frame.extend_from_slice(&valid_compressed);
+        trailing_second_frame.extend_from_slice(&empty_zstd_frame);
+
+        let mut corrupt_zstd_payload = Vec::new();
+        corrupt_zstd_payload.extend_from_slice(CATALOG_ZSTD_MAGIC);
+        corrupt_zstd_payload.extend_from_slice(&(valid_json.len() as u32).to_le_bytes());
+        corrupt_zstd_payload.extend_from_slice(b"\xde\xad\xbe\xef\x00\x01");
+
+        let bomb_payload = vec![b' '; 64 * 1024];
+        let bomb_compressed = zstd::bulk::compress(&bomb_payload, CATALOG_ZSTD_LEVEL).unwrap();
+        let mut bomb_framed = Vec::new();
+        bomb_framed.extend_from_slice(CATALOG_ZSTD_MAGIC);
+        bomb_framed.extend_from_slice(&64u32.to_le_bytes());
+        bomb_framed.extend_from_slice(&bomb_compressed);
+
+        for (case_name, bad_bytes) in [
+            ("empty", Vec::new()),
+            ("unknown-magic", b"S3CZ\x02\x01\x00\x00\x00{}".to_vec()),
+            ("truncated-magic", b"S3CZ".to_vec()),
+            ("truncated-header", b"S3CZ\x01\x01\x00".to_vec()),
+            ("header-only", b"S3CZ\x01\x10\x00\x00\x00".to_vec()),
+            ("claimed-zero-len", zero_len),
+            ("claimed-oversized-len", over_max_len),
+            ("claimed-smaller-than-actual", wrong_smaller_len),
+            ("claimed-larger-than-actual", wrong_larger_len),
+            ("trailing-garbage", trailing_garbage),
+            ("trailing-second-frame", trailing_second_frame),
+            ("corrupt-zstd-stream", corrupt_zstd_payload),
+            ("zstd-bomb-small-claim", bomb_framed),
+        ] {
+            match CatalogState::decode("small-tenant", &bad_bytes) {
+                Err(CatalogError::Corrupt) => {}
+                Err(other) => panic!("case {case_name} expected Corrupt, got {other:?}"),
+                Ok(_) => panic!("case {case_name} unexpectedly succeeded"),
+            }
+        }
     }
 }
