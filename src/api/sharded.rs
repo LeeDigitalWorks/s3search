@@ -1982,6 +1982,16 @@ fn publish_duplicate_cutoff(
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static IN_HEDGE_DUPLICATE: bool;
+}
+
+#[cfg(test)]
+fn is_hedge_duplicate_attempt() -> bool {
+    IN_HEDGE_DUPLICATE.try_with(|v| *v).unwrap_or(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_snapshot_shard_with_optional_hedge(
     engine: &Engine,
@@ -1998,6 +2008,8 @@ async fn run_snapshot_shard_with_optional_hedge(
     request_hedge_budget: &std::sync::atomic::AtomicUsize,
 ) -> Result<WaveShardResult> {
     let shard_started = std::time::Instant::now();
+    #[cfg(test)]
+    let hedge_policy = hedge_policy.filter(|p| p.allows_test_shard(&shard_id.index));
     let Some(policy) = hedge_policy else {
         let (outcome, effective_hits) = query_snapshot_once(
             engine,
@@ -2059,7 +2071,7 @@ async fn run_snapshot_shard_with_optional_hedge(
                             .or_else(|| plan.shared_cutoff().cloned());
                         (0usize, plan.coordinator_with_cutoff(1, filtered, cutoff))
                     });
-                    let dup_fut = query_snapshot_once(
+                    let dup_query = query_snapshot_once(
                         engine,
                         shard_id.clone(),
                         cut,
@@ -2070,6 +2082,10 @@ async fn run_snapshot_shard_with_optional_hedge(
                         per_shard_rerank,
                         dup_coord,
                     );
+                    #[cfg(test)]
+                    let dup_fut = IN_HEDGE_DUPLICATE.scope(true, dup_query);
+                    #[cfg(not(test))]
+                    let dup_fut = dup_query;
                     tokio::pin!(dup_fut);
                     tokio::select! {
                         biased;
@@ -6277,7 +6293,7 @@ mod tests {
         use bytes::Bytes;
         use object_store::memory::InMemory;
         use std::sync::Mutex;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use tokio::sync::Notify;
 
         struct CountingReadObjectStore {
@@ -6416,11 +6432,13 @@ mod tests {
             stage_b_entered: Arc<Notify>,
             stage_b_release: Arc<Notify>,
             range_gate_shard: Mutex<Option<String>>,
+            range_gate_primary_only: AtomicBool,
             range_gate_remaining: AtomicUsize,
             range_gate_entered_count: AtomicUsize,
             range_gate_entered: Arc<Notify>,
             range_gate_release: Arc<Notify>,
             range_fail_shard: Mutex<Option<String>>,
+            range_fail_duplicate_only: AtomicBool,
             range_fail_entered: Arc<Notify>,
             range_not_found_shard: Mutex<Option<String>>,
             wave_watch_prefixes: Mutex<Vec<String>>,
@@ -6459,11 +6477,13 @@ mod tests {
                     stage_b_entered: Arc::new(Notify::new()),
                     stage_b_release: Arc::new(Notify::new()),
                     range_gate_shard: Mutex::new(None),
+                    range_gate_primary_only: AtomicBool::new(false),
                     range_gate_remaining: AtomicUsize::new(1),
                     range_gate_entered_count: AtomicUsize::new(0),
                     range_gate_entered: Arc::new(Notify::new()),
                     range_gate_release: Arc::new(Notify::new()),
                     range_fail_shard: Mutex::new(None),
+                    range_fail_duplicate_only: AtomicBool::new(false),
                     range_fail_entered: Arc::new(Notify::new()),
                     range_not_found_shard: Mutex::new(None),
                     wave_watch_prefixes: Mutex::new(Vec::new()),
@@ -6594,22 +6614,26 @@ mod tests {
                     if watch_hit {
                         self.wave_watch_hit.notify_waiters();
                     }
-                    let gate_hit = {
-                        let mut gate = self.range_gate_shard.lock().unwrap();
-                        if gate.as_deref().is_some_and(|sub| key.contains(sub)) {
-                            let rem = self
-                                .range_gate_remaining
-                                .load(Ordering::SeqCst)
-                                .saturating_sub(1);
-                            self.range_gate_remaining.store(rem, Ordering::SeqCst);
-                            if rem == 0 {
-                                *gate = None;
+                    let is_dup = is_hedge_duplicate_attempt();
+                    let gate_hit =
+                        if !self.range_gate_primary_only.load(Ordering::SeqCst) || !is_dup {
+                            let mut gate = self.range_gate_shard.lock().unwrap();
+                            if gate.as_deref().is_some_and(|sub| key.contains(sub)) {
+                                let rem = self
+                                    .range_gate_remaining
+                                    .load(Ordering::SeqCst)
+                                    .saturating_sub(1);
+                                self.range_gate_remaining.store(rem, Ordering::SeqCst);
+                                if rem == 0 {
+                                    *gate = None;
+                                }
+                                true
+                            } else {
+                                false
                             }
-                            true
                         } else {
                             false
-                        }
-                    };
+                        };
                     if gate_hit {
                         let released = self.range_gate_release.notified();
                         tokio::pin!(released);
@@ -6618,15 +6642,18 @@ mod tests {
                         self.range_gate_entered.notify_waiters();
                         released.await;
                     }
-                    let fail_hit = {
-                        let mut fail = self.range_fail_shard.lock().unwrap();
-                        if fail.as_deref().is_some_and(|sub| key.contains(sub)) {
-                            *fail = None;
-                            true
+                    let fail_hit =
+                        if !self.range_fail_duplicate_only.load(Ordering::SeqCst) || is_dup {
+                            let mut fail = self.range_fail_shard.lock().unwrap();
+                            if fail.as_deref().is_some_and(|sub| key.contains(sub)) {
+                                *fail = None;
+                                true
+                            } else {
+                                false
+                            }
                         } else {
                             false
-                        }
-                    };
+                        };
                     if fail_hit {
                         self.range_fail_entered.notify_waiters();
                         return (is_stage_b, is_offset_probe, guard, true);
@@ -7389,6 +7416,9 @@ mod tests {
                 qv_totals.1, 4,
                 "skip fast path must only issue Stage A vector reads"
             );
+            assert_eq!(qv_blobs.stage_b_totals(), (0, 0));
+            assert_eq!(qv_blobs.stage_a_totals().0, 4);
+            assert_eq!(qv_blobs.stage_a_totals().1, qv_totals.2);
             assert_eq!(fixture.obj_store.rerank_get_calls.load(Ordering::SeqCst), 0);
 
             // 2. NativeApi::search with include_metadata=false.
@@ -7422,9 +7452,27 @@ mod tests {
                 .unwrap();
             let ns_totals = ns_blobs.rerank_totals();
             assert_eq!(
-                ns_totals, qv_totals,
-                "NativeApi::search(include_metadata=false) must match QueryVectors(returnMetadata=false) zero-metadata I/O"
+                ns_totals.0, 0,
+                "NativeApi skip fast path must do 0 full rerank GETs"
             );
+            assert_eq!(
+                ns_blobs.stage_b_totals(),
+                (0, 0),
+                "NativeApi skip fast path must read zero Stage B metadata ranges"
+            );
+            assert_eq!(
+                ns_blobs.stage_a_totals().0,
+                4,
+                "NativeApi skip fast path must issue Stage A vector reads across shards"
+            );
+            assert_eq!(ns_totals.1, 4);
+            assert!(ns_totals.2 > 0);
+            assert_eq!(
+                ns_blobs.stage_a_totals().1,
+                ns_totals.2,
+                "every rerank range slice must be a Stage A vector slice"
+            );
+            assert_eq!(fixture.obj_store.rerank_get_calls.load(Ordering::SeqCst), 0);
             assert_eq!(ns_resp.hits.len(), top_k);
             let qv_keys: Vec<String> = qv_res["vectors"]
                 .as_array()
@@ -7466,7 +7514,11 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert!(ns_meta_blobs.rerank_totals().2 > ns_totals.2);
+            let ns_meta_stage_b = ns_meta_blobs.stage_b_totals();
+            assert!(
+                ns_meta_stage_b.0 > 0 && ns_meta_stage_b.1 > 0,
+                "include_metadata=true must execute Stage B metadata reads"
+            );
             for (hit, exp) in ns_meta_resp.hits.iter().zip(expected.iter()) {
                 assert_eq!(hit.key, exp.key);
                 assert_eq!(
@@ -10733,17 +10785,20 @@ mod tests {
                 seed: 7,
                 ..Default::default()
             };
-            let policy = Arc::new(StragglerHedgePolicy::new(StragglerHedgeConfig {
-                enabled: true,
-                min_hedge_delay: Duration::from_millis(10),
-                max_hedge_delay: Duration::from_millis(20),
-                ewma_multiplier_bps: 20_000,
-                ewma_half_life_ms: 2_000,
-                max_hedges_per_request: 1,
-                max_global_inflight_hedges: 4,
-                max_queue_delay: Duration::from_millis(5),
-                min_headroom_pct: 50,
-            }));
+            let policy = Arc::new(
+                StragglerHedgePolicy::new(StragglerHedgeConfig {
+                    enabled: true,
+                    min_hedge_delay: Duration::from_millis(10),
+                    max_hedge_delay: Duration::from_millis(20),
+                    ewma_multiplier_bps: 20_000,
+                    ewma_half_life_ms: 2_000,
+                    max_hedges_per_request: 1,
+                    max_global_inflight_hedges: 4,
+                    max_queue_delay: Duration::from_millis(5),
+                    min_headroom_pct: 50,
+                })
+                .with_test_allowed_shard(fixture.shards[0].index.clone()),
+            );
             let build_engine = |with_policy: bool| {
                 let mut eng =
                     Engine::with_limits(fixture.metadata.clone(), reader_blobs.clone(), limits)
@@ -10804,7 +10859,14 @@ mod tests {
                 .map(|p| p.search_hit().key.clone())
                 .collect();
 
-            // Gate primary shard 0, then inject immediate Dependency failure on the duplicate attempt.
+            // Gate only primary shard 0 and inject failure only on the speculative duplicate,
+            // making attempt routing and failure order independent of task scheduling.
+            reader_blobs
+                .range_gate_primary_only
+                .store(true, Ordering::SeqCst);
+            reader_blobs
+                .range_fail_duplicate_only
+                .store(true, Ordering::SeqCst);
             *reader_blobs.range_gate_shard.lock().unwrap() = Some(fixture.shards[0].index.clone());
             *reader_blobs.range_fail_shard.lock().unwrap() = Some(fixture.shards[0].index.clone());
             let gate_entered = reader_blobs.range_gate_entered.notified();
@@ -10840,8 +10902,9 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), fail_entered)
                 .await
                 .expect("duplicate attempt must hit injected immediate failure");
-            // Give the select loop a moment to process duplicate Err before releasing primary.
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::timeout(Duration::from_secs(5), policy.wait_global_inflight_zero())
+                .await
+                .expect("select loop must process duplicate failure and release hedge slot");
             reader_blobs.range_gate_release.notify_waiters();
 
             let res = tokio::time::timeout(Duration::from_secs(5), query_task)

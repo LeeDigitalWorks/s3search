@@ -261,11 +261,15 @@ pub(crate) enum HedgeAttemptOutcome<'a> {
 
 pub(crate) struct HedgeSlotGuard<'a> {
     inflight: &'a AtomicUsize,
+    #[cfg(test)]
+    release_notify: &'a tokio::sync::Notify,
 }
 
 impl Drop for HedgeSlotGuard<'_> {
     fn drop(&mut self) {
         self.inflight.fetch_sub(1, Ordering::AcqRel);
+        #[cfg(test)]
+        self.release_notify.notify_waiters();
     }
 }
 
@@ -281,6 +285,10 @@ pub(crate) struct StragglerHedgePolicy {
     created_at: Instant,
     service_ewma: AtomicU64,
     global_inflight: AtomicUsize,
+    #[cfg(test)]
+    release_notify: tokio::sync::Notify,
+    #[cfg(test)]
+    allowed_test_shard: Option<String>,
 }
 
 impl Default for StragglerHedgePolicy {
@@ -297,6 +305,36 @@ impl StragglerHedgePolicy {
             created_at: Instant::now(),
             service_ewma: AtomicU64::new(0),
             global_inflight: AtomicUsize::new(0),
+            #[cfg(test)]
+            release_notify: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            allowed_test_shard: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_allowed_shard(mut self, shard_index: impl Into<String>) -> Self {
+        self.allowed_test_shard = Some(shard_index.into());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allows_test_shard(&self, shard_index: &str) -> bool {
+        self.allowed_test_shard
+            .as_deref()
+            .is_none_or(|allowed| allowed == shard_index)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_global_inflight_zero(&self) {
+        loop {
+            let notified = self.release_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.global_inflight.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -471,6 +509,8 @@ impl StragglerHedgePolicy {
                 Ok(_) => {
                     return HedgeAttemptOutcome::Acquired(HedgeSlotGuard {
                         inflight: &self.global_inflight,
+                        #[cfg(test)]
+                        release_notify: &self.release_notify,
                     });
                 }
                 Err(actual) => global_cur = actual,
