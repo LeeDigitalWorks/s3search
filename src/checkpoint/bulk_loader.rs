@@ -1821,6 +1821,7 @@ async fn seed_single_shard(
 
     let mut active_l0_centers: Vec<Vec<f64>> = Vec::with_capacity(raw_l0_count);
     let mut l1_partition_refs: Vec<ObjectRef> = Vec::with_capacity(raw_l0_count);
+    let mut l1_partition_leaf_counts: Vec<u32> = Vec::with_capacity(raw_l0_count);
     let mut total_leaf_pages: usize = 0;
 
     for raw_l0 in 0..raw_l0_count {
@@ -1828,6 +1829,7 @@ async fn seed_single_shard(
         if entries.is_empty() {
             continue;
         }
+        let before_leaf_pages = total_leaf_pages;
         let l1_centers_all = centroids.l1_centers(raw_l0);
         let mut buckets: Vec<Vec<VersionedDocument>> = vec![Vec::new(); l1_centers_all.len()];
         for (l1, doc) in entries {
@@ -1859,7 +1861,15 @@ async fn seed_single_shard(
         } else {
             Some(record_page_ranges.clone())
         };
+        let emit_posting_filters = compact_encoding.is_some()
+            && effective_local_rerank
+            && effective_columnar_rerank.is_some();
         let mut clusters = Vec::with_capacity(active_buckets.len());
+        let mut cluster_filter_rows = if emit_posting_filters {
+            Vec::with_capacity(active_buckets.len())
+        } else {
+            Vec::new()
+        };
 
         // Encode and upload one L1 cluster at a time to keep RAM strictly bounded.
         for (packed_l1, (bucket, center)) in active_buckets
@@ -1904,6 +1914,13 @@ async fn seed_single_shard(
                     "hierarchical total page count exceeds tree manifest limit".into(),
                 ));
             }
+            if emit_posting_filters {
+                cluster_filter_rows.push(
+                    prepared
+                        .filter_rows
+                        .ok_or_else(|| corrupt("missing cluster rows for posting filter build"))?,
+                );
+            }
 
             enum Slot {
                 Posting(usize),
@@ -1911,53 +1928,71 @@ async fn seed_single_shard(
             }
             let mut posting_slots = vec![None; posting_count];
             let mut rerank_slots = vec![None; rerank_count];
+            let mut rerank_desc_slots: Vec<Option<s3v_format::EnvelopeRangeDescriptor>> =
+                vec![None; rerank_count];
             let mut in_flight = FuturesUnordered::new();
 
-            let uploads = prepared
-                .posting_pages
-                .into_iter()
-                .enumerate()
-                .map(|(ord, bytes)| {
-                    (
-                        Slot::Posting(ord),
-                        format!("{prefix}/l1-postings/{packed_l0}/{packed_l1}/{ord}"),
-                        bytes,
-                    )
-                })
-                .chain(
-                    prepared
-                        .rerank_pages
-                        .into_iter()
-                        .enumerate()
-                        .map(|(ord, bytes)| {
-                            (
-                                Slot::Rerank(ord),
-                                format!("{prefix}/l1-rerank/{packed_l0}/{packed_l1}/{ord}"),
-                                bytes,
-                            )
-                        }),
-                );
+            let colocated_rerank = prepared.colocated_rerank;
+            let columnar_rerank_meta = prepared.columnar_rerank_meta;
+            let mut uploads = Vec::with_capacity(posting_count + rerank_count);
+            for (ord, bytes) in prepared.posting_pages.into_iter().enumerate() {
+                uploads.push((
+                    Slot::Posting(ord),
+                    format!("{prefix}/l1-postings/{packed_l0}/{packed_l1}/{ord}"),
+                    bytes,
+                    false,
+                ));
+            }
+            for (ord, bytes) in prepared.rerank_pages.into_iter().enumerate() {
+                let capture_descriptor = !colocated_rerank
+                    && columnar_rerank_meta.get(ord).is_some_and(|meta| {
+                        meta.total_plaintext_bytes
+                            > centroid_blocks::DIRECT_ORDINAL_FULL_GET_THRESHOLD
+                    });
+                uploads.push((
+                    Slot::Rerank(ord),
+                    format!("{prefix}/l1-rerank/{packed_l0}/{packed_l1}/{ord}"),
+                    bytes,
+                    capture_descriptor,
+                ));
+            }
 
-            for (slot, key, payload) in uploads {
+            for (slot, key, payload, capture_descriptor) in uploads {
                 if in_flight.len() >= L1_UPLOAD_WIDTH {
-                    let (done_slot, reference) =
+                    let (done_slot, reference, descriptor) =
                         in_flight.next().await.expect("non-empty L1 upload queue")?;
                     match done_slot {
                         Slot::Posting(ord) => posting_slots[ord] = Some(reference),
-                        Slot::Rerank(ord) => rerank_slots[ord] = Some(reference),
+                        Slot::Rerank(ord) => {
+                            rerank_slots[ord] = Some(reference);
+                            rerank_desc_slots[ord] = descriptor;
+                        }
                     }
                 }
                 in_flight.push(async move {
-                    let reference = store.put(&key, payload).await?;
-                    checked_reference(&reference, &key)?;
-                    Ok::<_, Error>((slot, reference))
+                    if capture_descriptor {
+                        let uploaded = store.put_with_range_descriptor(&key, payload).await?;
+                        checked_reference(&uploaded.reference, &key)?;
+                        if let Some(desc) = uploaded.range_descriptor.as_ref() {
+                            desc.validate_structure()
+                                .map_err(|_| corrupt("uploaded rerank range descriptor invalid"))?;
+                        }
+                        Ok::<_, Error>((slot, uploaded.reference, uploaded.range_descriptor))
+                    } else {
+                        let reference = store.put(&key, payload).await?;
+                        checked_reference(&reference, &key)?;
+                        Ok::<_, Error>((slot, reference, None))
+                    }
                 });
             }
             while let Some(done) = in_flight.next().await {
-                let (done_slot, reference) = done?;
+                let (done_slot, reference, descriptor) = done?;
                 match done_slot {
                     Slot::Posting(ord) => posting_slots[ord] = Some(reference),
-                    Slot::Rerank(ord) => rerank_slots[ord] = Some(reference),
+                    Slot::Rerank(ord) => {
+                        rerank_slots[ord] = Some(reference);
+                        rerank_desc_slots[ord] = descriptor;
+                    }
                 }
             }
 
@@ -1965,7 +2000,7 @@ async fn seed_single_shard(
                 .into_iter()
                 .map(|s| s.ok_or_else(|| Error::Dependency("missing L1 posting upload".into())))
                 .collect::<Result<Vec<_>>>()?;
-            let rerank_pages = if prepared.colocated_rerank {
+            let rerank_pages = if colocated_rerank {
                 pages.clone()
             } else {
                 rerank_slots
@@ -1973,6 +2008,12 @@ async fn seed_single_shard(
                     .map(|s| s.ok_or_else(|| Error::Dependency("missing L1 rerank upload".into())))
                     .collect::<Result<Vec<_>>>()?
             };
+            let rerank_range_descriptors =
+                if colocated_rerank || rerank_desc_slots.iter().all(Option::is_none) {
+                    Vec::new()
+                } else {
+                    rerank_desc_slots
+                };
             clusters.push(centroid_blocks::Cluster {
                 center: Vec::new(),
                 pages,
@@ -1980,11 +2021,30 @@ async fn seed_single_shard(
                 rerank_pages,
                 filter_terms: prepared.filter_terms,
                 filter_hints: Some(prepared.filter_hints),
-                colocated_rerank: prepared.colocated_rerank,
-                columnar_rerank_meta: prepared.columnar_rerank_meta,
+                colocated_rerank,
+                columnar_rerank_meta,
                 posting_row_offsets: prepared.posting_row_offsets,
+                rerank_range_descriptors,
             });
         }
+
+        let posting_filters = if emit_posting_filters {
+            hierarchical_ivf::encode_and_upload_posting_filters(
+                store,
+                shard_id,
+                schema,
+                cursor,
+                &prefix,
+                packed_l0,
+                &clusters,
+                cluster_filter_rows,
+                cpu,
+                &mut total_leaf_pages,
+            )
+            .await?
+        } else {
+            None
+        };
 
         let l1_centers = hierarchical_ivf::upload_center_objects(
             store,
@@ -1995,27 +2055,19 @@ async fn seed_single_shard(
         )
         .await?;
 
-        let mut partition_dir = hierarchical_ivf::L1PartitionDir {
-            l0: packed_l0,
+        let dir_bytes = hierarchical_ivf::finalize_l1_partition_dir(
+            packed_l0,
             l1_centers,
             clusters,
-        };
-        let mut dir_bytes = serde_json::to_vec(&partition_dir)?;
-        if dir_bytes.len() > MAX_BATCH_BYTES {
-            for cluster in &mut partition_dir.clusters {
-                cluster.filter_hints = None;
-            }
-            dir_bytes = serde_json::to_vec(&partition_dir)?;
-        }
-        if dir_bytes.len() > MAX_BATCH_BYTES {
-            return Err(Error::Capacity(
-                "hierarchical L1 partition directory exceeds 1 MiB".into(),
-            ));
-        }
+            posting_filters,
+        )?;
         let dir_key = format!("{prefix}/l1-dir/{packed_l0}");
-        let dir_ref = store.put(&dir_key, Bytes::from(dir_bytes)).await?;
+        let dir_ref = store.put(&dir_key, dir_bytes).await?;
         checked_reference(&dir_ref, &dir_key)?;
+        let part_leaf_pages = u32::try_from(total_leaf_pages - before_leaf_pages)
+            .map_err(|_| Error::Capacity("hierarchical L1 partition leaf count overflow".into()))?;
         l1_partition_refs.push(dir_ref);
+        l1_partition_leaf_counts.push(part_leaf_pages);
     }
 
     if active_l0_centers.is_empty() || active_l0_centers.len() > MAX_HIERARCHICAL_L0_CLUSTERS {
@@ -2045,6 +2097,7 @@ async fn seed_single_shard(
         local_rerank: effective_local_rerank,
         columnar_rerank: effective_columnar_rerank,
         l1_partition_watermarks: Vec::new(),
+        l1_partition_leaf_counts,
     };
     dir.validate(shard_id, schema, cursor, &prefix, false)?;
 

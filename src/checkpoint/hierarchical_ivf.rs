@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    model::{IndexId, IndexSchema, ObjectRef, VersionedDocument},
+    model::{Document, IndexId, IndexSchema, ObjectRef, VersionedDocument},
     storage::BlobStore,
 };
 use bytes::Bytes;
@@ -33,6 +33,7 @@ pub(super) const RECIPE_COMPACT_EXRABITQ4: u32 = 5;
 const IO_CONCURRENCY: usize = 4;
 const RESERVE_PASSES_BOUND: u64 = 32;
 const MAX_SAMPLE_CAP: usize = 131_072;
+pub(super) const MAX_L1_DIR_RANGE_DESCRIPTOR_BYTES: usize = 128 * 1024;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HierarchicalBuildConfig {
@@ -59,6 +60,8 @@ pub(super) struct HierarchicalIvfDirectory {
     pub(super) columnar_rerank: Option<s3v_format::VectorStoragePrecision>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) l1_partition_watermarks: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) l1_partition_leaf_counts: Vec<u32>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -67,6 +70,331 @@ pub(super) struct L1PartitionDir {
     pub(super) l0: usize,
     pub(super) l1_centers: Vec<ObjectRef>,
     pub(super) clusters: Vec<centroid_blocks::Cluster>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) posting_filters: Option<s3v_format::PostingFilterRef>,
+}
+
+pub(super) fn cluster_columnar_row_count(cluster: &centroid_blocks::Cluster) -> Result<u32> {
+    if cluster.columnar_rerank_meta.is_empty() {
+        return Err(corrupt(
+            "hierarchical L1 posting filter requires columnar rerank metadata",
+        ));
+    }
+    cluster
+        .columnar_rerank_meta
+        .iter()
+        .try_fold(0u32, |acc, meta| {
+            acc.checked_add(meta.row_count)
+                .ok_or_else(|| corrupt("hierarchical L1 columnar rerank row count overflow"))
+        })
+}
+
+fn push_unique_reference(
+    out: &mut Vec<ObjectRef>,
+    seen: &mut std::collections::BTreeMap<String, (String, u64)>,
+    reference: ObjectRef,
+) -> Result<()> {
+    let identity = (reference.sha256.clone(), reference.bytes);
+    match seen.entry(reference.key.clone()) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(identity);
+            out.push(reference);
+            Ok(())
+        }
+        std::collections::btree_map::Entry::Occupied(entry) => {
+            if *entry.get() != identity {
+                return Err(corrupt(
+                    "conflicting object identity for duplicate hierarchical IVF reference",
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+struct JsonByteCounter(usize);
+
+impl std::io::Write for JsonByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_json_len<T: Serialize>(value: &T) -> Result<usize> {
+    let mut counter = JsonByteCounter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
+fn trim_last_range_descriptor(clusters: &mut [centroid_blocks::Cluster]) -> bool {
+    for cluster in clusters.iter_mut().rev() {
+        for slot in cluster.rerank_range_descriptors.iter_mut().rev() {
+            if slot.take().is_some() {
+                if cluster.rerank_range_descriptors.iter().all(Option::is_none) {
+                    cluster.rerank_range_descriptors.clear();
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn l1_partition_leaf_page_count(part: &L1PartitionDir) -> Result<usize> {
+    let mut count = usize::from(part.posting_filters.is_some());
+    for cluster in &part.clusters {
+        count = count
+            .checked_add(cluster.pages.len())
+            .ok_or_else(|| Error::Capacity("hierarchical total page count overflow".into()))?;
+        if !cluster.colocated_rerank {
+            count = count
+                .checked_add(cluster.rerank_pages.len())
+                .ok_or_else(|| Error::Capacity("hierarchical total page count overflow".into()))?;
+        }
+    }
+    Ok(count)
+}
+
+pub(super) fn finalize_l1_partition_dir(
+    l0: usize,
+    l1_centers: Vec<ObjectRef>,
+    mut clusters: Vec<centroid_blocks::Cluster>,
+    posting_filters: Option<s3v_format::PostingFilterRef>,
+) -> Result<Bytes> {
+    const FIELD_AND_ARRAY_BASE_BYTES: usize = 29;
+    const NULL_SLOT_AND_COMMA_BYTES: usize = 5;
+    const NULL_SLOT_BYTES: usize = 4;
+
+    let mut used_descriptor_bytes = 0usize;
+    let mut any_descriptors_kept = false;
+    for cluster in &mut clusters {
+        if cluster.rerank_range_descriptors.is_empty() {
+            continue;
+        }
+        if cluster.rerank_range_descriptors.iter().all(Option::is_none) {
+            cluster.rerank_range_descriptors.clear();
+            continue;
+        }
+        let slot_count = cluster.rerank_range_descriptors.len();
+        let array_overhead = FIELD_AND_ARRAY_BASE_BYTES
+            .saturating_add(slot_count.saturating_mul(NULL_SLOT_AND_COMMA_BYTES));
+        let mut cluster_active = false;
+        for slot in &mut cluster.rerank_range_descriptors {
+            if let Some(desc) = slot.as_ref() {
+                let exact_desc_bytes = serialized_json_len(desc)?;
+                let slot_delta = exact_desc_bytes.saturating_sub(NULL_SLOT_BYTES);
+                let delta = if cluster_active {
+                    slot_delta
+                } else {
+                    array_overhead.saturating_add(slot_delta)
+                };
+                if used_descriptor_bytes
+                    .checked_add(delta)
+                    .is_some_and(|next| next <= MAX_L1_DIR_RANGE_DESCRIPTOR_BYTES)
+                {
+                    used_descriptor_bytes += delta;
+                    cluster_active = true;
+                } else {
+                    *slot = None;
+                }
+            }
+        }
+        if cluster_active {
+            any_descriptors_kept = true;
+        } else {
+            cluster.rerank_range_descriptors.clear();
+        }
+    }
+
+    let mut partition_dir = L1PartitionDir {
+        l0,
+        l1_centers,
+        clusters,
+        posting_filters,
+    };
+    let mut dir_bytes = serde_json::to_vec(&partition_dir)?;
+    if any_descriptors_kept {
+        let saved: Vec<Vec<Option<s3v_format::EnvelopeRangeDescriptor>>> = partition_dir
+            .clusters
+            .iter_mut()
+            .map(|c| std::mem::take(&mut c.rerank_range_descriptors))
+            .collect();
+        let baseline_len = serialized_json_len(&partition_dir)?;
+        for (cluster, descriptors) in partition_dir.clusters.iter_mut().zip(saved) {
+            cluster.rerank_range_descriptors = descriptors;
+        }
+        while dir_bytes.len().saturating_sub(baseline_len) > MAX_L1_DIR_RANGE_DESCRIPTOR_BYTES {
+            if !trim_last_range_descriptor(&mut partition_dir.clusters) {
+                break;
+            }
+            dir_bytes = serde_json::to_vec(&partition_dir)?;
+        }
+    }
+    if dir_bytes.len() > MAX_BATCH_BYTES {
+        let mut dropped_descriptors = false;
+        for cluster in &mut partition_dir.clusters {
+            if !cluster.rerank_range_descriptors.is_empty() {
+                cluster.rerank_range_descriptors.clear();
+                dropped_descriptors = true;
+            }
+        }
+        if dropped_descriptors {
+            dir_bytes = serde_json::to_vec(&partition_dir)?;
+        }
+    }
+    if dir_bytes.len() > MAX_BATCH_BYTES {
+        let mut dropped_hints = false;
+        for cluster in &mut partition_dir.clusters {
+            if cluster.filter_hints.take().is_some() {
+                dropped_hints = true;
+            }
+        }
+        if dropped_hints {
+            dir_bytes = serde_json::to_vec(&partition_dir)?;
+        }
+    }
+    if dir_bytes.len() > MAX_BATCH_BYTES {
+        return Err(Error::Capacity(
+            "hierarchical L1 partition directory exceeds 1 MiB".into(),
+        ));
+    }
+    Ok(Bytes::from(dir_bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn encode_and_upload_posting_filters(
+    store: &dyn BlobStore,
+    id: &IndexId,
+    schema: &IndexSchema,
+    watermark: u64,
+    prefix: &str,
+    l0: usize,
+    clusters: &[centroid_blocks::Cluster],
+    cluster_filter_rows: Vec<Vec<VersionedDocument>>,
+    cpu: &Arc<Semaphore>,
+    total_leaf_pages: &mut usize,
+) -> Result<Option<s3v_format::PostingFilterRef>> {
+    encode_and_upload_posting_filters_with_limit(
+        store,
+        id,
+        schema,
+        watermark,
+        prefix,
+        l0,
+        clusters,
+        cluster_filter_rows,
+        cpu,
+        total_leaf_pages,
+        MAX_HIERARCHICAL_TOTAL_PAGES,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn encode_and_upload_posting_filters_with_limit(
+    store: &dyn BlobStore,
+    id: &IndexId,
+    schema: &IndexSchema,
+    watermark: u64,
+    prefix: &str,
+    l0: usize,
+    clusters: &[centroid_blocks::Cluster],
+    cluster_filter_rows: Vec<Vec<VersionedDocument>>,
+    cpu: &Arc<Semaphore>,
+    total_leaf_pages: &mut usize,
+    max_total_leaf_pages: usize,
+) -> Result<Option<s3v_format::PostingFilterRef>> {
+    if clusters.is_empty() {
+        return Ok(None);
+    }
+    if cluster_filter_rows.len() != clusters.len() {
+        return Err(corrupt(
+            "hierarchical L1 posting filter cluster count mismatch",
+        ));
+    }
+    let mut bindings = Vec::with_capacity(clusters.len());
+    let mut total_row_count = 0u32;
+    for (cluster, rows) in clusters.iter().zip(&cluster_filter_rows) {
+        let row_count = cluster_columnar_row_count(cluster)?;
+        if row_count as usize != rows.len() {
+            return Err(corrupt(
+                "hierarchical L1 posting filter row count disagrees with columnar rerank metadata",
+            ));
+        }
+        total_row_count = total_row_count.checked_add(row_count).ok_or_else(|| {
+            Error::Capacity("hierarchical L1 posting filter row count overflow".into())
+        })?;
+        bindings.push(s3v_format::PostingFilterClusterBinding {
+            row_count,
+            posting_pages: &cluster.pages,
+            posting_row_offsets: &cluster.posting_row_offsets,
+        });
+    }
+    let layout_sha256 =
+        s3v_format::compute_posting_filter_layout_sha256(&s3v_format::PostingFilterLayoutBinding {
+            index: id,
+            schema,
+            l0,
+            watermark,
+            clusters: &bindings,
+        });
+    let offsets_by_cluster: Vec<Vec<u32>> = clusters
+        .iter()
+        .map(|cluster| cluster.posting_row_offsets.clone())
+        .collect();
+    let permit = cpu
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| Error::Dependency("CPU semaphore closed".into()))?;
+    let encoded = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let inputs: Vec<s3v_format::PostingFilterClusterInput<'_>> = cluster_filter_rows
+            .iter()
+            .zip(&offsets_by_cluster)
+            .map(|(rows, offsets)| s3v_format::PostingFilterClusterInput {
+                rows,
+                posting_row_offsets: offsets,
+            })
+            .collect();
+        s3v_format::encode_posting_filter_index(
+            l0,
+            watermark,
+            layout_sha256,
+            &inputs,
+            s3v_format::PostingFilterEncodeOptions::default(),
+        )
+    })
+    .await
+    .map_err(|_| Error::Dependency("hierarchical L1 posting filter encoding failed".into()))??;
+
+    let Some(filter_bytes) = encoded else {
+        return Ok(None);
+    };
+    let plaintext_bytes = u32::try_from(filter_bytes.len())
+        .map_err(|_| Error::Capacity("hierarchical L1 posting filter size exceeds u32".into()))?;
+    *total_leaf_pages = total_leaf_pages
+        .checked_add(1)
+        .ok_or_else(|| Error::Capacity("hierarchical total page count overflow".into()))?;
+    if *total_leaf_pages > max_total_leaf_pages {
+        return Err(Error::Capacity(
+            "hierarchical total page count exceeds tree manifest limit".into(),
+        ));
+    }
+    let filter_key = format!("{prefix}/l1-filters/{l0}");
+    let object = store.put(&filter_key, filter_bytes).await?;
+    checked_reference(&object, &filter_key)?;
+    Ok(Some(s3v_format::PostingFilterRef {
+        object,
+        plaintext_bytes,
+        row_count: total_row_count,
+        layout_sha256,
+    }))
 }
 
 fn expected_center_object_counts(count: usize, dimension: usize) -> Result<Vec<usize>> {
@@ -275,6 +603,27 @@ impl HierarchicalIvfDirectory {
         {
             return Err(corrupt("hierarchical L1 partition watermarks invalid"));
         }
+        if !self.l1_partition_leaf_counts.is_empty() {
+            if self.l1_partition_leaf_counts.len() != self.l0_count {
+                return Err(corrupt("hierarchical L1 partition leaf counts invalid"));
+            }
+            let mut total_leaf_pages = 0usize;
+            for &leaf_count in &self.l1_partition_leaf_counts {
+                if leaf_count == 0 {
+                    return Err(corrupt(
+                        "hierarchical L1 partition leaf count must be positive",
+                    ));
+                }
+                total_leaf_pages = total_leaf_pages
+                    .checked_add(leaf_count as usize)
+                    .ok_or_else(|| corrupt("hierarchical L1 partition leaf count overflow"))?;
+            }
+            if total_leaf_pages > MAX_HIERARCHICAL_TOTAL_PAGES {
+                return Err(corrupt(
+                    "hierarchical L1 partition leaf counts exceed tree manifest limit",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -394,6 +743,84 @@ pub(super) fn validate_l1_partition(
         {
             return Err(corrupt("hierarchical L1 posting row offsets invalid"));
         }
+
+        if !cluster.rerank_range_descriptors.is_empty() {
+            if cluster.rerank_range_descriptors.len() != cluster.rerank_pages.len() {
+                return Err(corrupt(
+                    "hierarchical L1 rerank range descriptor count mismatch",
+                ));
+            }
+            for (idx, maybe_desc) in cluster.rerank_range_descriptors.iter().enumerate() {
+                let Some(desc) = maybe_desc else {
+                    continue;
+                };
+                desc.validate_structure().map_err(|_| {
+                    corrupt("hierarchical L1 rerank range descriptor structure invalid")
+                })?;
+                let rerank_ref = &cluster.rerank_pages[idx];
+                if desc.encoded_bytes() != rerank_ref.bytes {
+                    return Err(corrupt(
+                        "hierarchical L1 rerank range descriptor encoded_bytes mismatch",
+                    ));
+                }
+                if s3v_format::decode_hex_sha256(&rerank_ref.sha256) != Some(desc.object_sha256()) {
+                    return Err(corrupt(
+                        "hierarchical L1 rerank range descriptor object_sha256 mismatch",
+                    ));
+                }
+                if !cluster.colocated_rerank
+                    && let Some(meta) = cluster.columnar_rerank_meta.get(idx)
+                    && desc.plaintext_bytes() != meta.total_plaintext_bytes
+                {
+                    return Err(corrupt(
+                        "hierarchical L1 rerank range descriptor plaintext_bytes mismatch",
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(pf) = part.posting_filters.as_ref() {
+        if !expect_rerank || dir.columnar_rerank.is_none() {
+            return Err(corrupt(
+                "hierarchical L1 posting filters require compact columnar rerank",
+            ));
+        }
+        checked_reference(&pf.object, &format!("{prefix}/l1-filters/{expected_l0}"))?;
+        if pf.plaintext_bytes == 0
+            || (pf.plaintext_bytes as usize) > s3v_format::MAX_POSTING_FILTER_BYTES
+            || pf.row_count == 0
+        {
+            return Err(corrupt("hierarchical L1 posting filter bounds invalid"));
+        }
+        let mut total_rows = 0u32;
+        for cluster in &part.clusters {
+            let cluster_rows = cluster_columnar_row_count(cluster)?;
+            if cluster.posting_row_offsets.is_empty()
+                || cluster
+                    .posting_row_offsets
+                    .last()
+                    .copied()
+                    .is_none_or(|last| last >= cluster_rows)
+            {
+                return Err(corrupt(
+                    "hierarchical L1 posting filter offsets disagree with cluster row count",
+                ));
+            }
+            total_rows = total_rows
+                .checked_add(cluster_rows)
+                .ok_or_else(|| corrupt("hierarchical L1 posting filter row count overflow"))?;
+        }
+        if total_rows != pf.row_count {
+            return Err(corrupt("hierarchical L1 posting filter row count mismatch"));
+        }
+    }
+    if let Some(&expected_leaf_count) = dir.l1_partition_leaf_counts.get(expected_l0) {
+        let actual_leaf_count = l1_partition_leaf_page_count(part)
+            .map_err(|_| corrupt("hierarchical L1 partition leaf count overflow"))?;
+        if actual_leaf_count != expected_leaf_count as usize {
+            return Err(corrupt("hierarchical L1 partition leaf count mismatch"));
+        }
     }
     Ok(())
 }
@@ -439,12 +866,10 @@ pub(super) async fn load_l1_partition(
     for (cluster, center) in part.clusters.iter_mut().zip(centers) {
         cluster.center = center;
     }
-    Ok(HierarchicalL1Partition::new(
-        l0,
-        part.clusters,
-        dir.compact_encoding,
-        dir.local_rerank,
-    ))
+    Ok(
+        HierarchicalL1Partition::new(l0, part.clusters, dir.compact_encoding, dir.local_rerank)
+            .with_posting_filters(part.posting_filters),
+    )
 }
 
 pub(super) async fn collect_all_references(
@@ -454,8 +879,10 @@ pub(super) async fn collect_all_references(
     dir: &HierarchicalIvfDirectory,
 ) -> Result<Vec<ObjectRef>> {
     let mut out = Vec::with_capacity(dir.l0_centers.len() + dir.l1_partitions.len() * 4);
-    out.extend(dir.l0_centers.iter().cloned());
-    out.extend(dir.l1_partitions.iter().cloned());
+    let mut seen_keys = std::collections::BTreeMap::new();
+    for reference in dir.l0_centers.iter().chain(dir.l1_partitions.iter()) {
+        push_unique_reference(&mut out, &mut seen_keys, reference.clone())?;
+    }
 
     let tasks: Vec<(usize, usize, &ObjectRef)> = dir
         .l1_partitions
@@ -468,22 +895,20 @@ pub(super) async fn collect_all_references(
         payloads[l0] = Some(payload);
     }
 
-    let mut seen_keys = std::collections::BTreeSet::new();
     for (l0, maybe_payload) in payloads.into_iter().enumerate() {
         let part_prefix = partition_prefix(&dir.l1_partitions[l0])?;
         let payload = maybe_payload.ok_or_else(|| corrupt("missing hierarchical L1 partition"))?;
         let part: L1PartitionDir = decode(&payload)?;
         validate_l1_partition(&part, part_prefix, schema, dir, l0)?;
         for reference in part.l1_centers {
-            if seen_keys.insert(reference.key.clone()) {
-                out.push(reference);
-            }
+            push_unique_reference(&mut out, &mut seen_keys, reference)?;
+        }
+        if let Some(pf) = part.posting_filters {
+            push_unique_reference(&mut out, &mut seen_keys, pf.object)?;
         }
         for cluster in part.clusters {
             for reference in cluster.pages.into_iter().chain(cluster.rerank_pages) {
-                if seen_keys.insert(reference.key.clone()) {
-                    out.push(reference);
-                }
+                push_unique_reference(&mut out, &mut seen_keys, reference)?;
             }
         }
     }
@@ -516,6 +941,7 @@ pub(super) struct PreparedL1Cluster {
     pub(super) colocated_rerank: bool,
     pub(super) columnar_rerank_meta: Vec<s3v_format::ColumnarRerankPageMeta>,
     pub(super) posting_row_offsets: Vec<u32>,
+    pub(super) filter_rows: Option<Vec<VersionedDocument>>,
 }
 
 pub(super) struct L1EncodeContext<'a> {
@@ -599,20 +1025,17 @@ pub(super) fn encode_l1_cluster_pages(
                 ));
             }
             let rows_per_page = enc.max_page_rows(schema.dimension).max(1);
-            let capture_offsets = local_rerank && columnar_rerank.is_some();
             let mut posting_pages = Vec::new();
             let mut posting_row_offsets = Vec::new();
             let mut cumulative_rows = 0u32;
             for chunk in bucket.chunks(rows_per_page) {
-                if capture_offsets {
-                    posting_row_offsets.push(cumulative_rows);
-                    let chunk_len = u32::try_from(chunk.len()).map_err(|_| {
-                        Error::Capacity("hierarchical L1 cluster row count exceeds u32".into())
-                    })?;
-                    cumulative_rows = cumulative_rows.checked_add(chunk_len).ok_or_else(|| {
-                        Error::Capacity("hierarchical L1 cluster row offset overflow".into())
-                    })?;
-                }
+                posting_row_offsets.push(cumulative_rows);
+                let chunk_len = u32::try_from(chunk.len()).map_err(|_| {
+                    Error::Capacity("hierarchical L1 cluster row count exceeds u32".into())
+                })?;
+                cumulative_rows = cumulative_rows.checked_add(chunk_len).ok_or_else(|| {
+                    Error::Capacity("hierarchical L1 cluster row offset overflow".into())
+                })?;
                 let rows = chunk
                     .iter()
                     .map(|record| {
@@ -675,6 +1098,20 @@ pub(super) fn encode_l1_cluster_pages(
                     colocated_rerank = true;
                 }
             }
+            let filter_rows = (local_rerank && columnar_rerank.is_some()).then(|| {
+                bucket
+                    .into_iter()
+                    .map(|record| VersionedDocument {
+                        sequence: 0,
+                        document: Document {
+                            key: String::new(),
+                            vector: Vec::new(),
+                            metadata: record.document.metadata,
+                            text: None,
+                        },
+                    })
+                    .collect()
+            });
             Ok(PreparedL1Cluster {
                 filter_terms,
                 filter_hints,
@@ -683,6 +1120,7 @@ pub(super) fn encode_l1_cluster_pages(
                 colocated_rerank,
                 columnar_rerank_meta,
                 posting_row_offsets,
+                filter_rows,
             })
         }
         Some(other) => Err(Error::Invalid(format!(
@@ -709,6 +1147,7 @@ pub(super) fn encode_l1_cluster_pages(
                 colocated_rerank: false,
                 columnar_rerank_meta: Vec::new(),
                 posting_row_offsets: Vec::new(),
+                filter_rows: None,
             })
         }
     }
@@ -864,6 +1303,7 @@ pub(super) async fn build_hierarchical_ivf(
     let canonical_ranges = checkpoint.record_page_ranges.as_deref();
     let mut active_l0_centers: Vec<Vec<f64>> = Vec::with_capacity(raw_l0_count);
     let mut l1_partition_refs: Vec<ObjectRef> = Vec::with_capacity(raw_l0_count);
+    let mut l1_partition_leaf_counts: Vec<u32> = Vec::with_capacity(raw_l0_count);
     let mut total_leaf_pages: usize = 0;
 
     for raw_l0 in 0..raw_l0_count {
@@ -891,6 +1331,7 @@ pub(super) async fn build_hierarchical_ivf(
                 active_buckets.push(bucket);
             }
         }
+        let before_leaf_pages = total_leaf_pages;
         let dir_ref = encode_and_upload_l1_partition(
             store,
             id,
@@ -907,9 +1348,13 @@ pub(super) async fn build_hierarchical_ivf(
             active_buckets,
             &cpu,
             &mut total_leaf_pages,
+            MAX_HIERARCHICAL_TOTAL_PAGES,
         )
         .await?;
+        let part_leaf_pages = u32::try_from(total_leaf_pages - before_leaf_pages)
+            .map_err(|_| Error::Capacity("hierarchical L1 partition leaf count overflow".into()))?;
         l1_partition_refs.push(dir_ref);
+        l1_partition_leaf_counts.push(part_leaf_pages);
     }
 
     if active_l0_centers.is_empty() {
@@ -935,6 +1380,7 @@ pub(super) async fn build_hierarchical_ivf(
         local_rerank: effective_local_rerank,
         columnar_rerank: effective_columnar_rerank,
         l1_partition_watermarks: Vec::new(),
+        l1_partition_leaf_counts,
     };
     dir.validate(id, schema, cursor, prefix, false)?;
     Ok(Some((dir, active_l0_centers)))
@@ -957,6 +1403,7 @@ async fn encode_and_upload_l1_partition(
     active_buckets: Vec<Vec<VersionedDocument>>,
     cpu: &Arc<Semaphore>,
     total_leaf_pages: &mut usize,
+    max_total_leaf_pages: usize,
 ) -> Result<ObjectRef> {
     if active_buckets.len() > MAX_HIERARCHICAL_L1_PER_L0 {
         return Err(Error::Capacity(
@@ -1009,6 +1456,15 @@ async fn encode_and_upload_l1_partition(
     let mut cluster_metas: Vec<ClusterBuildMeta> = Vec::with_capacity(prepared.len());
     let mut posting_slots: Vec<Vec<Option<ObjectRef>>> = Vec::with_capacity(prepared.len());
     let mut rerank_slots: Vec<Vec<Option<ObjectRef>>> = Vec::with_capacity(prepared.len());
+    let mut rerank_desc_slots: Vec<Vec<Option<s3v_format::EnvelopeRangeDescriptor>>> =
+        Vec::with_capacity(prepared.len());
+    let emit_posting_filters =
+        compact_encoding.is_some() && local_rerank && columnar_rerank.is_some();
+    let mut cluster_filter_rows: Vec<Vec<VersionedDocument>> = if emit_posting_filters {
+        Vec::with_capacity(prepared.len())
+    } else {
+        Vec::new()
+    };
     let mut upload_tasks = Vec::new();
     for (packed_l1, item) in prepared.into_iter().enumerate() {
         let page_count = item.posting_pages.len();
@@ -1016,7 +1472,7 @@ async fn encode_and_upload_l1_partition(
         *total_leaf_pages = total_leaf_pages
             .checked_add(page_count + rerank_count)
             .ok_or_else(|| Error::Capacity("hierarchical total page count overflow".into()))?;
-        if *total_leaf_pages > MAX_HIERARCHICAL_TOTAL_PAGES {
+        if *total_leaf_pages > max_total_leaf_pages {
             return Err(Error::Capacity(
                 "hierarchical total page count exceeds tree manifest limit".into(),
             ));
@@ -1026,17 +1482,30 @@ async fn encode_and_upload_l1_partition(
                 ChildSlot::Posting(packed_l1, ordinal),
                 format!("{prefix}/l1-postings/{packed_l0}/{packed_l1}/{ordinal}"),
                 bytes,
+                false,
             ));
         }
         for (ordinal, bytes) in item.rerank_pages.into_iter().enumerate() {
+            let capture_descriptor = !item.colocated_rerank
+                && item.columnar_rerank_meta.get(ordinal).is_some_and(|meta| {
+                    meta.total_plaintext_bytes > centroid_blocks::DIRECT_ORDINAL_FULL_GET_THRESHOLD
+                });
             upload_tasks.push((
                 ChildSlot::Rerank(packed_l1, ordinal),
                 format!("{prefix}/l1-rerank/{packed_l0}/{packed_l1}/{ordinal}"),
                 bytes,
+                capture_descriptor,
             ));
         }
         posting_slots.push(vec![None; page_count]);
         rerank_slots.push(vec![None; rerank_count]);
+        rerank_desc_slots.push(vec![None; rerank_count]);
+        if emit_posting_filters {
+            cluster_filter_rows.push(
+                item.filter_rows
+                    .ok_or_else(|| corrupt("missing cluster rows for posting filter build"))?,
+            );
+        }
         cluster_metas.push(ClusterBuildMeta {
             colocated_rerank: item.colocated_rerank,
             filter_terms: item.filter_terms,
@@ -1047,35 +1516,52 @@ async fn encode_and_upload_l1_partition(
     }
 
     let mut in_flight = FuturesUnordered::new();
-    for (slot, key, payload) in upload_tasks {
+    for (slot, key, payload, capture_descriptor) in upload_tasks {
         if in_flight.len() >= IO_CONCURRENCY {
-            let (done_slot, reference) = in_flight
+            let (done_slot, reference, descriptor) = in_flight
                 .next()
                 .await
                 .expect("bounded L1 upload queue non-empty")?;
             match done_slot {
                 ChildSlot::Posting(l1, page) => posting_slots[l1][page] = Some(reference),
-                ChildSlot::Rerank(l1, page) => rerank_slots[l1][page] = Some(reference),
+                ChildSlot::Rerank(l1, page) => {
+                    rerank_slots[l1][page] = Some(reference);
+                    rerank_desc_slots[l1][page] = descriptor;
+                }
             }
         }
         in_flight.push(async move {
-            let reference = store.put(&key, payload).await?;
-            checked_reference(&reference, &key)?;
-            Ok::<_, Error>((slot, reference))
+            if capture_descriptor {
+                let uploaded = store.put_with_range_descriptor(&key, payload).await?;
+                checked_reference(&uploaded.reference, &key)?;
+                if let Some(desc) = uploaded.range_descriptor.as_ref() {
+                    desc.validate_structure()
+                        .map_err(|_| corrupt("uploaded rerank range descriptor invalid"))?;
+                }
+                Ok::<_, Error>((slot, uploaded.reference, uploaded.range_descriptor))
+            } else {
+                let reference = store.put(&key, payload).await?;
+                checked_reference(&reference, &key)?;
+                Ok::<_, Error>((slot, reference, None))
+            }
         });
     }
     while let Some(done) = in_flight.next().await {
-        let (done_slot, reference) = done?;
+        let (done_slot, reference, descriptor) = done?;
         match done_slot {
             ChildSlot::Posting(l1, page) => posting_slots[l1][page] = Some(reference),
-            ChildSlot::Rerank(l1, page) => rerank_slots[l1][page] = Some(reference),
+            ChildSlot::Rerank(l1, page) => {
+                rerank_slots[l1][page] = Some(reference);
+                rerank_desc_slots[l1][page] = descriptor;
+            }
         }
     }
     let clusters: Vec<centroid_blocks::Cluster> = cluster_metas
         .into_iter()
         .zip(posting_slots)
         .zip(rerank_slots)
-        .map(|((meta, p_slots), r_slots)| {
+        .zip(rerank_desc_slots)
+        .map(|(((meta, p_slots), r_slots), d_slots)| {
             let pages = p_slots
                 .into_iter()
                 .map(|s| s.ok_or_else(|| Error::Dependency("missing L1 posting upload".into())))
@@ -1088,6 +1574,12 @@ async fn encode_and_upload_l1_partition(
                     .map(|s| s.ok_or_else(|| Error::Dependency("missing L1 rerank upload".into())))
                     .collect::<Result<Vec<_>>>()?
             };
+            let rerank_range_descriptors =
+                if meta.colocated_rerank || d_slots.iter().all(Option::is_none) {
+                    Vec::new()
+                } else {
+                    d_slots
+                };
             Ok(centroid_blocks::Cluster {
                 center: Vec::new(),
                 pages,
@@ -1098,9 +1590,29 @@ async fn encode_and_upload_l1_partition(
                 colocated_rerank: meta.colocated_rerank,
                 columnar_rerank_meta: meta.columnar_rerank_meta,
                 posting_row_offsets: meta.posting_row_offsets,
+                rerank_range_descriptors,
             })
         })
         .collect::<Result<Vec<_>>>()?;
+
+    let posting_filters = if emit_posting_filters {
+        encode_and_upload_posting_filters_with_limit(
+            store,
+            id,
+            schema,
+            cursor,
+            prefix,
+            packed_l0,
+            &clusters,
+            cluster_filter_rows,
+            cpu,
+            total_leaf_pages,
+            max_total_leaf_pages,
+        )
+        .await?
+    } else {
+        None
+    };
 
     let l1_centers = upload_center_objects(
         store,
@@ -1111,25 +1623,9 @@ async fn encode_and_upload_l1_partition(
     )
     .await?;
 
-    let mut partition_dir = L1PartitionDir {
-        l0: packed_l0,
-        l1_centers,
-        clusters,
-    };
-    let mut dir_bytes = serde_json::to_vec(&partition_dir)?;
-    if dir_bytes.len() > MAX_BATCH_BYTES {
-        for cluster in &mut partition_dir.clusters {
-            cluster.filter_hints = None;
-        }
-        dir_bytes = serde_json::to_vec(&partition_dir)?;
-    }
-    if dir_bytes.len() > MAX_BATCH_BYTES {
-        return Err(Error::Capacity(
-            "hierarchical L1 partition directory exceeds 1 MiB".into(),
-        ));
-    }
+    let dir_bytes = finalize_l1_partition_dir(packed_l0, l1_centers, clusters, posting_filters)?;
     let dir_key = format!("{prefix}/l1-dir/{packed_l0}");
-    let dir_ref = store.put(&dir_key, Bytes::from(dir_bytes)).await?;
+    let dir_ref = store.put(&dir_key, dir_bytes).await?;
     checked_reference(&dir_ref, &dir_key)?;
     Ok(dir_ref)
 }
@@ -1207,6 +1703,15 @@ fn split_overflowing_l1_clusters(
     Ok(())
 }
 
+async fn fetch_reused_l1_dir(
+    store: &dyn BlobStore,
+    l0: usize,
+    dir_ref: &ObjectRef,
+) -> Result<(usize, Bytes)> {
+    let payload = store.get(dir_ref).await?;
+    Ok((l0, payload))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_incremental_l1_updates(
     store: &dyn BlobStore,
@@ -1219,6 +1724,36 @@ pub(super) async fn apply_incremental_l1_updates(
     cpu: Arc<Semaphore>,
     old_vectors: std::collections::BTreeMap<String, Vec<f32>>,
     new_docs: std::collections::BTreeMap<String, VersionedDocument>,
+) -> Result<Option<(HierarchicalIvfDirectory, Vec<Vec<f64>>)>> {
+    apply_incremental_l1_updates_with_page_limit(
+        store,
+        id,
+        schema,
+        cursor,
+        base_through,
+        prefix,
+        base_dir,
+        cpu,
+        old_vectors,
+        new_docs,
+        MAX_HIERARCHICAL_TOTAL_PAGES,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn apply_incremental_l1_updates_with_page_limit(
+    store: &dyn BlobStore,
+    id: &IndexId,
+    schema: &IndexSchema,
+    cursor: u64,
+    base_through: u64,
+    prefix: &str,
+    base_dir: &HierarchicalIvfDirectory,
+    cpu: Arc<Semaphore>,
+    old_vectors: std::collections::BTreeMap<String, Vec<f32>>,
+    new_docs: std::collections::BTreeMap<String, VersionedDocument>,
+    max_total_leaf_pages: usize,
 ) -> Result<Option<(HierarchicalIvfDirectory, Vec<Vec<f64>>)>> {
     if !base_dir.local_rerank
         || base_dir.l0_count <= 1
@@ -1262,19 +1797,85 @@ pub(super) async fn apply_incremental_l1_updates(
         return Ok(None);
     }
 
+    let mut reused_leaf_counts: Vec<Option<u32>> = vec![None; base_dir.l0_count];
+    let mut total_leaf_pages = 0usize;
+    if base_dir.l1_partition_leaf_counts.len() == base_dir.l0_count {
+        for (l0, &leaf_count) in base_dir.l1_partition_leaf_counts.iter().enumerate() {
+            if affected_l0s.contains(&l0) {
+                continue;
+            }
+            if leaf_count == 0 {
+                return Err(corrupt(
+                    "hierarchical L1 partition leaf count must be positive",
+                ));
+            }
+            total_leaf_pages = total_leaf_pages
+                .checked_add(leaf_count as usize)
+                .ok_or_else(|| Error::Capacity("hierarchical total page count overflow".into()))?;
+            if total_leaf_pages > max_total_leaf_pages {
+                return Err(Error::Capacity(
+                    "hierarchical total page count exceeds tree manifest limit".into(),
+                ));
+            }
+            reused_leaf_counts[l0] = Some(leaf_count);
+        }
+    } else {
+        // Legacy directories omit `l1_partition_leaf_counts`; stream reused L1 partition
+        // directories with bounded concurrency, drop each payload immediately after decoding,
+        // and fail fast as soon as the aggregate leaf-page limit is exceeded.
+        let mut pending_reused = base_dir
+            .l1_partitions
+            .iter()
+            .enumerate()
+            .filter(|(l0, _)| !affected_l0s.contains(l0));
+        let mut in_flight = FuturesUnordered::new();
+        for _ in 0..IO_CONCURRENCY {
+            if let Some((l0, dir_ref)) = pending_reused.next() {
+                in_flight.push(fetch_reused_l1_dir(store, l0, dir_ref));
+            }
+        }
+        while let Some(fetched) = in_flight.next().await {
+            let (l0, payload) = fetched?;
+            let dir_ref = &base_dir.l1_partitions[l0];
+            let part_prefix = partition_prefix(dir_ref)?;
+            let part: L1PartitionDir = decode(&payload)?;
+            drop(payload);
+            validate_l1_partition(&part, part_prefix, schema, base_dir, l0)?;
+            let reused_pages = l1_partition_leaf_page_count(&part)?;
+            let reused_u32 = u32::try_from(reused_pages).map_err(|_| {
+                Error::Capacity("hierarchical L1 partition leaf count overflow".into())
+            })?;
+            total_leaf_pages = total_leaf_pages
+                .checked_add(reused_pages)
+                .ok_or_else(|| Error::Capacity("hierarchical total page count overflow".into()))?;
+            if total_leaf_pages > max_total_leaf_pages {
+                return Err(Error::Capacity(
+                    "hierarchical total page count exceeds tree manifest limit".into(),
+                ));
+            }
+            reused_leaf_counts[l0] = Some(reused_u32);
+            if let Some((next_l0, next_ref)) = pending_reused.next() {
+                in_flight.push(fetch_reused_l1_dir(store, next_l0, next_ref));
+            }
+        }
+    }
+
     let mut new_l1_partitions = Vec::with_capacity(base_dir.l0_count);
     let mut new_watermarks = Vec::with_capacity(base_dir.l0_count);
-    let mut touched_leaf_pages = 0usize;
+    let mut new_leaf_counts = Vec::with_capacity(base_dir.l0_count);
 
-    for l0 in 0..base_dir.l0_count {
+    for (l0, reused_leaf_count) in reused_leaf_counts.into_iter().enumerate() {
         let l0_base_watermark = base_dir
             .l1_partition_watermarks
             .get(l0)
             .copied()
             .unwrap_or(base_through);
         if !affected_l0s.contains(&l0) {
+            let leaf_count = reused_leaf_count
+                .ok_or_else(|| corrupt("missing reused hierarchical L1 partition leaf count"))?;
             new_l1_partitions.push(base_dir.l1_partitions[l0].clone());
             new_watermarks.push(l0_base_watermark);
+            new_leaf_counts.push(leaf_count);
             continue;
         }
 
@@ -1362,6 +1963,7 @@ pub(super) async fn apply_incremental_l1_updates(
 
         let (active_l1_centers, active_buckets): (Vec<_>, Vec<_>) =
             active_clusters.into_iter().unzip();
+        let before_leaf_pages = total_leaf_pages;
         let new_dir_ref = encode_and_upload_l1_partition(
             store,
             id,
@@ -1377,11 +1979,15 @@ pub(super) async fn apply_incremental_l1_updates(
             active_l1_centers,
             active_buckets,
             &cpu,
-            &mut touched_leaf_pages,
+            &mut total_leaf_pages,
+            max_total_leaf_pages,
         )
         .await?;
+        let part_leaf_pages = u32::try_from(total_leaf_pages - before_leaf_pages)
+            .map_err(|_| Error::Capacity("hierarchical L1 partition leaf count overflow".into()))?;
         new_l1_partitions.push(new_dir_ref);
         new_watermarks.push(cursor);
+        new_leaf_counts.push(part_leaf_pages);
     }
 
     let new_dir = HierarchicalIvfDirectory {
@@ -1395,6 +2001,7 @@ pub(super) async fn apply_incremental_l1_updates(
         local_rerank: base_dir.local_rerank,
         columnar_rerank: base_dir.columnar_rerank,
         l1_partition_watermarks: new_watermarks,
+        l1_partition_leaf_counts: new_leaf_counts,
     };
     new_dir.validate(id, schema, cursor, prefix, true)?;
     Ok(Some((new_dir, l0_centers)))

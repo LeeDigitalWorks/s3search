@@ -139,6 +139,51 @@ impl ObjectCipher for EnvelopeCodec {
         .map_err(map_range_decrypt_error)
     }
 
+    fn extract_range_descriptor(
+        &self,
+        reference: &s3v_proto::ObjectRef,
+        plaintext_bytes: u64,
+        encoded: &[u8],
+    ) -> ObjectResult<Option<s3v_format::EnvelopeRangeDescriptor>> {
+        EnvelopeCodec::extract_range_descriptor(self, reference, plaintext_bytes, encoded)
+            .map_err(cipher)
+    }
+
+    async fn decrypt_ranges_with_descriptor_and_deadline(
+        &self,
+        context: &ScopedContext,
+        store: &dyn ::object_store::ObjectStore,
+        path: &::object_store::path::Path,
+        expected_bytes: u64,
+        expected_object_sha256: Option<[u8; 32]>,
+        expected_header_sha256: Option<[u8; 32]>,
+        descriptor: Option<&s3v_format::EnvelopeRangeDescriptor>,
+        descriptor_provenance: s3v_objstore::RangeDescriptorProvenance,
+        ranges: &[std::ops::Range<u64>],
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<Option<Vec<Bytes>>, s3v_objstore::RangeDecryptError> {
+        let usize_ranges = convert_u64_ranges(ranges)?;
+        let target = super::DescriptorRangeTarget {
+            expected_bytes,
+            expected_object_sha256,
+            expected_header_sha256,
+            descriptor,
+            descriptor_provenance,
+        };
+        EnvelopeCodec::open_plaintext_ranges_with_descriptor_classified_until(
+            self,
+            context,
+            store,
+            path,
+            &target,
+            &usize_ranges,
+            deadline,
+        )
+        .await
+        .map(Some)
+        .map_err(map_range_decrypt_error)
+    }
+
     fn verified_header_sha256(&self, encoded: &[u8]) -> Option<[u8; 32]> {
         super::envelope_header_sha256(encoded)
     }
@@ -2181,5 +2226,337 @@ mod tests {
             "ObjectStoreBlob::get_plaintext_ranges with exhausted decrypt CPU must return Capacity, got {range_err:?}"
         );
         assert_eq!(ranges_started.elapsed(), storage_timeout);
+    }
+
+    struct CountingUnwrapKeyManager {
+        inner: LocalKeyManager,
+        unwraps: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl crate::crypto::KeyManager for CountingUnwrapKeyManager {
+        async fn generate_data_key(
+            &self,
+            context: &KeyContext,
+        ) -> crate::Result<crate::crypto::DataKey> {
+            self.inner.generate_data_key(context).await
+        }
+
+        async fn unwrap_data_key(
+            &self,
+            context: &KeyContext,
+            wrapped: &crate::crypto::WrappedKey,
+        ) -> crate::Result<SecretKey> {
+            self.unwraps
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.unwrap_data_key(context, wrapped).await
+        }
+    }
+
+    #[tokio::test]
+    async fn object_store_blob_descriptor_capture_idempotent_reuse_nvme_hit_and_conflict_preservation()
+     {
+        use crate::storage::{BlobStore, ObjectStoreBlob, PlaintextRangeTarget};
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let mem = Arc::new(InMemory::new());
+        let counting = Arc::new(RangeCountingStore::new(Arc::clone(&mem)));
+        let keys = Arc::new(CountingUnwrapKeyManager {
+            inner: LocalKeyManager::new("tenant".into(), "key".into(), SecretKey::new([55; 32]))
+                .unwrap(),
+            unwraps: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let codec = Arc::new(EnvelopeCodec::new(keys.clone()));
+        let disk_dir = tempfile::tempdir().unwrap();
+        let store = ObjectStoreBlob::new(counting.clone())
+            .with_encryption(codec.clone())
+            .with_checkpoint_disk_cache_limits(
+                disk_dir.path(),
+                s3v_objstore::CheckpointDiskCacheLimits::default(),
+            )
+            .unwrap();
+
+        let payload: Vec<u8> = (0usize..(192 * 1024))
+            .map(|i| ((i.wrapping_mul(31)) ^ (i >> 7)) as u8)
+            .collect();
+        let payload_bytes = Bytes::from(payload);
+        let key = "v1/tenants/tenant/indexes/index/checkpoints/00000000-0000-4000-8000-000000000055/l1-rerank/0/0/0";
+
+        // 1. put_with_range_descriptor captures descriptor; idempotent retry reuses winning ciphertext.
+        let first = store
+            .put_with_range_descriptor(key, payload_bytes.clone())
+            .await
+            .unwrap();
+        let first_desc = first
+            .range_descriptor
+            .clone()
+            .expect("encrypted upload must capture descriptor");
+        let retry = store
+            .put_with_range_descriptor(key, payload_bytes.clone())
+            .await
+            .unwrap();
+        assert_eq!(retry.reference, first.reference);
+        assert_eq!(retry.range_descriptor, first.range_descriptor);
+
+        // 2. Cold descriptor read strictly past chunk 0: 0 prefix GETs, 1 range GET.
+        let fresh_store = ObjectStoreBlob::new(counting.clone())
+            .with_encryption(Arc::new(EnvelopeCodec::new(keys.clone())));
+        let range_span = 80 * 1024_u64..82 * 1024_u64;
+        let range = std::slice::from_ref(&range_span);
+        counting.reset_counts();
+        let cold_slices = fresh_store
+            .get_plaintext_ranges_with_descriptor(
+                PlaintextRangeTarget::with_checkpoint_descriptor(
+                    &first.reference,
+                    Some(&first_desc),
+                ),
+                range,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            cold_slices[0].as_ref(),
+            &payload_bytes[80 * 1024..82 * 1024]
+        );
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 1);
+
+        // 2b. Cold read with an unverified caller descriptor fails closed before KMS unwrap or I/O.
+        let unverified_store = ObjectStoreBlob::new(counting.clone())
+            .with_encryption(Arc::new(EnvelopeCodec::new(keys.clone())));
+        keys.unwraps.store(0, SeqCst);
+        counting.reset_counts();
+        let unverified_err = unverified_store
+            .get_plaintext_ranges_with_descriptor(
+                PlaintextRangeTarget::with_unverified_descriptor(&first.reference, &first_desc),
+                range,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(unverified_err, Error::Corrupt(_)),
+            "got {unverified_err:?}"
+        );
+        assert_eq!(keys.unwraps.load(SeqCst), 0);
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+
+        // 3. Populate NVMe disk cache, then verify descriptor + sparse NVMe hit does 0 remote I/O.
+        let full = store.get(&first.reference).await.unwrap();
+        assert_eq!(full, payload_bytes);
+        store.checkpoint_disk_cache_idle().await;
+        assert!(store.checkpoint_cached_on_disk(&first.reference));
+
+        counting.reset_counts();
+        let nvme_slices = store
+            .get_plaintext_ranges_with_descriptor(
+                PlaintextRangeTarget::with_checkpoint_descriptor(
+                    &first.reference,
+                    Some(&first_desc),
+                ),
+                range,
+            )
+            .await
+            .unwrap();
+        assert_eq!(nvme_slices, cold_slices);
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+        assert_eq!(counting.bytes_read.load(SeqCst), 0);
+
+        // 4. Conflicting descriptor header_sha256 (same encoded length & object_sha256 but
+        // different header bytes from a fresh encryption) fails closed with 0 KMS unwraps and
+        // MUST NOT evict the healthy NVMe resident.
+        let other_enc = codec
+            .encrypt(
+                &KeyContext {
+                    index: IndexId {
+                        tenant: "tenant".into(),
+                        index: "index".into(),
+                    },
+                    object_key: key.into(),
+                },
+                &payload_bytes,
+            )
+            .await
+            .unwrap();
+        let other_info = crate::crypto::inspect_envelope(&other_enc).unwrap();
+        let obj_sha = s3v_format::decode_hex_sha256(&first.reference.sha256).unwrap();
+        let conflicting_desc = s3v_format::EnvelopeRangeDescriptor::from_verified_header(
+            first.reference.bytes,
+            payload_bytes.len() as u64,
+            obj_sha,
+            Bytes::copy_from_slice(&other_enc[..other_info.header_bytes as usize]),
+        )
+        .unwrap();
+        assert_ne!(conflicting_desc.header_sha256(), first_desc.header_sha256());
+
+        // Clear DEK cache by using a fresh codec on a store sharing the same NVMe disk cache.
+        let verify_store = ObjectStoreBlob::new(counting.clone())
+            .with_encryption(Arc::new(EnvelopeCodec::new(keys.clone())))
+            .with_shared_checkpoint_disk_cache(&store)
+            .unwrap();
+        keys.unwraps.store(0, SeqCst);
+        counting.reset_counts();
+        let conflict_err = verify_store
+            .get_plaintext_ranges_with_descriptor(
+                PlaintextRangeTarget::with_checkpoint_descriptor(
+                    &first.reference,
+                    Some(&conflicting_desc),
+                ),
+                range,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(conflict_err, Error::Corrupt(_)),
+            "got {conflict_err:?}"
+        );
+        assert_eq!(keys.unwraps.load(SeqCst), 0);
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+        assert!(
+            verify_store.checkpoint_cached_on_disk(&first.reference),
+            "conflicting descriptor must not evict healthy NVMe resident"
+        );
+
+        // Confirm healthy NVMe resident still serves a valid descriptor read with 0 remote GETs.
+        counting.reset_counts();
+        let after_slices = verify_store
+            .get_plaintext_ranges_with_descriptor(
+                PlaintextRangeTarget::with_checkpoint_descriptor(
+                    &first.reference,
+                    Some(&first_desc),
+                ),
+                range,
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_slices, cold_slices);
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 0);
+        assert_eq!(counting.bytes_read.load(SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn reserved_blob_store_delete_guard_and_deadline_query_store_forward_range_descriptors() {
+        use crate::{
+            metadata::{Metadata, memory::MemoryMetadata},
+            policy::{
+                AdminActor, AdminChange, Limits, PolicyAuthority, TenantPolicy, TenantStatus,
+                TierDefinition, TierRef, memory::MemoryPolicy,
+            },
+            quota::{ReservedBlobStore, UploadClass},
+            storage::{
+                BlobStore, ObjectStoreBlob, PlaintextRangeTarget, deletion_guard,
+                query::DeadlineQueryStore,
+            },
+        };
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let id = IndexId {
+            tenant: "tenant".into(),
+            index: "index".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let policy = Arc::new(MemoryPolicy::new());
+        let tier = TierRef {
+            tenant: None,
+            id: "test_tier".into(),
+            version: 1,
+        };
+        let admin = AdminChange {
+            operation_id: "descriptor_quota_setup".into(),
+            actor: AdminActor {
+                id: "test_admin".into(),
+                tenant: None,
+            },
+            reason: "descriptor quota reservation test".into(),
+        };
+        policy
+            .publish_tier(
+                &admin,
+                &TierDefinition {
+                    tier: tier.clone(),
+                    limits: Limits::development(),
+                },
+            )
+            .await
+            .unwrap();
+        policy
+            .set_policy(
+                &AdminChange {
+                    operation_id: "descriptor_quota_tenant".into(),
+                    ..admin
+                },
+                &id.tenant,
+                0,
+                &TenantPolicy {
+                    tier,
+                    status: TenantStatus::Active,
+                    override_limits: None,
+                    revoked_access_keys: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let metadata: Arc<dyn Metadata> = Arc::new(MemoryMetadata::new().with_quota_policy(policy));
+        metadata.create_index(&id, &schema).await.unwrap();
+
+        let mem = Arc::new(InMemory::new());
+        let counting = Arc::new(RangeCountingStore::new(Arc::clone(&mem)));
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key".into(), SecretKey::new([56; 32])).unwrap(),
+        );
+        let codec = Arc::new(EnvelopeCodec::new(keys.clone()));
+        let base: Arc<dyn BlobStore> =
+            Arc::new(ObjectStoreBlob::new(counting.clone()).with_encryption(codec));
+        let guarded = deletion_guard::with_guard(&metadata, base);
+        let reserved =
+            ReservedBlobStore::new(guarded, metadata.clone(), id.clone(), UploadClass::Write);
+
+        let payload = Bytes::from(vec![0x7Du8; 160 * 1024]);
+        let key = "v1/tenants/tenant/indexes/index/checkpoints/00000000-0000-4000-8000-000000000056/l1-rerank/0/0/0";
+        let uploaded = reserved
+            .put_with_range_descriptor(key, payload.clone())
+            .await
+            .unwrap();
+        let desc = uploaded
+            .range_descriptor
+            .expect("ReservedBlobStore::put_with_range_descriptor must return descriptor");
+
+        let usage = metadata.quota_usage(&id.tenant).await.unwrap();
+        assert_eq!(
+            usage.reserved_physical_bytes, uploaded.reference.bytes,
+            "ReservedBlobStore must charge exact physical envelope bytes"
+        );
+
+        // Cold descriptor range read through DeadlineQueryStore -> ReservedBlobStore -> DeleteGuard -> ObjectStoreBlob.
+        let cold_base: Arc<dyn BlobStore> = Arc::new(
+            ObjectStoreBlob::new(counting.clone())
+                .with_encryption(Arc::new(EnvelopeCodec::new(keys))),
+        );
+        let cold_guarded = deletion_guard::with_guard(&metadata, cold_base);
+        let cold_reserved =
+            ReservedBlobStore::new(cold_guarded, metadata.clone(), id, UploadClass::Write);
+        let query_store = DeadlineQueryStore {
+            store: &cold_reserved,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            posting_wait: std::time::Duration::ZERO,
+        };
+        counting.reset_counts();
+        let slices = query_store
+            .get_plaintext_ranges_with_descriptor(
+                PlaintextRangeTarget::with_checkpoint_descriptor(&uploaded.reference, Some(&desc)),
+                std::slice::from_ref(&(80 * 1024..82 * 1024)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(slices[0].as_ref(), &payload[80 * 1024..82 * 1024]);
+        assert_eq!(counting.get_calls.load(SeqCst), 0);
+        assert_eq!(counting.get_ranges_calls.load(SeqCst), 1);
     }
 }

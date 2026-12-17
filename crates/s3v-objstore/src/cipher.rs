@@ -11,6 +11,17 @@ pub struct CipherIdentity {
     pub object_key: String,
 }
 
+/// Provenance of a detached `S3SE` range descriptor supplied for range decryption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeDescriptorProvenance {
+    /// Descriptor was read from authenticated, validated checkpoint metadata
+    /// (such as an encrypted `L1PartitionDir`) for a protected checkpoint object key.
+    AuthenticatedCheckpoint,
+    /// Descriptor was supplied without checkpoint-directory authentication; requires
+    /// an independently trusted `expected_header_sha256` before any KMS unwrap or I/O.
+    UnverifiedCaller,
+}
+
 /// Classifies range-decryption failures across the `ObjectCipher` boundary so local
 /// ciphertext disk caches only evict and fall back on confirmed ciphertext corruption,
 /// never on caller bounds errors, key-unwrap/KEK mismatches, or KMS/dependency failures.
@@ -90,6 +101,54 @@ pub trait ObjectCipher: Send + Sync {
             expected_bytes,
             expected_header_sha256,
             ranges,
+        )
+        .await
+    }
+
+    /// Extract a detached range descriptor from verified encoded ciphertext bytes.
+    ///
+    /// Returns `Ok(None)` when the cipher or object format does not emit range descriptors.
+    fn extract_range_descriptor(
+        &self,
+        _reference: &s3v_proto::ObjectRef,
+        _plaintext_bytes: u64,
+        _encoded: &[u8],
+    ) -> Result<Option<s3v_format::EnvelopeRangeDescriptor>> {
+        Ok(None)
+    }
+
+    /// Authenticate and decrypt plaintext byte ranges using an optional persisted range
+    /// descriptor, bounded by the caller's deadline.
+    ///
+    /// Default fails closed when a descriptor is supplied for an unsupported cipher, and
+    /// delegates to [`Self::decrypt_ranges_with_deadline`] when `descriptor` is `None`.
+    #[allow(clippy::too_many_arguments)]
+    async fn decrypt_ranges_with_descriptor_and_deadline(
+        &self,
+        context: &ScopedContext,
+        store: &dyn object_store::ObjectStore,
+        path: &object_store::path::Path,
+        expected_bytes: u64,
+        _expected_object_sha256: Option<[u8; 32]>,
+        expected_header_sha256: Option<[u8; 32]>,
+        descriptor: Option<&s3v_format::EnvelopeRangeDescriptor>,
+        _descriptor_provenance: RangeDescriptorProvenance,
+        ranges: &[std::ops::Range<u64>],
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<Option<Vec<Bytes>>, RangeDecryptError> {
+        if descriptor.is_some() {
+            return Err(RangeDecryptError::Other(crate::Error::Corrupt(
+                "range descriptor supplied for unsupported cipher".into(),
+            )));
+        }
+        self.decrypt_ranges_with_deadline(
+            context,
+            store,
+            path,
+            expected_bytes,
+            expected_header_sha256,
+            ranges,
+            deadline,
         )
         .await
     }

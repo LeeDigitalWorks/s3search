@@ -11,7 +11,7 @@ pub(crate) const MAX_BYTES: u64 = s3v_format::layout::MAX_CENTROID_BYTES;
 pub(super) const RERANK_BLOCK_BYTES: usize = 128 * 1024;
 pub(super) const SCALED_RERANK_BLOCK_BYTES: usize = s3v_format::layout::MAX_BATCH_BYTES;
 const COLUMNAR_RERANK_PREFIX_PROBE_BYTES: u64 = 64 * 1024;
-const DIRECT_ORDINAL_FULL_GET_THRESHOLD: u64 = 64 * 1024;
+pub(super) const DIRECT_ORDINAL_FULL_GET_THRESHOLD: u64 = 64 * 1024;
 const SMALL_RERANK_FULL_GET_THRESHOLD: u64 = 256 * 1024;
 
 fn max_rerank_block_bytes(reference: &ObjectRef) -> usize {
@@ -294,6 +294,7 @@ pub(super) async fn upload(
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         });
     }
     let (payloads, members): (Vec<_>, Vec<_>) = bundles
@@ -331,6 +332,7 @@ async fn upload_across_clusters(
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         });
     }
     let pages = clusters
@@ -553,10 +555,12 @@ fn shift_range(range: std::ops::Range<u64>, base_offset: u64) -> Result<std::ops
 
 async fn fetch_range_batch(
     store: &dyn BlobStore,
-    reference: &ObjectRef,
+    target: crate::storage::PlaintextRangeTarget<'_>,
     chunk: &[std::ops::Range<u64>],
 ) -> Result<Vec<Bytes>> {
-    let batch = store.get_plaintext_ranges(reference, chunk).await?;
+    let batch = store
+        .get_plaintext_ranges_with_descriptor(target, chunk)
+        .await?;
     if batch.len() != chunk.len() {
         return Err(corrupt("columnar range response count mismatch"));
     }
@@ -565,18 +569,18 @@ async fn fetch_range_batch(
 
 async fn fetch_ranges_chunked(
     store: &dyn BlobStore,
-    reference: &ObjectRef,
+    target: crate::storage::PlaintextRangeTarget<'_>,
     ranges: &[std::ops::Range<u64>],
 ) -> Result<Vec<Bytes>> {
     if ranges.is_empty() {
         return Ok(Vec::new());
     }
     if ranges.len() <= 512 {
-        return fetch_range_batch(store, reference, ranges).await;
+        return fetch_range_batch(store, target, ranges).await;
     }
     let batch_futs: Vec<_> = ranges
         .chunks(512)
-        .map(|chunk| fetch_range_batch(store, reference, chunk))
+        .map(|chunk| fetch_range_batch(store, target, chunk))
         .collect();
     let mut out = Vec::with_capacity(ranges.len());
     let concurrency = store.max_concurrent_range_batches().clamp(1, 4);
@@ -976,7 +980,7 @@ async fn read_direct_ordinal_columnar(
     store: &dyn BlobStore,
     schema: &IndexSchema,
     cursor: u64,
-    reference: &ObjectRef,
+    target: crate::storage::PlaintextRangeTarget<'_>,
     meta: &s3v_format::ColumnarRerankPageMeta,
     base_offset: u64,
     selected: &[SelectedRerankCandidate<'_>],
@@ -1042,7 +1046,7 @@ async fn read_direct_ordinal_columnar(
         }
     }
 
-    let mut fetched = fetch_ranges_chunked(store, reference, &batch_ranges).await?;
+    let mut fetched = fetch_ranges_chunked(store, target, &batch_ranges).await?;
     let seq_slices = &fetched[..n];
     let vec_slices = &fetched[n..2 * n];
     for (&(_, _, expected_seq), seq_bytes) in rows.iter().zip(seq_slices.iter()) {
@@ -1160,7 +1164,7 @@ async fn read_direct_ordinal_columnar(
     } else {
         let offsets_range = shift_range(meta.metadata_offsets_range(), base_offset)?;
         let mut offsets_slices = store
-            .get_plaintext_ranges(reference, &[offsets_range])
+            .get_plaintext_ranges_with_descriptor(target, &[offsets_range])
             .await?;
         let meta_offsets = offsets_slices
             .pop()
@@ -1204,7 +1208,7 @@ async fn read_direct_ordinal_columnar(
             non_empty_ranges.push(shift_range(r.clone(), base_offset)?);
         }
     }
-    let fetched_meta = fetch_ranges_chunked(store, reference, &non_empty_ranges).await?;
+    let fetched_meta = fetch_ranges_chunked(store, target, &non_empty_ranges).await?;
     for (pos, slice) in non_empty_positions.into_iter().zip(fetched_meta) {
         meta_slices[pos] = slice;
     }
@@ -1227,7 +1231,7 @@ async fn fetch_selected_columnar_rows(
     store: &dyn BlobStore,
     schema: &IndexSchema,
     cursor: u64,
-    reference: &ObjectRef,
+    target: crate::storage::PlaintextRangeTarget<'_>,
     index: &CachedColumnarRerankIndex,
     base_offset: u64,
     selected: &[SelectedRerankCandidate<'_>],
@@ -1270,7 +1274,7 @@ async fn fetch_selected_columnar_rows(
     let key_bytes: usize = matched_rows.iter().map(|&idx| index.keys[idx].len()).sum();
 
     if !include_metadata || header.metadata_blob_len == 0 {
-        let fetched_vecs = fetch_ranges_chunked(store, reference, &vec_ranges).await?;
+        let fetched_vecs = fetch_ranges_chunked(store, target, &vec_ranges).await?;
         for (pos, vec_bytes) in missing_vec_positions.into_iter().zip(fetched_vecs) {
             preloaded_vecs[pos] = Some(vec_bytes);
         }
@@ -1308,7 +1312,9 @@ async fn fetch_selected_columnar_rows(
             header.metadata_offsets_offset..header.total_bytes,
             base_offset,
         )?);
-        let mut fetched = store.get_plaintext_ranges(reference, &batch_ranges).await?;
+        let mut fetched = store
+            .get_plaintext_ranges_with_descriptor(target, &batch_ranges)
+            .await?;
         let meta_tail = fetched
             .pop()
             .ok_or_else(|| corrupt("missing columnar metadata tail slice"))?;
@@ -1390,7 +1396,9 @@ async fn fetch_selected_columnar_rows(
                 base_offset,
             )?);
         }
-        let fetched = store.get_plaintext_ranges(reference, &batch_ranges).await?;
+        let fetched = store
+            .get_plaintext_ranges_with_descriptor(target, &batch_ranges)
+            .await?;
         if fetched.len() != batch_ranges.len() {
             return Err(corrupt("columnar range response count mismatch"));
         }
@@ -1411,8 +1419,8 @@ async fn fetch_selected_columnar_rows(
         meta_ranges
     } else {
         let mut meta_offsets_slice = store
-            .get_plaintext_ranges(
-                reference,
+            .get_plaintext_ranges_with_descriptor(
+                target,
                 &[shift_range(header.metadata_offsets_range(), base_offset)?],
             )
             .await?;
@@ -1427,7 +1435,7 @@ async fn fetch_selected_columnar_rows(
                     .map_err(Error::from)?,
             );
         }
-        let fetched_vecs = fetch_ranges_chunked(store, reference, &vec_ranges).await?;
+        let fetched_vecs = fetch_ranges_chunked(store, target, &vec_ranges).await?;
         for (pos, vec_bytes) in missing_vec_positions.into_iter().zip(fetched_vecs) {
             preloaded_vecs[pos] = Some(vec_bytes);
         }
@@ -1463,7 +1471,7 @@ async fn fetch_selected_columnar_rows(
             non_empty_ranges.push(shift_range(r.clone(), base_offset)?);
         }
     }
-    let fetched_meta = fetch_ranges_chunked(store, reference, &non_empty_ranges).await?;
+    let fetched_meta = fetch_ranges_chunked(store, target, &non_empty_ranges).await?;
     for (pos, slice) in non_empty_positions.into_iter().zip(fetched_meta) {
         meta_slices[pos] = slice;
     }
@@ -1490,11 +1498,12 @@ async fn read_colocated_evicted_fallback(
     id: &IndexId,
     schema: &IndexSchema,
     cursor: u64,
-    reference: &ObjectRef,
+    target: crate::storage::PlaintextRangeTarget<'_>,
     prefix: &Bytes,
     request: &SelectedRerankRequest<'_>,
     workspace: &SharedCompactWorkspaceBudget,
 ) -> Result<CompactPageRecords> {
+    let reference = target.reference;
     if prefix.len() < 13
         || &prefix[..s3v_format::COLOCATED_BLOCK_MAGIC.len()] != s3v_format::COLOCATED_BLOCK_MAGIC
     {
@@ -1535,7 +1544,7 @@ async fn read_colocated_evicted_fallback(
                 store,
                 schema,
                 cursor,
-                reference,
+                target,
                 meta,
                 base_offset,
                 request.selected,
@@ -1553,7 +1562,10 @@ async fn read_colocated_evicted_fallback(
         prefix.slice(base_offset as usize..probe_end as usize)
     } else {
         let mut slices = store
-            .get_plaintext_ranges(reference, std::slice::from_ref(&(base_offset..probe_end)))
+            .get_plaintext_ranges_with_descriptor(
+                target,
+                std::slice::from_ref(&(base_offset..probe_end)),
+            )
             .await?;
         slices
             .pop()
@@ -1579,7 +1591,10 @@ async fn read_colocated_evicted_fallback(
         let abs_start = base_offset + rerank_prefix.len() as u64;
         let abs_end = base_offset + ks_range.end;
         let mut tail_slices = store
-            .get_plaintext_ranges(reference, std::slice::from_ref(&(abs_start..abs_end)))
+            .get_plaintext_ranges_with_descriptor(
+                target,
+                std::slice::from_ref(&(abs_start..abs_end)),
+            )
             .await?;
         let tail = tail_slices
             .pop()
@@ -1597,7 +1612,7 @@ async fn read_colocated_evicted_fallback(
         store,
         schema,
         cursor,
-        reference,
+        target,
         &index,
         base_offset,
         request.selected,
@@ -1678,6 +1693,10 @@ pub(crate) async fn read_rerank_page_selected_with_workspace(
     }
 
     let is_colocated_key = reference.key.contains("/l1-postings/");
+    let range_target = crate::storage::PlaintextRangeTarget::with_checkpoint_descriptor(
+        reference,
+        request.range_descriptor,
+    );
 
     // 3. Direct-ordinal S3VR\x01 fast path (skip 0..64 KiB prefix probe completely).
     if !is_colocated_key
@@ -1695,7 +1714,7 @@ pub(crate) async fn read_rerank_page_selected_with_workspace(
             store,
             schema,
             cursor,
-            reference,
+            range_target,
             meta,
             0,
             request.selected,
@@ -1714,7 +1733,7 @@ pub(crate) async fn read_rerank_page_selected_with_workspace(
             store,
             schema,
             cursor,
-            reference,
+            range_target,
             &index,
             0,
             request.selected,
@@ -1768,14 +1787,24 @@ pub(crate) async fn read_rerank_page_selected_with_workspace(
 
     let prefix_probe = reference.bytes.min(COLUMNAR_RERANK_PREFIX_PROBE_BYTES);
     let mut prefix_slices = store
-        .get_plaintext_ranges(reference, std::slice::from_ref(&(0..prefix_probe)))
+        .get_plaintext_ranges_with_descriptor(
+            range_target,
+            std::slice::from_ref(&(0..prefix_probe)),
+        )
         .await?;
     let prefix = prefix_slices
         .pop()
         .ok_or_else(|| corrupt("missing columnar rerank prefix slice"))?;
     if prefix.starts_with(s3v_format::COLOCATED_BLOCK_MAGIC) {
         return read_colocated_evicted_fallback(
-            store, id, schema, cursor, reference, &prefix, &request, workspace,
+            store,
+            id,
+            schema,
+            cursor,
+            range_target,
+            &prefix,
+            &request,
+            workspace,
         )
         .await;
     }
@@ -1818,8 +1847,8 @@ pub(crate) async fn read_rerank_page_selected_with_workspace(
     } else {
         let fetched_end = prefix.len() as u64;
         let mut tail_slices = store
-            .get_plaintext_ranges(
-                reference,
+            .get_plaintext_ranges_with_descriptor(
+                range_target,
                 std::slice::from_ref(&(fetched_end..ks_range.end)),
             )
             .await?;
@@ -1846,7 +1875,7 @@ pub(crate) async fn read_rerank_page_selected_with_workspace(
         store,
         schema,
         cursor,
-        reference,
+        range_target,
         &index,
         0,
         request.selected,
@@ -2167,6 +2196,7 @@ mod tests {
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         };
         assert!(matches!(
             verify(
@@ -2262,6 +2292,7 @@ mod tests {
             include_metadata: true,
             colocated_rerank: None,
             columnar_meta: None,
+            range_descriptor: None,
             index_cache: &index_cache,
         };
 
@@ -2523,6 +2554,7 @@ mod tests {
                     include_metadata: true,
                     colocated_rerank: None,
                     columnar_meta: None,
+                    range_descriptor: None,
                     index_cache: &index_cache,
                 },
                 &workspace,
@@ -2576,6 +2608,7 @@ mod tests {
                     include_metadata: true,
                     colocated_rerank: None,
                     columnar_meta: None,
+                    range_descriptor: None,
                     index_cache: &index_cache,
                 },
                 &workspace,
@@ -2644,6 +2677,19 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.recorded_ranges.lock().extend(ranges.iter().cloned());
             self.inner.get_plaintext_ranges(reference, ranges).await
+        }
+
+        async fn get_plaintext_ranges_with_descriptor(
+            &self,
+            target: crate::storage::PlaintextRangeTarget<'_>,
+            ranges: &[std::ops::Range<u64>],
+        ) -> Result<Vec<Bytes>> {
+            self.range_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.recorded_ranges.lock().extend(ranges.iter().cloned());
+            self.inner
+                .get_plaintext_ranges_with_descriptor(target, ranges)
+                .await
         }
     }
 
@@ -2746,6 +2792,7 @@ mod tests {
                 include_metadata: false,
                 colocated_rerank: None,
                 columnar_meta: Some(meta),
+                range_descriptor: None,
                 index_cache: &index_cache,
             },
             &workspace,
@@ -2800,6 +2847,7 @@ mod tests {
                 include_metadata: false,
                 colocated_rerank: None,
                 columnar_meta: Some(meta),
+                range_descriptor: None,
                 index_cache: &index_cache,
             },
             &workspace,
@@ -2908,6 +2956,7 @@ mod tests {
                 include_metadata: false,
                 colocated_rerank: None,
                 columnar_meta: Some(meta),
+                range_descriptor: None,
                 index_cache: &index_cache,
             },
             &workspace,
@@ -2947,6 +2996,7 @@ mod tests {
                 include_metadata: false,
                 colocated_rerank: None,
                 columnar_meta: Some(meta),
+                range_descriptor: None,
                 index_cache: &index_cache,
             },
             &workspace,
@@ -3077,6 +3127,7 @@ mod tests {
                 include_metadata: false,
                 colocated_rerank: Some(&rerank_slice),
                 columnar_meta: Some(meta),
+                range_descriptor: None,
                 index_cache: &index_cache,
             },
             &workspace,
@@ -3109,6 +3160,7 @@ mod tests {
                 include_metadata: true,
                 colocated_rerank: None,
                 columnar_meta: Some(meta),
+                range_descriptor: None,
                 index_cache: &index_cache,
             },
             &workspace,
@@ -3259,7 +3311,8 @@ mod tests {
 
         // 1. Multi-batch path (> 512): 5 batches (512 * 4 + 76 = 2,124), concurrency capped at 4, exact order.
         let store = Arc::new(MockChunkedRangeStore::new(true, None));
-        let fut = fetch_ranges_chunked(store.as_ref(), &reference, &ranges);
+        let target = crate::storage::PlaintextRangeTarget::new(&reference);
+        let fut = fetch_ranges_chunked(store.as_ref(), target, &ranges);
         tokio::pin!(fut);
 
         assert!(futures::poll!(&mut fut).is_pending());
@@ -3299,13 +3352,13 @@ mod tests {
 
         // 2. Single-batch fast path (<= 512) and empty path.
         assert!(
-            fetch_ranges_chunked(store.as_ref(), &reference, &[])
+            fetch_ranges_chunked(store.as_ref(), target, &[])
                 .await
                 .unwrap()
                 .is_empty()
         );
         let small_store = MockChunkedRangeStore::new(false, None);
-        let small_got = fetch_ranges_chunked(&small_store, &reference, &ranges[..512])
+        let small_got = fetch_ranges_chunked(&small_store, target, &ranges[..512])
             .await
             .unwrap();
         assert_eq!(small_got.len(), 512);
@@ -3313,7 +3366,7 @@ mod tests {
 
         // 3. Error propagation when one chunk batch fails.
         let failing_store = MockChunkedRangeStore::new(false, Some(1));
-        let err = fetch_ranges_chunked(&failing_store, &reference, &ranges)
+        let err = fetch_ranges_chunked(&failing_store, target, &ranges)
             .await
             .unwrap_err();
         assert!(
@@ -3491,7 +3544,11 @@ mod tests {
             .map(|i| (base + i * 8)..(base + i * 8 + 8))
             .collect();
 
-        let read_fut = fetch_ranges_chunked(&query_store, &reference, &ranges);
+        let read_fut = fetch_ranges_chunked(
+            &query_store,
+            crate::storage::PlaintextRangeTarget::new(&reference),
+            &ranges,
+        );
         let coord = async {
             entered_rx
                 .await
@@ -3688,7 +3745,11 @@ mod tests {
             .map(|i| (base + i * 8)..(base + i * 8 + 8))
             .collect();
 
-        let read_fut = fetch_ranges_chunked(&query_store, &reference, &ranges);
+        let read_fut = fetch_ranges_chunked(
+            &query_store,
+            crate::storage::PlaintextRangeTarget::new(&reference),
+            &ranges,
+        );
         let coord = async {
             entered_rx
                 .await
@@ -3884,9 +3945,13 @@ mod tests {
         let ranges: Vec<std::ops::Range<u64>> = (0..514_u64)
             .map(|i| (base + i * 8)..(base + i * 8 + 8))
             .collect();
-        let slices = fetch_ranges_chunked(&query_store, &reference, &ranges)
-            .await
-            .expect("single disk permit must serialize locally without remote fallback");
+        let slices = fetch_ranges_chunked(
+            &query_store,
+            crate::storage::PlaintextRangeTarget::new(&reference),
+            &ranges,
+        )
+        .await
+        .expect("single disk permit must serialize locally without remote fallback");
         assert_eq!(slices.len(), ranges.len());
         for (range, got) in ranges.iter().zip(slices.iter()) {
             assert_eq!(

@@ -259,6 +259,7 @@ impl ReusablePostings {
                 colocated_rerank: false,
                 columnar_rerank_meta: Vec::new(),
                 posting_row_offsets: Vec::new(),
+                rerank_range_descriptors: Vec::new(),
             });
         }
         self.directory.reused = Some(ReusedPostingScopes {

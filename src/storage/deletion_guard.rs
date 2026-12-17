@@ -1,5 +1,5 @@
 //! Composition-owned recovery fencing at the actual engine deletion boundary.
-use super::{BlobStore, PreparedBlob};
+use super::{BlobStore, PlaintextRangeTarget, PreparedBlob, UploadedObject};
 use crate::{
     Result,
     metadata::Metadata,
@@ -20,6 +20,10 @@ impl BlobStore for DeleteGuard {
         self.inner.put(key, bytes).await
     }
 
+    async fn put_with_range_descriptor(&self, key: &str, bytes: Bytes) -> Result<UploadedObject> {
+        self.inner.put_with_range_descriptor(key, bytes).await
+    }
+
     async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
         self.inner.get(reference).await
     }
@@ -32,6 +36,16 @@ impl BlobStore for DeleteGuard {
         self.inner.get_plaintext_ranges(reference, ranges).await
     }
 
+    async fn get_plaintext_ranges_with_descriptor(
+        &self,
+        target: PlaintextRangeTarget<'_>,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        self.inner
+            .get_plaintext_ranges_with_descriptor(target, ranges)
+            .await
+    }
+
     fn max_concurrent_range_batches(&self) -> usize {
         self.inner.max_concurrent_range_batches()
     }
@@ -42,6 +56,15 @@ impl BlobStore for DeleteGuard {
 
     async fn put_prepared(&self, prepared: PreparedBlob) -> Result<ObjectRef> {
         self.inner.put_prepared(prepared).await
+    }
+
+    async fn put_prepared_with_range_descriptor(
+        &self,
+        prepared: PreparedBlob,
+    ) -> Result<UploadedObject> {
+        self.inner
+            .put_prepared_with_range_descriptor(prepared)
+            .await
     }
 
     async fn delete(&self, id: &IndexId, reference: &ObjectRef) -> Result<()> {

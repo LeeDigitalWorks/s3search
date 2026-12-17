@@ -765,6 +765,7 @@ mod tests {
                     colocated_rerank: false,
                     columnar_rerank_meta: Vec::new(),
                     posting_row_offsets: Vec::new(),
+                    rerank_range_descriptors: Vec::new(),
                 })
                 .collect();
             for probes in 0..=clusters.len() + 1 {
@@ -882,6 +883,7 @@ mod tests {
                     colocated_rerank: false,
                     columnar_rerank_meta: Vec::new(),
                     posting_row_offsets: Vec::new(),
+                    rerank_range_descriptors: Vec::new(),
                 }
             };
 
@@ -1501,6 +1503,7 @@ mod tests {
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         }
     }
 

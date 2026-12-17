@@ -359,6 +359,18 @@ fn cluster_heap_bytes(cluster: &s3v_index::centroid_blocks::Cluster) -> usize {
             |acc, (name, _)| acc.saturating_add(name.capacity()),
         )
     });
+    let descriptors_bytes = cluster.rerank_range_descriptors.iter().fold(
+        cluster
+            .rerank_range_descriptors
+            .capacity()
+            .saturating_mul(size_of::<Option<s3v_format::EnvelopeRangeDescriptor>>()),
+        |acc, slot| {
+            acc.saturating_add(
+                slot.as_ref()
+                    .map_or(0, s3v_format::EnvelopeRangeDescriptor::heap_bytes),
+            )
+        },
+    );
     cluster
         .center
         .capacity()
@@ -387,6 +399,7 @@ fn cluster_heap_bytes(cluster: &s3v_index::centroid_blocks::Cluster) -> usize {
                 .capacity()
                 .saturating_mul(size_of::<u32>()),
         )
+        .saturating_add(descriptors_bytes)
 }
 
 fn checkpoint_resident_bytes(checkpoint: &Checkpoint) -> usize {
@@ -430,6 +443,11 @@ fn checkpoint_resident_bytes(checkpoint: &Checkpoint) -> usize {
                 dir.l1_partition_watermarks
                     .capacity()
                     .saturating_mul(size_of::<u64>()),
+            )
+            .saturating_add(
+                dir.l1_partition_leaf_counts
+                    .capacity()
+                    .saturating_mul(size_of::<u32>()),
             )
     });
     let delta_segments = checkpoint.delta_segments.as_ref().map_or(0, |deltas| {
@@ -1066,6 +1084,114 @@ macro_rules! impl_protected_view {
                 .await
                 .map(Arc::new)
                 .map_err(QueryError::backend)
+            }
+
+            async fn load_posting_filters(
+                &self,
+                store: SnapshotReadRef<'_>,
+                partition: &s3v_query::snapshot::HierarchicalL1Partition,
+            ) -> QueryResult<Option<Arc<s3v_format::PostingFilterIndex>>> {
+                let Some(pf_ref) = partition.posting_filters.as_ref() else {
+                    return Ok(None);
+                };
+                let dir = self.checkpoint.hierarchical_ivf.as_ref().ok_or_else(|| {
+                    QueryError::Corrupt(
+                        "checkpoint lacks hierarchical IVF directory for posting filters".into(),
+                    )
+                })?;
+                let part_ref = dir.l1_partitions.get(partition.l0).ok_or_else(|| {
+                    QueryError::Corrupt(
+                        "hierarchical L0 partition out of bounds for posting filters".into(),
+                    )
+                })?;
+                let expected_prefix = super::hierarchical_ivf::partition_prefix(part_ref)
+                    .map_err(|err| QueryError::Corrupt(err.to_string()))?;
+                let expected_key = format!("{expected_prefix}/l1-filters/{}", partition.l0);
+                super::checked_reference(&pf_ref.object, &expected_key)
+                    .map_err(|err| QueryError::Corrupt(err.to_string()))?;
+                if pf_ref.plaintext_bytes == 0
+                    || (pf_ref.plaintext_bytes as usize) > s3v_format::MAX_POSTING_FILTER_BYTES
+                    || pf_ref.row_count == 0
+                {
+                    return Err(QueryError::Corrupt(
+                        "hierarchical L1 posting filter metadata bounds invalid".into(),
+                    ));
+                }
+                let expected_watermark = self.checkpoint.hierarchical_l0_watermark(partition.l0);
+
+                let mut expected_cluster_rows = Vec::with_capacity(partition.clusters.len());
+                let mut cluster_bindings = Vec::with_capacity(partition.clusters.len());
+                let mut total_rows = 0u32;
+                for cluster in &partition.clusters {
+                    let row_count = super::hierarchical_ivf::cluster_columnar_row_count(cluster)
+                        .map_err(|err| QueryError::Corrupt(err.to_string()))?;
+                    total_rows = total_rows.checked_add(row_count).ok_or_else(|| {
+                        QueryError::Corrupt(
+                            "hierarchical L1 posting filter row count overflow".into(),
+                        )
+                    })?;
+                    expected_cluster_rows.push(row_count);
+                    cluster_bindings.push(s3v_format::PostingFilterClusterBinding {
+                        row_count,
+                        posting_pages: &cluster.pages,
+                        posting_row_offsets: &cluster.posting_row_offsets,
+                    });
+                }
+                if total_rows != pf_ref.row_count {
+                    return Err(QueryError::Corrupt(
+                        "hierarchical L1 posting filter row count mismatch".into(),
+                    ));
+                }
+                let expected_layout_sha256 = s3v_format::compute_posting_filter_layout_sha256(
+                    &s3v_format::PostingFilterLayoutBinding {
+                        index: &self.checkpoint.index,
+                        schema: &self.checkpoint.schema,
+                        l0: partition.l0,
+                        watermark: expected_watermark,
+                        clusters: &cluster_bindings,
+                    },
+                );
+                if expected_layout_sha256 != pf_ref.layout_sha256 {
+                    return Err(QueryError::Corrupt(
+                        "hierarchical L1 posting filter layout digest mismatch".into(),
+                    ));
+                }
+
+                let payload = store.get(&pf_ref.object).await?;
+                if payload.len() != pf_ref.plaintext_bytes as usize {
+                    return Err(QueryError::Corrupt(
+                        "hierarchical L1 posting filter plaintext length mismatch".into(),
+                    ));
+                }
+                let index = s3v_format::decode_posting_filter_index(
+                    payload,
+                    partition.l0,
+                    expected_watermark,
+                    expected_layout_sha256,
+                )
+                .map_err(|err| QueryError::Corrupt(err.to_string()))?;
+                if index.row_count() != pf_ref.row_count
+                    || index.cluster_count() != partition.clusters.len()
+                {
+                    return Err(QueryError::Corrupt(
+                        "decoded posting filter index disagrees with directory metadata".into(),
+                    ));
+                }
+                for (idx, (cluster, expected_rows)) in partition
+                    .clusters
+                    .iter()
+                    .zip(expected_cluster_rows)
+                    .enumerate()
+                {
+                    if index.cluster_row_count(idx) != Some(expected_rows)
+                        || index.cluster_page_count(idx) != Some(cluster.pages.len())
+                    {
+                        return Err(QueryError::Corrupt(
+                            "decoded posting filter cluster layout disagrees with directory".into(),
+                        ));
+                    }
+                }
+                Ok(Some(Arc::new(index)))
             }
 
             fn has_delta_overlay(&self) -> bool {
@@ -2451,6 +2577,7 @@ mod tests {
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         };
         let mut view = RootCheckpointView::new(base);
         view.checkpoint.centroids = Some(vec![cluster(vec![reference.clone()])]);
@@ -3082,6 +3209,7 @@ mod tests {
                     colocated_rerank: false,
                     columnar_rerank_meta: Vec::new(),
                     posting_row_offsets: vec![0],
+                    rerank_range_descriptors: Vec::new(),
                 })
                 .collect(),
         );
@@ -3408,6 +3536,7 @@ mod tests {
                     l0_centers: vec![ref0.clone()],
                     l1_partitions: vec![ref0.clone(), ref1.clone()],
                     l1_partition_watermarks: Vec::new(),
+                    l1_partition_leaf_counts: Vec::new(),
                 },
             ),
             delta_segments: None,
@@ -4030,6 +4159,7 @@ mod tests {
                 local_rerank: false,
                 columnar_rerank: None,
                 l1_partition_watermarks: Vec::new(),
+                l1_partition_leaf_counts: Vec::new(),
             }),
             delta_segments: Some(vec![super::super::delta_segments::DeltaSegmentRef {
                 segment: 0,

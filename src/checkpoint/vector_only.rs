@@ -1274,6 +1274,7 @@ mod concurrency_tests {
                 colocated_rerank: false,
                 columnar_rerank_meta: Vec::new(),
                 posting_row_offsets: Vec::new(),
+                rerank_range_descriptors: Vec::new(),
             }]),
             scaled_flat: None,
             lexical_pack: None,

@@ -487,6 +487,7 @@ impl ScaledPostings {
                 colocated_rerank: false,
                 columnar_rerank_meta: Vec::new(),
                 posting_row_offsets: Vec::new(),
+                rerank_range_descriptors: Vec::new(),
             });
         }
         let uploaded_postings: Vec<(usize, ObjectRef)> = futures::stream::iter(posting_uploads)
@@ -826,6 +827,7 @@ fn build_compact_uploads(
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         });
     }
 
@@ -909,6 +911,7 @@ mod tests {
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         };
         let schema = IndexSchema {
             version: 1,
@@ -1127,6 +1130,7 @@ mod tests {
                 colocated_rerank: false,
                 columnar_rerank_meta: Vec::new(),
                 posting_row_offsets: Vec::new(),
+                rerank_range_descriptors: Vec::new(),
             })
             .collect();
         dir_f32
@@ -1174,6 +1178,7 @@ mod tests {
                 colocated_rerank: false,
                 columnar_rerank_meta: Vec::new(),
                 posting_row_offsets: Vec::new(),
+                rerank_range_descriptors: Vec::new(),
             })
             .collect();
         let schema = IndexSchema {
@@ -1217,6 +1222,7 @@ mod tests {
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         }];
         let _ = Metric::Euclidean;
         assert!(matches!(
@@ -1263,6 +1269,7 @@ mod tests {
                 colocated_rerank: false,
                 columnar_rerank_meta: Vec::new(),
                 posting_row_offsets: Vec::new(),
+                rerank_range_descriptors: Vec::new(),
             })
             .collect();
         directory
@@ -1289,6 +1296,7 @@ mod tests {
                 colocated_rerank: false,
                 columnar_rerank_meta: Vec::new(),
                 posting_row_offsets: Vec::new(),
+                rerank_range_descriptors: Vec::new(),
             })
             .collect();
         assert!(matches!(
@@ -1308,6 +1316,7 @@ mod tests {
                 colocated_rerank: false,
                 columnar_rerank_meta: Vec::new(),
                 posting_row_offsets: Vec::new(),
+                rerank_range_descriptors: Vec::new(),
             })
             .collect();
         directory

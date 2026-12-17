@@ -26,7 +26,8 @@ pub use s3v_format::layout::{
     ENVELOPE_HEADER_BYTES, MAX_OBJECT_BYTES, MAX_PLAINTEXT_OBJECT_BYTES, checksum,
 };
 pub use s3v_objstore::{
-    ImmutableIoBudget, ORPHAN_GRACE, ORPHAN_GRACE_MS, PreparedBlob, S3Config, VerifiedOrphanProof,
+    ImmutableIoBudget, ORPHAN_GRACE, ORPHAN_GRACE_MS, PlaintextRangeTarget, PreparedBlob,
+    RangeDescriptorProvenance, S3Config, UploadedObject, VerifiedOrphanProof,
 };
 
 /// One bounded page of objects under a prefix, with lookahead indicator.
@@ -39,6 +40,15 @@ pub struct PrefixListingPage {
 #[async_trait]
 pub trait BlobStore: Send + Sync {
     async fn put(&self, key: &str, bytes: Bytes) -> Result<ObjectRef>;
+    /// Upload an immutable object and capture its detached `S3SE` range descriptor when
+    /// encrypted storage is active.
+    async fn put_with_range_descriptor(&self, key: &str, bytes: Bytes) -> Result<UploadedObject> {
+        let reference = self.put(key, bytes).await?;
+        Ok(UploadedObject {
+            reference,
+            range_descriptor: None,
+        })
+    }
     async fn get(&self, reference: &ObjectRef) -> Result<Bytes>;
     /// Read validated plaintext slices for the requested byte `ranges` within `reference`.
     ///
@@ -57,6 +67,23 @@ pub trait BlobStore: Send + Sync {
         s3v_format::layout::validate_plaintext_ranges(ranges)?;
         let plaintext = self.get(reference).await?;
         s3v_format::layout::slice_plaintext_ranges(&plaintext, ranges).map_err(Error::from)
+    }
+    /// Read validated plaintext slices using an optional persisted `S3SE` range descriptor.
+    ///
+    /// Fails closed when a descriptor is supplied for a store that does not support
+    /// descriptor verification; delegates to [`Self::get_plaintext_ranges`] when
+    /// `target.descriptor` is `None`.
+    async fn get_plaintext_ranges_with_descriptor(
+        &self,
+        target: PlaintextRangeTarget<'_>,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        if target.descriptor.is_some() {
+            return Err(Error::Corrupt(
+                "range descriptor supplied for unsupported blob store".into(),
+            ));
+        }
+        self.get_plaintext_ranges(target.reference, ranges).await
     }
     /// Maximum concurrent `get_plaintext_ranges` batches safe for a single caller to
     /// run in parallel without self-exhausting configured I/O or cipher admission limits.
@@ -87,6 +114,18 @@ pub trait BlobStore: Send + Sync {
             return Err(Error::Corrupt("prepared upload identity changed".into()));
         }
         Ok(actual)
+    }
+    /// Publish a prepared object and capture its detached `S3SE` range descriptor when
+    /// encrypted storage is active.
+    async fn put_prepared_with_range_descriptor(
+        &self,
+        prepared: PreparedBlob,
+    ) -> Result<UploadedObject> {
+        let reference = self.put_prepared(prepared).await?;
+        Ok(UploadedObject {
+            reference,
+            range_descriptor: None,
+        })
     }
     /// Only an authoritative retirement ticket may authorize this operation.
     /// Missing objects reconcile a prior successful deletion.
@@ -358,6 +397,10 @@ impl BlobStore for ObjectStoreBlob {
         Ok(s3v_objstore::BlobStore::put(&self.inner, key, bytes).await?)
     }
 
+    async fn put_with_range_descriptor(&self, key: &str, bytes: Bytes) -> Result<UploadedObject> {
+        Ok(s3v_objstore::BlobStore::put_with_range_descriptor(&self.inner, key, bytes).await?)
+    }
+
     async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
         Ok(s3v_objstore::BlobStore::get(&self.inner, reference).await?)
     }
@@ -370,6 +413,21 @@ impl BlobStore for ObjectStoreBlob {
         Ok(s3v_objstore::BlobStore::get_plaintext_ranges(&self.inner, reference, ranges).await?)
     }
 
+    async fn get_plaintext_ranges_with_descriptor(
+        &self,
+        target: PlaintextRangeTarget<'_>,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        Ok(
+            s3v_objstore::BlobStore::get_plaintext_ranges_with_descriptor(
+                &self.inner,
+                target,
+                ranges,
+            )
+            .await?,
+        )
+    }
+
     fn max_concurrent_range_batches(&self) -> usize {
         s3v_objstore::BlobStore::max_concurrent_range_batches(&self.inner)
     }
@@ -380,6 +438,16 @@ impl BlobStore for ObjectStoreBlob {
 
     async fn put_prepared(&self, prepared: PreparedBlob) -> Result<ObjectRef> {
         Ok(s3v_objstore::BlobStore::put_prepared(&self.inner, prepared).await?)
+    }
+
+    async fn put_prepared_with_range_descriptor(
+        &self,
+        prepared: PreparedBlob,
+    ) -> Result<UploadedObject> {
+        Ok(
+            s3v_objstore::BlobStore::put_prepared_with_range_descriptor(&self.inner, prepared)
+                .await?,
+        )
     }
 
     async fn delete(&self, id: &IndexId, reference: &ObjectRef) -> Result<()> {

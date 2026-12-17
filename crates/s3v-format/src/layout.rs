@@ -251,7 +251,7 @@ fn valid_scoped_relative_key(relative: &str) -> bool {
         ["checkpoints", uuid, "l0-centers", page] => {
             canonical_uuid(uuid) && canonical_number(page, MAX_HIERARCHICAL_L0_CENTER_OBJECTS)
         }
-        ["checkpoints", uuid, "l1-dir", l0] => {
+        ["checkpoints", uuid, "l1-dir" | "l1-filters", l0] => {
             canonical_uuid(uuid) && canonical_number(l0, MAX_HIERARCHICAL_L0_CLUSTERS)
         }
         ["checkpoints", uuid, "l1-centers", l0, page] => {
@@ -631,6 +631,9 @@ pub enum CheckpointObject {
         page: usize,
     },
     L1Dir {
+        l0: usize,
+    },
+    L1Filters {
         l0: usize,
     },
     L1Centers {
@@ -1086,6 +1089,10 @@ pub fn checkpoint_object_key(
         CheckpointObject::L1Dir { l0 } => {
             checkpoint_ordinal(l0, MAX_HIERARCHICAL_L0_CLUSTERS)?;
             format!("l1-dir/{l0}")
+        }
+        CheckpointObject::L1Filters { l0 } => {
+            checkpoint_ordinal(l0, MAX_HIERARCHICAL_L0_CLUSTERS)?;
+            format!("l1-filters/{l0}")
         }
         CheckpointObject::L1Centers { l0, page } => {
             checkpoint_ordinal(l0, MAX_HIERARCHICAL_L0_CLUSTERS)?;

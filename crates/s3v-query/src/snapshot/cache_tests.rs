@@ -3720,6 +3720,7 @@ fn hierarchical_partition_charge_accounts_lazy_center_tables() {
                 colocated_rerank: false,
                 columnar_rerank_meta: vec![meta_sample.clone(); 4],
                 posting_row_offsets: vec![0u32; 64],
+                rerank_range_descriptors: Vec::new(),
             })
             .collect();
         let populated =
@@ -7470,6 +7471,7 @@ async fn compact_search_path_c_prescore_masks_match_path_a_and_b_across_encoding
                 colocated_rerank: false,
                 columnar_rerank_meta: vec![meta0, meta1],
                 posting_row_offsets: vec![0, 12],
+                rerank_range_descriptors: Vec::new(),
             };
             let view = PathCTestView {
                 clusters: vec![cluster.clone()],
@@ -7814,6 +7816,7 @@ async fn compact_search_path_c_prescore_masks_match_path_a_and_b_across_encoding
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         };
         let c0 = make_cluster("0", &center0, &docs0);
         let c1 = make_cluster("1", &center1, &docs1);
@@ -8226,6 +8229,7 @@ async fn compact_search_path_c_preserves_path_b_expansion_budget_with_zero_match
         colocated_rerank: false,
         columnar_rerank_meta: Vec::new(),
         posting_row_offsets: Vec::new(),
+        rerank_range_descriptors: Vec::new(),
     };
     let c1 = Cluster {
         center: center1.clone(),
@@ -8237,6 +8241,7 @@ async fn compact_search_path_c_preserves_path_b_expansion_budget_with_zero_match
         colocated_rerank: false,
         columnar_rerank_meta: Vec::new(),
         posting_row_offsets: Vec::new(),
+        rerank_range_descriptors: Vec::new(),
     };
     let encode_batch = |c: &[f64], docs: &[VersionedDocument], decode_plaintext: bool| {
         let payload = compact_candidates::encode_with_metric(
@@ -12972,4 +12977,533 @@ async fn packed_page_and_empty_tail_materialization_retain_tracked_guards_across
     let after_all = cache.stats();
     assert_eq!(after_all.pinned_bytes, 0);
     assert_eq!(after_all.live_bytes, 0);
+}
+
+#[cfg(test)]
+mod posting_filter_cache_tests {
+    use super::*;
+    use bytes::Bytes;
+    use s3v_format::{
+        EnvelopeRangeDescriptor, PostingFilterClusterInput, PostingFilterEncodeOptions,
+        PostingFilterIndex, PostingFilterRef, decode_posting_filter_index,
+        encode_posting_filter_index,
+    };
+    use s3v_index::centroid_blocks::Cluster;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Barrier;
+
+    struct PfCacheEmptyFactory;
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointFactory for PfCacheEmptyFactory {
+        async fn original(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, Option<TextArchiveData>)> {
+            unreachable!()
+        }
+        async fn records(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, u64)> {
+            unreachable!()
+        }
+        async fn keys(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &str,
+            _: usize,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn open_view(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<ProtectedView> {
+            unreachable!()
+        }
+    }
+
+    enum PfLoadBehavior {
+        Index(Arc<PostingFilterIndex>),
+        None,
+        Corrupt,
+    }
+
+    struct PfCacheView {
+        behavior: PfLoadBehavior,
+        loads: Arc<AtomicUsize>,
+        gate: Option<Arc<tokio::sync::Notify>>,
+        entered: Option<Arc<Barrier>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointView for PfCacheView {
+        fn packed(&self) -> bool {
+            false
+        }
+        fn page_count(&self) -> usize {
+            1
+        }
+        fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+            true
+        }
+        fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+            unreachable!()
+        }
+        fn clusters(&self) -> Option<&[Cluster]> {
+            None
+        }
+        fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+            None
+        }
+        async fn load_posting_filters(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &HierarchicalL1Partition,
+        ) -> Result<Option<Arc<PostingFilterIndex>>> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            if let Some(entered) = &self.entered {
+                entered.wait().await;
+            }
+            if let Some(gate) = &self.gate {
+                gate.notified().await;
+            }
+            match &self.behavior {
+                PfLoadBehavior::Index(idx) => Ok(Some(Arc::clone(idx))),
+                PfLoadBehavior::None => Ok(None),
+                PfLoadBehavior::Corrupt => {
+                    Err(Error::Corrupt("corrupt posting filter payload".into()))
+                }
+            }
+        }
+        async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+            unreachable!()
+        }
+        async fn read_centroid_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_centroid_page_with_budget(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedDecodedCentroidPageBudget,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_rerank_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<Vec<VersionedDocument>> {
+            unreachable!()
+        }
+        async fn read_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: usize,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_rerank_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_candidate_batch(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: s3v_index::Encoding,
+        ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+            unreachable!()
+        }
+    }
+
+    struct DescriptorRecordingRead {
+        seen_descriptor: Arc<parking_lot::Mutex<Option<EnvelopeRangeDescriptor>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SnapshotRead for DescriptorRecordingRead {
+        async fn get(&self, _: &ObjectRef) -> Result<Bytes> {
+            Ok(Bytes::from_static(b"0123456789abcdef"))
+        }
+        async fn get_plaintext_ranges_with_descriptor(
+            &self,
+            _: &ObjectRef,
+            descriptor: Option<&EnvelopeRangeDescriptor>,
+            ranges: &[std::ops::Range<u64>],
+        ) -> Result<Vec<Bytes>> {
+            *self.seen_descriptor.lock() = descriptor.cloned();
+            Ok(ranges
+                .iter()
+                .map(|r| Bytes::from(vec![b'x'; (r.end - r.start) as usize]))
+                .collect())
+        }
+    }
+
+    fn build_sample_posting_filter_index(
+        l0: usize,
+        row_count: usize,
+    ) -> (Arc<PostingFilterIndex>, PostingFilterRef) {
+        let mut docs = Vec::with_capacity(row_count);
+        for i in 0..row_count {
+            let mut meta = BTreeMap::new();
+            meta.insert("tag".into(), serde_json::json!(format!("v-{}", i % 16)));
+            meta.insert("score".into(), serde_json::json!(i as i64));
+            docs.push(VersionedDocument {
+                sequence: (i + 1) as u64,
+                document: Document {
+                    key: format!("doc-{l0}-{i:04}"),
+                    vector: vec![1.0, 0.0],
+                    metadata: meta,
+                    text: None,
+                },
+            });
+        }
+        let digest = [l0 as u8; 32];
+        let encoded = encode_posting_filter_index(
+            l0,
+            500,
+            digest,
+            &[PostingFilterClusterInput {
+                rows: &docs,
+                posting_row_offsets: &[0],
+            }],
+            PostingFilterEncodeOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let decoded =
+            Arc::new(decode_posting_filter_index(encoded.clone(), l0, 500, digest).unwrap());
+        let filter_ref = PostingFilterRef {
+            object: ObjectRef {
+                key: format!("checkpoints/pf-cache/l1-filters/{l0}"),
+                bytes: encoded.len() as u64,
+                sha256: "f".repeat(64),
+            },
+            plaintext_bytes: encoded.len() as u32,
+            row_count: row_count as u32,
+            layout_sha256: digest,
+        };
+        (decoded, filter_ref)
+    }
+
+    fn pf_ckpt_key(tenant: &str, index: &str) -> CheckpointKey {
+        CheckpointKey {
+            index: IndexId {
+                tenant: tenant.into(),
+                index: index.into(),
+            },
+            schema: IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 2,
+                metric: Metric::Euclidean,
+            },
+            manifest: ManifestRef {
+                generation: 1,
+                format_version: FORMAT_VERSION,
+                object: ObjectRef {
+                    key: format!("checkpoints/{tenant}-{index}/manifest"),
+                    bytes: 256,
+                    sha256: "1".repeat(64),
+                },
+                indexed_through: 500,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn hierarchical_posting_filters_coalescing_bounded_eviction_and_pinned_tracking() {
+        let (pf0, ref0) = build_sample_posting_filter_index(0, 128);
+        let ckpt_a = pf_ckpt_key("tenant-a", "idx-1");
+        let ckpt_b = pf_ckpt_key("tenant-b", "idx-2");
+        let part_none = HierarchicalL1Partition::new(0, Vec::new(), None, false);
+        let part0 = HierarchicalL1Partition::new(0, Vec::new(), None, false)
+            .with_posting_filters(Some(ref0.clone()));
+
+        let mut cache = SnapshotCache::new(
+            256 * 1024,
+            Arc::new(PfCacheEmptyFactory),
+            Arc::new(UnitObserver),
+        );
+        cache.share_checkpoint_loads(true);
+        let blobs = EmptySnapshotRead;
+
+        // 1. Missing partition.posting_filters returns Ok(None) with zero view calls.
+        let loads = Arc::new(AtomicUsize::new(0));
+        let view_none_ref = PfCacheView {
+            behavior: PfLoadBehavior::Index(Arc::clone(&pf0)),
+            loads: Arc::clone(&loads),
+            gate: None,
+            entered: None,
+        };
+        assert!(
+            cache
+                .hierarchical_posting_filters(&blobs, &ckpt_a, &view_none_ref, &part_none, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(loads.load(Ordering::SeqCst), 0);
+
+        // 2. View returning Ok(None) is not cached.
+        let view_ok_none = PfCacheView {
+            behavior: PfLoadBehavior::None,
+            loads: Arc::clone(&loads),
+            gate: None,
+            entered: None,
+        };
+        assert!(
+            cache
+                .hierarchical_posting_filters(&blobs, &ckpt_a, &view_ok_none, &part0, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert!(
+            cache
+                .cached_hierarchical_posting_filters(&ckpt_a, 0)
+                .is_none()
+        );
+
+        // 3. Corrupt view load propagates Error::Corrupt fail-closed.
+        let view_corrupt = PfCacheView {
+            behavior: PfLoadBehavior::Corrupt,
+            loads: Arc::clone(&loads),
+            gate: None,
+            entered: None,
+        };
+        let err = cache
+            .hierarchical_posting_filters(&blobs, &ckpt_a, &view_corrupt, &part0, None)
+            .await;
+        assert!(matches!(err, Err(Error::Corrupt(_))));
+
+        // 4. Single-flight coalescing across 4 concurrent callers performs exactly 1 load.
+        let coalesce_loads = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Barrier::new(2));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let view_coalesce = Arc::new(PfCacheView {
+            behavior: PfLoadBehavior::Index(Arc::clone(&pf0)),
+            loads: Arc::clone(&coalesce_loads),
+            gate: Some(Arc::clone(&gate)),
+            entered: Some(Arc::clone(&entered)),
+        });
+        let cache_arc = Arc::new(cache);
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let cache_c = Arc::clone(&cache_arc);
+            let view_c = Arc::clone(&view_coalesce);
+            let ckpt_c = ckpt_a.clone();
+            let part_c = part0.clone();
+            handles.push(tokio::spawn(async move {
+                cache_c
+                    .hierarchical_posting_filters(
+                        &EmptySnapshotRead,
+                        &ckpt_c,
+                        view_c.as_ref(),
+                        &part_c,
+                        None,
+                    )
+                    .await
+            }));
+        }
+        entered.wait().await;
+        tokio::task::yield_now().await;
+        gate.notify_waiters();
+        let mut held = Vec::new();
+        for handle in handles {
+            let res = handle
+                .await
+                .unwrap()
+                .unwrap()
+                .expect("loaded posting filter");
+            assert_eq!(res.row_count(), 128);
+            held.push(res);
+        }
+        assert_eq!(
+            coalesce_loads.load(Ordering::SeqCst),
+            1,
+            "4 concurrent callers must coalesce into 1 posting filter load"
+        );
+
+        // 5. TrackedArc keeps pinned_bytes == live_bytes after tenant/index eviction until dropped.
+        let stats_resident = cache_arc.stats();
+        assert!(stats_resident.total_bytes > 0);
+        assert_eq!(stats_resident.pinned_bytes, 0);
+        assert_eq!(cache_arc.evict_tenant("tenant-b"), 0);
+        assert_eq!(cache_arc.evict_index(&ckpt_a.index), 1);
+        let stats_evicted = cache_arc.stats();
+        assert_eq!(stats_evicted.total_bytes, 0);
+        assert!(stats_evicted.pinned_bytes > 0);
+        assert_eq!(stats_evicted.pinned_bytes, stats_evicted.live_bytes);
+        drop(held);
+        let stats_released = cache_arc.stats();
+        assert_eq!(stats_released.pinned_bytes, 0);
+        assert_eq!(stats_released.live_bytes, 0);
+
+        // 6. Metadata-tier eviction of posting_filters MUST NOT evict Directory-tier centroid_directories.
+        let small_cache = SnapshotCache::new(
+            64 * 1024,
+            Arc::new(PfCacheEmptyFactory),
+            Arc::new(UnitObserver),
+        );
+        let dir_view: ProtectedView = Arc::new(PfCacheView {
+            behavior: PfLoadBehavior::None,
+            loads: Arc::new(AtomicUsize::new(0)),
+            gate: None,
+            entered: None,
+        });
+        small_cache
+            .centroid_directories
+            .remember(ckpt_b.clone(), dir_view, 16 * 1024);
+        assert!(small_cache.centroid_directories.peek(&ckpt_b));
+        for l0 in 0..32usize {
+            let (pf, pf_ref) = build_sample_posting_filter_index(l0, 64);
+            let part = HierarchicalL1Partition::new(l0, Vec::new(), None, false)
+                .with_posting_filters(Some(pf_ref));
+            let v = PfCacheView {
+                behavior: PfLoadBehavior::Index(pf),
+                loads: Arc::new(AtomicUsize::new(0)),
+                gate: None,
+                entered: None,
+            };
+            let _ = small_cache
+                .hierarchical_posting_filters(&blobs, &ckpt_a, &v, &part, None)
+                .await
+                .unwrap();
+        }
+        assert!(
+            small_cache.centroid_directories.peek(&ckpt_b),
+            "posting_filters bursts in Metadata tier must never evict Directory-tier centroid_directories"
+        );
+        assert!(small_cache.posting_filters.bytes() <= small_cache.posting_filters.budget);
+        assert!(small_cache.evict_tenant("tenant-a") > 0);
+        assert_eq!(small_cache.posting_filters.bytes(), 0);
+    }
+
+    #[test]
+    fn hierarchical_partition_charge_accounts_for_posting_filters_and_range_descriptors() {
+        let base_cluster = Cluster {
+            center: vec![0.0; 4],
+            pages: Vec::new(),
+            encoding: Some(s3v_index::Encoding::Int8),
+            rerank_pages: Vec::new(),
+            filter_terms: None,
+            filter_hints: None,
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
+        };
+        let base_part = HierarchicalL1Partition::new(0, vec![base_cluster.clone()], None, false);
+        let base_charge = super::super::cache::hierarchical_partition_charge(&base_part);
+
+        let descriptor = EnvelopeRangeDescriptor::from_verified_header(
+            8192,
+            4096,
+            [0x22u8; 32],
+            Bytes::from(vec![0xABu8; 512]),
+        )
+        .unwrap();
+        let (_, filter_ref) = build_sample_posting_filter_index(0, 16);
+        let extended_cluster = Cluster {
+            rerank_range_descriptors: vec![Some(descriptor.clone()), None],
+            ..base_cluster
+        };
+        let extended_part = HierarchicalL1Partition::new(0, vec![extended_cluster], None, false)
+            .with_posting_filters(Some(filter_ref.clone()));
+        let extended_charge = super::super::cache::hierarchical_partition_charge(&extended_part);
+
+        let expected_min_delta = descriptor.heap_bytes()
+            + size_of::<PostingFilterRef>()
+            + filter_ref.object.key.capacity()
+            + filter_ref.object.sha256.capacity();
+        assert!(
+            extended_charge >= base_charge + expected_min_delta,
+            "charge delta {} must account for descriptor + posting_filters ref (>= {})",
+            extended_charge.saturating_sub(base_charge),
+            expected_min_delta
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_read_range_descriptor_default_rejects_and_budgeted_forwards() {
+        let descriptor = EnvelopeRangeDescriptor::from_verified_header(
+            2048,
+            1024,
+            [0x33u8; 32],
+            Bytes::from_static(b"S3SE-header-default-check"),
+        )
+        .unwrap();
+        let obj = ObjectRef {
+            key: "checkpoints/desc/rerank/0".into(),
+            bytes: 2048,
+            sha256: "2".repeat(64),
+        };
+
+        // Default SnapshotRead rejects Some(descriptor) fail-closed.
+        let single_range = 0..8;
+        let default_err = EmptySnapshotRead
+            .get_plaintext_ranges_with_descriptor(
+                &obj,
+                Some(&descriptor),
+                std::slice::from_ref(&single_range),
+            )
+            .await;
+        assert!(matches!(default_err, Err(Error::Corrupt(_))));
+
+        // Descriptor-capable reader wrapped in ColdHydrationBudget::wrap_store forwards descriptor.
+        let seen = Arc::new(parking_lot::Mutex::new(None));
+        let inner = DescriptorRecordingRead {
+            seen_descriptor: Arc::clone(&seen),
+        };
+        let hydration_budget = super::super::cache::ColdHydrationBudget::new(64 * 1024 * 1024, 4);
+        let permit = hydration_budget.acquire_leader(64).await.unwrap();
+        let (_sem, budgeted) = hydration_budget.wrap_store(permit, &inner, &obj, false);
+        let slices = budgeted
+            .get_plaintext_ranges_with_descriptor(
+                &obj,
+                Some(&descriptor),
+                std::slice::from_ref(&single_range),
+            )
+            .await
+            .unwrap();
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].len(), 8);
+        assert_eq!(seen.lock().as_ref(), Some(&descriptor));
+    }
 }

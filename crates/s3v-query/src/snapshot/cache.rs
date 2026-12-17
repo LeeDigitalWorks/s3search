@@ -191,7 +191,7 @@ pub(super) struct ColdHydrationPermit {
     byte_permit: ColdBytePermit,
 }
 
-struct BudgetedSnapshotRead<'a> {
+pub(super) struct BudgetedSnapshotRead<'a> {
     inner: SnapshotReadRef<'a>,
     budget: &'a ColdHydrationBudget,
     for_metadata: bool,
@@ -242,6 +242,25 @@ impl super::SnapshotRead for BudgetedSnapshotRead<'_> {
             .acquire(total, self.budget.acquire_timeout, self.for_metadata)
             .await?;
         self.inner.get_plaintext_ranges(reference, ranges).await
+    }
+
+    async fn get_plaintext_ranges_with_descriptor(
+        &self,
+        reference: &ObjectRef,
+        descriptor: Option<&s3v_format::EnvelopeRangeDescriptor>,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<bytes::Bytes>> {
+        let total = ranges.iter().fold(0usize, |acc, r| {
+            acc.saturating_add(r.end.saturating_sub(r.start) as usize)
+        });
+        let _permit = self
+            .budget
+            .encoded_bytes
+            .acquire(total, self.budget.acquire_timeout, self.for_metadata)
+            .await?;
+        self.inner
+            .get_plaintext_ranges_with_descriptor(reference, descriptor, ranges)
+            .await
     }
 
     fn max_concurrent_range_batches(&self) -> usize {
@@ -336,7 +355,7 @@ impl ColdHydrationBudget {
         })
     }
 
-    fn wrap_store<'a>(
+    pub(super) fn wrap_store<'a>(
         &'a self,
         permit: ColdHydrationPermit,
         inner: SnapshotReadRef<'a>,
@@ -1068,6 +1087,7 @@ impl SnapshotCache {
         let centroid_directories = self.centroid_directories.total_bytes_handle();
         let packed_manifests = self.packed_manifests.total_bytes_handle();
         let hierarchical_l1 = self.hierarchical_l1_partitions.total_bytes_handle();
+        let posting_filters = self.posting_filters.total_bytes_handle();
         let filtered_pages = self.filtered_pages.total_bytes_handle();
         let columnar_rerank = self.columnar_rerank_indexes.bytes_handle();
         let delta_overlays = self.delta_overlays.total_bytes_handle();
@@ -1081,6 +1101,7 @@ impl SnapshotCache {
             Some(self.wal.total_bytes_handle()),
             Some(self.centroids.total_bytes_handle()),
             Some(self.centroid_pages.total_bytes_handle()),
+            Some(Arc::clone(&posting_filters)),
             self.replayed.as_ref().map(|c| c.total_bytes_handle()),
             self.wal_key_summaries
                 .as_ref()
@@ -1102,6 +1123,7 @@ impl SnapshotCache {
             Some(Arc::clone(&compact_candidates)),
             Some(Arc::clone(&compact_rerank)),
             Some(Arc::clone(&hierarchical_l1)),
+            Some(Arc::clone(&posting_filters)),
             Some(Arc::clone(&delta_overlays)),
             Some(Arc::clone(&filtered_pages)),
             self.wal_key_summaries
@@ -1125,6 +1147,7 @@ impl SnapshotCache {
             Some(self.compact_candidates.live_bytes_handle()),
             Some(self.compact_rerank_pages.live_bytes_handle()),
             Some(self.hierarchical_l1_partitions.live_bytes_handle()),
+            Some(self.posting_filters.live_bytes_handle()),
             Some(self.delta_overlays.live_bytes_handle()),
             Some(self.filtered_pages.live_bytes_handle()),
             self.wal_key_summaries
@@ -1148,6 +1171,7 @@ impl SnapshotCache {
             Some(self.compact_candidates.key_bytes_handle()),
             Some(self.compact_rerank_pages.key_bytes_handle()),
             Some(self.hierarchical_l1_partitions.key_bytes_handle()),
+            Some(self.posting_filters.key_bytes_handle()),
             Some(self.delta_overlays.key_bytes_handle()),
             Some(self.filtered_pages.key_bytes_handle()),
             self.wal_key_summaries
@@ -1171,6 +1195,7 @@ impl SnapshotCache {
             Some(self.compact_candidates.table_bytes_handle()),
             Some(self.compact_rerank_pages.table_bytes_handle()),
             Some(self.hierarchical_l1_partitions.table_bytes_handle()),
+            Some(self.posting_filters.table_bytes_handle()),
             Some(self.delta_overlays.table_bytes_handle()),
             Some(self.filtered_pages.table_bytes_handle()),
             self.wal_key_summaries
@@ -1190,6 +1215,7 @@ impl SnapshotCache {
             self.compact_candidate_loads.timeouts_handle(),
             self.compact_rerank_loads.timeouts_handle(),
             self.hierarchical_l1_partition_loads.timeouts_handle(),
+            self.posting_filter_loads.timeouts_handle(),
             self.delta_overlay_loads.timeouts_handle(),
         ];
         let interner_key_bytes = self.checkpoint_key_interner.key_bytes_handle();
@@ -1324,6 +1350,20 @@ impl SnapshotCache {
                     bytes,
                 });
             });
+        self.posting_filters.for_each_resident(|key, bytes| {
+            out.push(ResidentCacheEntry {
+                tier: "posting_filters",
+                tenant: key.checkpoint.index.tenant.clone(),
+                object_key: format!(
+                    "{}#l1-filters:{}",
+                    key.checkpoint.manifest.object.key, key.l0
+                ),
+                object_sha256: key.checkpoint.manifest.object.sha256.clone(),
+                byte_interval: (0, key.checkpoint.manifest.object.bytes),
+                representation: "posting_filter_index",
+                bytes,
+            });
+        });
         self.filtered_pages.for_each_resident(|key, bytes| {
             let filter_digest = s3v_format::layout::checksum(key.filter.as_bytes());
             out.push(ResidentCacheEntry {
@@ -1411,6 +1451,7 @@ impl SnapshotCache {
         let compact_rerank_budget = budget / 2;
         let hierarchical_l1_budget =
             super::read_cache::SharedSnapshotBytePool::meta_ceiling(budget).max(budget / 6);
+        let posting_filters_budget = budget / 8;
         let delta_overlay_budget = budget / 4;
         let columnar_index_budget = budget / 8;
         let packed_manifest_budget = (budget / 8).max(canonical_budget / 16);
@@ -1491,6 +1532,15 @@ impl SnapshotCache {
                 MAX_SCALED_CACHE_ENTRIES,
             ),
         );
+        let mut posting_filters = ReadCache::with_capacity(
+            posting_filters_budget,
+            scaled_cache_entries(
+                posting_filters_budget,
+                COMPACT_CACHE_BYTES_PER_ENTRY,
+                1024,
+                MAX_SCALED_CACHE_ENTRIES,
+            ),
+        );
         let mut delta_overlays = ReadCache::with_capacity(
             delta_overlay_budget,
             scaled_cache_entries(
@@ -1519,6 +1569,7 @@ impl SnapshotCache {
             compact_candidates.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
             compact_rerank_pages.attach_byte_pool(Arc::clone(&byte_pool), Rerank);
             hierarchical_l1_partitions.attach_byte_pool(Arc::clone(&byte_pool), Metadata);
+            posting_filters.attach_byte_pool(Arc::clone(&byte_pool), Metadata);
             delta_overlays.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
             filtered_pages.attach_byte_pool(Arc::clone(&byte_pool), Bulk);
         }
@@ -1571,6 +1622,8 @@ impl SnapshotCache {
             columnar_rerank_indexes,
             hierarchical_l1_partitions,
             hierarchical_l1_partition_loads: CoalescedLoads::default(),
+            posting_filters,
+            posting_filter_loads: CoalescedLoads::default(),
             delta_overlays,
             delta_overlay_loads: CoalescedLoads::default(),
             centroid_page_scratch,
@@ -2004,6 +2057,8 @@ impl SnapshotCache {
         let l1_cap_base = (self.configured_budget / 6).min(self.hierarchical_l1_partitions.budget);
         let cap = sub_cap(l1_cap_base);
         self.hierarchical_l1_partitions.set_per_tenant_budget(cap);
+        let cap = sub_cap(self.posting_filters.budget);
+        self.posting_filters.set_per_tenant_budget(cap);
         let cap = sub_cap(self.delta_overlays.budget);
         self.delta_overlays.set_per_tenant_budget(cap);
         let cap = sub_cap(self.filtered_pages.budget);
@@ -2165,6 +2220,7 @@ impl SnapshotCache {
         evicted += self.compact_rerank_pages.evict_tenant(tenant);
         evicted += self.columnar_rerank_indexes.evict_tenant(tenant);
         evicted += self.hierarchical_l1_partitions.evict_tenant(tenant);
+        evicted += self.posting_filters.evict_tenant(tenant);
         evicted += self.delta_overlays.evict_tenant(tenant);
         evicted += self.filtered_pages.evict_tenant(tenant);
         evicted += self.wal.evict_tenant(tenant);
@@ -2206,6 +2262,7 @@ impl SnapshotCache {
         evicted += self.compact_rerank_pages.evict_index(id);
         evicted += self.columnar_rerank_indexes.evict_index(id);
         evicted += self.hierarchical_l1_partitions.evict_index(id);
+        evicted += self.posting_filters.evict_index(id);
         evicted += self.delta_overlays.evict_index(id);
         evicted += self.filtered_pages.evict_index(id);
         evicted += self.wal.evict_index(id);
@@ -2250,6 +2307,7 @@ impl SnapshotCache {
         evicted += self.compact_rerank_pages.evict_indexes(ids);
         evicted += self.columnar_rerank_indexes.evict_indexes(ids);
         evicted += self.hierarchical_l1_partitions.evict_indexes(ids);
+        evicted += self.posting_filters.evict_indexes(ids);
         evicted += self.delta_overlays.evict_indexes(ids);
         evicted += self.filtered_pages.evict_indexes(ids);
         evicted += self.wal.evict_indexes(ids);
@@ -3012,6 +3070,90 @@ impl SnapshotCache {
             })
     }
 
+    pub(crate) fn cached_hierarchical_posting_filters(
+        &self,
+        key: &CheckpointKey,
+        l0: usize,
+    ) -> Option<TrackedArc<Arc<s3v_format::PostingFilterIndex>>> {
+        self.posting_filters.get_ref(&HierarchicalPartitionKeyRef {
+            checkpoint: key,
+            l0,
+        })
+    }
+
+    pub(crate) async fn hierarchical_posting_filters(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: &CheckpointKey,
+        view: &dyn ProtectedCheckpointView,
+        partition: &HierarchicalL1Partition,
+        timing: Option<&mut super::MaterializationTiming>,
+    ) -> Result<Option<TrackedArc<Arc<s3v_format::PostingFilterIndex>>>> {
+        let Some(filter_ref) = partition.posting_filters.as_ref() else {
+            return Ok(None);
+        };
+        if let Some(cached) = self.cached_hierarchical_posting_filters(key, partition.l0) {
+            return Ok(Some(cached));
+        }
+        let cache_enabled = self.posting_filters.budget > 0;
+        let encoded_bytes = usize::try_from(filter_ref.object.bytes).unwrap_or(usize::MAX);
+        let _timer = super::PhaseTimer::start(timing.map(|t| &mut t.checkpoint_load));
+        if !self.share_checkpoint_loads {
+            return self.observe_hydration_result(
+                async {
+                    let hydration = self.cold_hydration.acquire_metadata(encoded_bytes).await?;
+                    let (_sem, budgeted) =
+                        self.cold_hydration
+                            .wrap_store(hydration, store, &filter_ref.object, true);
+                    let Some(index) = view.load_posting_filters(&budgeted, partition).await? else {
+                        return Ok(None);
+                    };
+                    if cache_enabled {
+                        let cache_key = HierarchicalPartitionKey {
+                            checkpoint: self.intern_checkpoint_key(key),
+                            l0: partition.l0,
+                        };
+                        let charge = posting_filter_index_charge(&index);
+                        Ok(Some(
+                            self.posting_filters.remember(cache_key, index, charge),
+                        ))
+                    } else {
+                        Ok(Some(TrackedArc::untracked(index)))
+                    }
+                }
+                .await,
+            );
+        }
+        let cache_key = HierarchicalPartitionKey {
+            checkpoint: self.intern_checkpoint_key(key),
+            l0: partition.l0,
+        };
+        self.observe_hydration_result(
+            self.posting_filter_loads
+                .get_or_init(cache_key.clone(), || {}, async {
+                    if cache_enabled && let Some(cached) = self.posting_filters.get(&cache_key) {
+                        return Ok(Some(cached));
+                    }
+                    let hydration = self.cold_hydration.acquire_metadata(encoded_bytes).await?;
+                    let (_sem, budgeted) =
+                        self.cold_hydration
+                            .wrap_store(hydration, store, &filter_ref.object, true);
+                    let Some(index) = view.load_posting_filters(&budgeted, partition).await? else {
+                        return Ok(None);
+                    };
+                    if cache_enabled {
+                        let charge = posting_filter_index_charge(&index);
+                        Ok(Some(
+                            self.posting_filters.remember(cache_key, index, charge),
+                        ))
+                    } else {
+                        Ok(Some(TrackedArc::untracked(index)))
+                    }
+                })
+                .await,
+        )
+    }
+
     pub(super) async fn hierarchical_l1_partition(
         &self,
         store: SnapshotReadRef<'_>,
@@ -3742,6 +3884,13 @@ fn delta_overlay_charge(overlay: &replay_cache::ReplayOverlay) -> usize {
     )
 }
 
+pub(super) fn posting_filter_index_charge(index: &s3v_format::PostingFilterIndex) -> usize {
+    const POSTING_FILTER_ENTRY_OVERHEAD: usize = 256;
+    index
+        .resident_bytes()
+        .saturating_add(POSTING_FILTER_ENTRY_OVERHEAD)
+}
+
 pub(super) fn hierarchical_partition_charge(partition: &HierarchicalL1Partition) -> usize {
     let mut total = 1024usize.saturating_add(
         partition
@@ -3749,6 +3898,12 @@ pub(super) fn hierarchical_partition_charge(partition: &HierarchicalL1Partition)
             .capacity()
             .saturating_mul(size_of::<s3v_index::centroid_blocks::Cluster>()),
     );
+    if let Some(filter_ref) = &partition.posting_filters {
+        total = total
+            .saturating_add(size_of::<s3v_format::PostingFilterRef>())
+            .saturating_add(filter_ref.object.key.capacity())
+            .saturating_add(filter_ref.object.sha256.capacity());
+    }
     let uses_rabitq_rotation = matches!(
         partition.compact_encoding,
         Some(
@@ -3797,6 +3952,18 @@ pub(super) fn hierarchical_partition_charge(partition: &HierarchicalL1Partition)
                     .capacity()
                     .saturating_mul(size_of::<u32>()),
             );
+        let descriptor_bytes = cluster
+            .rerank_range_descriptors
+            .capacity()
+            .saturating_mul(size_of::<Option<s3v_format::EnvelopeRangeDescriptor>>())
+            .saturating_add(
+                cluster
+                    .rerank_range_descriptors
+                    .iter()
+                    .flatten()
+                    .map(s3v_format::EnvelopeRangeDescriptor::heap_bytes)
+                    .sum::<usize>(),
+            );
         let object_ref_bytes: usize = cluster
             .pages
             .iter()
@@ -3814,6 +3981,7 @@ pub(super) fn hierarchical_partition_charge(partition: &HierarchicalL1Partition)
             .saturating_add(filter_term_bytes)
             .saturating_add(filter_hint_bytes)
             .saturating_add(meta_bytes)
+            .saturating_add(descriptor_bytes)
             .saturating_add(object_ref_bytes);
     }
     total

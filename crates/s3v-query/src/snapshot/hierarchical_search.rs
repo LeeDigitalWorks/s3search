@@ -215,14 +215,24 @@ pub(super) async fn search_hierarchical_snapshot_observed(
         } else {
             0
         };
-        let (initial_clusters, initial_rotations, initial_centers, initial_distances) =
-            collect_eligible_clusters_with_rotations(
-                &initial_partitions,
-                rot_dim,
-                coordinates,
-                prepared_f32,
-                request.filter,
-            );
+        let initial_posting_filters = load_partition_posting_filters(
+            blobs,
+            cache,
+            directory,
+            key,
+            &initial_partitions,
+            request.filter,
+            timing.as_deref_mut(),
+        )
+        .await?;
+        let initial_selection = collect_eligible_clusters_with_rotations(
+            &initial_partitions,
+            &initial_posting_filters,
+            rot_dim,
+            coordinates,
+            prepared_f32,
+            request.filter,
+        )?;
         let skip_matched = super::prepared_query::skip_matched_records();
         let max_candidates = compact_workspace::max_selected_candidates_for_budget_with_payload(
             workspace,
@@ -240,18 +250,37 @@ pub(super) async fn search_hierarchical_snapshot_observed(
         let override_rerank = COMPACT_RERANK_OVERRIDE.try_with(|v| *v).ok();
         let base_rerank = override_rerank.or(compact_rerank);
         let rerank_limit = if let Some(filter) = request.filter {
-            let probe_clusters = top_probe_clusters(
-                &initial_clusters,
-                initial_distances.as_deref(),
+            let probe_indices = top_probe_cluster_indices(
+                &initial_selection.clusters,
+                initial_selection.distances.as_deref(),
                 coordinates,
                 request.probes,
             );
-            let all_initial_proven = !initial_clusters.is_empty()
-                && initial_clusters
+            let probe_clusters: Vec<&Cluster> = probe_indices
+                .iter()
+                .map(|&idx| initial_selection.clusters[idx])
+                .collect();
+            let probe_cardinalities: Vec<Option<s3v_format::FilterCardinality>> = probe_indices
+                .iter()
+                .map(|&idx| initial_selection.cardinalities.get(idx).copied().flatten())
+                .collect();
+            let all_initial_proven = !initial_selection.clusters.is_empty()
+                && initial_selection
+                    .clusters
                     .iter()
-                    .all(|cluster| cluster.definitely_matches_all(filter));
-            Some(selectivity_aware_rerank_limit(
+                    .enumerate()
+                    .all(|(idx, cluster)| {
+                        cluster.definitely_matches_all(filter)
+                            || initial_selection
+                                .cardinalities
+                                .get(idx)
+                                .copied()
+                                .flatten()
+                                .is_some_and(|card| card.total_rows > 0 && card.is_all_proven())
+                    });
+            Some(selectivity_aware_rerank_limit_with_cardinalities(
                 &probe_clusters,
+                &probe_cardinalities,
                 filter,
                 request.probes,
                 request.top_k,
@@ -273,10 +302,11 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                 key,
                 directory,
                 encoding,
-                &initial_clusters,
-                &initial_rotations,
-                &initial_centers,
-                initial_distances.as_deref().unwrap_or(&[]),
+                &initial_selection.clusters,
+                &initial_selection.rotations,
+                &initial_selection.centers,
+                initial_selection.distances.as_deref().unwrap_or(&[]),
+                &initial_selection.posting_filters,
                 request,
                 rerank_limit,
                 overlay.clone(),
@@ -295,7 +325,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
             );
             if !globally_pruned
                 && initial_truncated
-                && !initial_clusters.is_empty()
+                && !initial_selection.clusters.is_empty()
                 && expanded_rerank != rerank_limit
             {
                 let (retry_hits, retry_records) = compact_search::search_compact_pages_timed(
@@ -306,10 +336,11 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                     key,
                     directory,
                     encoding,
-                    &initial_clusters,
-                    &initial_rotations,
-                    &initial_centers,
-                    initial_distances.as_deref().unwrap_or(&[]),
+                    &initial_selection.clusters,
+                    &initial_selection.rotations,
+                    &initial_selection.centers,
+                    initial_selection.distances.as_deref().unwrap_or(&[]),
+                    &initial_selection.posting_filters,
                     request,
                     expanded_rerank,
                     overlay.clone(),
@@ -331,7 +362,7 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                 });
                 while best_hits.len() < request.top_k && next_l0 < l0_order.len() {
                     let end_l0 = (next_l0 + L1_PARTITION_FETCH_WIDTH).min(l0_order.len());
-                    let wave_partitions = load_l1_partitions(
+                    let extra_partitions = load_l1_partitions(
                         blobs,
                         cache,
                         directory,
@@ -340,22 +371,32 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                     )
                     .await?;
                     next_l0 = end_l0;
-                    let (wave_clusters, wave_rotations, wave_centers, wave_distances) =
-                        collect_eligible_clusters_with_rotations(
-                            &wave_partitions,
-                            rot_dim,
-                            coordinates,
-                            prepared_f32,
-                            request.filter,
-                        );
-                    if wave_clusters.is_empty() {
+                    let extra_posting_filters = load_partition_posting_filters(
+                        blobs,
+                        cache,
+                        directory,
+                        key,
+                        &extra_partitions,
+                        request.filter,
+                        timing.as_deref_mut(),
+                    )
+                    .await?;
+                    let extra_selection = collect_eligible_clusters_with_rotations(
+                        &extra_partitions,
+                        &extra_posting_filters,
+                        rot_dim,
+                        coordinates,
+                        prepared_f32,
+                        request.filter,
+                    )?;
+                    if extra_selection.clusters.is_empty() {
                         continue;
                     }
-                    let wave_request = CentroidQuery {
+                    let extra_request = CentroidQuery {
                         probes: request.probes.max(request.top_k),
                         ..request
                     };
-                    let (wave_hits, wave_records) = compact_search::search_compact_pages_timed(
+                    let (extra_hits, extra_records) = compact_search::search_compact_pages_timed(
                         blobs,
                         cache,
                         cpu.clone(),
@@ -363,11 +404,12 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                         key,
                         directory,
                         encoding,
-                        &wave_clusters,
-                        &wave_rotations,
-                        &wave_centers,
-                        wave_distances.as_deref().unwrap_or(&[]),
-                        wave_request,
+                        &extra_selection.clusters,
+                        &extra_selection.rotations,
+                        &extra_selection.centers,
+                        extra_selection.distances.as_deref().unwrap_or(&[]),
+                        &extra_selection.posting_filters,
+                        extra_request,
                         expanded_rerank,
                         empty_overlay.clone(),
                         timing.as_deref_mut(),
@@ -376,8 +418,8 @@ pub(super) async fn search_hierarchical_snapshot_observed(
                     merge_search_results(
                         &mut best_hits,
                         &mut best_records,
-                        wave_hits,
-                        &wave_records,
+                        extra_hits,
+                        &extra_records,
                         request.top_k,
                     );
                 }
@@ -501,15 +543,15 @@ pub(super) fn all_packed_pages_summarized_zero_match(
     all_packed_pages_summarized_zero_match_compiled(directory, &compiled, filter)
 }
 
-fn top_probe_clusters<'a>(
-    clusters: &[&'a Cluster],
+fn top_probe_cluster_indices(
+    clusters: &[&Cluster],
     distances: Option<&[f64]>,
     coordinates: &[f64],
     probes: usize,
-) -> Vec<&'a Cluster> {
+) -> Vec<usize> {
     let limit = probes.max(1).min(clusters.len());
     if clusters.len() <= limit {
-        return clusters.to_vec();
+        return (0..clusters.len()).collect();
     }
     let mut ranked: Vec<(usize, f64)> = clusters
         .iter()
@@ -527,12 +569,23 @@ fn top_probe_clusters<'a>(
             .cmp(&b.1.to_bits())
             .then_with(|| a.0.cmp(&b.0))
     });
-    ranked[..limit]
-        .iter()
-        .map(|&(idx, _)| clusters[idx])
+    ranked[..limit].iter().map(|&(idx, _)| idx).collect()
+}
+
+#[cfg(test)]
+fn top_probe_clusters<'a>(
+    clusters: &[&'a Cluster],
+    distances: Option<&[f64]>,
+    coordinates: &[f64],
+    probes: usize,
+) -> Vec<&'a Cluster> {
+    top_probe_cluster_indices(clusters, distances, coordinates, probes)
+        .into_iter()
+        .map(|idx| clusters[idx])
         .collect()
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn selectivity_aware_rerank_limit(
     clusters: &[&Cluster],
@@ -545,17 +598,66 @@ fn selectivity_aware_rerank_limit(
     max_candidates: usize,
     all_initial_clusters_proven: bool,
 ) -> usize {
+    selectivity_aware_rerank_limit_with_cardinalities(
+        clusters,
+        &[],
+        filter,
+        probes,
+        top_k,
+        default_rerank,
+        explicit_rerank,
+        sharded_override,
+        max_candidates,
+        all_initial_clusters_proven,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn selectivity_aware_rerank_limit_with_cardinalities(
+    clusters: &[&Cluster],
+    cardinalities: &[Option<s3v_format::FilterCardinality>],
+    filter: &s3v_filter::Filter,
+    probes: usize,
+    top_k: usize,
+    default_rerank: usize,
+    explicit_rerank: Option<usize>,
+    sharded_override: bool,
+    max_candidates: usize,
+    all_initial_clusters_proven: bool,
+) -> usize {
+    let probed_count = probes.max(1).min(clusters.len());
+    let probed_clusters = &clusters[..probed_count];
+    let default_budget = explicit_rerank
+        .unwrap_or(default_rerank)
+        .min(max_candidates)
+        .max(top_k);
     if all_initial_clusters_proven
-        && !clusters.is_empty()
-        && clusters
-            .iter()
-            .take(probes.max(1))
-            .all(|cluster| cluster.definitely_matches_all(filter))
+        && !probed_clusters.is_empty()
+        && probed_clusters.iter().enumerate().all(|(idx, cluster)| {
+            cluster.definitely_matches_all(filter)
+                || cardinalities
+                    .get(idx)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|card| card.total_rows > 0 && card.is_all_proven())
+        })
     {
-        return explicit_rerank
-            .unwrap_or(default_rerank)
-            .min(max_candidates)
-            .max(top_k);
+        return default_budget;
+    }
+    let has_any_persistent_cardinality =
+        (0..probed_count).any(|idx| cardinalities.get(idx).copied().flatten().is_some());
+    let all_probed_exact = has_any_persistent_cardinality
+        && !probed_clusters.is_empty()
+        && probed_clusters.iter().enumerate().all(|(idx, cluster)| {
+            cardinalities
+                .get(idx)
+                .copied()
+                .flatten()
+                .is_some_and(|card| card.is_exact())
+                || cluster.definitely_matches_all(filter)
+        });
+    if all_probed_exact {
+        return default_budget;
     }
     let floor_mult = if sharded_override { 2 } else { 4 };
     let base_floor = explicit_rerank
@@ -565,7 +667,12 @@ fn selectivity_aware_rerank_limit(
         .max(top_k);
     let mut total_rows = 0_u64;
     let mut eligible = 0_u64;
-    for cluster in clusters.iter().take(probes.max(1)) {
+    for (idx, cluster) in probed_clusters.iter().enumerate() {
+        if let Some(card) = cardinalities.get(idx).copied().flatten() {
+            total_rows = total_rows.saturating_add(card.total_rows);
+            eligible = eligible.saturating_add(card.possible_rows);
+            continue;
+        }
         let Some(hints) = cluster.filter_hints.as_ref() else {
             return base_floor;
         };
@@ -587,6 +694,66 @@ fn selectivity_aware_rerank_limit(
     } else {
         base_floor
     }
+}
+
+async fn load_partition_posting_filters(
+    blobs: SnapshotReadRef<'_>,
+    cache: &SnapshotCache,
+    directory: &dyn ProtectedCheckpointView,
+    key: &CheckpointKey,
+    partitions: &[TrackedArc<HierarchicalL1Partition>],
+    filter: Option<&s3v_filter::Filter>,
+    timing: Option<&mut MaterializationTiming>,
+) -> Result<Vec<Option<TrackedArc<Arc<s3v_format::PostingFilterIndex>>>>> {
+    let Some(filter) = filter else {
+        return Ok(Vec::new());
+    };
+    let mut needs_hydrate: Vec<bool> = Vec::with_capacity(partitions.len());
+    let mut any_needed = false;
+    let mut all_cached = true;
+    for partition in partitions {
+        let needed = partition.posting_filters.is_some()
+            && partition.clusters.iter().any(|cluster| {
+                cluster.may_match(filter) && !cluster.definitely_matches_all(filter)
+            });
+        if needed {
+            any_needed = true;
+            if cache
+                .cached_hierarchical_posting_filters(key, partition.l0)
+                .is_none()
+            {
+                all_cached = false;
+            }
+        }
+        needs_hydrate.push(needed);
+    }
+    if !any_needed {
+        return Ok(Vec::new());
+    }
+    if all_cached {
+        let mut out = Vec::with_capacity(partitions.len());
+        for (partition, needed) in partitions.iter().zip(needs_hydrate) {
+            if needed {
+                out.push(cache.cached_hierarchical_posting_filters(key, partition.l0));
+            } else {
+                out.push(None);
+            }
+        }
+        return Ok(out);
+    }
+    let _timer = super::PhaseTimer::start(timing.map(|t| &mut t.checkpoint_load));
+    futures::stream::iter(needs_hydrate.into_iter().enumerate())
+        .map(|(idx, needed)| async move {
+            if !needed {
+                return Ok(None);
+            }
+            cache
+                .hierarchical_posting_filters(blobs, key, directory, &partitions[idx], None)
+                .await
+        })
+        .buffered(L1_PARTITION_FETCH_WIDTH)
+        .try_collect()
+        .await
 }
 
 async fn load_l1_partitions(
@@ -619,12 +786,14 @@ async fn load_l1_partitions(
         .await
 }
 
-type EligibleClusterSelection<'a> = (
-    Vec<&'a Cluster>,
-    Vec<Option<&'a Arc<[f32]>>>,
-    Vec<&'a Arc<[f64]>>,
-    Option<Vec<f64>>,
-);
+struct EligibleClusterSelection<'a> {
+    clusters: Vec<&'a Cluster>,
+    rotations: Vec<Option<&'a Arc<[f32]>>>,
+    centers: Vec<&'a Arc<[f64]>>,
+    distances: Option<Vec<f64>>,
+    posting_filters: Vec<Option<compact_search::ClusterPostingFilter>>,
+    cardinalities: Vec<Option<s3v_format::FilterCardinality>>,
+}
 
 fn collect_eligible_clusters<'a>(
     partitions: &'a [TrackedArc<HierarchicalL1Partition>],
@@ -647,12 +816,19 @@ struct EligibleClusterCollector<'a> {
     rotations: Vec<Option<&'a Arc<[f32]>>>,
     centers: Vec<&'a Arc<[f64]>>,
     flat_distances: Vec<f64>,
+    posting_filters: Vec<Option<compact_search::ClusterPostingFilter>>,
+    cardinalities: Vec<Option<s3v_format::FilterCardinality>>,
+    track_posting_filters: bool,
     all_flat_ok: bool,
     rotation_dim: usize,
 }
 
 impl<'a> EligibleClusterCollector<'a> {
-    fn with_capacity(total_clusters: usize, rotation_dim: usize) -> Self {
+    fn with_capacity(
+        total_clusters: usize,
+        rotation_dim: usize,
+        track_posting_filters: bool,
+    ) -> Self {
         Self {
             clusters: Vec::with_capacity(total_clusters),
             rotations: if rotation_dim > 0 {
@@ -666,6 +842,17 @@ impl<'a> EligibleClusterCollector<'a> {
                 Vec::new()
             },
             flat_distances: Vec::new(),
+            posting_filters: if track_posting_filters {
+                Vec::with_capacity(total_clusters)
+            } else {
+                Vec::new()
+            },
+            cardinalities: if track_posting_filters {
+                Vec::with_capacity(total_clusters)
+            } else {
+                Vec::new()
+            },
+            track_posting_filters,
             all_flat_ok: true,
             rotation_dim,
         }
@@ -677,6 +864,7 @@ impl<'a> EligibleClusterCollector<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push(
         &mut self,
         cluster: &'a Cluster,
@@ -684,6 +872,8 @@ impl<'a> EligibleClusterCollector<'a> {
         rots: Option<&'a [Arc<[f32]>]>,
         shared: Option<&'a [Arc<[f64]>]>,
         dist: Option<f64>,
+        posting_filter: Option<compact_search::ClusterPostingFilter>,
+        cardinality: Option<s3v_format::FilterCardinality>,
     ) {
         self.clusters.push(cluster);
         if let Some(d) = dist {
@@ -694,11 +884,22 @@ impl<'a> EligibleClusterCollector<'a> {
         } else if let Some(shared_slice) = shared {
             self.centers.push(&shared_slice[idx]);
         }
+        if self.track_posting_filters {
+            self.posting_filters.push(posting_filter);
+            self.cardinalities.push(cardinality);
+        }
     }
 
     fn finish(self) -> EligibleClusterSelection<'a> {
         let distances = self.all_flat_ok.then_some(self.flat_distances);
-        (self.clusters, self.rotations, self.centers, distances)
+        EligibleClusterSelection {
+            clusters: self.clusters,
+            rotations: self.rotations,
+            centers: self.centers,
+            distances,
+            posting_filters: self.posting_filters,
+            cardinalities: self.cardinalities,
+        }
     }
 }
 
@@ -732,24 +933,54 @@ fn flat_partition_distances(
 
 fn collect_eligible_clusters_with_rotations<'a>(
     partitions: &'a [TrackedArc<HierarchicalL1Partition>],
+    partition_posting_filters: &[Option<TrackedArc<Arc<s3v_format::PostingFilterIndex>>>],
     rotation_dim: usize,
     coordinates: &[f64],
     prepared_f32: Option<&[f32]>,
     filter: Option<&s3v_filter::Filter>,
-) -> EligibleClusterSelection<'a> {
+) -> Result<EligibleClusterSelection<'a>> {
     let total_clusters: usize = partitions.iter().map(|p| p.clusters.len()).sum();
-    let mut collector = EligibleClusterCollector::with_capacity(total_clusters, rotation_dim);
+    let track_posting_filters =
+        filter.is_some() && partition_posting_filters.iter().any(Option::is_some);
+    let mut collector = EligibleClusterCollector::with_capacity(
+        total_clusters,
+        rotation_dim,
+        track_posting_filters,
+    );
     let mut eligible_indices = Vec::new();
-    for partition in partitions {
+    let mut eligible_cards: Vec<Option<s3v_format::FilterCardinality>> = Vec::new();
+    for (p_idx, partition) in partitions.iter().enumerate() {
         let cluster_count = partition.clusters.len();
         if cluster_count == 0 {
             continue;
         }
         if let Some(active_filter) = filter {
+            let part_pf = partition_posting_filters
+                .get(p_idx)
+                .and_then(Option::as_ref);
             eligible_indices.clear();
+            eligible_cards.clear();
             for (idx, cluster) in partition.clusters.iter().enumerate() {
-                if cluster.may_match(active_filter) {
+                if !cluster.may_match(active_filter) {
+                    continue;
+                }
+                if let Some(pf_index) = part_pf {
+                    compact_search::validate_cluster_posting_filter(cluster, pf_index, idx)?;
+                    let card = pf_index
+                        .evaluate_cluster_cardinality(idx, active_filter)
+                        .map_err(|err| {
+                            crate::QueryError::Corrupt(format!(
+                                "corrupt posting filter index: {err}"
+                            ))
+                        })?;
+                    if card.is_all_rejected() {
+                        continue;
+                    }
                     eligible_indices.push(idx);
+                    eligible_cards.push(Some(card));
+                } else {
+                    eligible_indices.push(idx);
+                    eligible_cards.push(None);
                 }
             }
             if eligible_indices.is_empty() {
@@ -773,7 +1004,19 @@ fn collect_eligible_clusters_with_rotations<'a>(
                 }
                 for (pos, &idx) in eligible_indices.iter().enumerate() {
                     let dist = subset_dists.as_ref().map(|dists| dists[pos]);
-                    collector.push(&partition.clusters[idx], idx, rots, shared, dist);
+                    let pf = part_pf.map(|index| compact_search::ClusterPostingFilter {
+                        index: index.clone(),
+                        cluster_idx: idx,
+                    });
+                    collector.push(
+                        &partition.clusters[idx],
+                        idx,
+                        rots,
+                        shared,
+                        dist,
+                        pf,
+                        eligible_cards[pos],
+                    );
                 }
                 continue;
             }
@@ -788,9 +1031,21 @@ fn collect_eligible_clusters_with_rotations<'a>(
             if part_dists.is_some() {
                 collector.reserve_distances(eligible_indices.len());
             }
-            for &idx in &eligible_indices {
+            for (pos, &idx) in eligible_indices.iter().enumerate() {
                 let dist = part_dists.as_ref().map(|dists| dists[idx]);
-                collector.push(&partition.clusters[idx], idx, rots, shared, dist);
+                let pf = part_pf.map(|index| compact_search::ClusterPostingFilter {
+                    index: index.clone(),
+                    cluster_idx: idx,
+                });
+                collector.push(
+                    &partition.clusters[idx],
+                    idx,
+                    rots,
+                    shared,
+                    dist,
+                    pf,
+                    eligible_cards[pos],
+                );
             }
             continue;
         }
@@ -812,10 +1067,10 @@ fn collect_eligible_clusters_with_rotations<'a>(
         }
         for (idx, cluster) in partition.clusters.iter().enumerate() {
             let dist = part_dists.as_ref().map(|dists| dists[idx]);
-            collector.push(cluster, idx, rots, shared, dist);
+            collector.push(cluster, idx, rots, shared, dist, None, None);
         }
     }
-    collector.finish()
+    Ok(collector.finish())
 }
 
 fn merge_search_results(
@@ -1147,6 +1402,7 @@ mod tests {
                 colocated_rerank: false,
                 columnar_rerank_meta: Vec::new(),
                 posting_row_offsets: Vec::new(),
+                rerank_range_descriptors: Vec::new(),
             }
         };
 
@@ -1437,6 +1693,7 @@ mod tests {
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         };
         let broad_gte0 = s3v_filter::Filter::Gte {
             field: "shard".into(),
@@ -1950,6 +2207,7 @@ mod tests {
                 colocated_rerank: false,
                 columnar_rerank_meta: Vec::new(),
                 posting_row_offsets: Vec::new(),
+                rerank_range_descriptors: Vec::new(),
             });
         }
         let partition = Arc::new(HierarchicalL1Partition::new(
@@ -1967,13 +2225,16 @@ mod tests {
         let partitions = [TrackedArc::from(partition)];
 
         // 2/12 clusters match (<= 25%): exercises FlatCentersF32 subset distance kernel.
-        let (sel_clusters, _, _, sel_dists) = collect_eligible_clusters_with_rotations(
+        let sel = collect_eligible_clusters_with_rotations(
             &partitions,
+            &[],
             0,
             &coords,
             Some(&q_f32),
             Some(&filter),
-        );
+        )
+        .unwrap();
+        let (sel_clusters, sel_dists) = (sel.clusters, sel.distances);
         assert_eq!(sel_clusters.len(), 2);
         let full_dists = partitions[0]
             .flat_centers()
@@ -1987,13 +2248,16 @@ mod tests {
             field: "platinum".into(),
             exists: true,
         };
-        let (empty_clusters, _, _, empty_dists) = collect_eligible_clusters_with_rotations(
+        let empty = collect_eligible_clusters_with_rotations(
             &partitions,
+            &[],
             0,
             &coords,
             Some(&q_f32),
             Some(&none_filter),
-        );
+        )
+        .unwrap();
+        let (empty_clusters, empty_dists) = (empty.clusters, empty.distances);
         assert!(empty_clusters.is_empty());
         assert_eq!(empty_dists, Some(Vec::new()));
     }
@@ -2262,6 +2526,7 @@ mod tests {
                 colocated_rerank: false,
                 columnar_rerank_meta: Vec::new(),
                 posting_row_offsets: Vec::new(),
+                rerank_range_descriptors: Vec::new(),
             };
             let part = Arc::new(HierarchicalL1Partition::new(
                 l0,
@@ -2672,6 +2937,7 @@ mod tests {
                 colocated_rerank: false,
                 columnar_rerank_meta: Vec::new(),
                 posting_row_offsets: Vec::new(),
+                rerank_range_descriptors: Vec::new(),
             };
             let part = Arc::new(HierarchicalL1Partition::new(
                 l0,
@@ -2919,5 +3185,736 @@ mod tests {
                 "{case} L0[1] must fetch its canonical rerank page"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod persistent_posting_filter_hierarchical_tests {
+    use super::*;
+    use crate::snapshot::{
+        CanonicalPageIdentity, CentroidPageData, CompactPageRecords, ProtectedCandidateBatch,
+        ProtectedCheckpointFactory, ProtectedView, SharedCompactWorkspaceBudget,
+        SharedDecodedCentroidPageBudget, SharedWalBatchBudget, SnapshotRead, SnapshotReadRef,
+        TextArchiveData, UnitObserver,
+    };
+    use bytes::Bytes;
+    use s3v_format::{
+        FilterCardinality, PostingFilterClusterInput, PostingFilterEncodeOptions,
+        PostingFilterIndex, PostingFilterRef, decode_posting_filter_index,
+        encode_posting_filter_index,
+    };
+    use s3v_index::{
+        Encoding,
+        centroid_blocks::{Cluster, ClusterFieldHint, ClusterFilterHints},
+        compact_candidates,
+    };
+    use s3v_proto::{
+        Document, FORMAT_VERSION, IndexId, IndexSchema, ManifestRef, Metric, ObjectRef, Snapshot,
+        VersionedDocument,
+    };
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    struct HierNoopStore;
+
+    #[async_trait::async_trait]
+    impl SnapshotRead for HierNoopStore {
+        async fn get(&self, _: &ObjectRef) -> Result<Bytes> {
+            unreachable!()
+        }
+    }
+
+    struct HierEmptyFactory;
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointFactory for HierEmptyFactory {
+        async fn original(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, Option<TextArchiveData>)> {
+            unreachable!()
+        }
+        async fn records(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<(Records, u64)> {
+            unreachable!()
+        }
+        async fn keys(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+            _: &str,
+            _: usize,
+            _: &BTreeSet<&str>,
+        ) -> Result<Records> {
+            unreachable!()
+        }
+        async fn open_view(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &IndexId,
+            _: &IndexSchema,
+            _: &ManifestRef,
+        ) -> Result<ProtectedView> {
+            unreachable!()
+        }
+    }
+
+    struct HierOwnedBatch {
+        page: compact_candidates::OwnedPage,
+    }
+
+    impl ProtectedCandidateBatch for HierOwnedBatch {
+        fn frames(
+            &self,
+            single_member: usize,
+        ) -> Result<Vec<(usize, super::super::CandidateFrame<'_>)>> {
+            Ok(vec![(
+                single_member,
+                super::super::CandidateFrame::from_decoded(&self.page),
+            )])
+        }
+    }
+
+    struct HierPostingFilterView {
+        l0_centers: Vec<Vec<f64>>,
+        partitions: BTreeMap<usize, Arc<HierarchicalL1Partition>>,
+        posting_filters: BTreeMap<usize, Arc<PostingFilterIndex>>,
+        batches: BTreeMap<String, Arc<dyn ProtectedCandidateBatch>>,
+        rerank_pages: BTreeMap<String, Vec<VersionedDocument>>,
+        posting_filter_loads: Arc<AtomicUsize>,
+        candidate_reads: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointView for HierPostingFilterView {
+        fn packed(&self) -> bool {
+            false
+        }
+        fn page_count(&self) -> usize {
+            1
+        }
+        fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+            true
+        }
+        fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+            unreachable!()
+        }
+        fn clusters(&self) -> Option<&[Cluster]> {
+            None
+        }
+        fn hierarchical_l0_centers(&self) -> Option<&[Vec<f64>]> {
+            Some(&self.l0_centers)
+        }
+        fn hierarchical_l0_count(&self) -> usize {
+            self.l0_centers.len()
+        }
+        fn has_delta_overlay(&self) -> bool {
+            false
+        }
+        async fn load_hierarchical_l1_partition(
+            &self,
+            _: SnapshotReadRef<'_>,
+            l0: usize,
+        ) -> Result<Arc<HierarchicalL1Partition>> {
+            Ok(Arc::clone(&self.partitions[&l0]))
+        }
+        async fn load_posting_filters(
+            &self,
+            _: SnapshotReadRef<'_>,
+            partition: &HierarchicalL1Partition,
+        ) -> Result<Option<Arc<PostingFilterIndex>>> {
+            self.posting_filter_loads.fetch_add(1, Ordering::SeqCst);
+            Ok(self.posting_filters.get(&partition.l0).cloned())
+        }
+        fn compact_encoding(&self) -> Option<Encoding> {
+            Some(Encoding::Int8)
+        }
+        async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+            unreachable!()
+        }
+        async fn read_centroid_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_centroid_page_with_budget(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedDecodedCentroidPageBudget,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_rerank_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            reference: &ObjectRef,
+        ) -> Result<Vec<VersionedDocument>> {
+            Ok(self
+                .rerank_pages
+                .get(&reference.key)
+                .cloned()
+                .unwrap_or_default())
+        }
+        async fn read_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: usize,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_rerank_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            reference: &ObjectRef,
+            workspace: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            let docs = self
+                .rerank_pages
+                .get(&reference.key)
+                .cloned()
+                .unwrap_or_default();
+            let records: Records = docs
+                .into_iter()
+                .map(|doc| (doc.document.key.clone(), doc))
+                .collect();
+            let reservation = workspace.retain_page_records(
+                s3v_format::checkpoint::PackedRecordsStats {
+                    record_count: records.len(),
+                    header_bytes: 64,
+                },
+                2,
+                compact_workspace::CompactPageKind::LocalRerank,
+            )?;
+            Ok(CompactPageRecords::new(records, reservation))
+        }
+        async fn read_candidate_batch(
+            &self,
+            _: SnapshotReadRef<'_>,
+            reference: &ObjectRef,
+            _: Encoding,
+        ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+            self.candidate_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::clone(&self.batches[&reference.key]))
+        }
+    }
+
+    fn make_hinted_test_cluster(
+        row_count: u64,
+        present_count: u64,
+        all_match_gte0: bool,
+    ) -> Cluster {
+        let filter_hints = Some(ClusterFilterHints {
+            row_count,
+            fields: BTreeMap::from([(
+                "tag".into(),
+                ClusterFieldHint {
+                    present_count,
+                    numeric_count: if all_match_gte0 { present_count } else { 0 },
+                    min_number: all_match_gte0.then(|| serde_json::Number::from(0)),
+                    max_number: all_match_gte0.then(|| serde_json::Number::from(10)),
+                },
+            )]),
+            fields_truncated: false,
+        });
+        Cluster {
+            center: vec![0.0, 0.0],
+            pages: Vec::new(),
+            encoding: Some(Encoding::Int8),
+            rerank_pages: Vec::new(),
+            filter_terms: None,
+            filter_hints,
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn selectivity_aware_rerank_limit_cardinality_table() {
+        let eq_filter = s3v_filter::Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("needle"),
+        };
+        let gte_filter = s3v_filter::Filter::Gte {
+            field: "tag".into(),
+            value: serde_json::Number::from(0),
+        };
+        let cluster_coarse = make_hinted_test_cluster(1000, 1000, false);
+        let cluster_no_hints = Cluster {
+            filter_hints: None,
+            ..cluster_coarse.clone()
+        };
+
+        struct Case<'a> {
+            name: &'a str,
+            clusters: Vec<&'a Cluster>,
+            cards: Vec<Option<FilterCardinality>>,
+            filter: &'a s3v_filter::Filter,
+            probes: usize,
+            top_k: usize,
+            default_rerank: usize,
+            explicit_rerank: Option<usize>,
+            max_candidates: usize,
+            all_initial_proven: bool,
+            expected: usize,
+        }
+
+        let cases = [
+            Case {
+                name: "exact_1pct_mask_avoids_inverse_selectivity_inflation",
+                clusters: vec![&cluster_coarse],
+                cards: vec![Some(FilterCardinality {
+                    total_rows: 1000,
+                    proven_rows: 10,
+                    possible_rows: 10,
+                })],
+                filter: &eq_filter,
+                probes: 1,
+                top_k: 10,
+                default_rerank: 128,
+                explicit_rerank: None,
+                max_candidates: 4096,
+                all_initial_proven: false,
+                expected: 128,
+            },
+            Case {
+                name: "exact_mask_preserves_explicit_override_and_top_k_floor",
+                clusters: vec![&cluster_coarse],
+                cards: vec![Some(FilterCardinality {
+                    total_rows: 1000,
+                    proven_rows: 5,
+                    possible_rows: 5,
+                })],
+                filter: &eq_filter,
+                probes: 1,
+                top_k: 20,
+                default_rerank: 128,
+                explicit_rerank: Some(12),
+                max_candidates: 4096,
+                all_initial_proven: false,
+                expected: 20,
+            },
+            Case {
+                name: "all_proven_persistent_without_hints_avoids_floor_inflation",
+                clusters: vec![&cluster_no_hints],
+                cards: vec![Some(FilterCardinality {
+                    total_rows: 1000,
+                    proven_rows: 1000,
+                    possible_rows: 1000,
+                })],
+                filter: &gte_filter,
+                probes: 1,
+                top_k: 10,
+                default_rerank: 16,
+                explicit_rerank: None,
+                max_candidates: 4096,
+                all_initial_proven: true,
+                expected: 16,
+            },
+            Case {
+                name: "partial_cardinality_uses_tighter_possible_rows_than_coarse_hints",
+                clusters: vec![&cluster_coarse],
+                cards: vec![Some(FilterCardinality {
+                    total_rows: 1000,
+                    proven_rows: 20,
+                    possible_rows: 100,
+                })],
+                filter: &eq_filter,
+                probes: 1,
+                top_k: 10,
+                default_rerank: 16,
+                explicit_rerank: None,
+                max_candidates: 4096,
+                all_initial_proven: false,
+                // inv_sel = ceil(1000 / 100) = 10 -> top_k * 10 * 2 = 200 (vs 40 with coarse hints).
+                expected: 200,
+            },
+            Case {
+                name: "unresolved_without_persistent_keeps_conservative_expansion",
+                clusters: vec![&cluster_coarse],
+                cards: vec![None],
+                filter: &eq_filter,
+                probes: 1,
+                top_k: 10,
+                default_rerank: 16,
+                explicit_rerank: None,
+                max_candidates: 4096,
+                all_initial_proven: false,
+                expected: 40,
+            },
+        ];
+
+        for case in cases {
+            let actual = selectivity_aware_rerank_limit_with_cardinalities(
+                &case.clusters,
+                &case.cards,
+                case.filter,
+                case.probes,
+                case.top_k,
+                case.default_rerank,
+                case.explicit_rerank,
+                false,
+                case.max_candidates,
+                case.all_initial_proven,
+            );
+            assert_eq!(actual, case.expected, "case {}", case.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn hierarchical_search_persistent_posting_filters_hydration_policy_and_cold_parity() {
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let id = IndexId {
+            tenant: "t-hier-pf".into(),
+            index: "idx-hier-pf".into(),
+        };
+        let manifest = ManifestRef {
+            generation: 1,
+            format_version: FORMAT_VERSION,
+            object: ObjectRef {
+                key: "checkpoints/hier-pf/manifest".into(),
+                bytes: 256,
+                sha256: "d".repeat(64),
+            },
+            indexed_through: 100,
+        };
+        let snap = Snapshot {
+            schema: schema.clone(),
+            cursor: 100,
+            wal_floor: 100,
+            manifest: Some(manifest.clone()),
+            slot_cut: None,
+            wal: Vec::new(),
+        };
+        let key = CheckpointKey {
+            index: id.clone(),
+            schema: schema.clone(),
+            manifest,
+        };
+
+        // Partition 0 has two clusters:
+        // - cluster 0 (closer to query): ALL rows have tag="miss", shard=1
+        // - cluster 1: 4 rows with tag="hit" and 4 rows with tag="miss", shard=2
+        let mut c0_docs = Vec::new();
+        let mut c1_docs = Vec::new();
+        for i in 0..8usize {
+            let mut m0 = BTreeMap::new();
+            m0.insert("tag".into(), serde_json::json!("miss"));
+            m0.insert("shard".into(), serde_json::json!(1_i64));
+            c0_docs.push(VersionedDocument {
+                sequence: (i + 1) as u64,
+                document: Document {
+                    key: format!("c0-{i:02}"),
+                    vector: vec![0.01 * (i as f32 + 1.0), 0.0],
+                    metadata: m0,
+                    text: None,
+                },
+            });
+
+            let tag1 = if i % 2 == 0 { "hit" } else { "miss" };
+            let mut m1 = BTreeMap::new();
+            m1.insert("tag".into(), serde_json::json!(tag1));
+            m1.insert("shard".into(), serde_json::json!(2_i64));
+            c1_docs.push(VersionedDocument {
+                sequence: (i + 20) as u64,
+                document: Document {
+                    key: format!("c1-{i:02}"),
+                    vector: vec![1.0 + 0.05 * (i as f32), 0.0],
+                    metadata: m1,
+                    text: None,
+                },
+            });
+        }
+
+        let digest = [0x77u8; 32];
+        let encoded_pf = encode_posting_filter_index(
+            0,
+            100,
+            digest,
+            &[
+                PostingFilterClusterInput {
+                    rows: &c0_docs,
+                    posting_row_offsets: &[0],
+                },
+                PostingFilterClusterInput {
+                    rows: &c1_docs,
+                    posting_row_offsets: &[0],
+                },
+            ],
+            PostingFilterEncodeOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let pf_index =
+            Arc::new(decode_posting_filter_index(encoded_pf.clone(), 0, 100, digest).unwrap());
+        let pf_ref = PostingFilterRef {
+            object: ObjectRef {
+                key: "checkpoints/hier-pf/l1-filters/0".into(),
+                bytes: encoded_pf.len() as u64,
+                sha256: "e".repeat(64),
+            },
+            plaintext_bytes: encoded_pf.len() as u32,
+            row_count: 16,
+            layout_sha256: digest,
+        };
+
+        let mut batches: BTreeMap<String, Arc<dyn ProtectedCandidateBatch>> = BTreeMap::new();
+        let mut rerank_pages: BTreeMap<String, Vec<VersionedDocument>> = BTreeMap::new();
+        let mut clusters = Vec::new();
+        for (c_idx, (center, docs)) in [(vec![0.0, 0.0], &c0_docs), (vec![1.0, 0.0], &c1_docs)]
+            .into_iter()
+            .enumerate()
+        {
+            let payload = compact_candidates::encode(
+                Encoding::Int8,
+                &center,
+                2,
+                docs.iter().map(|d| (0u32, d)),
+            )
+            .unwrap();
+            let owned = compact_candidates::decode_owned(&payload, Encoding::Int8, 2).unwrap();
+            let cand_key = format!("cand-c{c_idx}");
+            let rerank_key = format!("rerank-c{c_idx}");
+            batches.insert(cand_key.clone(), Arc::new(HierOwnedBatch { page: owned }));
+            rerank_pages.insert(rerank_key.clone(), docs.clone());
+            // Attach hints for shard >= 0 so broad shard filter is resolved by ClusterFilterHints
+            // while tag == "hit" requires PostingFilterIndex.
+            let hints = ClusterFilterHints {
+                row_count: docs.len() as u64,
+                fields: BTreeMap::from([
+                    (
+                        "shard".into(),
+                        ClusterFieldHint {
+                            present_count: docs.len() as u64,
+                            numeric_count: docs.len() as u64,
+                            min_number: Some(serde_json::Number::from(1)),
+                            max_number: Some(serde_json::Number::from(2)),
+                        },
+                    ),
+                    (
+                        "tag".into(),
+                        ClusterFieldHint {
+                            present_count: docs.len() as u64,
+                            numeric_count: 0,
+                            min_number: None,
+                            max_number: None,
+                        },
+                    ),
+                ]),
+                fields_truncated: false,
+            };
+            clusters.push(Cluster {
+                center,
+                pages: vec![ObjectRef {
+                    key: cand_key,
+                    bytes: payload.len() as u64,
+                    sha256: String::new(),
+                }],
+                encoding: Some(Encoding::Int8),
+                rerank_pages: vec![ObjectRef {
+                    key: rerank_key,
+                    bytes: 256,
+                    sha256: String::new(),
+                }],
+                filter_terms: None,
+                filter_hints: Some(hints),
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: vec![0],
+                rerank_range_descriptors: Vec::new(),
+            });
+        }
+
+        let partition = Arc::new(
+            HierarchicalL1Partition::new(0, clusters, Some(Encoding::Int8), true)
+                .with_posting_filters(Some(pf_ref)),
+        );
+        let pf_loads = Arc::new(AtomicUsize::new(0));
+        let candidate_reads = Arc::new(AtomicUsize::new(0));
+        let view: ProtectedView = Arc::new(HierPostingFilterView {
+            l0_centers: vec![vec![0.0, 0.0]],
+            partitions: BTreeMap::from([(0, partition)]),
+            posting_filters: BTreeMap::from([(0, pf_index)]),
+            batches,
+            rerank_pages,
+            posting_filter_loads: Arc::clone(&pf_loads),
+            candidate_reads: Arc::clone(&candidate_reads),
+        });
+
+        let cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(HierEmptyFactory),
+            Arc::new(UnitObserver),
+        );
+        cache.centroid_directories.remember(key, view, 1024);
+
+        let budget = SharedWalBatchBudget::new(Arc::new(UnitObserver));
+        let workspace =
+            SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let cpu = Arc::new(Semaphore::new(2));
+        let qvec = [0.0_f32, 0.0];
+
+        // 1. Unfiltered query MUST NOT hydrate PostingFilterIndex.
+        let (unfiltered_hits, _) = search_hierarchical_snapshot(
+            &HierNoopStore,
+            &id,
+            &snap,
+            &cache,
+            &budget,
+            Arc::clone(&cpu),
+            &workspace,
+            None,
+            CentroidQuery {
+                vector: &qvec,
+                top_k: 2,
+                probes: 1,
+                filter: None,
+            },
+            1,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(unfiltered_hits.len(), 2);
+        assert_eq!(pf_loads.load(Ordering::SeqCst), 0);
+
+        // 2. Broad filter already proven by ClusterFilterHints MUST NOT hydrate PostingFilterIndex.
+        let broad_filter = s3v_filter::Filter::Gte {
+            field: "shard".into(),
+            value: serde_json::Number::from(0),
+        };
+        let (broad_hits, _) = search_hierarchical_snapshot(
+            &HierNoopStore,
+            &id,
+            &snap,
+            &cache,
+            &budget,
+            Arc::clone(&cpu),
+            &workspace,
+            None,
+            CentroidQuery {
+                vector: &qvec,
+                top_k: 2,
+                probes: 1,
+                filter: Some(&broad_filter),
+            },
+            1,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(broad_hits.len(), 2);
+        assert_eq!(pf_loads.load(Ordering::SeqCst), 0);
+
+        // 3. Selective filter hydrates PostingFilterIndex once, skips all-rejected cluster 0
+        //    (so only 1 candidate batch is read even with probes=1!), and matches exhaustive search.
+        candidate_reads.store(0, Ordering::SeqCst);
+        let selective_filter = s3v_filter::Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("hit"),
+        };
+        let (sel_hits, _) = search_hierarchical_snapshot(
+            &HierNoopStore,
+            &id,
+            &snap,
+            &cache,
+            &budget,
+            Arc::clone(&cpu),
+            &workspace,
+            None,
+            CentroidQuery {
+                vector: &qvec,
+                top_k: 3,
+                probes: 1,
+                filter: Some(&selective_filter),
+            },
+            1,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(pf_loads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            candidate_reads.load(Ordering::SeqCst),
+            1,
+            "all-rejected cluster 0 must be skipped without fetching its candidate batch"
+        );
+        let all_records: Records = c0_docs
+            .iter()
+            .chain(c1_docs.iter())
+            .map(|d| (d.document.key.clone(), d.clone()))
+            .collect();
+        let expected =
+            crate::exact_search(&schema, &all_records, &qvec, 3, Some(&selective_filter)).unwrap();
+        assert_eq!(
+            sel_hits.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(),
+            expected.iter().map(|h| h.key.as_str()).collect::<Vec<_>>()
+        );
+
+        // 4. Repeat selective query hits cached PostingFilterIndex (still 1 load total).
+        let (sel_hits_2, _) = search_hierarchical_snapshot(
+            &HierNoopStore,
+            &id,
+            &snap,
+            &cache,
+            &budget,
+            cpu,
+            &workspace,
+            None,
+            CentroidQuery {
+                vector: &qvec,
+                top_k: 3,
+                probes: 1,
+                filter: Some(&selective_filter),
+            },
+            1,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(pf_loads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            sel_hits_2
+                .iter()
+                .map(|h| h.key.as_str())
+                .collect::<Vec<_>>(),
+            expected.iter().map(|h| h.key.as_str()).collect::<Vec<_>>()
+        );
     }
 }

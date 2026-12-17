@@ -12,7 +12,9 @@ use crate::FormatError;
 
 mod canonical_pages;
 pub mod columnar_rerank;
+pub mod envelope_ranges;
 mod packed_vectors;
+pub mod posting_filters;
 
 pub use canonical_pages::{
     CanonicalPageStats, decode_canonical_page, encode_canonical_pages, inspect_canonical_page,
@@ -26,11 +28,24 @@ pub use columnar_rerank::{
     encode_columnar_rerank_page_with_limit, encode_columnar_rerank_pages_with_limit,
     encode_columnar_rerank_pages_with_meta, f16_to_f32, f32_to_f16,
 };
+pub use envelope_ranges::{
+    ENVELOPE_RANGE_DESCRIPTOR_VERSION, EnvelopeRangeDescriptor, MAX_ENVELOPE_RANGE_HEADER_BYTES,
+    decode_hex_sha256, encode_hex_32,
+};
 pub use packed_vectors::{
     PackedRecordsStats, decode_packed_records, decode_packed_selected_keys,
     decode_packed_selected_keys_with_admit, encode_packed_pages, encode_packed_pages_with_limit,
     encode_packed_pages_with_limit_and_emit, encode_packed_record_frame, inspect_packed_records,
     packed_page_prefix, packed_page_prefix_bytes, packed_record_frame_bytes,
+};
+pub use posting_filters::{
+    DEFAULT_MAX_INDEXED_FIELDS, DEFAULT_POSTING_FILTER_TARGET_BYTES, FilterCardinality,
+    FilterProof, MAX_POSTING_FILTER_BYTES, MAX_POSTING_FILTER_CLUSTERS,
+    MAX_POSTING_FILTER_DICT_CARDINALITY, MAX_POSTING_FILTER_FIELDS_PER_CLUSTER,
+    MAX_POSTING_FILTER_PAGES_PER_CLUSTER, POSTING_FILTER_MAGIC, POSTING_FILTER_NUMERIC_BLOCK_ROWS,
+    PostingFilterClusterBinding, PostingFilterClusterInput, PostingFilterEncodeOptions,
+    PostingFilterIndex, PostingFilterLayoutBinding, PostingFilterMask, PostingFilterRef,
+    compute_posting_filter_layout_sha256, decode_posting_filter_index, encode_posting_filter_index,
 };
 
 pub const MAX_CANONICAL_BYTES: u64 = 16 * 1024 * 1024;

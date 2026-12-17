@@ -5168,3 +5168,179 @@ fn orphan_scanner_cursor_map_stays_bounded() {
     }
     assert_eq!(scanner.cursors.lock().len(), MAX_ORPHAN_SCAN_CURSORS);
 }
+
+#[tokio::test]
+async fn orphan_scanner_protects_hierarchical_posting_filters_and_reclaims_aged_filter_orphan() {
+    use crate::{
+        checkpoint::{
+            BuildCentroidTrainingBudget, BuildPageBudget, CentroidBuild, CompactEncoding,
+            HierarchicalBuildConfig, checkpoint_references, save_vector_checkpoint_with_options,
+        },
+        metadata::PublishManifestRequest,
+        metrics::Metrics,
+        model::{Document, FORMAT_VERSION, IndexSchema, ManifestRef, Metric, Snapshot},
+        storage::ORPHAN_GRACE_MS,
+    };
+    use object_store::{ObjectStoreExt, path::Path};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let fixture = Fixture::new("orphan_hier_pf").await;
+    let id = fixture.id.clone();
+    let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+    let blobs = Arc::new(ObjectStoreBlob::new(fixture.store.clone()));
+    let metadata = Arc::new(
+        ObjectMetadata::new(fixture.store.clone(), &fixture.namespace, None)
+            .unwrap()
+            .with_clock(clock.clone())
+            .with_checkpoint_retention_store(blobs.clone()),
+    );
+    let engine = Engine::new(metadata.clone(), blobs.clone());
+    let principal = Principal::local(id.tenant.clone()).unwrap();
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 32,
+        metric: Metric::Cosine,
+    };
+    engine.create_index(&principal, &id, &schema).await.unwrap();
+    let writer = engine
+        .claim_writer(&principal, &id, "hier-pf-orphan-writer")
+        .await
+        .unwrap();
+
+    let mut records = BTreeMap::new();
+    let mut mutations = Vec::with_capacity(256);
+    for i in 0..256usize {
+        let mut vec = vec![0.05_f32; schema.dimension];
+        vec[i % schema.dimension] = 1.0 + (i % 4) as f32 * 0.1;
+        let key = format!("pf-{i:04}");
+        let doc = Document {
+            key: key.clone(),
+            vector: vec,
+            text: None,
+            metadata: BTreeMap::from([
+                ("group".into(), serde_json::json!(i % 4)),
+                (
+                    "tier".into(),
+                    serde_json::json!(if i % 5 == 0 { "gold" } else { "std" }),
+                ),
+            ]),
+        };
+        records.insert(
+            key,
+            crate::model::VersionedDocument {
+                sequence: (i + 1) as u64,
+                document: doc.clone(),
+            },
+        );
+        mutations.push(Mutation::Upsert { document: doc });
+    }
+    engine
+        .apply(&principal, &id, &writer, "batch-hier-pf", mutations)
+        .await
+        .unwrap();
+
+    let budget = BuildPageBudget::new(32 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+    let training_budget =
+        BuildCentroidTrainingBudget::new(32 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+    let options = s3v_index::HierarchicalTrainingOptions {
+        l0_clusters: 4,
+        l1_per_l0: 2,
+        samples_per_centroid: 16,
+        colocated_max_bytes: None,
+        ..s3v_index::HierarchicalTrainingOptions::default()
+    };
+    let centroids = CentroidBuild {
+        cpu: Arc::new(tokio::sync::Semaphore::new(2)),
+        training_budget,
+        encoding: Some(CompactEncoding::ExRaBitQ4),
+        local_rerank: true,
+        bundle_profile: None,
+        scaled: None,
+        hierarchical_ivf: Some(HierarchicalBuildConfig {
+            options,
+            spill_dir: None,
+            max_l1_delta_segments: 0,
+            columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+        }),
+    };
+    let snap = Snapshot {
+        cursor: 256,
+        schema: schema.clone(),
+        wal_floor: 0,
+        slot_cut: None,
+        manifest: None,
+        wal: vec![],
+    };
+    let cp_obj = save_vector_checkpoint_with_options(
+        blobs.as_ref(),
+        &id,
+        &snap,
+        &BTreeSet::new(),
+        records,
+        &budget,
+        Some(centroids),
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("hierarchical checkpoint with posting filters");
+    let manifest_ref = ManifestRef {
+        format_version: FORMAT_VERSION,
+        generation: 1,
+        indexed_through: 256,
+        object: cp_obj,
+    };
+    metadata
+        .publish_manifest(PublishManifestRequest {
+            id: &id,
+            writer: &writer,
+            expected_generation: 0,
+            manifest: &manifest_ref,
+        })
+        .await
+        .unwrap();
+
+    let cp_refs = checkpoint_references(blobs.as_ref(), &id, &schema, 256, &manifest_ref.object)
+        .await
+        .unwrap();
+    let filter_refs: Vec<_> = cp_refs
+        .iter()
+        .filter(|r| r.key.contains("/l1-filters/"))
+        .collect();
+    assert!(
+        !filter_refs.is_empty(),
+        "checkpoint_references must cover live l1-filters objects"
+    );
+
+    let orphan_filter_key = format!(
+        "v1/tenants/{}/indexes/{}/checkpoints/{}/l1-filters/99",
+        id.tenant,
+        id.index,
+        uuid::Uuid::new_v4()
+    );
+    let orphan_ref = blobs
+        .put(&orphan_filter_key, Bytes::from_static(b"orphan-filter"))
+        .await
+        .unwrap();
+    let meta = fixture
+        .store
+        .head(&Path::from(orphan_ref.key.clone()))
+        .await
+        .unwrap();
+    let orphan_ms: u64 = meta.last_modified.timestamp_millis().try_into().unwrap();
+
+    let scanner = OrphanScanner::new(blobs.clone(), metadata.clone(), &fixture.namespace).unwrap();
+    let report = scanner
+        .scan_index(&id, orphan_ms + ORPHAN_GRACE_MS + 60_000)
+        .await
+        .unwrap();
+    assert_eq!(report.deleted, 1);
+    assert!(blobs.get(&orphan_ref).await.is_err());
+    for protected in &filter_refs {
+        assert!(
+            blobs.get(protected).await.is_ok(),
+            "live posting filter {} must survive orphan scan",
+            protected.key
+        );
+    }
+}

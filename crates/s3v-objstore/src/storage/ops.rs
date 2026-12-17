@@ -1,6 +1,7 @@
 use super::{
     BlobStore, ENVELOPE_HEADER_BYTES, Error, IoOwner, MAX_OBJECT_BYTES, ORPHAN_GRACE_MS,
-    ObjectStoreBlob, OrphanKind, PreparedBlob, Result, VerifiedOrphanProof,
+    ObjectStoreBlob, OrphanKind, PlaintextRangeTarget, PreparedBlob, Result, UploadedObject,
+    VerifiedOrphanProof,
     admission_trace::Tracked,
     budget::{PendingLane, PendingPermit, current_pending_lane, try_lane_pending},
     checked_path, checksum, ciphertext_cache, current_io_owner, current_snapshot_pending_wait,
@@ -927,11 +928,63 @@ impl ObjectStoreBlob {
         self.transfer_prepared(prepared, true).await
     }
 
+    fn extract_range_descriptor_for_prepared(
+        &self,
+        prepared: &PreparedBlob,
+        published_ref: &ObjectRef,
+    ) -> Result<Option<s3v_format::EnvelopeRangeDescriptor>> {
+        if *published_ref != prepared.reference {
+            return Err(Error::Corrupt(
+                "published object identity disagrees with prepared bytes".into(),
+            ));
+        }
+        let Some(codec) = &self.codec else {
+            return Ok(None);
+        };
+        codec.extract_range_descriptor(
+            published_ref,
+            prepared.payload.len() as u64,
+            &prepared.encoded,
+        )
+    }
+
+    fn validate_whole_object_descriptor(
+        &self,
+        reference: &ObjectRef,
+        descriptor: &s3v_format::EnvelopeRangeDescriptor,
+        encoded: &[u8],
+    ) -> Result<()> {
+        let codec = self.codec.as_deref().ok_or_else(|| {
+            Error::Corrupt("range descriptor supplied for unencrypted blob store".into())
+        })?;
+        let extracted = codec
+            .extract_range_descriptor(reference, descriptor.plaintext_bytes(), encoded)?
+            .ok_or_else(|| {
+                Error::Corrupt("range descriptor supplied for non-encrypted object".into())
+            })?;
+        if extracted != *descriptor {
+            return Err(Error::Corrupt("envelope range descriptor mismatch".into()));
+        }
+        Ok(())
+    }
+
     async fn transfer_prepared(
         &self,
         prepared: PreparedBlob,
         create_first: bool,
     ) -> Result<ObjectRef> {
+        Ok(self
+            .transfer_prepared_inner(prepared, create_first, false)
+            .await?
+            .reference)
+    }
+
+    async fn transfer_prepared_inner(
+        &self,
+        prepared: PreparedBlob,
+        create_first: bool,
+        extract_descriptor: bool,
+    ) -> Result<UploadedObject> {
         if prepared.owner != Some(self.owner) || prepared._admission.is_none() {
             return Err(Error::Invalid(
                 "prepared object belongs to another adapter".into(),
@@ -950,14 +1003,69 @@ impl ObjectStoreBlob {
             .acquire_active_at(deadline)
             .await
             .map_err(|error| error.into_error(|| Error::UnknownOutcome))?;
-        tokio::time::timeout_at(deadline, async {
+        let reference = tokio::time::timeout_at(deadline, async {
             let key_lock = self.writes.acquire(path.as_ref());
             let _write = immutable_write_lock(key_lock.mutex()).await;
             self.publish_prepared_locked(&_permit, &_write, &prepared, &path, create_first)
                 .await
         })
         .await
-        .map_err(|_| Error::UnknownOutcome)?
+        .map_err(|_| Error::UnknownOutcome)??;
+        let range_descriptor = if extract_descriptor {
+            self.extract_range_descriptor_for_prepared(&prepared, &reference)?
+        } else {
+            None
+        };
+        Ok(UploadedObject {
+            reference,
+            range_descriptor,
+        })
+    }
+
+    async fn put_inner(
+        &self,
+        key: &str,
+        payload: Bytes,
+        extract_descriptor: bool,
+    ) -> Result<UploadedObject> {
+        let path = checked_path(key)?;
+        if payload.len() > MAX_BATCH_BYTES {
+            return Err(Error::Capacity("object payload exceeds 1 MiB".into()));
+        }
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let admission = self.put_admission(deadline, key).await?;
+        let _permit = self
+            .acquire_active_at(deadline)
+            .await
+            .map_err(|error| error.into_error(|| Error::UnknownOutcome))?;
+        // Direct puts retain serialization through publication, coalescing
+        // concurrent identical encrypted requests before another data key is made.
+        let key_lock = self.writes.acquire(path.as_ref());
+        let _write = tokio::time::timeout_at(deadline, immutable_write_lock(key_lock.mutex()))
+            .await
+            .map_err(|_| Error::Dependency("object preparation deadline exceeded".into()))?;
+        let encoded = self
+            .prepare_encoded_locked(&_permit, &_write, key, &path, &payload, deadline)
+            .await?;
+        let mut prepared = PreparedBlob::new(key, payload, encoded);
+        prepared.owner = Some(self.owner);
+        prepared.deadline = Some(deadline);
+        prepared._admission = Some(admission);
+        let reference = tokio::time::timeout_at(
+            deadline,
+            self.publish_prepared_locked(&_permit, &_write, &prepared, &path, false),
+        )
+        .await
+        .map_err(|_| Error::UnknownOutcome)??;
+        let range_descriptor = if extract_descriptor {
+            self.extract_range_descriptor_for_prepared(&prepared, &reference)?
+        } else {
+            None
+        };
+        Ok(UploadedObject {
+            reference,
+            range_descriptor,
+        })
     }
 
     async fn publish_prepared_locked(
@@ -1062,35 +1170,11 @@ impl BlobStore for ObjectStoreBlob {
     }
 
     async fn put(&self, key: &str, payload: Bytes) -> Result<ObjectRef> {
-        let path = checked_path(key)?;
-        if payload.len() > MAX_BATCH_BYTES {
-            return Err(Error::Capacity("object payload exceeds 1 MiB".into()));
-        }
-        let deadline = tokio::time::Instant::now() + self.timeout;
-        let admission = self.put_admission(deadline, key).await?;
-        let _permit = self
-            .acquire_active_at(deadline)
-            .await
-            .map_err(|error| error.into_error(|| Error::UnknownOutcome))?;
-        // Direct puts retain serialization through publication, coalescing
-        // concurrent identical encrypted requests before another data key is made.
-        let key_lock = self.writes.acquire(path.as_ref());
-        let _write = tokio::time::timeout_at(deadline, immutable_write_lock(key_lock.mutex()))
-            .await
-            .map_err(|_| Error::Dependency("object preparation deadline exceeded".into()))?;
-        let encoded = self
-            .prepare_encoded_locked(&_permit, &_write, key, &path, &payload, deadline)
-            .await?;
-        let mut prepared = PreparedBlob::new(key, payload, encoded);
-        prepared.owner = Some(self.owner);
-        prepared.deadline = Some(deadline);
-        prepared._admission = Some(admission);
-        tokio::time::timeout_at(
-            deadline,
-            self.publish_prepared_locked(&_permit, &_write, &prepared, &path, false),
-        )
-        .await
-        .map_err(|_| Error::UnknownOutcome)?
+        Ok(self.put_inner(key, payload, false).await?.reference)
+    }
+
+    async fn put_with_range_descriptor(&self, key: &str, payload: Bytes) -> Result<UploadedObject> {
+        self.put_inner(key, payload, true).await
     }
 
     async fn prepare_put(&self, key: &str, payload: Bytes) -> Result<PreparedBlob> {
@@ -1099,6 +1183,13 @@ impl BlobStore for ObjectStoreBlob {
 
     async fn put_prepared(&self, prepared: PreparedBlob) -> Result<ObjectRef> {
         self.transfer_prepared(prepared, false).await
+    }
+
+    async fn put_prepared_with_range_descriptor(
+        &self,
+        prepared: PreparedBlob,
+    ) -> Result<UploadedObject> {
+        self.transfer_prepared_inner(prepared, false, true).await
     }
 
     async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
@@ -1155,16 +1246,74 @@ impl BlobStore for ObjectStoreBlob {
         reference: &ObjectRef,
         ranges: &[std::ops::Range<u64>],
     ) -> Result<Vec<Bytes>> {
+        self.get_plaintext_ranges_inner(PlaintextRangeTarget::new(reference), ranges)
+            .await
+    }
+
+    async fn get_plaintext_ranges_with_descriptor(
+        &self,
+        target: PlaintextRangeTarget<'_>,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        self.get_plaintext_ranges_inner(target, ranges).await
+    }
+}
+
+impl ObjectStoreBlob {
+    async fn get_plaintext_ranges_inner(
+        &self,
+        target: PlaintextRangeTarget<'_>,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        let reference = target.reference;
+        let descriptor = target.descriptor;
         s3v_format::layout::validate_plaintext_ranges(ranges)?;
         let deadline = tokio::time::Instant::now() + self.timeout;
         let _admission = self.get_admission(deadline, &reference.key).await?;
         let path = validate_object_ref_for_read(reference)?;
+        let protected_checkpoint =
+            self.codec.is_some() && reference.key.split('/').nth(5) == Some("checkpoints");
+        let (expected_object_sha256, descriptor_provenance) = if let Some(desc) = descriptor {
+            if self.codec.is_none() {
+                return Err(Error::Corrupt(
+                    "range descriptor supplied for unencrypted blob store".into(),
+                ));
+            }
+            let provenance = match target.descriptor_provenance {
+                crate::RangeDescriptorProvenance::AuthenticatedCheckpoint => {
+                    if !protected_checkpoint {
+                        return Err(Error::Corrupt(
+                            "range descriptor requires a protected checkpoint object key".into(),
+                        ));
+                    }
+                    crate::RangeDescriptorProvenance::AuthenticatedCheckpoint
+                }
+                crate::RangeDescriptorProvenance::UnverifiedCaller => {
+                    crate::RangeDescriptorProvenance::UnverifiedCaller
+                }
+            };
+            let object_sha256 = s3v_format::decode_hex_sha256(&reference.sha256)
+                .ok_or_else(|| Error::Corrupt("invalid object reference checksum".into()))?;
+            desc.validate_structure()
+                .map_err(|_| Error::Corrupt("invalid envelope range descriptor".into()))?;
+            if desc.encoded_bytes() != reference.bytes {
+                return Err(Error::Corrupt(
+                    "envelope range descriptor encoded_bytes mismatch".into(),
+                ));
+            }
+            if desc.object_sha256() != object_sha256 {
+                return Err(Error::Corrupt(
+                    "envelope range descriptor object_sha256 mismatch".into(),
+                ));
+            }
+            (Some(object_sha256), provenance)
+        } else {
+            (None, crate::RangeDescriptorProvenance::UnverifiedCaller)
+        };
         let _permit = self.acquire_active_at(deadline).await.map_err(|error| {
             error.into_error(|| Error::Capacity("object read admission exhausted".into()))
         })?;
         tokio::time::timeout_at(deadline, async {
-            let protected_checkpoint =
-                self.codec.is_some() && reference.key.split('/').nth(5) == Some("checkpoints");
             let disk = if protected_checkpoint {
                 self.checkpoint_disk.as_ref()
             } else {
@@ -1194,12 +1343,15 @@ impl BlobStore for ObjectStoreBlob {
                         expected_header_sha256 = disk_backend.header_sha256();
                         let context = encryption_context(&reference.key)?;
                         match codec
-                            .decrypt_ranges_with_deadline(
+                            .decrypt_ranges_with_descriptor_and_deadline(
                                 &context,
                                 &disk_backend,
                                 &path,
                                 reference.bytes,
+                                expected_object_sha256,
                                 expected_header_sha256,
+                                descriptor,
+                                descriptor_provenance,
                                 ranges,
                                 deadline,
                             )
@@ -1221,6 +1373,11 @@ impl BlobStore for ObjectStoreBlob {
                                 return Ok(slices);
                             }
                             Ok(None) => {
+                                if descriptor.is_some() {
+                                    return Err(Error::Corrupt(
+                                        "range descriptor supplied for unsupported cipher".into(),
+                                    ));
+                                }
                                 // Legacy/non-chunked format: fall back to whole-object disk cache.
                                 try_whole_disk_get = true;
                                 allow_remote_sparse = false;
@@ -1308,6 +1465,9 @@ impl BlobStore for ObjectStoreBlob {
                         resident_id,
                     } => {
                         self.promote_verified_resident(disk, reference, resident_id, &encoded);
+                        if let Some(desc) = descriptor {
+                            self.validate_whole_object_descriptor(reference, desc, &encoded)?;
+                        }
                         if let Some(metrics) = &self.metrics {
                             metrics.observe_checkpoint_storage_read("disk", reference.bytes);
                         }
@@ -1344,12 +1504,15 @@ impl BlobStore for ObjectStoreBlob {
                 let context = encryption_context(&reference.key)?;
                 let encoded_store = CountingReadStore::new(Arc::clone(self.cold_read_backend()));
                 if let Some(slices) = codec
-                    .decrypt_ranges_with_deadline(
+                    .decrypt_ranges_with_descriptor_and_deadline(
                         &context,
                         &encoded_store,
                         &path,
                         reference.bytes,
+                        expected_object_sha256,
                         expected_header_sha256,
+                        descriptor,
+                        descriptor_provenance,
                         ranges,
                         deadline,
                     )
@@ -1365,6 +1528,11 @@ impl BlobStore for ObjectStoreBlob {
                     }
                     return Ok(slices);
                 }
+                if descriptor.is_some() {
+                    return Err(Error::Corrupt(
+                        "range descriptor supplied for unsupported cipher".into(),
+                    ));
+                }
             }
             let encoded = self
                 .read_committed_inner(
@@ -1375,6 +1543,9 @@ impl BlobStore for ObjectStoreBlob {
                     busy_deadline,
                 )
                 .await?;
+            if let Some(desc) = descriptor {
+                self.validate_whole_object_descriptor(reference, desc, &encoded)?;
+            }
             let plaintext = self
                 .decrypt_committed_payload(&reference.key, encoded, deadline)
                 .await?;

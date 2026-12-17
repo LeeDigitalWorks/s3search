@@ -429,6 +429,7 @@ async fn hierarchical_rabitq_search_matches_unscoped_bit_for_bit() {
                     colocated_rerank: false,
                     columnar_rerank_meta: Vec::new(),
                     posting_row_offsets: Vec::new(),
+                    rerank_range_descriptors: Vec::new(),
                 });
             }
             l1_partitions.insert(
@@ -630,6 +631,7 @@ async fn compact_search_matches_unscoped_bit_for_bit_for_rabitq_and_int8() {
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         };
         let key = CheckpointKey::new(id.clone(), schema.clone(), manifest_ref(docs.len() as u64));
         let view = TestCheckpointView {
@@ -916,6 +918,7 @@ async fn compact_search_skip_matched_records_omits_records_with_identical_hits()
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         };
         let key = CheckpointKey::new(id.clone(), schema.clone(), manifest_ref(docs.len() as u64));
         let view = TestCheckpointView {
@@ -1163,6 +1166,7 @@ async fn hierarchical_filtered_merge_skip_matched_records_omits_records_with_ide
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         };
         l1_partitions.insert(
             l0,
@@ -1341,6 +1345,7 @@ async fn compact_search_rejects_duplicate_candidate_key() {
         colocated_rerank: false,
         columnar_rerank_meta: Vec::new(),
         posting_row_offsets: Vec::new(),
+        rerank_range_descriptors: Vec::new(),
     };
     let c1 = Cluster {
         center,
@@ -1352,6 +1357,7 @@ async fn compact_search_rejects_duplicate_candidate_key() {
         colocated_rerank: false,
         columnar_rerank_meta: Vec::new(),
         posting_row_offsets: Vec::new(),
+        rerank_range_descriptors: Vec::new(),
     };
     let key = CheckpointKey::new(id.clone(), schema.clone(), manifest_ref(2));
     let view = TestCheckpointView {
@@ -1485,6 +1491,7 @@ async fn compact_search_partial_ranking_expands_past_probes_on_empty_clusters_wi
         colocated_rerank: false,
         columnar_rerank_meta: Vec::new(),
         posting_row_offsets: Vec::new(),
+        rerank_range_descriptors: Vec::new(),
     };
 
     // Place c2/c3 before c1 in input slice so partial selection must separate tied close vs far clusters.

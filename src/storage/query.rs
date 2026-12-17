@@ -1,5 +1,9 @@
 //! Read-only storage adapters for protected snapshot execution.
-use crate::{Error, Result, model::ObjectRef, storage::BlobStore};
+use crate::{
+    Error, Result,
+    model::ObjectRef,
+    storage::{BlobStore, PlaintextRangeTarget, PreparedBlob, UploadedObject},
+};
 use async_trait::async_trait;
 use bytes::Bytes;
 use s3v_query::{
@@ -63,6 +67,14 @@ impl BlobStore for DeadlineQueryStore<'_> {
         Err(Error::Invalid("read-only query checkpoint store".into()))
     }
 
+    async fn put_with_range_descriptor(&self, _: &str, _: Bytes) -> Result<UploadedObject> {
+        Err(Error::Invalid("read-only query checkpoint store".into()))
+    }
+
+    async fn put_prepared_with_range_descriptor(&self, _: PreparedBlob) -> Result<UploadedObject> {
+        Err(Error::Invalid("read-only query checkpoint store".into()))
+    }
+
     async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
         check_query_deadline(self.deadline)?;
         let mut traced = crate::read_trace::start_object_read(&reference.key);
@@ -97,16 +109,26 @@ impl BlobStore for DeadlineQueryStore<'_> {
         reference: &ObjectRef,
         ranges: &[std::ops::Range<u64>],
     ) -> Result<Vec<Bytes>> {
+        self.get_plaintext_ranges_with_descriptor(PlaintextRangeTarget::new(reference), ranges)
+            .await
+    }
+
+    async fn get_plaintext_ranges_with_descriptor(
+        &self,
+        target: PlaintextRangeTarget<'_>,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
         check_query_deadline(self.deadline)?;
         let slices = timeout_at(
             self.deadline,
-            self.store.get_plaintext_ranges(reference, ranges),
+            self.store
+                .get_plaintext_ranges_with_descriptor(target, ranges),
         )
         .await
         .map_err(|_| query_deadline_error())?
         .inspect_err(|error| {
             if matches!(error, Error::Capacity(reason) if reason == "storage pending operation limit") {
-                crate::read_trace::pending_get(&reference.key);
+                crate::read_trace::pending_get(&target.reference.key);
             }
         })?;
         check_query_deadline(self.deadline)?;
@@ -176,12 +198,25 @@ impl SnapshotRead for RootQueryStore<'_> {
         reference: &ObjectRef,
         ranges: &[std::ops::Range<u64>],
     ) -> s3v_query::Result<Vec<Bytes>> {
+        self.get_plaintext_ranges_with_descriptor(reference, None, ranges)
+            .await
+    }
+
+    async fn get_plaintext_ranges_with_descriptor(
+        &self,
+        reference: &ObjectRef,
+        descriptor: Option<&s3v_format::EnvelopeRangeDescriptor>,
+        ranges: &[std::ops::Range<u64>],
+    ) -> s3v_query::Result<Vec<Bytes>> {
         if let Some(work) = self.work {
             work.start_object_get();
         }
         let slices = self
             .store
-            .get_plaintext_ranges(reference, ranges)
+            .get_plaintext_ranges_with_descriptor(
+                PlaintextRangeTarget::with_checkpoint_descriptor(reference, descriptor),
+                ranges,
+            )
             .await
             .map_err(QueryError::backend)?;
         if let Some(work) = self.work {
@@ -217,6 +252,14 @@ impl BlobStore for QueryStore<'_> {
         Err(Error::Invalid("read-only query checkpoint store".into()))
     }
 
+    async fn put_with_range_descriptor(&self, _: &str, _: Bytes) -> Result<UploadedObject> {
+        Err(Error::Invalid("read-only query checkpoint store".into()))
+    }
+
+    async fn put_prepared_with_range_descriptor(&self, _: PreparedBlob) -> Result<UploadedObject> {
+        Err(Error::Invalid("read-only query checkpoint store".into()))
+    }
+
     async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
         self.0.get(reference).await.map_err(Error::from)
     }
@@ -228,6 +271,25 @@ impl BlobStore for QueryStore<'_> {
     ) -> Result<Vec<Bytes>> {
         self.0
             .get_plaintext_ranges(reference, ranges)
+            .await
+            .map_err(Error::from)
+    }
+
+    async fn get_plaintext_ranges_with_descriptor(
+        &self,
+        target: PlaintextRangeTarget<'_>,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        if target.descriptor.is_some()
+            && target.descriptor_provenance
+                != crate::storage::RangeDescriptorProvenance::AuthenticatedCheckpoint
+        {
+            return Err(Error::Corrupt(
+                "query range descriptor requires authenticated checkpoint provenance".into(),
+            ));
+        }
+        self.0
+            .get_plaintext_ranges_with_descriptor(target.reference, target.descriptor, ranges)
             .await
             .map_err(Error::from)
     }

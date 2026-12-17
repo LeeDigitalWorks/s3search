@@ -1317,6 +1317,42 @@ pub struct VerifiedRangeTarget {
     pub expected_header_sha256: Option<[u8; 32]>,
 }
 
+pub use s3v_objstore::RangeDescriptorProvenance;
+
+/// Manifest-bound expectation for verified `S3SE` range decryption with an optional
+/// persisted checkpoint range descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DescriptorRangeTarget<'a> {
+    pub expected_bytes: u64,
+    pub expected_object_sha256: Option<[u8; 32]>,
+    pub expected_header_sha256: Option<[u8; 32]>,
+    pub descriptor: Option<&'a s3v_format::EnvelopeRangeDescriptor>,
+    pub descriptor_provenance: RangeDescriptorProvenance,
+}
+
+impl From<&VerifiedRangeTarget> for DescriptorRangeTarget<'_> {
+    fn from(target: &VerifiedRangeTarget) -> Self {
+        Self {
+            expected_bytes: target.expected_bytes,
+            expected_object_sha256: None,
+            expected_header_sha256: target.expected_header_sha256,
+            descriptor: None,
+            descriptor_provenance: RangeDescriptorProvenance::UnverifiedCaller,
+        }
+    }
+}
+
+fn is_protected_checkpoint_object_key(index: &IndexId, object_key: &str) -> bool {
+    s3v_format::layout::validate_encryption_object_key(index, object_key).is_ok()
+        && object_key
+            .strip_prefix("v1/tenants/")
+            .and_then(|s| s.strip_prefix(index.tenant.as_str()))
+            .and_then(|s| s.strip_prefix("/indexes/"))
+            .and_then(|s| s.strip_prefix(index.index.as_str()))
+            .and_then(|s| s.strip_prefix("/checkpoints/"))
+            .is_some()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct VerifiedHeaderCacheKey {
     tenant: String,
@@ -2307,11 +2343,56 @@ impl EnvelopeCodec {
     /// `S3SE` object, caching verified envelope headers to eliminate repeat header GETs.
     ///
     /// On cache miss, fetches the header prefix, verifies `object_size` and
+    /// Extract a detached `S3SE` range descriptor from fully encoded immutable object bytes.
+    ///
+    /// Returns `Ok(None)` for legacy unencrypted `S3SV` payloads. Any malformed `S3SE` header,
+    /// scope mismatch, length mismatch, or digest mismatch fails closed with `Error::Corrupt`.
+    pub fn extract_range_descriptor(
+        &self,
+        reference: &s3v_proto::ObjectRef,
+        plaintext_bytes: u64,
+        encoded: &[u8],
+    ) -> Result<Option<s3v_format::EnvelopeRangeDescriptor>> {
+        if !encoded.starts_with(MAGIC) {
+            return Ok(None);
+        }
+        let context =
+            s3v_format::layout::encryption_context(&reference.key).map_err(Error::from)?;
+        let parsed = parse_inner(encoded, ParseMode::FullObject)?;
+        if parsed.info.index != context.index || parsed.info.object_key != context.object_key {
+            return Err(corrupt("encrypted object identity mismatch"));
+        }
+        if parsed.info.plaintext_bytes != plaintext_bytes {
+            return Err(corrupt("encrypted envelope plaintext length mismatch"));
+        }
+        let expected_encoded = expected_encoded_object_bytes(&parsed.info)?;
+        if expected_encoded != reference.bytes || encoded.len() as u64 != reference.bytes {
+            return Err(corrupt("encrypted envelope size mismatch"));
+        }
+        let object_sha256 = s3v_format::decode_hex_sha256(&reference.sha256)
+            .ok_or_else(|| corrupt("invalid object reference checksum"))?;
+        let actual_object_sha256: [u8; 32] = Sha256::digest(encoded).into();
+        if actual_object_sha256 != object_sha256 {
+            return Err(corrupt("object reference checksum mismatch"));
+        }
+        // Detach the header so descriptors never retain a full ciphertext allocation.
+        let header = Bytes::copy_from_slice(parsed.header);
+        let descriptor = s3v_format::EnvelopeRangeDescriptor::from_verified_header(
+            reference.bytes,
+            plaintext_bytes,
+            object_sha256,
+            header,
+        )
+        .map_err(|_| corrupt("invalid envelope range descriptor"))?;
+        Ok(Some(descriptor))
+    }
+
     /// `expected_encoded_object_bytes(&info)` equal `target.expected_bytes`, verifies
     /// `sha256(header_bytes)` against `target.expected_header_sha256` if provided,
     /// authenticates chunk 0 alongside any requested covering chunks in one
-    /// `store.get_ranges` call, and caches the verified header. On cache hit, skips
-    /// header prefix GETs completely and fetches only covering ciphertext chunks.
+    /// `store.get_ranges` call, and caches the verified header. On cache hit or
+    /// verified checkpoint descriptor, skips header prefix GETs completely and
+    /// fetches only covering ciphertext chunks.
     pub async fn open_plaintext_ranges_verified(
         &self,
         context: &ScopedContext,
@@ -2331,6 +2412,30 @@ impl EnvelopeCodec {
         .await
     }
 
+    /// Range decryption using an optional persisted `S3SE` range descriptor for zero-RTT
+    /// cold encrypted range reads. Fails closed before KMS unwrap on any descriptor mismatch.
+    pub async fn open_plaintext_ranges_with_descriptor(
+        &self,
+        context: &ScopedContext,
+        store: &dyn ::object_store::ObjectStore,
+        path: &::object_store::path::Path,
+        target: &DescriptorRangeTarget<'_>,
+        ranges: &[Range<usize>],
+    ) -> Result<Vec<Bytes>> {
+        self.open_plaintext_ranges_with_descriptor_classified_with_options(
+            context,
+            store,
+            path,
+            target,
+            ranges,
+            target.expected_header_sha256.is_some(),
+            self.physical_read_cost_model.policy,
+            None,
+        )
+        .await
+        .map_err(ClassifiedRangeError::into_error)
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn open_plaintext_ranges_verified_classified(
         &self,
@@ -2340,11 +2445,12 @@ impl EnvelopeCodec {
         target: &VerifiedRangeTarget,
         ranges: &[Range<usize>],
     ) -> std::result::Result<Vec<Bytes>, ClassifiedRangeError> {
-        self.open_plaintext_ranges_verified_with_policy_classified(
+        let descriptor_target = DescriptorRangeTarget::from(target);
+        self.open_plaintext_ranges_with_descriptor_classified_with_options(
             context,
             store,
             path,
-            target,
+            &descriptor_target,
             ranges,
             target.expected_header_sha256.is_some(),
             self.physical_read_cost_model.policy,
@@ -2362,7 +2468,28 @@ impl EnvelopeCodec {
         ranges: &[Range<usize>],
         deadline: tokio::time::Instant,
     ) -> std::result::Result<Vec<Bytes>, ClassifiedRangeError> {
-        self.open_plaintext_ranges_verified_with_policy_classified(
+        let descriptor_target = DescriptorRangeTarget::from(target);
+        self.open_plaintext_ranges_with_descriptor_classified_until(
+            context,
+            store,
+            path,
+            &descriptor_target,
+            ranges,
+            deadline,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_plaintext_ranges_with_descriptor_classified_until(
+        &self,
+        context: &ScopedContext,
+        store: &dyn ::object_store::ObjectStore,
+        path: &::object_store::path::Path,
+        target: &DescriptorRangeTarget<'_>,
+        ranges: &[Range<usize>],
+        deadline: tokio::time::Instant,
+    ) -> std::result::Result<Vec<Bytes>, ClassifiedRangeError> {
+        self.open_plaintext_ranges_with_descriptor_classified_with_options(
             context,
             store,
             path,
@@ -2384,20 +2511,28 @@ impl EnvelopeCodec {
         ranges: &[Range<usize>],
         policy: PhysicalReadPolicy,
     ) -> Result<Vec<Bytes>> {
-        self.open_plaintext_ranges_verified_with_policy_classified(
-            context, store, path, target, ranges, false, policy, None,
+        let descriptor_target = DescriptorRangeTarget::from(target);
+        self.open_plaintext_ranges_with_descriptor_classified_with_options(
+            context,
+            store,
+            path,
+            &descriptor_target,
+            ranges,
+            false,
+            policy,
+            None,
         )
         .await
         .map_err(ClassifiedRangeError::into_error)
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn open_plaintext_ranges_verified_with_policy_classified(
+    async fn open_plaintext_ranges_with_descriptor_classified_with_options(
         &self,
         context: &ScopedContext,
         store: &dyn ::object_store::ObjectStore,
         path: &::object_store::path::Path,
-        target: &VerifiedRangeTarget,
+        target: &DescriptorRangeTarget<'_>,
         ranges: &[Range<usize>],
         verify_store_header_on_warm_mismatch: bool,
         policy: PhysicalReadPolicy,
@@ -2711,7 +2846,7 @@ impl EnvelopeCodec {
         context: &KeyContext,
         store: &dyn ::object_store::ObjectStore,
         path: &::object_store::path::Path,
-        verified_target: Option<&VerifiedRangeTarget>,
+        verified_target: Option<&DescriptorRangeTarget<'_>>,
         verify_store_header_on_warm_mismatch: bool,
         prefetch_chunk_zero: bool,
         deadline: tokio::time::Instant,
@@ -2728,6 +2863,84 @@ impl EnvelopeCodec {
                 object_key: context.object_key.clone(),
                 expected_bytes: target.expected_bytes,
             };
+            if let Some(desc) = target.descriptor {
+                match target.descriptor_provenance {
+                    RangeDescriptorProvenance::AuthenticatedCheckpoint => {
+                        if !is_protected_checkpoint_object_key(&context.index, &context.object_key)
+                        {
+                            return Err(ClassifiedRangeError::Other(corrupt(
+                                "range descriptor requires a protected checkpoint object key",
+                            )));
+                        }
+                    }
+                    RangeDescriptorProvenance::UnverifiedCaller => {
+                        if target.expected_header_sha256 != Some(desc.header_sha256()) {
+                            return Err(ClassifiedRangeError::Other(corrupt(
+                                "unverified range descriptor requires matching expected_header_sha256",
+                            )));
+                        }
+                    }
+                }
+                desc.validate_structure().map_err(|_| {
+                    ClassifiedRangeError::Other(corrupt("invalid envelope range descriptor"))
+                })?;
+                if desc.encoded_bytes() != target.expected_bytes {
+                    return Err(ClassifiedRangeError::Other(corrupt(
+                        "envelope range descriptor encoded_bytes mismatch",
+                    )));
+                }
+                if target.expected_object_sha256 != Some(desc.object_sha256()) {
+                    return Err(ClassifiedRangeError::Other(corrupt(
+                        "envelope range descriptor object_sha256 mismatch",
+                    )));
+                }
+                if let Some(expected_hdr_sha) = target.expected_header_sha256
+                    && desc.header_sha256() != expected_hdr_sha
+                {
+                    return Err(ClassifiedRangeError::Other(corrupt(
+                        "envelope range descriptor header_sha256 mismatch",
+                    )));
+                }
+                let parsed = parse_inner(desc.header(), ParseMode::HeaderOnlyExact)
+                    .map_err(ClassifiedRangeError::Other)?;
+                if parsed.info.index != context.index
+                    || parsed.info.object_key != context.object_key
+                {
+                    return Err(ClassifiedRangeError::Other(corrupt(
+                        "encrypted object identity mismatch",
+                    )));
+                }
+                if parsed.info.plaintext_bytes != desc.plaintext_bytes() {
+                    return Err(ClassifiedRangeError::Other(corrupt(
+                        "envelope range descriptor plaintext_bytes mismatch",
+                    )));
+                }
+                let expected_size = expected_encoded_object_bytes(&parsed.info)
+                    .map_err(ClassifiedRangeError::Other)?;
+                if expected_size != target.expected_bytes {
+                    return Err(ClassifiedRangeError::Other(corrupt(
+                        "encrypted envelope size mismatch",
+                    )));
+                }
+                let (cached, _) = self.verified_header_cache.get(&cache_key);
+                if let Some(entry) = cached
+                    && entry.header_sha256 != desc.header_sha256()
+                {
+                    return Err(ClassifiedRangeError::Other(corrupt(
+                        "envelope range descriptor conflicts with cached header",
+                    )));
+                }
+                return Ok(ResolvedEnvelopeHeader {
+                    info: parsed.info,
+                    wrapped: parsed.wrapped,
+                    header_bytes: desc.header_bytes(),
+                    prefetched_prefix: Bytes::new(),
+                    source: HeaderSource::CheckpointDescriptor,
+                    pending_cache: None,
+                    prefix_permit: None,
+                    prefix_units: 0,
+                });
+            }
             let (cached, evict_epoch) = self.verified_header_cache.get(&cache_key);
             if let Some(entry) = cached {
                 let digest_mismatch = target
@@ -2753,7 +2966,7 @@ impl EnvelopeCodec {
                         wrapped: entry.wrapped,
                         header_bytes: entry.header_bytes,
                         prefetched_prefix: Bytes::new(),
-                        from_cache: true,
+                        source: HeaderSource::VerifiedCache,
                         pending_cache: None,
                         prefix_permit: None,
                         prefix_units: 0,
@@ -2802,7 +3015,7 @@ impl EnvelopeCodec {
                 wrapped,
                 header_bytes: fetched.header_bytes,
                 prefetched_prefix: fetched.prefetched_prefix,
-                from_cache: false,
+                source: HeaderSource::Fetched,
                 pending_cache: Some((cache_key, evict_epoch, header_sha256)),
                 prefix_permit: fetched.prefix_permit,
                 prefix_units: fetched.prefix_units,
@@ -2826,7 +3039,7 @@ impl EnvelopeCodec {
             wrapped,
             header_bytes: fetched.header_bytes,
             prefetched_prefix: fetched.prefetched_prefix,
-            from_cache: false,
+            source: HeaderSource::Fetched,
             pending_cache: None,
             prefix_permit: fetched.prefix_permit,
             prefix_units: fetched.prefix_units,
@@ -2840,7 +3053,7 @@ impl EnvelopeCodec {
         store: &dyn ::object_store::ObjectStore,
         path: &::object_store::path::Path,
         ranges: &[Range<u64>],
-        verified_target: Option<&VerifiedRangeTarget>,
+        verified_target: Option<&DescriptorRangeTarget<'_>>,
         max_coalesced_span_bytes: u64,
     ) -> Result<Vec<Bytes>> {
         self.open_plaintext_ranges_inner_with_options(
@@ -2865,7 +3078,7 @@ impl EnvelopeCodec {
         store: &dyn ::object_store::ObjectStore,
         path: &::object_store::path::Path,
         ranges: &[Range<u64>],
-        verified_target: Option<&VerifiedRangeTarget>,
+        verified_target: Option<&DescriptorRangeTarget<'_>>,
         verify_store_header_on_warm_mismatch: bool,
         max_coalesced_span_bytes: u64,
         policy: PhysicalReadPolicy,
@@ -2876,9 +3089,12 @@ impl EnvelopeCodec {
             && (target.expected_bytes < FIXED_HEADER as u64
                 || target.expected_bytes > MAX_ENCRYPTED_BYTES as u64)
         {
-            return Err(ClassifiedRangeError::CiphertextCorrupt(corrupt(
-                "encrypted envelope size mismatch",
-            )));
+            let err = corrupt("encrypted envelope size mismatch");
+            return Err(if target.descriptor.is_some() {
+                ClassifiedRangeError::Other(err)
+            } else {
+                ClassifiedRangeError::CiphertextCorrupt(err)
+            });
         }
         let prefetch_chunk_zero = verified_target.is_some();
         let deadline = Self::effective_decrypt_deadline(caller_deadline);
@@ -2896,10 +3112,10 @@ impl EnvelopeCodec {
                 deadline,
             )
             .await?;
-        if verified_target
-            .and_then(|target| target.expected_header_sha256)
-            .is_some()
-        {
+        let header_externally_bound = verified_target.is_some_and(|target| {
+            target.expected_header_sha256.is_some() || target.descriptor.is_some()
+        });
+        if header_externally_bound {
             for range in ranges {
                 if range.end > resolved.info.plaintext_bytes {
                     return Err(ClassifiedRangeError::Other(corrupt(
@@ -2908,7 +3124,8 @@ impl EnvelopeCodec {
                 }
             }
         }
-        let ensure_chunk_zero = verified_target.is_some() && !resolved.from_cache;
+        let ensure_chunk_zero =
+            verified_target.is_some() && matches!(resolved.source, HeaderSource::Fetched);
         let total_object_bytes = expected_encoded_object_bytes(&resolved.info)
             .map_err(ClassifiedRangeError::CiphertextCorrupt)?;
         let planned = plan_plaintext_range_chunks(&resolved.info, ranges, ensure_chunk_zero)
@@ -2946,9 +3163,13 @@ impl EnvelopeCodec {
                 .map_err(ClassifiedRangeError::from_ciphertext_io)?;
         let prefetched_len = resolved.prefetched_prefix.len();
         let header_len = resolved.header_bytes.len();
-        let mut header_is_detached = resolved.from_cache || prefetched_len == header_len;
+        let header_pre_detached = matches!(
+            resolved.source,
+            HeaderSource::VerifiedCache | HeaderSource::CheckpointDescriptor
+        );
+        let mut header_is_detached = header_pre_detached || prefetched_len == header_len;
         let mut run_atomic_fallback = false;
-        if resolved.from_cache {
+        if header_pre_detached {
             resolved.prefetched_prefix = Bytes::new();
             let fetch_units = self
                 .range_cipher_buffer_units_for_bytes(planned_read.fetch_bytes())
@@ -3170,13 +3391,10 @@ impl EnvelopeCodec {
             ClassifiedRangeError::Other(Error::Dependency("decryption deadline exceeded".into()))
         })?
         .map_err(|err| {
-            // When the persisted header SHA-256 already authenticated `wrapped`,
-            // any unwrap failure (including wrong KEK authentication) originates from KMS/KEK,
-            // never from corrupt local ciphertext.
-            if verified_target
-                .and_then(|target| target.expected_header_sha256)
-                .is_some()
-            {
+            // When the persisted header SHA-256 or checkpoint descriptor already authenticated
+            // `wrapped`, any unwrap failure (including wrong KEK authentication) originates from
+            // KMS/KEK or descriptor mismatch, never from corrupt local ciphertext.
+            if header_externally_bound {
                 ClassifiedRangeError::Other(err)
             } else {
                 ClassifiedRangeError::from_ciphertext_io(err)
@@ -3374,12 +3592,19 @@ struct FetchedEnvelopeHeader {
     prefix_units: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderSource {
+    Fetched,
+    VerifiedCache,
+    CheckpointDescriptor,
+}
+
 struct ResolvedEnvelopeHeader {
     info: EnvelopeInfo,
     wrapped: WrappedKey,
     header_bytes: Bytes,
     prefetched_prefix: Bytes,
-    from_cache: bool,
+    source: HeaderSource,
     pending_cache: Option<(VerifiedHeaderCacheKey, u64, [u8; 32])>,
     prefix_permit: Option<OwnedSemaphorePermit>,
     prefix_units: usize,
@@ -5682,6 +5907,17 @@ mod tests {
                 index: "index".into(),
             },
             object_key: "v1/tenants/tenant/indexes/index/wal/11111111-1111-4111-8111-111111111111"
+                .into(),
+        }
+    }
+
+    fn checkpoint_rerank_test_context() -> KeyContext {
+        KeyContext {
+            index: IndexId {
+                tenant: "tenant".into(),
+                index: "index".into(),
+            },
+            object_key: "v1/tenants/tenant/indexes/index/checkpoints/11111111-1111-4111-8111-111111111111/l1-rerank/0/0/0"
                 .into(),
         }
     }
@@ -12234,8 +12470,719 @@ mod tests {
             .expect("expired exhausted CPU must return capacity error");
         assert!(
             matches!(cpu_cap_err, Error::Capacity(ref msg) if msg == "decryption CPU tasks"),
-            "exhausted CPU + expired deadline must preserve Capacity, got {cpu_cap_err:?}"
+            "exhausted CPU + expired deadline must return capacity error, got {cpu_cap_err:?}"
         );
         drop(cpu_occupied);
+    }
+
+    #[derive(Debug)]
+    struct DescriptorRecordingStore {
+        inner: ::object_store::memory::InMemory,
+        get_opts_calls: std::sync::atomic::AtomicUsize,
+        get_ranges_calls: std::sync::atomic::AtomicUsize,
+        recorded_ranges: std::sync::Mutex<Vec<Range<u64>>>,
+    }
+
+    impl DescriptorRecordingStore {
+        fn new() -> Self {
+            Self {
+                inner: ::object_store::memory::InMemory::new(),
+                get_opts_calls: std::sync::atomic::AtomicUsize::new(0),
+                get_ranges_calls: std::sync::atomic::AtomicUsize::new(0),
+                recorded_ranges: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn reset(&self) {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.get_opts_calls.store(0, SeqCst);
+            self.get_ranges_calls.store(0, SeqCst);
+            self.recorded_ranges.lock().unwrap().clear();
+        }
+    }
+
+    impl std::fmt::Display for DescriptorRecordingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "DescriptorRecordingStore")
+        }
+    }
+
+    #[async_trait]
+    impl ::object_store::ObjectStore for DescriptorRecordingStore {
+        async fn put_opts(
+            &self,
+            location: &::object_store::path::Path,
+            payload: ::object_store::PutPayload,
+            opts: ::object_store::PutOptions,
+        ) -> ::object_store::Result<::object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &::object_store::path::Path,
+            opts: ::object_store::PutMultipartOptions,
+        ) -> ::object_store::Result<Box<dyn ::object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &::object_store::path::Path,
+            options: ::object_store::GetOptions,
+        ) -> ::object_store::Result<::object_store::GetResult> {
+            if !options.head {
+                self.get_opts_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &::object_store::path::Path,
+            ranges: &[Range<u64>],
+        ) -> ::object_store::Result<Vec<Bytes>> {
+            self.get_ranges_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.recorded_ranges
+                .lock()
+                .unwrap()
+                .extend(ranges.iter().cloned());
+            let chunks = self.inner.get_ranges(location, ranges).await?;
+            Ok(chunks
+                .into_iter()
+                .map(|chunk| Bytes::copy_from_slice(chunk.as_ref()))
+                .collect())
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                ::object_store::Result<::object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, ::object_store::Result<::object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&::object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, ::object_store::Result<::object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&::object_store::path::Path>,
+        ) -> ::object_store::Result<::object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &::object_store::path::Path,
+            to: &::object_store::path::Path,
+            options: ::object_store::CopyOptions,
+        ) -> ::object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    struct CountingDescriptorKeys {
+        inner: LocalKeyManager,
+        unwraps: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl KeyManager for CountingDescriptorKeys {
+        async fn generate_data_key(&self, context: &KeyContext) -> Result<DataKey> {
+            self.inner.generate_data_key(context).await
+        }
+
+        async fn unwrap_data_key(
+            &self,
+            context: &KeyContext,
+            wrapped: &WrappedKey,
+        ) -> Result<SecretKey> {
+            self.unwraps
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.unwrap_data_key(context, wrapped).await
+        }
+    }
+
+    #[tokio::test]
+    async fn envelope_range_descriptor_zero_rtt_cold_read_skips_prefix_and_chunk0_and_preserves_legacy_mode()
+     {
+        use ::object_store::ObjectStoreExt as _;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([41; 32])).unwrap(),
+        );
+        let codec = EnvelopeCodec::new(keys.clone());
+        let ctx = checkpoint_rerank_test_context();
+        let scoped = ScopedContext {
+            index: ctx.index.clone(),
+            object_key: ctx.object_key.clone(),
+        };
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 3 + 4096, 4141);
+        let encoded = codec.encrypt(&ctx, &payload).await.unwrap();
+        let info = inspect_envelope(&encoded).unwrap();
+        let object_sha256: [u8; 32] = Sha256::digest(&encoded).into();
+        let reference = s3v_proto::ObjectRef {
+            key: ctx.object_key.clone(),
+            sha256: s3v_format::encode_hex_32(&object_sha256),
+            bytes: encoded.len() as u64,
+        };
+
+        // 1. Extraction produces a detached descriptor for S3SE and None for legacy S3SV.
+        let descriptor = codec
+            .extract_range_descriptor(&reference, payload.len() as u64, &encoded)
+            .unwrap()
+            .expect("S3SE object must yield descriptor");
+        assert_eq!(descriptor.encoded_bytes(), encoded.len() as u64);
+        assert_eq!(descriptor.plaintext_bytes(), payload.len() as u64);
+        assert_eq!(descriptor.object_sha256(), object_sha256);
+        assert_eq!(descriptor.header().len(), info.header_bytes as usize);
+
+        let legacy_plain = s3v_format::layout::encode_envelope(&payload[..128]).unwrap();
+        let legacy_sha: [u8; 32] = Sha256::digest(&legacy_plain).into();
+        let legacy_ref = s3v_proto::ObjectRef {
+            key: ctx.object_key.clone(),
+            sha256: s3v_format::encode_hex_32(&legacy_sha),
+            bytes: legacy_plain.len() as u64,
+        };
+        assert!(
+            codec
+                .extract_range_descriptor(&legacy_ref, 128, &legacy_plain)
+                .unwrap()
+                .is_none()
+        );
+
+        let store = DescriptorRecordingStore::new();
+        let path = ::object_store::path::Path::from(ctx.object_key.as_str());
+        store.put(&path, encoded.clone().into()).await.unwrap();
+
+        // 2. Cold descriptor read strictly past chunk 0 (offset 80 KiB..82 KiB in chunk 1):
+        // 0 prefix GETs, 0 chunk-0 fetches, 1 remote range GET.
+        let cold_codec = EnvelopeCodec::new(keys.clone());
+        let target = DescriptorRangeTarget {
+            expected_bytes: encoded.len() as u64,
+            expected_object_sha256: Some(object_sha256),
+            expected_header_sha256: None,
+            descriptor: Some(&descriptor),
+            descriptor_provenance: RangeDescriptorProvenance::AuthenticatedCheckpoint,
+        };
+        let requested = 80 * 1024..82 * 1024;
+        store.reset();
+        let slices = cold_codec
+            .open_plaintext_ranges_with_descriptor(
+                &scoped,
+                &store,
+                &path,
+                &target,
+                std::slice::from_ref(&requested),
+            )
+            .await
+            .unwrap();
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].as_ref(), &payload[80 * 1024..82 * 1024]);
+        assert_eq!(
+            store.get_opts_calls.load(SeqCst),
+            0,
+            "cold descriptor read must issue 0 prefix GETs"
+        );
+        assert_eq!(
+            store.get_ranges_calls.load(SeqCst),
+            1,
+            "cold descriptor read must issue exactly 1 range GET"
+        );
+        let chunk0_end = u64::from(info.header_bytes) + u64::from(info.chunks[0].ciphertext_bytes);
+        let spans = store.recorded_ranges.lock().unwrap().clone();
+        assert_eq!(spans.len(), 1);
+        assert!(
+            spans[0].start >= chunk0_end,
+            "cold descriptor read past chunk 0 must not fetch chunk 0 (span={:?}, chunk0_end={chunk0_end})",
+            spans[0]
+        );
+
+        // 3. Cold legacy read (descriptor: None) preserves header+chunk0 probe behavior.
+        let legacy_codec = EnvelopeCodec::new(keys);
+        let legacy_target = DescriptorRangeTarget {
+            expected_bytes: encoded.len() as u64,
+            expected_object_sha256: Some(object_sha256),
+            expected_header_sha256: None,
+            descriptor: None,
+            descriptor_provenance: RangeDescriptorProvenance::UnverifiedCaller,
+        };
+        store.reset();
+        let legacy_slices = legacy_codec
+            .open_plaintext_ranges_with_descriptor(
+                &scoped,
+                &store,
+                &path,
+                &legacy_target,
+                std::slice::from_ref(&requested),
+            )
+            .await
+            .unwrap();
+        assert_eq!(legacy_slices, slices);
+        assert_eq!(
+            store.get_opts_calls.load(SeqCst),
+            1,
+            "cold legacy read without descriptor must retain header prefix probe"
+        );
+    }
+
+    #[tokio::test]
+    async fn envelope_range_descriptor_tight_buffer_pressure_performs_zero_header_refetches() {
+        use ::object_store::ObjectStoreExt as _;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([42; 32])).unwrap(),
+        );
+        let prep_codec = EnvelopeCodec::new(keys.clone());
+        let ctx = checkpoint_rerank_test_context();
+        let scoped = ScopedContext {
+            index: ctx.index.clone(),
+            object_key: ctx.object_key.clone(),
+        };
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 3 + 1024, 4242);
+        let encoded = prep_codec.encrypt(&ctx, &payload).await.unwrap();
+        let object_sha256: [u8; 32] = Sha256::digest(&encoded).into();
+        let reference = s3v_proto::ObjectRef {
+            key: ctx.object_key.clone(),
+            sha256: s3v_format::encode_hex_32(&object_sha256),
+            bytes: encoded.len() as u64,
+        };
+        let descriptor = prep_codec
+            .extract_range_descriptor(&reference, payload.len() as u64, &encoded)
+            .unwrap()
+            .unwrap();
+
+        // Tight range buffer: fits 1 chunk (<= 68 KiB) but is smaller than 72 KiB prefix + chunk.
+        let tight_codec = EnvelopeCodec::new(keys).with_max_in_flight_range_cipher_bytes(72 * 1024);
+        let store = DescriptorRecordingStore::new();
+        let path = ::object_store::path::Path::from(ctx.object_key.as_str());
+        store.put(&path, encoded.clone().into()).await.unwrap();
+
+        let target = DescriptorRangeTarget {
+            expected_bytes: encoded.len() as u64,
+            expected_object_sha256: Some(object_sha256),
+            expected_header_sha256: None,
+            descriptor: Some(&descriptor),
+            descriptor_provenance: RangeDescriptorProvenance::AuthenticatedCheckpoint,
+        };
+        let slices = tight_codec
+            .open_plaintext_ranges_with_descriptor(
+                &scoped,
+                &store,
+                &path,
+                &target,
+                std::slice::from_ref(&(80 * 1024..82 * 1024)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(slices[0].as_ref(), &payload[80 * 1024..82 * 1024]);
+        assert_eq!(
+            store.get_opts_calls.load(SeqCst),
+            0,
+            "descriptor read under tight buffer pressure must never refetch header"
+        );
+        assert_eq!(store.get_ranges_calls.load(SeqCst), 1);
+        assert_eq!(
+            tight_codec.range_cipher_buffer_units.available_permits(),
+            tight_codec.range_cipher_buffer_unit_limit
+        );
+    }
+
+    #[tokio::test]
+    async fn envelope_range_descriptor_fails_closed_before_kms_unwrap_and_classifies_chunk_tamper()
+    {
+        use ::object_store::ObjectStoreExt as _;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let keys = Arc::new(CountingDescriptorKeys {
+            inner: LocalKeyManager::new("tenant".into(), "key1".into(), SecretKey::new([43; 32]))
+                .unwrap(),
+            unwraps: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let codec = EnvelopeCodec::new(keys.clone());
+        let ctx = checkpoint_rerank_test_context();
+        let scoped = ScopedContext {
+            index: ctx.index.clone(),
+            object_key: ctx.object_key.clone(),
+        };
+        let payload = pseudo_random_bytes(CHUNK_BYTES * 2 + 2048, 4343);
+        let encoded_a = codec.encrypt(&ctx, &payload).await.unwrap();
+        let encoded_b = codec.encrypt(&ctx, &payload).await.unwrap();
+        assert_eq!(encoded_a.len(), encoded_b.len());
+        let sha_a: [u8; 32] = Sha256::digest(&encoded_a).into();
+        let sha_b: [u8; 32] = Sha256::digest(&encoded_b).into();
+        assert_ne!(sha_a, sha_b);
+
+        let ref_a = s3v_proto::ObjectRef {
+            key: ctx.object_key.clone(),
+            sha256: s3v_format::encode_hex_32(&sha_a),
+            bytes: encoded_a.len() as u64,
+        };
+        let ref_b = s3v_proto::ObjectRef {
+            key: ctx.object_key.clone(),
+            sha256: s3v_format::encode_hex_32(&sha_b),
+            bytes: encoded_b.len() as u64,
+        };
+        let desc_a = codec
+            .extract_range_descriptor(&ref_a, payload.len() as u64, &encoded_a)
+            .unwrap()
+            .unwrap();
+        let desc_b = codec
+            .extract_range_descriptor(&ref_b, payload.len() as u64, &encoded_b)
+            .unwrap()
+            .unwrap();
+
+        // Another object key in same tenant for cross-scope substitution check.
+        let other_ctx = KeyContext {
+            index: ctx.index.clone(),
+            object_key: "v1/tenants/tenant/indexes/index/checkpoints/00000000-0000-4000-8000-000000000099/l1-rerank/0/0/0".into(),
+        };
+        let encoded_other = codec.encrypt(&other_ctx, &payload).await.unwrap();
+        let sha_other: [u8; 32] = Sha256::digest(&encoded_other).into();
+        let ref_other = s3v_proto::ObjectRef {
+            key: other_ctx.object_key.clone(),
+            sha256: s3v_format::encode_hex_32(&sha_other),
+            bytes: encoded_other.len() as u64,
+        };
+        let desc_other_key = codec
+            .extract_range_descriptor(&ref_other, payload.len() as u64, &encoded_other)
+            .unwrap()
+            .unwrap();
+        let desc_wrong_scope_matching_sha =
+            s3v_format::EnvelopeRangeDescriptor::from_verified_header(
+                encoded_other.len() as u64,
+                payload.len() as u64,
+                sha_a,
+                desc_other_key.header_bytes(),
+            )
+            .unwrap();
+
+        let store = DescriptorRecordingStore::new();
+        let path = ::object_store::path::Path::from(ctx.object_key.as_str());
+        store.put(&path, encoded_a.clone().into()).await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let req_range = 80 * 1024..82 * 1024;
+        let req = std::slice::from_ref(&req_range);
+
+        // Build all invalid descriptors and assert each fails with Other(Corrupt), 0 unwraps, 0 store I/O.
+        let bad_header_digest = s3v_format::EnvelopeRangeDescriptor::from_wire_parts(
+            s3v_format::ENVELOPE_RANGE_DESCRIPTOR_VERSION,
+            desc_a.encoded_bytes(),
+            desc_a.plaintext_bytes(),
+            sha_a,
+            [0xEE; 32],
+            desc_a.header_bytes(),
+        );
+        let bad_version = s3v_format::EnvelopeRangeDescriptor::from_wire_parts(
+            2,
+            desc_a.encoded_bytes(),
+            desc_a.plaintext_bytes(),
+            sha_a,
+            desc_a.header_sha256(),
+            desc_a.header_bytes(),
+        );
+        let truncated_header = s3v_format::EnvelopeRangeDescriptor::from_verified_header(
+            desc_a.encoded_bytes(),
+            desc_a.plaintext_bytes(),
+            sha_a,
+            Bytes::copy_from_slice(&desc_a.header()[..desc_a.header().len() - 4]),
+        )
+        .unwrap();
+        let wrong_plaintext_len = s3v_format::EnvelopeRangeDescriptor::from_verified_header(
+            desc_a.encoded_bytes(),
+            desc_a.plaintext_bytes() - 1,
+            sha_a,
+            desc_a.header_bytes(),
+        )
+        .unwrap();
+
+        let mixed_same_key_header_b_with_sha_a =
+            s3v_format::EnvelopeRangeDescriptor::from_verified_header(
+                desc_a.encoded_bytes(),
+                desc_a.plaintext_bytes(),
+                sha_a,
+                desc_b.header_bytes(),
+            )
+            .unwrap();
+
+        let cases: Vec<(&str, DescriptorRangeTarget<'_>)> = vec![
+            (
+                "tampered header_sha256",
+                DescriptorRangeTarget {
+                    expected_bytes: encoded_a.len() as u64,
+                    expected_object_sha256: Some(sha_a),
+                    expected_header_sha256: None,
+                    descriptor: Some(&bad_header_digest),
+                    descriptor_provenance: RangeDescriptorProvenance::AuthenticatedCheckpoint,
+                },
+            ),
+            (
+                "swapped same-length descriptor (object_sha256 mismatch)",
+                DescriptorRangeTarget {
+                    expected_bytes: encoded_a.len() as u64,
+                    expected_object_sha256: Some(sha_a),
+                    expected_header_sha256: None,
+                    descriptor: Some(&desc_b),
+                    descriptor_provenance: RangeDescriptorProvenance::AuthenticatedCheckpoint,
+                },
+            ),
+            (
+                "missing expected_object_sha256",
+                DescriptorRangeTarget {
+                    expected_bytes: encoded_a.len() as u64,
+                    expected_object_sha256: None,
+                    expected_header_sha256: None,
+                    descriptor: Some(&desc_a),
+                    descriptor_provenance: RangeDescriptorProvenance::AuthenticatedCheckpoint,
+                },
+            ),
+            (
+                "object scope mismatch",
+                DescriptorRangeTarget {
+                    expected_bytes: encoded_other.len() as u64,
+                    expected_object_sha256: Some(sha_a),
+                    expected_header_sha256: None,
+                    descriptor: Some(&desc_wrong_scope_matching_sha),
+                    descriptor_provenance: RangeDescriptorProvenance::AuthenticatedCheckpoint,
+                },
+            ),
+            (
+                "unsupported version",
+                DescriptorRangeTarget {
+                    expected_bytes: encoded_a.len() as u64,
+                    expected_object_sha256: Some(sha_a),
+                    expected_header_sha256: None,
+                    descriptor: Some(&bad_version),
+                    descriptor_provenance: RangeDescriptorProvenance::AuthenticatedCheckpoint,
+                },
+            ),
+            (
+                "truncated chunk directory",
+                DescriptorRangeTarget {
+                    expected_bytes: encoded_a.len() as u64,
+                    expected_object_sha256: Some(sha_a),
+                    expected_header_sha256: None,
+                    descriptor: Some(&truncated_header),
+                    descriptor_provenance: RangeDescriptorProvenance::AuthenticatedCheckpoint,
+                },
+            ),
+            (
+                "plaintext_bytes mismatch",
+                DescriptorRangeTarget {
+                    expected_bytes: encoded_a.len() as u64,
+                    expected_object_sha256: Some(sha_a),
+                    expected_header_sha256: None,
+                    descriptor: Some(&wrong_plaintext_len),
+                    descriptor_provenance: RangeDescriptorProvenance::AuthenticatedCheckpoint,
+                },
+            ),
+            (
+                "conflicting expected_header_sha256",
+                DescriptorRangeTarget {
+                    expected_bytes: encoded_a.len() as u64,
+                    expected_object_sha256: Some(sha_a),
+                    expected_header_sha256: Some(desc_b.header_sha256()),
+                    descriptor: Some(&desc_a),
+                    descriptor_provenance: RangeDescriptorProvenance::AuthenticatedCheckpoint,
+                },
+            ),
+            (
+                "unverified caller same-key header substitution on cold read",
+                DescriptorRangeTarget {
+                    expected_bytes: encoded_a.len() as u64,
+                    expected_object_sha256: Some(sha_a),
+                    expected_header_sha256: None,
+                    descriptor: Some(&mixed_same_key_header_b_with_sha_a),
+                    descriptor_provenance: RangeDescriptorProvenance::UnverifiedCaller,
+                },
+            ),
+            (
+                "unverified caller valid descriptor without expected_header_sha256 on cold read",
+                DescriptorRangeTarget {
+                    expected_bytes: encoded_a.len() as u64,
+                    expected_object_sha256: Some(sha_a),
+                    expected_header_sha256: None,
+                    descriptor: Some(&desc_a),
+                    descriptor_provenance: RangeDescriptorProvenance::UnverifiedCaller,
+                },
+            ),
+            (
+                "unverified caller same-key header substitution with trusted expected_header_sha256",
+                DescriptorRangeTarget {
+                    expected_bytes: encoded_a.len() as u64,
+                    expected_object_sha256: Some(sha_a),
+                    expected_header_sha256: Some(desc_a.header_sha256()),
+                    descriptor: Some(&mixed_same_key_header_b_with_sha_a),
+                    descriptor_provenance: RangeDescriptorProvenance::UnverifiedCaller,
+                },
+            ),
+        ];
+
+        for (name, target) in cases {
+            keys.unwraps.store(0, SeqCst);
+            store.reset();
+            let err = codec
+                .open_plaintext_ranges_with_descriptor_classified_until(
+                    &scoped, &store, &path, &target, req, deadline,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ClassifiedRangeError::Other(Error::Corrupt(_))),
+                "{name}: expected Other(Corrupt), got {err:?}"
+            );
+            assert_eq!(
+                keys.unwraps.load(SeqCst),
+                0,
+                "{name}: must fail closed before KMS unwrap"
+            );
+            assert_eq!(store.get_opts_calls.load(SeqCst), 0, "{name}: 0 get_opts");
+            assert_eq!(
+                store.get_ranges_calls.load(SeqCst),
+                0,
+                "{name}: 0 get_ranges"
+            );
+        }
+
+        // Non-checkpoint (WAL) object key fails closed even when marked AuthenticatedCheckpoint.
+        let wal_ctx = range_test_context();
+        let wal_scoped = ScopedContext {
+            index: wal_ctx.index.clone(),
+            object_key: wal_ctx.object_key.clone(),
+        };
+        let encoded_wal = codec.encrypt(&wal_ctx, &payload).await.unwrap();
+        let sha_wal: [u8; 32] = Sha256::digest(&encoded_wal).into();
+        let ref_wal = s3v_proto::ObjectRef {
+            key: wal_ctx.object_key.clone(),
+            sha256: s3v_format::encode_hex_32(&sha_wal),
+            bytes: encoded_wal.len() as u64,
+        };
+        let desc_wal = codec
+            .extract_range_descriptor(&ref_wal, payload.len() as u64, &encoded_wal)
+            .unwrap()
+            .unwrap();
+        let wal_path = ::object_store::path::Path::from(wal_ctx.object_key.as_str());
+        store
+            .put(&wal_path, encoded_wal.clone().into())
+            .await
+            .unwrap();
+        let wal_target = DescriptorRangeTarget {
+            expected_bytes: encoded_wal.len() as u64,
+            expected_object_sha256: Some(sha_wal),
+            expected_header_sha256: None,
+            descriptor: Some(&desc_wal),
+            descriptor_provenance: RangeDescriptorProvenance::AuthenticatedCheckpoint,
+        };
+        keys.unwraps.store(0, SeqCst);
+        store.reset();
+        let wal_err = codec
+            .open_plaintext_ranges_with_descriptor_classified_until(
+                &wal_scoped,
+                &store,
+                &wal_path,
+                &wal_target,
+                req,
+                deadline,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(wal_err, ClassifiedRangeError::Other(Error::Corrupt(_))),
+            "WAL key must fail closed as Other(Corrupt), got {wal_err:?}"
+        );
+        assert_eq!(keys.unwraps.load(SeqCst), 0);
+        assert_eq!(store.get_opts_calls.load(SeqCst), 0);
+        assert_eq!(store.get_ranges_calls.load(SeqCst), 0);
+
+        // Conflicting warm verified_header_cache entry must fail closed before KMS unwrap.
+        let warm_target_a = VerifiedRangeTarget {
+            expected_bytes: encoded_a.len() as u64,
+            expected_header_sha256: Some(desc_a.header_sha256()),
+        };
+        let _ = codec
+            .open_plaintext_ranges_verified(&scoped, &store, &path, &warm_target_a, req)
+            .await
+            .unwrap();
+        keys.unwraps.store(0, SeqCst);
+        store.reset();
+        let conflicting_warm_target = DescriptorRangeTarget {
+            expected_bytes: encoded_b.len() as u64,
+            expected_object_sha256: Some(sha_b),
+            expected_header_sha256: None,
+            descriptor: Some(&desc_b),
+            descriptor_provenance: RangeDescriptorProvenance::AuthenticatedCheckpoint,
+        };
+        let warm_err = codec
+            .open_plaintext_ranges_with_descriptor_classified_until(
+                &scoped,
+                &store,
+                &path,
+                &conflicting_warm_target,
+                req,
+                deadline,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(warm_err, ClassifiedRangeError::Other(Error::Corrupt(_))),
+            "warm cache conflict must fail closed as Other(Corrupt), got {warm_err:?}"
+        );
+        assert_eq!(keys.unwraps.load(SeqCst), 0);
+        assert_eq!(store.get_opts_calls.load(SeqCst), 0);
+        assert_eq!(store.get_ranges_calls.load(SeqCst), 0);
+
+        // AES-GCM tag tamper in requested chunk 1 must return CiphertextCorrupt.
+        let info_a = inspect_envelope(&encoded_a).unwrap();
+        let chunk1_end = usize::try_from(
+            u64::from(info_a.header_bytes)
+                + u64::from(info_a.chunks[1].offset)
+                + u64::from(info_a.chunks[1].ciphertext_bytes),
+        )
+        .unwrap();
+        let mut tampered = encoded_a.to_vec();
+        tampered[chunk1_end - 1] ^= 0x01;
+        store
+            .put(&path, Bytes::from(tampered).into())
+            .await
+            .unwrap();
+        let valid_target_a = DescriptorRangeTarget {
+            expected_bytes: encoded_a.len() as u64,
+            expected_object_sha256: Some(sha_a),
+            expected_header_sha256: Some(desc_a.header_sha256()),
+            descriptor: Some(&desc_a),
+            descriptor_provenance: RangeDescriptorProvenance::AuthenticatedCheckpoint,
+        };
+        let tamper_err = codec
+            .open_plaintext_ranges_with_descriptor_classified_until(
+                &scoped,
+                &store,
+                &path,
+                &valid_target_a,
+                req,
+                deadline,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                tamper_err,
+                ClassifiedRangeError::CiphertextCorrupt(Error::Corrupt(_))
+            ),
+            "chunk AES-GCM tamper must classify as CiphertextCorrupt, got {tamper_err:?}"
+        );
     }
 }

@@ -320,6 +320,7 @@ impl Fixture {
                 colocated_rerank: false,
                 columnar_rerank_meta: Vec::new(),
                 posting_row_offsets: Vec::new(),
+                rerank_range_descriptors: Vec::new(),
             })
             .collect();
         let mut cache =

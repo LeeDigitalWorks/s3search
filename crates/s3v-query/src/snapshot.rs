@@ -173,6 +173,11 @@ pub struct SnapshotCache {
     hierarchical_l1_partitions: ReadCache<HierarchicalPartitionKey, HierarchicalL1Partition>,
     hierarchical_l1_partition_loads:
         CoalescedLoads<HierarchicalPartitionKey, TrackedArc<HierarchicalL1Partition>>,
+    posting_filters: ReadCache<HierarchicalPartitionKey, Arc<s3v_format::PostingFilterIndex>>,
+    posting_filter_loads: CoalescedLoads<
+        HierarchicalPartitionKey,
+        Option<TrackedArc<Arc<s3v_format::PostingFilterIndex>>>,
+    >,
     delta_overlays: ReadCache<CheckpointKey, replay_cache::ReplayOverlay>,
     delta_overlay_loads: CoalescedLoads<CheckpointKey, TrackedArc<replay_cache::ReplayOverlay>>,
     centroid_page_scratch: SharedCentroidPageScratchBudget,

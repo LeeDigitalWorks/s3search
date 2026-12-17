@@ -175,69 +175,97 @@ pub fn validate_filter(filter: &Filter) -> Result<(), ValidationError> {
     Ok(())
 }
 
-pub fn matches(filter: &Filter, metadata: &BTreeMap<String, Value>) -> bool {
+fn leaf_field(filter: &Filter) -> Option<&str> {
     match filter {
-        Filter::Eq { field, value } => metadata.get(field) == Some(value),
-        Filter::NumericEq { field, value } => metadata
-            .get(field)
-            .and_then(Value::as_number)
-            .is_some_and(|actual| numbers_equal(actual, value)),
-        Filter::Ne { field, value } => metadata.get(field) != Some(value),
-        Filter::NumericNe { field, value } => !metadata
-            .get(field)
-            .and_then(Value::as_number)
-            .is_some_and(|actual| numbers_equal(actual, value)),
-        Filter::Gt { field, value } => {
-            matches!(
-                compare_field_number(metadata, field, value),
-                Some(Ordering::Greater)
-            )
-        }
-        Filter::Gte { field, value } => matches!(
-            compare_field_number(metadata, field, value),
-            Some(Ordering::Greater | Ordering::Equal)
-        ),
-        Filter::Lt { field, value } => {
-            matches!(
-                compare_field_number(metadata, field, value),
-                Some(Ordering::Less)
-            )
-        }
-        Filter::Lte { field, value } => matches!(
-            compare_field_number(metadata, field, value),
-            Some(Ordering::Less | Ordering::Equal)
-        ),
-        Filter::In { field, values } => metadata.get(field).is_some_and(|actual| {
-            values
-                .iter()
-                .any(|expected| scalar_equals(actual, expected))
-        }),
-        Filter::Nin { field, values } => metadata.get(field).is_none_or(|actual| {
-            !values
-                .iter()
-                .any(|expected| scalar_equals(actual, expected))
-        }),
-        Filter::Exists { field, exists } => metadata.contains_key(field) == *exists,
-        Filter::And { filters } => filters.iter().all(|f| matches(f, metadata)),
-        Filter::Or { filters } => filters.iter().any(|f| matches(f, metadata)),
+        Filter::Eq { field, .. }
+        | Filter::NumericEq { field, .. }
+        | Filter::Ne { field, .. }
+        | Filter::NumericNe { field, .. }
+        | Filter::Gt { field, .. }
+        | Filter::Gte { field, .. }
+        | Filter::Lt { field, .. }
+        | Filter::Lte { field, .. }
+        | Filter::In { field, .. }
+        | Filter::Nin { field, .. }
+        | Filter::Exists { field, .. } => Some(field),
+        Filter::And { .. } | Filter::Or { .. } => None,
     }
 }
 
-fn compare_field_number(
-    metadata: &BTreeMap<String, Value>,
-    field: &str,
-    expected: &serde_json::Number,
-) -> Option<Ordering> {
-    metadata
-        .get(field)
-        .and_then(Value::as_number)
-        .and_then(|actual| compare_numbers(actual, expected))
+/// Evaluate a leaf filter against one optional field value.
+///
+/// Returns `None` for compound `And` / `Or` filters, and `Some(bool)` for
+/// every leaf filter variant with exact parity to [`matches`].
+pub fn matches_field_value(filter: &Filter, actual: Option<&Value>) -> Option<bool> {
+    match filter {
+        Filter::Eq { value, .. } => Some(actual == Some(value)),
+        Filter::NumericEq { value, .. } => Some(
+            actual
+                .and_then(Value::as_number)
+                .is_some_and(|number| numbers_equal(number, value)),
+        ),
+        Filter::Ne { value, .. } => Some(actual != Some(value)),
+        Filter::NumericNe { value, .. } => Some(
+            !actual
+                .and_then(Value::as_number)
+                .is_some_and(|number| numbers_equal(number, value)),
+        ),
+        Filter::Gt { value, .. } => Some(matches!(
+            compare_optional_number(actual, value),
+            Some(Ordering::Greater)
+        )),
+        Filter::Gte { value, .. } => Some(matches!(
+            compare_optional_number(actual, value),
+            Some(Ordering::Greater | Ordering::Equal)
+        )),
+        Filter::Lt { value, .. } => Some(matches!(
+            compare_optional_number(actual, value),
+            Some(Ordering::Less)
+        )),
+        Filter::Lte { value, .. } => Some(matches!(
+            compare_optional_number(actual, value),
+            Some(Ordering::Less | Ordering::Equal)
+        )),
+        Filter::In { values, .. } => Some(actual.is_some_and(|actual| {
+            values
+                .iter()
+                .any(|expected| scalar_equals(actual, expected))
+        })),
+        Filter::Nin { values, .. } => Some(actual.is_none_or(|actual| {
+            !values
+                .iter()
+                .any(|expected| scalar_equals(actual, expected))
+        })),
+        Filter::Exists { exists, .. } => Some(actual.is_some() == *exists),
+        Filter::And { .. } | Filter::Or { .. } => None,
+    }
 }
 
-fn scalar_equals(actual: &Value, expected: &Value) -> bool {
-    match (actual, expected) {
-        (Value::Number(left), Value::Number(right)) => numbers_equal(left, right),
-        _ => actual == expected,
+pub fn matches(filter: &Filter, metadata: &BTreeMap<String, Value>) -> bool {
+    match filter {
+        Filter::And { filters } => filters.iter().all(|f| matches(f, metadata)),
+        Filter::Or { filters } => filters.iter().any(|f| matches(f, metadata)),
+        _ => {
+            let field = leaf_field(filter).expect("non-compound filter has a field");
+            matches_field_value(filter, metadata.get(field)).expect("leaf filter evaluates")
+        }
+    }
+}
+
+fn compare_optional_number(
+    actual: Option<&Value>,
+    expected: &serde_json::Number,
+) -> Option<Ordering> {
+    actual
+        .and_then(Value::as_number)
+        .and_then(|number| compare_numbers(number, expected))
+}
+
+/// Compare two JSON scalar values, equating numerically equal numbers across integer and float encodings.
+pub fn scalar_equals(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(l), Value::Number(r)) => numbers_equal(l, r),
+        _ => left == right,
     }
 }
 
@@ -721,5 +749,121 @@ mod tests {
         assert!(
             serde_json::from_str::<Filter>(r#"{"op":"gt","field":"k","value":1e400}"#).is_err()
         );
+    }
+
+    #[test]
+    fn matches_field_value_returns_none_for_compounds_and_matches_leaves_exactly() {
+        let compound_and = Filter::And {
+            filters: vec![Filter::Exists {
+                field: "k".into(),
+                exists: true,
+            }],
+        };
+        let compound_or = Filter::Or {
+            filters: vec![Filter::Exists {
+                field: "k".into(),
+                exists: false,
+            }],
+        };
+        assert_eq!(matches_field_value(&compound_and, None), None);
+        assert_eq!(matches_field_value(&compound_or, Some(&json!(1))), None);
+
+        let f64_num = |v: f64| Number::from_f64(v).unwrap();
+        let samples = [
+            None,
+            Some(Value::Null),
+            Some(json!(false)),
+            Some(json!(true)),
+            Some(json!("alpha")),
+            Some(json!(0)),
+            Some(json!(-0.0)),
+            Some(json!(1)),
+            Some(json!(1.0)),
+            Some(json!(i64::MIN)),
+            Some(json!(i64::MAX)),
+            Some(json!(u64::MAX)),
+            Some(json!(9_007_199_254_740_992_u64)),
+            Some(json!(9_007_199_254_740_993_u64)),
+        ];
+        let leaf_filters = [
+            Filter::Eq {
+                field: "k".into(),
+                value: json!(1),
+            },
+            Filter::Eq {
+                field: "k".into(),
+                value: json!(1.0),
+            },
+            Filter::Eq {
+                field: "k".into(),
+                value: Value::Null,
+            },
+            Filter::NumericEq {
+                field: "k".into(),
+                value: f64_num(1.0),
+            },
+            Filter::Ne {
+                field: "k".into(),
+                value: json!(1),
+            },
+            Filter::NumericNe {
+                field: "k".into(),
+                value: f64_num(0.0),
+            },
+            Filter::Gt {
+                field: "k".into(),
+                value: f64_num(9_007_199_254_740_992.0),
+            },
+            Filter::Gte {
+                field: "k".into(),
+                value: Number::from(1),
+            },
+            Filter::Lt {
+                field: "k".into(),
+                value: Number::from(1),
+            },
+            Filter::Lte {
+                field: "k".into(),
+                value: f64_num(1.0),
+            },
+            Filter::In {
+                field: "k".into(),
+                values: vec![json!(1.0), json!("alpha"), Value::Null],
+            },
+            Filter::Nin {
+                field: "k".into(),
+                values: vec![json!(1.0), json!(false)],
+            },
+            Filter::Exists {
+                field: "k".into(),
+                exists: true,
+            },
+            Filter::Exists {
+                field: "k".into(),
+                exists: false,
+            },
+        ];
+
+        for sample in &samples {
+            let mut metadata = BTreeMap::new();
+            if let Some(value) = sample {
+                metadata.insert("k".to_string(), value.clone());
+            }
+            for filter in &leaf_filters {
+                assert_eq!(
+                    matches_field_value(filter, sample.as_ref()),
+                    Some(matches(filter, &metadata)),
+                    "parity mismatch for sample={sample:?} filter={filter:?}"
+                );
+            }
+        }
+
+        assert!(scalar_equals(&json!(1), &json!(1.0)));
+        assert!(scalar_equals(&json!(0), &json!(-0.0)));
+        assert!(!scalar_equals(
+            &json!(9_007_199_254_740_993_u64),
+            &json!(9_007_199_254_740_992.0)
+        ));
+        assert!(!scalar_equals(&json!(1), &json!("1")));
     }
 }

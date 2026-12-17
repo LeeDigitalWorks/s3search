@@ -5321,3 +5321,137 @@ async fn get_plaintext_ranges_fallback_shares_single_busy_window_with_open_range
     assert!(backend.gets.load(std::sync::atomic::Ordering::SeqCst) >= 1);
     drop(permit);
 }
+
+#[tokio::test]
+async fn unencrypted_blob_store_returns_none_descriptor_and_fails_closed_on_supplied_descriptor() {
+    let backend = Arc::new(InMemory::new());
+    let store = ObjectStoreBlob::new(backend);
+    let key = "v1/tenants/synthetic/indexes/index/checkpoints/plain-desc-test";
+    let payload = Bytes::from(vec![0x5Au8; 4096]);
+
+    let uploaded = store
+        .put_with_range_descriptor(key, payload.clone())
+        .await
+        .unwrap();
+    assert!(uploaded.range_descriptor.is_none());
+
+    // Descriptor = None delegates cleanly to normal range slicing.
+    let slices = store
+        .get_plaintext_ranges_with_descriptor(
+            PlaintextRangeTarget::new(&uploaded.reference),
+            std::slice::from_ref(&(128..256)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(slices, vec![payload.slice(128..256)]);
+
+    // Supplying a descriptor to an unencrypted store fails closed before reading.
+    let obj_sha = s3v_format::decode_hex_sha256(&uploaded.reference.sha256).unwrap();
+    let bogus = s3v_format::EnvelopeRangeDescriptor::from_verified_header(
+        uploaded.reference.bytes,
+        payload.len() as u64,
+        obj_sha,
+        Bytes::from_static(b"S3SE-fake-header"),
+    )
+    .unwrap();
+    let err = store
+        .get_plaintext_ranges_with_descriptor(
+            PlaintextRangeTarget::with_checkpoint_descriptor(&uploaded.reference, Some(&bogus)),
+            std::slice::from_ref(&(0..64)),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Corrupt(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn object_store_blob_descriptor_precheck_rejects_mismatched_identity_with_zero_io() {
+    let backend = Arc::new(CountingRemoteStore {
+        inner: InMemory::new(),
+        gets: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let store = ObjectStoreBlob::new(backend.clone()).with_encryption(Arc::new(ChunkedTestCipher));
+    let key = "v1/tenants/synthetic/indexes/index/checkpoints/precheck-desc";
+    let payload = Bytes::from(vec![0x42u8; 2048]);
+    let reference = store.put(key, payload.clone()).await.unwrap();
+    let obj_sha = s3v_format::decode_hex_sha256(&reference.sha256).unwrap();
+
+    backend.gets.store(0, std::sync::atomic::Ordering::SeqCst);
+
+    // 1. Mismatched object_sha256 fails closed before any backend read.
+    let wrong_obj_sha = s3v_format::EnvelopeRangeDescriptor::from_verified_header(
+        reference.bytes,
+        payload.len() as u64,
+        [0xEE; 32],
+        Bytes::from_static(b"S3SE-header"),
+    )
+    .unwrap();
+    let err = store
+        .get_plaintext_ranges_with_descriptor(
+            PlaintextRangeTarget::with_checkpoint_descriptor(&reference, Some(&wrong_obj_sha)),
+            std::slice::from_ref(&(0..64)),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Corrupt(_)), "got {err:?}");
+    assert_eq!(backend.gets.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 2. Mismatched encoded_bytes fails closed before any backend read.
+    let wrong_len = s3v_format::EnvelopeRangeDescriptor::from_verified_header(
+        reference.bytes + 1,
+        payload.len() as u64,
+        obj_sha,
+        Bytes::from_static(b"S3SE-header"),
+    )
+    .unwrap();
+    let err = store
+        .get_plaintext_ranges_with_descriptor(
+            PlaintextRangeTarget::with_checkpoint_descriptor(&reference, Some(&wrong_len)),
+            std::slice::from_ref(&(0..64)),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Corrupt(_)), "got {err:?}");
+    assert_eq!(backend.gets.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 3. Unsupported version fails closed before any backend read.
+    let bad_ver = s3v_format::EnvelopeRangeDescriptor::from_wire_parts(
+        99,
+        reference.bytes,
+        payload.len() as u64,
+        obj_sha,
+        [0x11; 32],
+        Bytes::from_static(b"S3SE-header"),
+    );
+    let err = store
+        .get_plaintext_ranges_with_descriptor(
+            PlaintextRangeTarget::with_checkpoint_descriptor(&reference, Some(&bad_ver)),
+            std::slice::from_ref(&(0..64)),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Corrupt(_)), "got {err:?}");
+    assert_eq!(backend.gets.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 4. Checkpoint-provenance descriptor on a WAL key fails closed before any backend read.
+    let wal_key = "v1/tenants/synthetic/indexes/index/wal/11111111-1111-4111-8111-111111111111";
+    let wal_ref = store.put(wal_key, payload.clone()).await.unwrap();
+    let wal_sha = s3v_format::decode_hex_sha256(&wal_ref.sha256).unwrap();
+    let wal_desc = s3v_format::EnvelopeRangeDescriptor::from_verified_header(
+        wal_ref.bytes,
+        payload.len() as u64,
+        wal_sha,
+        Bytes::from_static(b"S3SE-header"),
+    )
+    .unwrap();
+    backend.gets.store(0, std::sync::atomic::Ordering::SeqCst);
+    let err = store
+        .get_plaintext_ranges_with_descriptor(
+            PlaintextRangeTarget::with_checkpoint_descriptor(&wal_ref, Some(&wal_desc)),
+            std::slice::from_ref(&(0..64)),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Corrupt(_)), "got {err:?}");
+    assert_eq!(backend.gets.load(std::sync::atomic::Ordering::SeqCst), 0);
+}

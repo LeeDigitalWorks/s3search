@@ -479,9 +479,77 @@ fn validate_orphan_key(id: &IndexId, namespace: &str, key: &str) -> Result<(Path
     ))
 }
 
+/// Result of uploading an immutable object, optionally carrying a detached `S3SE`
+/// range descriptor for zero-RTT cold encrypted range reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadedObject {
+    pub reference: ObjectRef,
+    pub range_descriptor: Option<s3v_format::EnvelopeRangeDescriptor>,
+}
+
+/// Target object reference plus an optional persisted `S3SE` range descriptor and
+/// its provenance.
+#[derive(Clone, Copy, Debug)]
+pub struct PlaintextRangeTarget<'a> {
+    pub reference: &'a ObjectRef,
+    pub descriptor: Option<&'a s3v_format::EnvelopeRangeDescriptor>,
+    pub descriptor_provenance: crate::RangeDescriptorProvenance,
+}
+
+impl<'a> PlaintextRangeTarget<'a> {
+    /// Target an object without a detached range descriptor.
+    pub const fn new(reference: &'a ObjectRef) -> Self {
+        Self {
+            reference,
+            descriptor: None,
+            descriptor_provenance: crate::RangeDescriptorProvenance::UnverifiedCaller,
+        }
+    }
+
+    /// Target a protected checkpoint object with an optional descriptor read from
+    /// authenticated checkpoint metadata (such as an encrypted `L1PartitionDir`).
+    pub const fn with_checkpoint_descriptor(
+        reference: &'a ObjectRef,
+        descriptor: Option<&'a s3v_format::EnvelopeRangeDescriptor>,
+    ) -> Self {
+        let descriptor_provenance = if descriptor.is_some() {
+            crate::RangeDescriptorProvenance::AuthenticatedCheckpoint
+        } else {
+            crate::RangeDescriptorProvenance::UnverifiedCaller
+        };
+        Self {
+            reference,
+            descriptor,
+            descriptor_provenance,
+        }
+    }
+
+    /// Target an object with a caller-supplied descriptor that was not authenticated
+    /// via checkpoint metadata; requires an independently verified header digest.
+    pub const fn with_unverified_descriptor(
+        reference: &'a ObjectRef,
+        descriptor: &'a s3v_format::EnvelopeRangeDescriptor,
+    ) -> Self {
+        Self {
+            reference,
+            descriptor: Some(descriptor),
+            descriptor_provenance: crate::RangeDescriptorProvenance::UnverifiedCaller,
+        }
+    }
+}
+
 #[async_trait]
 pub trait BlobStore: Send + Sync {
     async fn put(&self, key: &str, bytes: Bytes) -> Result<ObjectRef>;
+    /// Upload an immutable object and capture its detached `S3SE` range descriptor when
+    /// encrypted storage is active.
+    async fn put_with_range_descriptor(&self, key: &str, bytes: Bytes) -> Result<UploadedObject> {
+        let reference = self.put(key, bytes).await?;
+        Ok(UploadedObject {
+            reference,
+            range_descriptor: None,
+        })
+    }
     async fn get(&self, reference: &ObjectRef) -> Result<Bytes>;
     /// Read validated plaintext slices for the requested byte `ranges` within `reference`.
     ///
@@ -502,6 +570,23 @@ pub trait BlobStore: Send + Sync {
         Ok(s3v_format::layout::slice_plaintext_ranges(
             &plaintext, ranges,
         )?)
+    }
+    /// Read validated plaintext slices using an optional persisted `S3SE` range descriptor.
+    ///
+    /// Fails closed when a descriptor is supplied for a store that does not support
+    /// descriptor verification; delegates to [`Self::get_plaintext_ranges`] when
+    /// `target.descriptor` is `None`.
+    async fn get_plaintext_ranges_with_descriptor(
+        &self,
+        target: PlaintextRangeTarget<'_>,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        if target.descriptor.is_some() {
+            return Err(Error::Corrupt(
+                "range descriptor supplied for unsupported blob store".into(),
+            ));
+        }
+        self.get_plaintext_ranges(target.reference, ranges).await
     }
     /// Maximum concurrent `get_plaintext_ranges` batches safe for a single caller to
     /// run in parallel without self-exhausting configured I/O or cipher admission limits.
@@ -530,6 +615,18 @@ pub trait BlobStore: Send + Sync {
             return Err(Error::Corrupt("prepared upload identity changed".into()));
         }
         Ok(actual)
+    }
+    /// Publish a prepared object and capture its detached `S3SE` range descriptor when
+    /// encrypted storage is active.
+    async fn put_prepared_with_range_descriptor(
+        &self,
+        prepared: PreparedBlob,
+    ) -> Result<UploadedObject> {
+        let reference = self.put_prepared(prepared).await?;
+        Ok(UploadedObject {
+            reference,
+            range_descriptor: None,
+        })
     }
     /// Only an authoritative retirement ticket may authorize this operation.
     /// Missing objects reconcile a prior successful deletion.

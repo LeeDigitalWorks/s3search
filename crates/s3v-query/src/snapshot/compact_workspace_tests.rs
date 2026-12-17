@@ -414,6 +414,7 @@ impl Fixture {
                 colocated_rerank: false,
                 columnar_rerank_meta: Vec::new(),
                 posting_row_offsets: Vec::new(),
+                rerank_range_descriptors: Vec::new(),
             },
             key: CheckpointKey::new(
                 index,
@@ -1050,6 +1051,7 @@ async fn multi_page_candidate_wave_acquires_single_cpu_permit_without_starvation
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         });
     }
 

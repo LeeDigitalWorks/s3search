@@ -930,6 +930,13 @@ fn hierarchical_ivf_checkpoint_keys_validate_strictly() {
             },
             format!("l1-dir/{}", MAX_HIERARCHICAL_L0_CLUSTERS - 1),
         ),
+        (CheckpointObject::L1Filters { l0: 0 }, "l1-filters/0".into()),
+        (
+            CheckpointObject::L1Filters {
+                l0: MAX_HIERARCHICAL_L0_CLUSTERS - 1,
+            },
+            format!("l1-filters/{}", MAX_HIERARCHICAL_L0_CLUSTERS - 1),
+        ),
         (
             CheckpointObject::L1Centers {
                 l0: MAX_HIERARCHICAL_L0_CLUSTERS - 1,
@@ -976,6 +983,9 @@ fn hierarchical_ivf_checkpoint_keys_validate_strictly() {
         CheckpointObject::L1Dir {
             l0: MAX_HIERARCHICAL_L0_CLUSTERS,
         },
+        CheckpointObject::L1Filters {
+            l0: MAX_HIERARCHICAL_L0_CLUSTERS,
+        },
         CheckpointObject::L1Centers {
             l0: MAX_HIERARCHICAL_L0_CLUSTERS,
             page: 0,
@@ -1018,6 +1028,11 @@ fn hierarchical_ivf_checkpoint_keys_validate_strictly() {
         "l0-centers/01",
         &format!("l1-dir/{MAX_HIERARCHICAL_L0_CLUSTERS}"),
         "l1-dir/00",
+        &format!("l1-filters/{MAX_HIERARCHICAL_L0_CLUSTERS}"),
+        "l1-filters/00",
+        "l1-filters/01",
+        "l1-filters/bad",
+        "l1-filters/0/0",
         &format!("l1-centers/{MAX_HIERARCHICAL_L0_CLUSTERS}/0"),
         &format!("l1-centers/0/{MAX_HIERARCHICAL_L1_CENTER_OBJECTS}"),
         &format!("l1-postings/{MAX_HIERARCHICAL_L0_CLUSTERS}/0/0"),

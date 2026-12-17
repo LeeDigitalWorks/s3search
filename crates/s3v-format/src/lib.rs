@@ -25,6 +25,19 @@ pub use checkpoint::columnar_rerank::{
     encode_columnar_rerank_page_with_limit, encode_columnar_rerank_pages_with_limit,
     encode_columnar_rerank_pages_with_meta, f16_to_f32, f32_to_f16,
 };
+pub use checkpoint::envelope_ranges::{
+    ENVELOPE_RANGE_DESCRIPTOR_VERSION, EnvelopeRangeDescriptor, MAX_ENVELOPE_RANGE_HEADER_BYTES,
+    decode_hex_sha256, encode_hex_32,
+};
+pub use checkpoint::posting_filters::{
+    DEFAULT_MAX_INDEXED_FIELDS, DEFAULT_POSTING_FILTER_TARGET_BYTES, FilterCardinality,
+    FilterProof, MAX_POSTING_FILTER_BYTES, MAX_POSTING_FILTER_CLUSTERS,
+    MAX_POSTING_FILTER_DICT_CARDINALITY, MAX_POSTING_FILTER_FIELDS_PER_CLUSTER,
+    MAX_POSTING_FILTER_PAGES_PER_CLUSTER, POSTING_FILTER_MAGIC, POSTING_FILTER_NUMERIC_BLOCK_ROWS,
+    PostingFilterClusterBinding, PostingFilterClusterInput, PostingFilterEncodeOptions,
+    PostingFilterIndex, PostingFilterLayoutBinding, PostingFilterMask, PostingFilterRef,
+    compute_posting_filter_layout_sha256, decode_posting_filter_index, encode_posting_filter_index,
+};
 pub use sharding::{
     DEFAULT_VIRTUAL_PARTITIONS, EXRABITQ_CODE_HEADER_BYTES, INLINE_SHARD_BITSET_BITS,
     MAX_LOGICAL_SHARDS, MAX_VIRTUAL_PARTITIONS, PartitionMove, RABITQ_1BIT_CODE_HEADER_BYTES,

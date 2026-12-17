@@ -154,6 +154,8 @@ pub struct Cluster {
     pub columnar_rerank_meta: Vec<s3v_format::ColumnarRerankPageMeta>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub posting_row_offsets: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rerank_range_descriptors: Vec<Option<s3v_format::EnvelopeRangeDescriptor>>,
 }
 
 pub struct PlannedCluster {
@@ -585,6 +587,7 @@ mod tests {
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         };
         let numeric = Filter::NumericEq {
             field: "n".into(),
@@ -669,6 +672,7 @@ mod tests {
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         };
         let unknown = unknown(None);
         for filter in &filters {
@@ -742,6 +746,7 @@ mod tests {
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         };
         assert!(cluster.may_match(&Filter::In {
             field: "tier".into(),
@@ -838,6 +843,7 @@ mod tests {
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         };
 
         // Backward-compatible serde roundtrip & legacy JSON omit.
@@ -1004,12 +1010,14 @@ mod tests {
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         };
         let stripped_json = serde_json::to_string(&stripped).unwrap();
         assert!(!stripped_json.contains("filter_hints"));
         assert!(!stripped_json.contains("colocated_rerank"));
         assert!(!stripped_json.contains("columnar_rerank_meta"));
         assert!(!stripped_json.contains("posting_row_offsets"));
+        assert!(!stripped_json.contains("rerank_range_descriptors"));
         assert!(
             serde_json::from_str::<Cluster>(&stripped_json)
                 .unwrap()
@@ -1028,11 +1036,20 @@ mod tests {
         assert!(!legacy.colocated_rerank);
         assert!(legacy.columnar_rerank_meta.is_empty());
         assert!(legacy.posting_row_offsets.is_empty());
+        assert!(legacy.rerank_range_descriptors.is_empty());
         let legacy_json = serde_json::to_string(&legacy).unwrap();
         assert!(!legacy_json.contains("colocated_rerank"));
         assert!(!legacy_json.contains("columnar_rerank_meta"));
         assert!(!legacy_json.contains("posting_row_offsets"));
+        assert!(!legacy_json.contains("rerank_range_descriptors"));
 
+        let descriptor = s3v_format::EnvelopeRangeDescriptor::from_verified_header(
+            512,
+            252,
+            [0x33; 32],
+            Bytes::from_static(b"S3SE-header-bytes"),
+        )
+        .unwrap();
         let extended = Cluster {
             center: vec![0.25, -0.75],
             pages: Vec::new(),
@@ -1053,12 +1070,17 @@ mod tests {
                 total_plaintext_bytes: 252,
             }],
             posting_row_offsets: vec![0, 4],
+            rerank_range_descriptors: vec![Some(descriptor), None],
         };
         let encoded = serde_json::to_string(&extended).unwrap();
         let decoded: Cluster = serde_json::from_str(&encoded).unwrap();
         assert!(decoded.colocated_rerank);
         assert_eq!(decoded.columnar_rerank_meta, extended.columnar_rerank_meta);
         assert_eq!(decoded.posting_row_offsets, extended.posting_row_offsets);
+        assert_eq!(
+            decoded.rerank_range_descriptors,
+            extended.rerank_range_descriptors
+        );
     }
 
     #[test]
@@ -1074,6 +1096,7 @@ mod tests {
                 colocated_rerank: false,
                 columnar_rerank_meta: Vec::new(),
                 posting_row_offsets: Vec::new(),
+                rerank_range_descriptors: Vec::new(),
             }
         }
 

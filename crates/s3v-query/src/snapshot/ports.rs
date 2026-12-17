@@ -13,6 +13,10 @@ pub use crate::Result;
 use crate::{QueryError, corrupt};
 use async_trait::async_trait;
 use bytes::Bytes;
+pub use s3v_format::{
+    EnvelopeRangeDescriptor, FilterCardinality, FilterProof, PostingFilterIndex, PostingFilterMask,
+    PostingFilterRef,
+};
 use s3v_index::{Encoding, centroid_blocks::Cluster};
 use s3v_proto::{IndexId, IndexSchema, ManifestRef, Metric, ObjectRef, VersionedDocument};
 use std::{
@@ -39,6 +43,7 @@ pub struct HierarchicalL1Partition {
     pub clusters: Vec<Cluster>,
     pub compact_encoding: Option<Encoding>,
     pub local_rerank: bool,
+    pub posting_filters: Option<PostingFilterRef>,
     #[doc(hidden)]
     pub rotated_centers: RotatedCenterCache,
     #[doc(hidden)]
@@ -62,11 +67,17 @@ impl HierarchicalL1Partition {
             clusters,
             compact_encoding,
             local_rerank,
+            posting_filters: None,
             rotated_centers: Arc::default(),
             rotated_centers_f32: Arc::default(),
             shared_centers: Arc::default(),
             flat_centers: Arc::default(),
         }
+    }
+
+    pub fn with_posting_filters(mut self, posting_filters: Option<PostingFilterRef>) -> Self {
+        self.posting_filters = posting_filters;
+        self
     }
 
     pub(crate) fn flat_centers(&self) -> Option<&s3v_index::FlatCentersF32> {
@@ -197,6 +208,22 @@ pub trait SnapshotRead: Send + Sync {
         s3v_format::layout::validate_plaintext_ranges(ranges).map_err(map_layout)?;
         let plaintext = self.get(reference).await?;
         s3v_format::layout::slice_plaintext_ranges(&plaintext, ranges).map_err(map_layout)
+    }
+
+    /// Read validated plaintext byte slices from `reference`, optionally using a detached
+    /// authenticated range descriptor to avoid a header-probe request on encrypted objects.
+    async fn get_plaintext_ranges_with_descriptor(
+        &self,
+        reference: &ObjectRef,
+        descriptor: Option<&EnvelopeRangeDescriptor>,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        if descriptor.is_some() {
+            return Err(QueryError::Corrupt(
+                "range descriptor supplied for unsupported snapshot reader".into(),
+            ));
+        }
+        self.get_plaintext_ranges(reference, ranges).await
     }
 
     /// Maximum concurrent `get_plaintext_ranges` batches safe for a single caller.
@@ -526,6 +553,7 @@ pub struct SelectedRerankRequest<'a> {
     pub include_metadata: bool,
     pub colocated_rerank: Option<&'a Bytes>,
     pub columnar_meta: Option<&'a s3v_format::ColumnarRerankPageMeta>,
+    pub range_descriptor: Option<&'a EnvelopeRangeDescriptor>,
     pub index_cache: &'a super::ColumnarRerankIndexCache,
 }
 
@@ -623,6 +651,13 @@ pub trait ProtectedCheckpointView: Send + Sync {
         _l0: usize,
     ) -> Result<Arc<HierarchicalL1Partition>> {
         Err(corrupt("checkpoint lacks hierarchical L1 partitions"))
+    }
+    async fn load_posting_filters(
+        &self,
+        _store: SnapshotReadRef<'_>,
+        _partition: &HierarchicalL1Partition,
+    ) -> Result<Option<Arc<PostingFilterIndex>>> {
+        Ok(None)
     }
     /// Optional L1 delta overlay (`(deleted_keys, upserted_records)`) layered
     /// above the L2 base checkpoint and strictly beneath the live L0 WAL tail.
@@ -876,6 +911,7 @@ mod tests {
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         }
     }
 

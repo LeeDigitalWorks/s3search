@@ -280,17 +280,27 @@ impl Checkpoint {
         CheckpointFormat::is_packed(self.format_version)
     }
 
-    fn centroid_page_watermark(&self, reference: &ObjectRef) -> u64 {
+    fn hierarchical_l0_watermark(&self, l0: usize) -> u64 {
         if let Some(dir) = &self.hierarchical_ivf {
-            if !dir.l1_partition_watermarks.is_empty()
-                && let Some((_, family, l0_str, _, _)) =
-                    hierarchical_ivf::parse_l1_page_key(&reference.key)
+            if let Some(&watermark) = dir.l1_partition_watermarks.get(l0) {
+                return watermark;
+            }
+            if let Some(first_delta) = self.delta_segments.as_deref().and_then(|d| d.first()) {
+                return first_delta.base_through;
+            }
+        }
+        self.indexed_through
+    }
+
+    fn centroid_page_watermark(&self, reference: &ObjectRef) -> u64 {
+        if self.hierarchical_ivf.is_some() {
+            if let Some((_, family, l0_str, _, _)) =
+                hierarchical_ivf::parse_l1_page_key(&reference.key)
                 && (family == "l1-postings" || family == "l1-rerank")
                 && let Ok(l0) = l0_str.parse::<usize>()
                 && l0_str == l0.to_string()
-                && let Some(&watermark) = dir.l1_partition_watermarks.get(l0)
             {
-                return watermark;
+                return self.hierarchical_l0_watermark(l0);
             }
             if let Some(first_delta) = self.delta_segments.as_deref().and_then(|d| d.first()) {
                 return first_delta.base_through;

@@ -211,10 +211,30 @@ impl ReservedBlobStore {
         }
         Ok(actual)
     }
-}
-#[async_trait::async_trait]
-impl crate::storage::BlobStore for ReservedBlobStore {
-    async fn put(&self, key: &str, bytes: bytes::Bytes) -> Result<crate::model::ObjectRef> {
+
+    pub(crate) async fn publish_prepared_with_range_descriptor(
+        &self,
+        prepared: crate::storage::PreparedBlob,
+        intent: &crate::model::ObjectRef,
+    ) -> Result<crate::storage::UploadedObject> {
+        let uploaded = self
+            .inner
+            .put_prepared_with_range_descriptor(prepared)
+            .await?;
+        if uploaded.reference != *intent {
+            return Err(Error::Corrupt(
+                "upload disagrees with reserved envelope identity".into(),
+            ));
+        }
+        Ok(uploaded)
+    }
+
+    async fn put_reserved(
+        &self,
+        key: &str,
+        bytes: bytes::Bytes,
+        with_descriptor: bool,
+    ) -> Result<crate::storage::UploadedObject> {
         let mut trace = self
             .checkpoint_outputs
             .as_ref()
@@ -231,11 +251,33 @@ impl crate::storage::BlobStore for ReservedBlobStore {
         if let Some(trace) = &mut trace {
             trace.transferring();
         }
-        let actual = self.publish_prepared(prepared, &intent).await?;
+        let uploaded = if with_descriptor {
+            self.publish_prepared_with_range_descriptor(prepared, &intent)
+                .await?
+        } else {
+            let reference = self.publish_prepared(prepared, &intent).await?;
+            crate::storage::UploadedObject {
+                reference,
+                range_descriptor: None,
+            }
+        };
         if let Some(trace) = &mut trace {
             trace.confirmed();
         }
-        Ok(actual)
+        Ok(uploaded)
+    }
+}
+#[async_trait::async_trait]
+impl crate::storage::BlobStore for ReservedBlobStore {
+    async fn put(&self, key: &str, bytes: bytes::Bytes) -> Result<crate::model::ObjectRef> {
+        Ok(self.put_reserved(key, bytes, false).await?.reference)
+    }
+    async fn put_with_range_descriptor(
+        &self,
+        key: &str,
+        bytes: bytes::Bytes,
+    ) -> Result<crate::storage::UploadedObject> {
+        self.put_reserved(key, bytes, true).await
     }
     async fn get(&self, reference: &crate::model::ObjectRef) -> Result<bytes::Bytes> {
         self.inner.get(reference).await
@@ -246,6 +288,15 @@ impl crate::storage::BlobStore for ReservedBlobStore {
         ranges: &[std::ops::Range<u64>],
     ) -> Result<Vec<bytes::Bytes>> {
         self.inner.get_plaintext_ranges(reference, ranges).await
+    }
+    async fn get_plaintext_ranges_with_descriptor(
+        &self,
+        target: crate::storage::PlaintextRangeTarget<'_>,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<bytes::Bytes>> {
+        self.inner
+            .get_plaintext_ranges_with_descriptor(target, ranges)
+            .await
     }
     fn max_concurrent_range_batches(&self) -> usize {
         self.inner.max_concurrent_range_batches()

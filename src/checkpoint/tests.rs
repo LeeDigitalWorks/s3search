@@ -782,6 +782,7 @@ fn manifest_with_ranges_strips_optional_hints_when_manifest_exceeds_1_mib() {
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         })
         .collect();
     let manifest_child = plan
@@ -831,6 +832,7 @@ fn manifest_with_ranges_strips_optional_hints_when_manifest_exceeds_1_mib() {
             colocated_rerank: false,
             columnar_rerank_meta: Vec::new(),
             posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
         })
         .collect();
     unstrippable.centroids = Some(oversized_clusters);
@@ -2046,6 +2048,10 @@ async fn format_16_l1_delta_append_preserves_l2_overlay_reads_and_compacts_at_th
                 include_metadata: true,
                 colocated_rerank: None,
                 columnar_meta: l1_part.clusters[0].columnar_rerank_meta.first(),
+                range_descriptor: l1_part.clusters[0]
+                    .rerank_range_descriptors
+                    .first()
+                    .and_then(Option::as_ref),
                 index_cache: &index_cache,
             },
             &workspace,
@@ -2585,6 +2591,7 @@ async fn hierarchical_ivf_colocated_s3cb_roundtrip_warm_evicted_read_and_validat
                 include_metadata: false,
                 colocated_rerank: Some(&colocated_slice),
                 columnar_meta: cluster.columnar_rerank_meta.first(),
+                range_descriptor: None,
                 index_cache: &index_cache,
             },
             &workspace,
@@ -2603,6 +2610,7 @@ async fn hierarchical_ivf_colocated_s3cb_roundtrip_warm_evicted_read_and_validat
                 include_metadata: true,
                 colocated_rerank: None,
                 columnar_meta: cluster.columnar_rerank_meta.first(),
+                range_descriptor: None,
                 index_cache: &index_cache,
             },
             &workspace,
@@ -2641,6 +2649,14 @@ impl crate::storage::BlobStore for RecordingGetStore {
         self.inner.put(key, bytes).await
     }
 
+    async fn put_with_range_descriptor(
+        &self,
+        key: &str,
+        bytes: Bytes,
+    ) -> Result<crate::storage::UploadedObject> {
+        self.inner.put_with_range_descriptor(key, bytes).await
+    }
+
     async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
         self.gets.lock().unwrap().push(reference.key.clone());
         self.inner.get(reference).await
@@ -2653,6 +2669,17 @@ impl crate::storage::BlobStore for RecordingGetStore {
     ) -> Result<Vec<Bytes>> {
         self.gets.lock().unwrap().push(reference.key.clone());
         self.inner.get_plaintext_ranges(reference, ranges).await
+    }
+
+    async fn get_plaintext_ranges_with_descriptor(
+        &self,
+        target: crate::storage::PlaintextRangeTarget<'_>,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        self.gets.lock().unwrap().push(target.reference.key.clone());
+        self.inner
+            .get_plaintext_ranges_with_descriptor(target, ranges)
+            .await
     }
 }
 
@@ -3395,4 +3422,2436 @@ async fn incremental_l1_overflow_triggers_localized_two_means_split_without_rebu
             "exact search parity mismatch after 2-means split"
         );
     }
+}
+
+#[derive(Debug)]
+struct EncryptedRangeTraceStore {
+    inner: std::sync::Arc<object_store::memory::InMemory>,
+    get_opts_calls: std::sync::Mutex<Vec<(String, Option<std::ops::Range<u64>>)>>,
+    get_ranges_calls: std::sync::Mutex<Vec<(String, Vec<std::ops::Range<u64>>)>>,
+}
+
+impl EncryptedRangeTraceStore {
+    fn new(inner: std::sync::Arc<object_store::memory::InMemory>) -> Self {
+        Self {
+            inner,
+            get_opts_calls: std::sync::Mutex::new(Vec::new()),
+            get_ranges_calls: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn reset(&self) {
+        self.get_opts_calls.lock().unwrap().clear();
+        self.get_ranges_calls.lock().unwrap().clear();
+    }
+
+    fn take_get_opts(&self) -> Vec<(String, Option<std::ops::Range<u64>>)> {
+        std::mem::take(&mut *self.get_opts_calls.lock().unwrap())
+    }
+
+    fn take_get_ranges(&self) -> Vec<(String, Vec<std::ops::Range<u64>>)> {
+        std::mem::take(&mut *self.get_ranges_calls.lock().unwrap())
+    }
+}
+
+impl std::fmt::Display for EncryptedRangeTraceStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "EncryptedRangeTraceStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for EncryptedRangeTraceStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        let recorded_range = match &options.range {
+            Some(object_store::GetRange::Bounded(r)) => Some(r.clone()),
+            _ => None,
+        };
+        self.get_opts_calls
+            .lock()
+            .unwrap()
+            .push((location.to_string(), recorded_range));
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &object_store::path::Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        self.get_ranges_calls
+            .lock()
+            .unwrap()
+            .push((location.to_string(), ranges.to_vec()));
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        opts: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_hierarchical_filtered_query(
+    store: &dyn crate::storage::BlobStore,
+    id: &IndexId,
+    schema: &IndexSchema,
+    cursor: u64,
+    manifest_obj: ObjectRef,
+    query_vec: &[f32],
+    filter: Option<&s3v_filter::Filter>,
+    l0_probes: usize,
+    top_k: usize,
+) -> Vec<(String, f64)> {
+    use crate::metrics::Metrics;
+    use std::sync::Arc;
+
+    let metrics = Arc::new(Metrics::default());
+    let cache = crate::query::snapshot::SnapshotCache::new(64 * 1024 * 1024, metrics.clone());
+    let wal_budget =
+        crate::query::snapshot::decoded_wal_batch_budget(16 * 1024 * 1024, metrics.clone())
+            .unwrap();
+    let workspace =
+        crate::query::snapshot::compact_workspace_budget(16 * 1024 * 1024, metrics).unwrap();
+    let snapshot = crate::model::Snapshot {
+        cursor,
+        schema: schema.clone(),
+        wal_floor: cursor,
+        slot_cut: None,
+        manifest: Some(crate::model::ManifestRef {
+            format_version: crate::model::FORMAT_VERSION,
+            generation: 1,
+            indexed_through: cursor,
+            object: manifest_obj,
+        }),
+        wal: vec![],
+    };
+    let (hits, _) = s3v_query::snapshot::with_hierarchical_l0_probes(l0_probes, async {
+        crate::query::snapshot::search_centroid_snapshot(
+            store,
+            id,
+            snapshot,
+            &cache,
+            &wal_budget,
+            Arc::new(tokio::sync::Semaphore::new(4)),
+            &workspace,
+            Some(512),
+            crate::query::CentroidQuery {
+                vector: query_vec,
+                top_k,
+                probes: 32,
+                filter,
+            },
+        )
+        .await
+    })
+    .await
+    .unwrap()
+    .expect("hierarchical search route");
+    hits.into_iter().map(|h| (h.key, h.distance)).collect()
+}
+
+fn exact_filtered_keys(
+    records: &BTreeMap<String, VersionedDocument>,
+    filter: &s3v_filter::Filter,
+) -> BTreeSet<String> {
+    records
+        .iter()
+        .filter(|(_, doc)| s3v_filter::matches(filter, &doc.document.metadata))
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn encrypted_hierarchical_ivf_cold_selective_query_uses_range_descriptors_and_posting_filters()
+ {
+    use crate::{
+        crypto::{EnvelopeCodec, LocalKeyManager, SecretKey},
+        metadata::{Metadata, object::ObjectMetadata},
+        metrics::Metrics,
+        quota::{ReservedBlobStore, UploadClass},
+    };
+    use s3v_filter::Filter;
+    use std::sync::Arc;
+
+    let mem = Arc::new(object_store::memory::InMemory::new());
+    let trace_store = Arc::new(EncryptedRangeTraceStore::new(Arc::clone(&mem)));
+    let id = IndexId {
+        tenant: "tenant-enc-pf".into(),
+        index: "idx-enc-pf".into(),
+    };
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 128,
+        metric: crate::model::Metric::Cosine,
+    };
+    let keys = Arc::new(
+        LocalKeyManager::new(id.tenant.clone(), "kek".into(), SecretKey::new([41; 32])).unwrap(),
+    );
+    let codec = Arc::new(EnvelopeCodec::new(keys));
+    let base_store: Arc<dyn crate::storage::BlobStore> =
+        Arc::new(crate::storage::ObjectStoreBlob::new(trace_store.clone()).with_encryption(codec));
+    let metadata = Arc::new(ObjectMetadata::new(mem.clone(), "enc-pf-meta", None).unwrap());
+    metadata.create_index(&id, &schema).await.unwrap();
+    let reserved_store = ReservedBlobStore::new(
+        Arc::clone(&base_store),
+        metadata,
+        id.clone(),
+        UploadClass::Maintenance,
+    );
+
+    // 600 rows with 120-byte keys ensure keys_blob > 64 KiB so sequences_offset and all
+    // vectors live strictly past S3SE chunk 0 (> 64 KiB). Each row also has a 256-byte
+    // metadata payload so metadata sits well after the vector table.
+    let row_count = 600usize;
+    let mut records = BTreeMap::new();
+    let mut prng = s3v_proto::SplitMix64::from_seed(0x454e_4350_4631);
+    for idx in 0..row_count {
+        let mut key_tail = String::with_capacity(112);
+        for _ in 0..7 {
+            key_tail.push_str(&format!("{:016x}", prng.next_u64()));
+        }
+        let key = format!("doc-{idx:04}-{key_tail}");
+        let mut vector = Vec::with_capacity(schema.dimension);
+        for d in 0..schema.dimension {
+            let v = (((prng.next_u64() & 0xFFFF) as f32) / 32_768.0) - 1.0;
+            let boost = if d == (idx % 16) { 1.5 } else { 0.0 };
+            vector.push(v * 0.2 + boost);
+        }
+        let norm = vector.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
+        for v in &mut vector {
+            *v /= norm;
+        }
+        let tier = if matches!(idx, 520 | 535 | 550 | 565 | 580 | 595) {
+            "gold"
+        } else if idx % 5 == 0 {
+            "silver"
+        } else {
+            "bronze"
+        };
+        let mut payload_tail = String::with_capacity(256);
+        for _ in 0..16 {
+            payload_tail.push_str(&format!("{:016x}", prng.next_u64()));
+        }
+        let mut metadata_map = BTreeMap::new();
+        metadata_map.insert("tier".into(), serde_json::json!(tier));
+        metadata_map.insert("bucket".into(), serde_json::json!(idx % 10));
+        metadata_map.insert("score".into(), serde_json::json!(idx as i64));
+        metadata_map.insert(
+            "payload".into(),
+            serde_json::json!(format!("p-{idx:04}-{payload_tail}")),
+        );
+        records.insert(
+            key.clone(),
+            VersionedDocument {
+                sequence: (idx + 1) as u64,
+                document: crate::model::Document {
+                    key,
+                    vector,
+                    metadata: metadata_map,
+                    text: None,
+                },
+            },
+        );
+    }
+
+    let budget = BuildPageBudget::new(64 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+    let training_budget =
+        BuildCentroidTrainingBudget::new(64 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+    let options = s3v_index::HierarchicalTrainingOptions {
+        l0_clusters: 1,
+        l1_per_l0: 1,
+        samples_per_centroid: 64,
+        colocated_max_bytes: None,
+        ..s3v_index::HierarchicalTrainingOptions::default()
+    };
+    let centroids = CentroidBuild {
+        cpu: Arc::new(tokio::sync::Semaphore::new(2)),
+        training_budget,
+        encoding: Some(CompactEncoding::ExRaBitQ4),
+        local_rerank: true,
+        bundle_profile: None,
+        scaled: None,
+        hierarchical_ivf: Some(HierarchicalBuildConfig {
+            options,
+            spill_dir: None,
+            max_l1_delta_segments: 0,
+            columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+        }),
+    };
+
+    let cp_obj = save_vector_checkpoint_with_options(
+        &reserved_store,
+        &id,
+        &crate::model::Snapshot {
+            cursor: row_count as u64,
+            schema: schema.clone(),
+            wal_floor: 0,
+            slot_cut: None,
+            manifest: None,
+            wal: vec![],
+        },
+        &BTreeSet::new(),
+        records.clone(),
+        &budget,
+        Some(centroids),
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("encrypted hierarchical checkpoint");
+
+    // Verify L1PartitionDir carries posting_filters and rerank_range_descriptors.
+    let cp_raw: Checkpoint = decode(&base_store.get(&cp_obj).await.unwrap()).unwrap();
+    let dir = cp_raw.hierarchical_ivf.as_ref().unwrap();
+    assert_eq!(dir.l0_count, 1);
+    let l1_part_bytes = base_store.get(&dir.l1_partitions[0]).await.unwrap();
+    let l1_part: hierarchical_ivf::L1PartitionDir = decode(&l1_part_bytes).unwrap();
+    let pf_ref = l1_part
+        .posting_filters
+        .as_ref()
+        .expect("L1PartitionDir must persist posting_filters");
+    assert!(pf_ref.object.key.ends_with("/l1-filters/0"));
+    assert_eq!(pf_ref.row_count, row_count as u32);
+    assert_eq!(l1_part.clusters.len(), 1);
+    let cluster = &l1_part.clusters[0];
+    assert!(!cluster.colocated_rerank);
+    assert_eq!(
+        cluster.rerank_range_descriptors.len(),
+        cluster.rerank_pages.len()
+    );
+    let desc = cluster.rerank_range_descriptors[0]
+        .as_ref()
+        .expect("large encrypted rerank page (> 64 KiB) must persist EnvelopeRangeDescriptor");
+    let meta = &cluster.columnar_rerank_meta[0];
+    assert!(meta.total_plaintext_bytes > centroid_blocks::DIRECT_ORDINAL_FULL_GET_THRESHOLD);
+    assert!(meta.sequences_offset > 65_536);
+    assert_eq!(desc.plaintext_bytes(), meta.total_plaintext_bytes);
+    assert_eq!(desc.encoded_bytes(), cluster.rerank_pages[0].bytes);
+
+    // Verify checkpoint_references includes l1-filters/0.
+    let refs = checkpoint_references(base_store.as_ref(), &id, &schema, row_count as u64, &cp_obj)
+        .await
+        .unwrap();
+    assert!(
+        refs.iter().any(|r| r.key == pf_ref.object.key),
+        "checkpoint_references must include l1-filters/0"
+    );
+
+    let query_vec = records
+        .values()
+        .nth(550)
+        .expect("target vector")
+        .document
+        .vector
+        .clone();
+
+    // Cold selective query (return_metadata=false -> skip_matched_records=true) targeting 6 rows
+    // strictly past chunk 0:
+    // - 0 get_opts calls on l1-rerank (no 0..72 KiB header/prefix probe!)
+    // - 0 chunk-0 fetches on l1-rerank (every ciphertext range starts past chunk 0!)
+    // - 0 metadata range reads (posting filter proves all 6 rows exact!)
+    let gold_filter = Filter::Eq {
+        field: "tier".into(),
+        value: serde_json::json!("gold"),
+    };
+    trace_store.reset();
+    let gold_hits = s3v_query::snapshot::with_skip_matched_records(
+        true,
+        run_hierarchical_filtered_query(
+            base_store.as_ref(),
+            &id,
+            &schema,
+            row_count as u64,
+            cp_obj.clone(),
+            &query_vec,
+            Some(&gold_filter),
+            1,
+            10,
+        ),
+    )
+    .await;
+    let expected_gold = exact_filtered_keys(&records, &gold_filter);
+    let got_gold: BTreeSet<String> = gold_hits.iter().map(|(k, _)| k.clone()).collect();
+    assert_eq!(got_gold, expected_gold);
+
+    let get_opts = trace_store.take_get_opts();
+    let get_ranges = trace_store.take_get_ranges();
+    let rerank_get_opts: Vec<_> = get_opts
+        .iter()
+        .filter(|(path, _)| path.contains("/l1-rerank/"))
+        .collect();
+    assert!(
+        rerank_get_opts.is_empty(),
+        "expected 0 get_opts/prefix probes on encrypted l1-rerank with descriptor, got {rerank_get_opts:?}"
+    );
+    let rerank_range_calls: Vec<_> = get_ranges
+        .iter()
+        .filter(|(path, _)| path.contains("/l1-rerank/"))
+        .collect();
+    assert!(
+        !rerank_range_calls.is_empty(),
+        "expected direct-ordinal get_ranges call on l1-rerank"
+    );
+    // Chunk 0 ciphertext always begins immediately after the detached S3SE header.
+    // Because keys_blob > 64 KiB and metadata sits after all vectors (> 150 KiB of
+    // incompressible payloads), direct-ordinal reads of proven rows past chunk 0 must:
+    // - never touch chunk 0 (range.start > header_len), and
+    // - never fetch the trailing metadata chunks (range.end < encoded_bytes - 64 KiB).
+    let header_len = desc.header().len() as u64;
+    for (_, ranges) in &rerank_range_calls {
+        for range in ranges {
+            assert!(
+                range.start > header_len,
+                "expected 0 chunk-0 fetches on l1-rerank; got range {range:?} with header_len={header_len}"
+            );
+            assert!(
+                range.end + 65_536 < desc.encoded_bytes(),
+                "expected metadata suppression for proven rows; got range {range:?} near encoded_bytes={}",
+                desc.encoded_bytes()
+            );
+        }
+    }
+
+    // Verify exact parity across compound AND, IN, numeric range, and unresolved fallback filters.
+    let target_payload = records
+        .values()
+        .nth(550)
+        .expect("target row")
+        .document
+        .metadata["payload"]
+        .clone();
+    let extra_filters = [
+        Filter::And {
+            filters: vec![
+                Filter::Eq {
+                    field: "tier".into(),
+                    value: serde_json::json!("gold"),
+                },
+                Filter::Gte {
+                    field: "score".into(),
+                    value: serde_json::Number::from(550),
+                },
+            ],
+        },
+        Filter::In {
+            field: "bucket".into(),
+            values: vec![serde_json::json!(5)],
+        },
+        Filter::Eq {
+            field: "payload".into(),
+            value: target_payload,
+        },
+    ];
+    for filter in &extra_filters {
+        let expected = exact_filtered_keys(&records, filter);
+        let hits = run_hierarchical_filtered_query(
+            base_store.as_ref(),
+            &id,
+            &schema,
+            row_count as u64,
+            cp_obj.clone(),
+            &query_vec,
+            Some(filter),
+            1,
+            expected.len().max(10),
+        )
+        .await;
+        let got: BTreeSet<String> = hits.into_iter().map(|(k, _)| k).collect();
+        assert_eq!(got, expected, "filter parity mismatch for {filter:?}");
+    }
+}
+
+#[tokio::test]
+async fn bulk_loader_emits_posting_filters_and_range_descriptors_with_encrypted_query_parity() {
+    use crate::{
+        catalog::{Catalog, MemoryCatalog},
+        checkpoint::bulk_loader::{
+            BulkEncoding, BulkInputSource, BulkLoadConfig, bulk_load_shards,
+        },
+        crypto::{EnvelopeCodec, LocalKeyManager, SecretKey},
+        metadata::object::ObjectMetadata,
+        metrics::Metrics,
+        model::{FORMAT_VERSION, Metric},
+    };
+    use s3v_filter::Filter;
+    use std::sync::Arc;
+
+    let mem = Arc::new(object_store::memory::InMemory::new());
+    let trace_store = Arc::new(EncryptedRangeTraceStore::new(Arc::clone(&mem)));
+    let tenant = "tenant-bulk-pf";
+    let bucket = "bucket-bulk-pf";
+    let keys = Arc::new(
+        LocalKeyManager::new(tenant.into(), "kek".into(), SecretKey::new([47; 32])).unwrap(),
+    );
+    let codec = Arc::new(EnvelopeCodec::new(keys));
+    let store = Arc::new(
+        crate::storage::ObjectStoreBlob::new(trace_store.clone())
+            .with_conditional_blobs()
+            .with_encryption(codec),
+    );
+    let metadata = Arc::new(ObjectMetadata::new(mem.clone(), "bulk-pf-meta", None).unwrap());
+    let catalog = MemoryCatalog::new(metadata.clone());
+    catalog.create_bucket(tenant, bucket).await.unwrap();
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 128,
+        metric: Metric::Cosine,
+    };
+    let record = catalog
+        .create_index(tenant, bucket, "idx-bulk-pf", &schema)
+        .await
+        .unwrap();
+
+    let cfg = BulkLoadConfig {
+        encoding: BulkEncoding::ExRaBitQ4,
+        local_rerank: true,
+        columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+        seed: 303,
+        batch_size: 64,
+        hierarchical_options: s3v_index::HierarchicalTrainingOptions {
+            l0_clusters: 1,
+            l1_per_l0: 1,
+            samples_per_centroid: 64,
+            colocated_max_bytes: None,
+            ..s3v_index::HierarchicalTrainingOptions::default()
+        },
+        ..BulkLoadConfig::default()
+    };
+    let report = bulk_load_shards(
+        store.as_ref(),
+        metadata.as_ref(),
+        &record,
+        0,
+        1,
+        &BulkInputSource::Synthetic { count: 320 },
+        &cfg,
+        Arc::new(tokio::sync::Semaphore::new(2)),
+        Arc::new(Metrics::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.total_records_loaded, 320);
+    let manifest = report.shards[0].manifest.as_ref().unwrap();
+
+    let cp_raw: Checkpoint = decode(&store.get(&manifest.object).await.unwrap()).unwrap();
+    let dir = cp_raw.hierarchical_ivf.as_ref().unwrap();
+    let part_prefix = hierarchical_ivf::partition_prefix(&dir.l1_partitions[0]).unwrap();
+    let l1_part: hierarchical_ivf::L1PartitionDir =
+        decode(&store.get(&dir.l1_partitions[0]).await.unwrap()).unwrap();
+    hierarchical_ivf::validate_l1_partition(&l1_part, part_prefix, &schema, dir, 0).unwrap();
+    let pf_ref = l1_part
+        .posting_filters
+        .as_ref()
+        .expect("bulk loader must emit posting_filters");
+    assert_eq!(pf_ref.row_count, 320);
+    assert!(
+        l1_part
+            .clusters
+            .iter()
+            .any(|c| { c.rerank_range_descriptors.iter().any(Option::is_some) }),
+        "bulk loader must persist EnvelopeRangeDescriptor on > 64 KiB encrypted rerank pages"
+    );
+
+    let refs = checkpoint_references(
+        store.as_ref(),
+        &record.id,
+        &schema,
+        manifest.indexed_through,
+        &manifest.object,
+    )
+    .await
+    .unwrap();
+    assert!(refs.iter().any(|r| r.key == pf_ref.object.key));
+
+    let (all_docs, _) = load_checkpoint(
+        store.as_ref(),
+        &record.id,
+        &schema,
+        manifest.indexed_through,
+        &manifest.object,
+    )
+    .await
+    .unwrap();
+    let filter = Filter::Eq {
+        field: "cluster".into(),
+        value: serde_json::json!(3),
+    };
+    let expected = exact_filtered_keys(&all_docs, &filter);
+    let query_vec = all_docs.values().next().unwrap().document.vector.clone();
+    trace_store.reset();
+    let hits = run_hierarchical_filtered_query(
+        store.as_ref(),
+        &record.id,
+        &schema,
+        manifest.indexed_through,
+        manifest.object.clone(),
+        &query_vec,
+        Some(&filter),
+        1,
+        expected.len().max(10),
+    )
+    .await;
+    let got: BTreeSet<String> = hits.into_iter().map(|(k, _)| k).collect();
+    assert_eq!(got, expected);
+    let rerank_get_opts: Vec<_> = trace_store
+        .take_get_opts()
+        .into_iter()
+        .filter(|(path, _)| path.contains("/l1-rerank/"))
+        .collect();
+    assert!(
+        rerank_get_opts.is_empty(),
+        "bulk-loaded encrypted rerank pages must skip prefix probes: {rerank_get_opts:?}"
+    );
+}
+
+#[tokio::test]
+async fn incremental_l1_update_preserves_untouched_posting_filters_and_rebuilds_mutated_l0() {
+    use crate::{
+        crypto::{EnvelopeCodec, LocalKeyManager, SecretKey},
+        metrics::Metrics,
+        model::ManifestRef,
+    };
+    use s3v_filter::Filter;
+    use std::sync::Arc;
+
+    let id = IndexId {
+        tenant: "tenant-inc-pf".into(),
+        index: "idx-inc-pf".into(),
+    };
+    let keys = Arc::new(
+        LocalKeyManager::new(id.tenant.clone(), "kek".into(), SecretKey::new([53; 32])).unwrap(),
+    );
+    let codec = Arc::new(EnvelopeCodec::new(keys));
+    let inner_store =
+        crate::storage::ObjectStoreBlob::new(Arc::new(object_store::memory::InMemory::new()))
+            .with_encryption(codec);
+    let store = RecordingGetStore::new(inner_store);
+
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 128,
+        metric: crate::model::Metric::Cosine,
+    };
+
+    // 4 orthogonal L0 groups * 280 rows (~78 KiB F16 rerank per group > 64 KiB).
+    let mut records = BTreeMap::new();
+    let mut seq = 0u64;
+    for group in 0..4usize {
+        for idx in 0..280usize {
+            seq += 1;
+            let key = format!("inc-g{group}-{idx:03}");
+            records.insert(
+                key.clone(),
+                VersionedDocument {
+                    sequence: seq,
+                    document: crate::model::Document {
+                        key,
+                        vector: make_orthogonal_group_vector(schema.dimension, group, idx, 0.0),
+                        metadata: BTreeMap::from([
+                            ("group".into(), serde_json::json!(group)),
+                            (
+                                "tag".into(),
+                                serde_json::json!(if idx % 20 == 0 { "hot" } else { "cold" }),
+                            ),
+                        ]),
+                        text: None,
+                    },
+                },
+            );
+        }
+    }
+    let base_cursor = seq;
+
+    let budget = BuildPageBudget::new(64 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+    let training_budget =
+        BuildCentroidTrainingBudget::new(64 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+    let options = s3v_index::HierarchicalTrainingOptions {
+        target_posting_bytes: 1024,
+        l0_clusters: 4,
+        l1_per_l0: 1,
+        samples_per_centroid: 64,
+        colocated_max_bytes: None,
+        ..s3v_index::HierarchicalTrainingOptions::default()
+    };
+    let make_centroids = || CentroidBuild {
+        cpu: Arc::new(tokio::sync::Semaphore::new(2)),
+        training_budget: training_budget.clone(),
+        encoding: Some(CompactEncoding::ExRaBitQ4),
+        local_rerank: true,
+        bundle_profile: None,
+        scaled: None,
+        hierarchical_ivf: Some(HierarchicalBuildConfig {
+            options,
+            spill_dir: None,
+            max_l1_delta_segments: 0,
+            columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+        }),
+    };
+
+    let cp1_ref = save_vector_checkpoint_with_options(
+        &store,
+        &id,
+        &crate::model::Snapshot {
+            cursor: base_cursor,
+            schema: schema.clone(),
+            wal_floor: 0,
+            slot_cut: None,
+            manifest: None,
+            wal: vec![],
+        },
+        &BTreeSet::new(),
+        records.clone(),
+        &budget,
+        Some(make_centroids()),
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("base encrypted hierarchical checkpoint");
+
+    let cp1_raw: Checkpoint = decode(&store.get(&cp1_ref).await.unwrap()).unwrap();
+    let cp1_dir = cp1_raw.hierarchical_ivf.as_ref().unwrap().clone();
+    assert_eq!(cp1_dir.l0_count, 4);
+    let mut cp1_pf_refs = Vec::with_capacity(4);
+    for l0 in 0..4 {
+        let part: hierarchical_ivf::L1PartitionDir =
+            decode(&store.get(&cp1_dir.l1_partitions[l0]).await.unwrap()).unwrap();
+        let pf = part
+            .posting_filters
+            .expect("base L0 partition must have posting_filters");
+        assert!(
+            part.clusters
+                .iter()
+                .any(|c| c.rerank_range_descriptors.iter().any(Option::is_some)),
+            "base L0 {l0} must have rerank_range_descriptors"
+        );
+        cp1_pf_refs.push(pf);
+    }
+
+    let l0_centers = cp1_dir
+        .hydrate_l0_centers(&store, schema.dimension)
+        .await
+        .unwrap();
+    let target_l0 = s3v_index::rank_centers(
+        schema.metric,
+        &l0_centers,
+        &records["inc-g0-000"].document.vector,
+        1,
+    )[0];
+
+    // Mutate only target_l0 (group 0): update one key and insert a new tagged key.
+    seq += 1;
+    let updated_doc = VersionedDocument {
+        sequence: seq,
+        document: crate::model::Document {
+            key: "inc-g0-001".into(),
+            vector: make_orthogonal_group_vector(schema.dimension, 0, 1, 0.0),
+            metadata: BTreeMap::from([
+                ("group".into(), serde_json::json!(0)),
+                ("tag".into(), serde_json::json!("promoted")),
+            ]),
+            text: None,
+        },
+    };
+    seq += 1;
+    let added_doc = VersionedDocument {
+        sequence: seq,
+        document: crate::model::Document {
+            key: "inc-g0-new".into(),
+            vector: make_orthogonal_group_vector(schema.dimension, 0, 5, 0.0),
+            metadata: BTreeMap::from([
+                ("group".into(), serde_json::json!(0)),
+                ("tag".into(), serde_json::json!("promoted")),
+            ]),
+            text: None,
+        },
+    };
+    records.insert(updated_doc.document.key.clone(), updated_doc.clone());
+    records.insert(added_doc.document.key.clone(), added_doc.clone());
+    let changed = BTreeSet::from([
+        updated_doc.document.key.clone(),
+        added_doc.document.key.clone(),
+    ]);
+    let upserts = BTreeMap::from([
+        (updated_doc.document.key.clone(), updated_doc),
+        (added_doc.document.key.clone(), added_doc),
+    ]);
+
+    let cp2_ref = save_vector_checkpoint_with_options(
+        &store,
+        &id,
+        &crate::model::Snapshot {
+            cursor: seq,
+            schema: schema.clone(),
+            wal_floor: 0,
+            slot_cut: None,
+            manifest: Some(ManifestRef {
+                format_version: TREE_MANIFEST_VERSION,
+                generation: 1,
+                indexed_through: base_cursor,
+                object: cp1_ref.clone(),
+            }),
+            wal: vec![],
+        },
+        &changed,
+        upserts,
+        &budget,
+        Some(make_centroids()),
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("incremental encrypted hierarchical checkpoint");
+
+    let cp2_raw: Checkpoint = decode(&store.get(&cp2_ref).await.unwrap()).unwrap();
+    let cp2_dir = cp2_raw.hierarchical_ivf.as_ref().unwrap();
+    let cp2_refs = checkpoint_references(&store, &id, &schema, seq, &cp2_ref)
+        .await
+        .unwrap();
+
+    for (l0, base_pf) in cp1_pf_refs.iter().enumerate() {
+        let part: hierarchical_ivf::L1PartitionDir =
+            decode(&store.get(&cp2_dir.l1_partitions[l0]).await.unwrap()).unwrap();
+        let pf = part
+            .posting_filters
+            .expect("cp2 L0 partition must have posting_filters");
+        assert!(
+            cp2_refs.iter().any(|r| r.key == pf.object.key),
+            "cp2 checkpoint_references must include {}",
+            pf.object.key
+        );
+        if l0 == target_l0 {
+            assert_ne!(pf.object, base_pf.object);
+            assert_eq!(cp2_dir.l1_partition_watermarks[l0], seq);
+            assert_eq!(pf.row_count, base_pf.row_count + 1);
+        } else {
+            assert_eq!(pf, *base_pf);
+            assert_eq!(cp2_dir.l1_partition_watermarks[l0], base_cursor);
+        }
+    }
+
+    // Filtered queries on mutated L0 and untouched L0 both match ground truth.
+    let mutated_filter = Filter::Eq {
+        field: "tag".into(),
+        value: serde_json::json!("promoted"),
+    };
+    let mutated_hits = run_hierarchical_filtered_query(
+        &store,
+        &id,
+        &schema,
+        seq,
+        cp2_ref.clone(),
+        &records["inc-g0-new"].document.vector,
+        Some(&mutated_filter),
+        4,
+        10,
+    )
+    .await;
+    assert_eq!(
+        mutated_hits
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect::<BTreeSet<_>>(),
+        exact_filtered_keys(&records, &mutated_filter)
+    );
+
+    let untouched_filter = Filter::And {
+        filters: vec![
+            Filter::Eq {
+                field: "group".into(),
+                value: serde_json::json!(2),
+            },
+            Filter::Eq {
+                field: "tag".into(),
+                value: serde_json::json!("hot"),
+            },
+        ],
+    };
+    let expected_untouched = exact_filtered_keys(&records, &untouched_filter);
+    let untouched_hits = run_hierarchical_filtered_query(
+        &store,
+        &id,
+        &schema,
+        seq,
+        cp2_ref,
+        &records["inc-g2-000"].document.vector,
+        Some(&untouched_filter),
+        4,
+        expected_untouched.len().max(10),
+    )
+    .await;
+    assert_eq!(
+        untouched_hits
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect::<BTreeSet<_>>(),
+        expected_untouched
+    );
+}
+
+#[tokio::test]
+async fn l1_partition_dir_legacy_compat_tamper_rejection_and_budget_priority() {
+    use crate::{
+        crypto::{EnvelopeCodec, LocalKeyManager, SecretKey},
+        metrics::Metrics,
+        model::ManifestRef,
+    };
+    use s3v_query::snapshot::ProtectedCheckpointFactory;
+    use std::sync::Arc;
+
+    let id = IndexId {
+        tenant: "tenant-compat".into(),
+        index: "idx-compat".into(),
+    };
+    let keys = Arc::new(
+        LocalKeyManager::new(id.tenant.clone(), "kek".into(), SecretKey::new([61; 32])).unwrap(),
+    );
+    let codec = Arc::new(EnvelopeCodec::new(keys));
+    let store =
+        crate::storage::ObjectStoreBlob::new(Arc::new(object_store::memory::InMemory::new()))
+            .with_encryption(codec);
+
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 128,
+        metric: crate::model::Metric::Cosine,
+    };
+    let row_count = 300usize;
+    let mut records = BTreeMap::new();
+    for idx in 0..row_count {
+        let key = format!("compat-{idx:04}");
+        let mut vector = vec![0.05_f32; schema.dimension];
+        vector[idx % schema.dimension] = 1.0;
+        records.insert(
+            key.clone(),
+            VersionedDocument {
+                sequence: (idx + 1) as u64,
+                document: crate::model::Document {
+                    key,
+                    vector,
+                    metadata: BTreeMap::from([("kind".into(), serde_json::json!(idx % 3))]),
+                    text: None,
+                },
+            },
+        );
+    }
+
+    let budget = BuildPageBudget::new(64 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+    let training_budget =
+        BuildCentroidTrainingBudget::new(64 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+    let centroids = CentroidBuild {
+        cpu: Arc::new(tokio::sync::Semaphore::new(2)),
+        training_budget,
+        encoding: Some(CompactEncoding::ExRaBitQ4),
+        local_rerank: true,
+        bundle_profile: None,
+        scaled: None,
+        hierarchical_ivf: Some(HierarchicalBuildConfig {
+            options: s3v_index::HierarchicalTrainingOptions {
+                l0_clusters: 1,
+                l1_per_l0: 1,
+                samples_per_centroid: 64,
+                colocated_max_bytes: None,
+                ..s3v_index::HierarchicalTrainingOptions::default()
+            },
+            spill_dir: None,
+            max_l1_delta_segments: 0,
+            columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+        }),
+    };
+
+    let cp_obj = save_vector_checkpoint_with_options(
+        &store,
+        &id,
+        &crate::model::Snapshot {
+            cursor: row_count as u64,
+            schema: schema.clone(),
+            wal_floor: 0,
+            slot_cut: None,
+            manifest: None,
+            wal: vec![],
+        },
+        &BTreeSet::new(),
+        records.clone(),
+        &budget,
+        Some(centroids),
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("checkpoint");
+
+    let cp_raw: Checkpoint = decode(&store.get(&cp_obj).await.unwrap()).unwrap();
+    let dir = cp_raw.hierarchical_ivf.as_ref().unwrap();
+    let part_prefix = hierarchical_ivf::partition_prefix(&dir.l1_partitions[0]).unwrap();
+    let raw_part_bytes = store.get(&dir.l1_partitions[0]).await.unwrap();
+    let valid_part: hierarchical_ivf::L1PartitionDir = decode(&raw_part_bytes).unwrap();
+    assert!(valid_part.posting_filters.is_some());
+    assert!(!valid_part.clusters[0].rerank_range_descriptors.is_empty());
+
+    // 1. Legacy JSON without `posting_filters` or `rerank_range_descriptors` deserializes,
+    //    validates, and queries cleanly.
+    let mut legacy_json: serde_json::Value = serde_json::from_slice(&raw_part_bytes).unwrap();
+    legacy_json
+        .as_object_mut()
+        .unwrap()
+        .remove("posting_filters");
+    for cluster in legacy_json["clusters"].as_array_mut().unwrap() {
+        cluster
+            .as_object_mut()
+            .unwrap()
+            .remove("rerank_range_descriptors");
+    }
+    let legacy_bytes = serde_json::to_vec(&legacy_json).unwrap();
+    let legacy_part: hierarchical_ivf::L1PartitionDir = decode(&legacy_bytes).unwrap();
+    assert!(legacy_part.posting_filters.is_none());
+    assert!(legacy_part.clusters[0].rerank_range_descriptors.is_empty());
+    let mut legacy_dir = dir.clone();
+    legacy_dir.l1_partition_leaf_counts.clear();
+    hierarchical_ivf::validate_l1_partition(&legacy_part, part_prefix, &schema, &legacy_dir, 0)
+        .unwrap();
+    // Tampered persisted leaf count fails closed with Error::Corrupt.
+    assert!(matches!(
+        hierarchical_ivf::validate_l1_partition(&legacy_part, part_prefix, &schema, dir, 0),
+        Err(Error::Corrupt(_))
+    ));
+
+    // 2. Tampered rerank_range_descriptors fail closed with Error::Corrupt.
+    let orig_desc = valid_part.clusters[0].rerank_range_descriptors[0]
+        .as_ref()
+        .unwrap();
+    let mut bad_encoded = valid_part.clone();
+    bad_encoded.clusters[0].rerank_range_descriptors[0] = Some(
+        s3v_format::EnvelopeRangeDescriptor::from_verified_header(
+            orig_desc.encoded_bytes() + 1,
+            orig_desc.plaintext_bytes(),
+            orig_desc.object_sha256(),
+            orig_desc.header_bytes(),
+        )
+        .unwrap(),
+    );
+    assert!(matches!(
+        hierarchical_ivf::validate_l1_partition(&bad_encoded, part_prefix, &schema, dir, 0),
+        Err(Error::Corrupt(_))
+    ));
+
+    let mut bad_sha = valid_part.clone();
+    let mut flipped_sha = orig_desc.object_sha256();
+    flipped_sha[0] ^= 0xff;
+    bad_sha.clusters[0].rerank_range_descriptors[0] = Some(
+        s3v_format::EnvelopeRangeDescriptor::from_verified_header(
+            orig_desc.encoded_bytes(),
+            orig_desc.plaintext_bytes(),
+            flipped_sha,
+            orig_desc.header_bytes(),
+        )
+        .unwrap(),
+    );
+    assert!(matches!(
+        hierarchical_ivf::validate_l1_partition(&bad_sha, part_prefix, &schema, dir, 0),
+        Err(Error::Corrupt(_))
+    ));
+
+    let mut bad_plaintext = valid_part.clone();
+    bad_plaintext.clusters[0].rerank_range_descriptors[0] = Some(
+        s3v_format::EnvelopeRangeDescriptor::from_verified_header(
+            orig_desc.encoded_bytes(),
+            orig_desc.plaintext_bytes() + 1,
+            orig_desc.object_sha256(),
+            orig_desc.header_bytes(),
+        )
+        .unwrap(),
+    );
+    assert!(matches!(
+        hierarchical_ivf::validate_l1_partition(&bad_plaintext, part_prefix, &schema, dir, 0),
+        Err(Error::Corrupt(_))
+    ));
+
+    let mut bad_len = valid_part.clone();
+    bad_len.clusters[0].rerank_range_descriptors.push(None);
+    assert!(matches!(
+        hierarchical_ivf::validate_l1_partition(&bad_len, part_prefix, &schema, dir, 0),
+        Err(Error::Corrupt(_))
+    ));
+
+    // 3. Corrupt posting_filters layout_sha256 or corrupted payload fails closed in load_posting_filters.
+    let manifest_ref = ManifestRef {
+        format_version: TREE_MANIFEST_VERSION,
+        generation: 1,
+        indexed_through: row_count as u64,
+        object: cp_obj.clone(),
+    };
+    let query_store = crate::storage::query::RootQueryStore::new(&store);
+    let view = protected_view::RootCheckpointFactory
+        .open_view(&query_store, &id, &schema, &manifest_ref)
+        .await
+        .unwrap();
+    let l1_loaded = view
+        .load_hierarchical_l1_partition(&query_store, 0)
+        .await
+        .unwrap();
+    let pf_loaded = view
+        .load_posting_filters(&query_store, &l1_loaded)
+        .await
+        .unwrap()
+        .expect("valid posting filter index loads");
+    assert_eq!(pf_loaded.row_count(), row_count as u32);
+
+    let mut tampered_part = (*l1_loaded).clone();
+    tampered_part
+        .posting_filters
+        .as_mut()
+        .unwrap()
+        .layout_sha256[0] ^= 0xff;
+    assert!(matches!(
+        view.load_posting_filters(&query_store, &tampered_part)
+            .await,
+        Err(s3v_query::QueryError::Corrupt(_))
+    ));
+
+    let alt_store =
+        crate::storage::ObjectStoreBlob::new(Arc::new(object_store::memory::InMemory::new()));
+    let mut bad_payload_part = (*l1_loaded).clone();
+    let bad_pf_key = format!("{part_prefix}/l1-filters/0");
+    let bad_pf_obj = alt_store
+        .put(
+            &bad_pf_key,
+            Bytes::from_static(b"NOT_A_VALID_POSTING_FILTER"),
+        )
+        .await
+        .unwrap();
+    let bad_pf = bad_payload_part.posting_filters.as_mut().unwrap();
+    bad_pf.object = bad_pf_obj;
+    bad_pf.plaintext_bytes = 26;
+    let alt_query_store = crate::storage::query::RootQueryStore::new(&alt_store);
+    assert!(matches!(
+        view.load_posting_filters(&alt_query_store, &bad_payload_part)
+            .await,
+        Err(s3v_query::QueryError::Corrupt(_))
+    ));
+
+    // 4. finalize_l1_partition_dir enforces 128 KiB descriptor budget and drops descriptors before
+    //    filter_hints while never dropping posting_filters.
+    let big_header = Bytes::from(vec![0x5a_u8; 4096]);
+    let big_desc = s3v_format::EnvelopeRangeDescriptor::from_verified_header(
+        100_000, 90_000, [0x11; 32], big_header,
+    )
+    .unwrap();
+    let pf_orig = valid_part.posting_filters.clone().unwrap();
+    let mut budgeted_clusters = Vec::new();
+    for i in 0..40usize {
+        let mut c = valid_part.clusters[0].clone();
+        c.rerank_range_descriptors = vec![Some(big_desc.clone())];
+        c.pages[0].key = format!("{part_prefix}/l1-postings/0/{i}/0");
+        c.rerank_pages[0].key = format!("{part_prefix}/l1-rerank/0/{i}/0");
+        budgeted_clusters.push(c);
+    }
+    let finalized_budget = hierarchical_ivf::finalize_l1_partition_dir(
+        0,
+        valid_part.l1_centers.clone(),
+        budgeted_clusters,
+        Some(pf_orig.clone()),
+    )
+    .unwrap();
+    let decoded_budget: hierarchical_ivf::L1PartitionDir = decode(&finalized_budget).unwrap();
+    assert_eq!(decoded_budget.posting_filters.as_ref(), Some(&pf_orig));
+    let kept_count = decoded_budget
+        .clusters
+        .iter()
+        .filter(|c| c.rerank_range_descriptors.iter().any(Option::is_some))
+        .count();
+    let kept_est_bytes: usize = decoded_budget
+        .clusters
+        .iter()
+        .flat_map(|c| c.rerank_range_descriptors.iter().flatten())
+        .map(s3v_format::EnvelopeRangeDescriptor::estimated_json_bytes)
+        .sum();
+    assert!(kept_count > 0 && kept_count < 40);
+    assert!(kept_est_bytes <= hierarchical_ivf::MAX_L1_DIR_RANGE_DESCRIPTOR_BYTES);
+    assert!(
+        decoded_budget
+            .clusters
+            .iter()
+            .skip(kept_count)
+            .all(|c| c.rerank_range_descriptors.is_empty()),
+        "trimmed clusters must collapse all-None descriptors to empty Vec"
+    );
+
+    // Build a directory > 1 MiB where dropping descriptors brings it under 1 MiB while keeping filter_hints.
+    let large_hints = s3v_index::centroid_blocks::ClusterFilterHints {
+        row_count: 100,
+        fields: (0..40)
+            .map(|field_idx| {
+                (
+                    format!("hint_field_{field_idx:02}_{}", "h".repeat(160)),
+                    s3v_index::centroid_blocks::ClusterFieldHint::default(),
+                )
+            })
+            .collect(),
+        fields_truncated: false,
+    };
+    let mut priority_clusters = Vec::new();
+    for i in 0..102usize {
+        let mut c = valid_part.clusters[0].clone();
+        c.filter_hints = Some(large_hints.clone());
+        c.rerank_range_descriptors = if i < 20 {
+            vec![Some(big_desc.clone())]
+        } else {
+            Vec::new()
+        };
+        priority_clusters.push(c);
+    }
+    let full_probe_bytes = serde_json::to_vec(&hierarchical_ivf::L1PartitionDir {
+        l0: 0,
+        l1_centers: valid_part.l1_centers.clone(),
+        clusters: priority_clusters.clone(),
+        posting_filters: Some(pf_orig.clone()),
+    })
+    .unwrap();
+    let no_desc_probe = serde_json::to_vec(&hierarchical_ivf::L1PartitionDir {
+        l0: 0,
+        l1_centers: valid_part.l1_centers.clone(),
+        clusters: priority_clusters
+            .iter()
+            .cloned()
+            .map(|mut c| {
+                c.rerank_range_descriptors.clear();
+                c
+            })
+            .collect(),
+        posting_filters: Some(pf_orig.clone()),
+    })
+    .unwrap();
+    assert!(full_probe_bytes.len() > MAX_BATCH_BYTES);
+    assert!(no_desc_probe.len() <= MAX_BATCH_BYTES);
+    let finalized_priority = hierarchical_ivf::finalize_l1_partition_dir(
+        0,
+        valid_part.l1_centers.clone(),
+        priority_clusters.clone(),
+        Some(pf_orig.clone()),
+    )
+    .unwrap();
+    assert!(finalized_priority.len() <= MAX_BATCH_BYTES);
+    let decoded_priority: hierarchical_ivf::L1PartitionDir = decode(&finalized_priority).unwrap();
+    assert_eq!(decoded_priority.posting_filters.as_ref(), Some(&pf_orig));
+    assert!(
+        decoded_priority
+            .clusters
+            .iter()
+            .all(|c| c.rerank_range_descriptors.is_empty()),
+        "descriptors must be dropped first under 1 MiB pressure"
+    );
+    assert!(
+        decoded_priority
+            .clusters
+            .iter()
+            .all(|c| c.filter_hints.is_some()),
+        "filter_hints must be retained when dropping descriptors fits within 1 MiB"
+    );
+
+    // When even without descriptors the directory exceeds 1 MiB, filter_hints are dropped next
+    // while committed posting_filters are still preserved.
+    let mut larger_clusters = priority_clusters;
+    for _ in 0..18 {
+        let mut c = valid_part.clusters[0].clone();
+        c.filter_hints = Some(large_hints.clone());
+        larger_clusters.push(c);
+    }
+    let finalized_hints_dropped = hierarchical_ivf::finalize_l1_partition_dir(
+        0,
+        valid_part.l1_centers.clone(),
+        larger_clusters,
+        Some(pf_orig.clone()),
+    )
+    .unwrap();
+    assert!(finalized_hints_dropped.len() <= MAX_BATCH_BYTES);
+    let decoded_hints_dropped: hierarchical_ivf::L1PartitionDir =
+        decode(&finalized_hints_dropped).unwrap();
+    assert_eq!(
+        decoded_hints_dropped.posting_filters.as_ref(),
+        Some(&pf_orig),
+        "committed posting_filters ref must never be dropped"
+    );
+    assert!(
+        decoded_hints_dropped
+            .clusters
+            .iter()
+            .all(|c| c.rerank_range_descriptors.is_empty() && c.filter_hints.is_none())
+    );
+
+    // 5. Conflicting duplicate reference identity fails closed in collect_all_references.
+    let mut conflict_dir = dir.clone();
+    let mut bad_l0_center = dir.l0_centers[0].clone();
+    bad_l0_center.bytes += 1;
+    conflict_dir.l0_centers.push(bad_l0_center);
+    assert!(matches!(
+        hierarchical_ivf::collect_all_references(&store, part_prefix, &schema, &conflict_dir).await,
+        Err(Error::Corrupt(_))
+    ));
+}
+
+#[tokio::test]
+async fn delta_checkpoints_preserve_reused_posting_filter_sidecars_across_multiple_deltas() {
+    use crate::{metrics::Metrics, model::ManifestRef};
+    use s3v_filter::Filter;
+    use std::sync::Arc;
+
+    let store =
+        crate::storage::ObjectStoreBlob::new(Arc::new(object_store::memory::InMemory::new()));
+    let id = IndexId {
+        tenant: "tenant-delta-pf".into(),
+        index: "idx-delta-pf".into(),
+    };
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 8,
+        metric: crate::model::Metric::Euclidean,
+    };
+
+    let mut records = BTreeMap::new();
+    let mut seq = 0u64;
+    for group in 0..2usize {
+        for idx in 0..80usize {
+            seq += 1;
+            let key = format!("dpf-g{group}-{idx:03}");
+            let mut vector = vec![0.0_f32; schema.dimension];
+            vector[group * 2] = 10.0 + (idx as f32) * 0.01;
+            vector[group * 2 + 1] = ((idx % 7) as f32) * 0.1;
+            let tag = if idx % 5 == 0 { "hot" } else { "cold" };
+            records.insert(
+                key.clone(),
+                VersionedDocument {
+                    sequence: seq,
+                    document: crate::model::Document {
+                        key,
+                        vector,
+                        metadata: BTreeMap::from([
+                            ("group".into(), serde_json::json!(group)),
+                            ("tag".into(), serde_json::json!(tag)),
+                            ("rank".into(), serde_json::json!(idx as i64)),
+                        ]),
+                        text: None,
+                    },
+                },
+            );
+        }
+    }
+    let base_cursor = seq;
+
+    let budget = BuildPageBudget::new(64 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+    let training_budget =
+        BuildCentroidTrainingBudget::new(64 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+    let build_cfg = || CentroidBuild {
+        cpu: Arc::new(tokio::sync::Semaphore::new(2)),
+        training_budget: training_budget.clone(),
+        encoding: Some(CompactEncoding::ExRaBitQ4),
+        local_rerank: true,
+        bundle_profile: None,
+        scaled: None,
+        hierarchical_ivf: Some(HierarchicalBuildConfig {
+            options: s3v_index::HierarchicalTrainingOptions {
+                target_posting_bytes: 512,
+                l0_clusters: 2,
+                l1_per_l0: 2,
+                samples_per_centroid: 64,
+                colocated_max_bytes: None,
+                ..s3v_index::HierarchicalTrainingOptions::default()
+            },
+            spill_dir: None,
+            max_l1_delta_segments: 4,
+            columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+        }),
+    };
+
+    let base_manifest_obj = save_vector_checkpoint_with_options(
+        &store,
+        &id,
+        &crate::model::Snapshot {
+            cursor: base_cursor,
+            schema: schema.clone(),
+            wal_floor: 0,
+            slot_cut: None,
+            manifest: None,
+            wal: vec![],
+        },
+        &BTreeSet::new(),
+        records.clone(),
+        &budget,
+        Some(build_cfg()),
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("base hierarchical checkpoint");
+
+    let base_cp: Checkpoint = decode(&store.get(&base_manifest_obj).await.unwrap()).unwrap();
+    let base_dir = base_cp.hierarchical_ivf.as_ref().unwrap();
+    assert!(
+        base_dir.l1_partition_watermarks.is_empty(),
+        "initial full build should have empty l1_partition_watermarks"
+    );
+    for l0 in 0..base_dir.l0_count {
+        let part: hierarchical_ivf::L1PartitionDir =
+            decode(&store.get(&base_dir.l1_partitions[l0]).await.unwrap()).unwrap();
+        assert!(
+            part.posting_filters.is_some(),
+            "base L0 partition {l0} must carry posting_filters"
+        );
+    }
+
+    // Delta 1: delete a hot base doc, demote a hot base doc to cold, promote a cold base doc to hot,
+    // and insert a brand new hot doc.
+    let mut delta1_changed = BTreeSet::new();
+    let mut delta1_upserts = BTreeMap::new();
+
+    let deleted_key_1 = "dpf-g0-000".to_string();
+    records.remove(&deleted_key_1);
+    delta1_changed.insert(deleted_key_1);
+
+    seq += 1;
+    let demoted_key = "dpf-g0-005".to_string();
+    let mut demoted_doc = records[&demoted_key].clone();
+    demoted_doc.sequence = seq;
+    demoted_doc
+        .document
+        .metadata
+        .insert("tag".into(), serde_json::json!("cold"));
+    records.insert(demoted_key.clone(), demoted_doc.clone());
+    delta1_changed.insert(demoted_key.clone());
+    delta1_upserts.insert(demoted_key, demoted_doc);
+
+    seq += 1;
+    let promoted_key = "dpf-g1-001".to_string();
+    let mut promoted_doc = records[&promoted_key].clone();
+    promoted_doc.sequence = seq;
+    promoted_doc
+        .document
+        .metadata
+        .insert("tag".into(), serde_json::json!("hot"));
+    records.insert(promoted_key.clone(), promoted_doc.clone());
+    delta1_changed.insert(promoted_key.clone());
+    delta1_upserts.insert(promoted_key, promoted_doc);
+
+    seq += 1;
+    let inserted_key_1 = "dpf-delta1-new".to_string();
+    let inserted_doc_1 = VersionedDocument {
+        sequence: seq,
+        document: crate::model::Document {
+            key: inserted_key_1.clone(),
+            vector: vec![10.02, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            metadata: BTreeMap::from([
+                ("group".into(), serde_json::json!(0)),
+                ("tag".into(), serde_json::json!("hot")),
+                ("rank".into(), serde_json::json!(999)),
+            ]),
+            text: None,
+        },
+    };
+    records.insert(inserted_key_1.clone(), inserted_doc_1.clone());
+    delta1_changed.insert(inserted_key_1.clone());
+    delta1_upserts.insert(inserted_key_1, inserted_doc_1);
+
+    let delta1_cursor = seq;
+    let delta1_manifest_obj = save_vector_checkpoint_with_options(
+        &store,
+        &id,
+        &crate::model::Snapshot {
+            cursor: delta1_cursor,
+            schema: schema.clone(),
+            wal_floor: 0,
+            slot_cut: None,
+            manifest: Some(ManifestRef {
+                format_version: crate::model::FORMAT_VERSION,
+                generation: 1,
+                indexed_through: base_cursor,
+                object: base_manifest_obj.clone(),
+            }),
+            wal: vec![],
+        },
+        &delta1_changed,
+        delta1_upserts,
+        &budget,
+        Some(build_cfg()),
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("delta 1 checkpoint");
+
+    let cp1: Checkpoint = decode(&store.get(&delta1_manifest_obj).await.unwrap()).unwrap();
+    let deltas1 = cp1.delta_segments.as_ref().expect("delta 1 segments");
+    assert_eq!(deltas1.len(), 1);
+    assert_eq!(deltas1[0].base_through, base_cursor);
+    assert!(
+        cp1.hierarchical_ivf
+            .as_ref()
+            .unwrap()
+            .l1_partition_watermarks
+            .is_empty()
+    );
+
+    let filter_hot = Filter::Eq {
+        field: "tag".into(),
+        value: serde_json::json!("hot"),
+    };
+    let query_vec = vec![10.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+
+    // Cold and warm selective queries on delta 1 must match exact ground truth with zero Corrupt errors.
+    let expected_d1 = exact_filtered_keys(&records, &filter_hot);
+    let metrics_d1 = Arc::new(Metrics::default());
+    let shared_cache_d1 =
+        crate::query::snapshot::SnapshotCache::new(64 * 1024 * 1024, metrics_d1.clone());
+    let wal_budget_d1 =
+        crate::query::snapshot::decoded_wal_batch_budget(16 * 1024 * 1024, metrics_d1.clone())
+            .unwrap();
+    let workspace_d1 =
+        crate::query::snapshot::compact_workspace_budget(16 * 1024 * 1024, metrics_d1).unwrap();
+    for pass in ["cold", "warm"] {
+        let snapshot = crate::model::Snapshot {
+            cursor: delta1_cursor,
+            schema: schema.clone(),
+            wal_floor: delta1_cursor,
+            slot_cut: None,
+            manifest: Some(ManifestRef {
+                format_version: crate::model::FORMAT_VERSION,
+                generation: 2,
+                indexed_through: delta1_cursor,
+                object: delta1_manifest_obj.clone(),
+            }),
+            wal: vec![],
+        };
+        let (hits, _) = s3v_query::snapshot::with_hierarchical_l0_probes(4, async {
+            crate::query::snapshot::search_centroid_snapshot(
+                &store,
+                &id,
+                snapshot,
+                &shared_cache_d1,
+                &wal_budget_d1,
+                Arc::new(tokio::sync::Semaphore::new(4)),
+                &workspace_d1,
+                Some(512),
+                crate::query::CentroidQuery {
+                    vector: &query_vec,
+                    top_k: expected_d1.len().max(64),
+                    probes: 32,
+                    filter: Some(&filter_hot),
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap_or_else(|err| panic!("delta 1 {pass} filtered query failed: {err:?}"))
+        .expect("hierarchical search route");
+        let got: BTreeSet<String> = hits.into_iter().map(|h| h.key).collect();
+        assert_eq!(got, expected_d1, "delta 1 {pass} parity mismatch");
+    }
+
+    // Delta 2: delete another base doc in L0=1, update metadata on another, insert another matching doc.
+    let mut delta2_changed = BTreeSet::new();
+    let mut delta2_upserts = BTreeMap::new();
+
+    let deleted_key_2 = "dpf-g1-005".to_string();
+    records.remove(&deleted_key_2);
+    delta2_changed.insert(deleted_key_2);
+
+    seq += 1;
+    let promoted_key_2 = "dpf-g0-003".to_string();
+    let mut promoted_doc_2 = records[&promoted_key_2].clone();
+    promoted_doc_2.sequence = seq;
+    promoted_doc_2
+        .document
+        .metadata
+        .insert("tag".into(), serde_json::json!("hot"));
+    records.insert(promoted_key_2.clone(), promoted_doc_2.clone());
+    delta2_changed.insert(promoted_key_2.clone());
+    delta2_upserts.insert(promoted_key_2, promoted_doc_2);
+
+    seq += 1;
+    let inserted_key_2 = "dpf-delta2-new".to_string();
+    let inserted_doc_2 = VersionedDocument {
+        sequence: seq,
+        document: crate::model::Document {
+            key: inserted_key_2.clone(),
+            vector: vec![0.0, 0.0, 10.03, 0.05, 0.0, 0.0, 0.0, 0.0],
+            metadata: BTreeMap::from([
+                ("group".into(), serde_json::json!(1)),
+                ("tag".into(), serde_json::json!("hot")),
+                ("rank".into(), serde_json::json!(1000)),
+            ]),
+            text: None,
+        },
+    };
+    records.insert(inserted_key_2.clone(), inserted_doc_2.clone());
+    delta2_changed.insert(inserted_key_2.clone());
+    delta2_upserts.insert(inserted_key_2, inserted_doc_2);
+
+    let delta2_cursor = seq;
+    let delta2_manifest_obj = save_vector_checkpoint_with_options(
+        &store,
+        &id,
+        &crate::model::Snapshot {
+            cursor: delta2_cursor,
+            schema: schema.clone(),
+            wal_floor: 0,
+            slot_cut: None,
+            manifest: Some(ManifestRef {
+                format_version: crate::model::FORMAT_VERSION,
+                generation: 2,
+                indexed_through: delta1_cursor,
+                object: delta1_manifest_obj.clone(),
+            }),
+            wal: vec![],
+        },
+        &delta2_changed,
+        delta2_upserts,
+        &budget,
+        Some(build_cfg()),
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("delta 2 checkpoint");
+
+    let cp2: Checkpoint = decode(&store.get(&delta2_manifest_obj).await.unwrap()).unwrap();
+    let deltas2 = cp2.delta_segments.as_ref().expect("delta 2 segments");
+    assert_eq!(deltas2.len(), 2);
+    assert_eq!(deltas2[0].base_through, base_cursor);
+    assert_eq!(cp2.indexed_through, delta2_cursor);
+
+    let filter_group1_hot = Filter::And {
+        filters: vec![
+            Filter::Eq {
+                field: "group".into(),
+                value: serde_json::json!(1),
+            },
+            Filter::Eq {
+                field: "tag".into(),
+                value: serde_json::json!("hot"),
+            },
+        ],
+    };
+
+    let metrics_d2 = Arc::new(Metrics::default());
+    let shared_cache_d2 =
+        crate::query::snapshot::SnapshotCache::new(64 * 1024 * 1024, metrics_d2.clone());
+    let wal_budget_d2 =
+        crate::query::snapshot::decoded_wal_batch_budget(16 * 1024 * 1024, metrics_d2.clone())
+            .unwrap();
+    let workspace_d2 =
+        crate::query::snapshot::compact_workspace_budget(16 * 1024 * 1024, metrics_d2).unwrap();
+
+    for (label, filter) in [
+        ("tag=hot", &filter_hot),
+        ("group=1&tag=hot", &filter_group1_hot),
+    ] {
+        let expected = exact_filtered_keys(&records, filter);
+        for pass in ["cold", "warm"] {
+            let snapshot = crate::model::Snapshot {
+                cursor: delta2_cursor,
+                schema: schema.clone(),
+                wal_floor: delta2_cursor,
+                slot_cut: None,
+                manifest: Some(ManifestRef {
+                    format_version: crate::model::FORMAT_VERSION,
+                    generation: 3,
+                    indexed_through: delta2_cursor,
+                    object: delta2_manifest_obj.clone(),
+                }),
+                wal: vec![],
+            };
+            let (hits, _) = s3v_query::snapshot::with_hierarchical_l0_probes(4, async {
+                crate::query::snapshot::search_centroid_snapshot(
+                    &store,
+                    &id,
+                    snapshot,
+                    &shared_cache_d2,
+                    &wal_budget_d2,
+                    Arc::new(tokio::sync::Semaphore::new(4)),
+                    &workspace_d2,
+                    Some(512),
+                    crate::query::CentroidQuery {
+                        vector: &query_vec,
+                        top_k: expected.len().max(64),
+                        probes: 32,
+                        filter: Some(filter),
+                    },
+                )
+                .await
+            })
+            .await
+            .unwrap_or_else(|err| panic!("delta 2 {label} {pass} query failed: {err:?}"))
+            .expect("hierarchical search route");
+            let got: BTreeSet<String> = hits.into_iter().map(|h| h.key).collect();
+            assert_eq!(got, expected, "delta 2 {label} {pass} parity mismatch");
+        }
+    }
+}
+
+#[tokio::test]
+async fn incremental_hierarchical_l1_update_enforces_total_leaf_page_limit_including_reused_partitions()
+ {
+    use crate::metrics::Metrics;
+    use std::sync::Arc;
+
+    assert_eq!(
+        s3v_format::layout::MAX_HIERARCHICAL_TOTAL_PAGES,
+        s3v_format::layout::MAX_TREE_PACKED_RECORD_PAGES
+    );
+
+    let store =
+        crate::storage::ObjectStoreBlob::new(Arc::new(object_store::memory::InMemory::new()));
+    let id = IndexId {
+        tenant: "tenant-inc-limit".into(),
+        index: "idx-inc-limit".into(),
+    };
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 8,
+        metric: crate::model::Metric::Euclidean,
+    };
+
+    let mut records = BTreeMap::new();
+    let mut seq = 0u64;
+    for group in 0..4usize {
+        for idx in 0..32usize {
+            seq += 1;
+            let key = format!("lim-g{group}-{idx:03}");
+            let mut vector = vec![0.0_f32; schema.dimension];
+            vector[group * 2] = 20.0 + (idx as f32) * 0.01;
+            vector[group * 2 + 1] = ((idx % 4) as f32) * 0.1;
+            records.insert(
+                key.clone(),
+                VersionedDocument {
+                    sequence: seq,
+                    document: crate::model::Document {
+                        key,
+                        vector,
+                        metadata: BTreeMap::from([("group".into(), serde_json::json!(group))]),
+                        text: None,
+                    },
+                },
+            );
+        }
+    }
+    let base_cursor = seq;
+
+    let budget = BuildPageBudget::new(64 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+    let training_budget =
+        BuildCentroidTrainingBudget::new(64 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+    let centroids = CentroidBuild {
+        cpu: Arc::new(tokio::sync::Semaphore::new(2)),
+        training_budget,
+        encoding: Some(CompactEncoding::ExRaBitQ4),
+        local_rerank: true,
+        bundle_profile: None,
+        scaled: None,
+        hierarchical_ivf: Some(HierarchicalBuildConfig {
+            options: s3v_index::HierarchicalTrainingOptions {
+                target_posting_bytes: 512,
+                l0_clusters: 4,
+                l1_per_l0: 1,
+                samples_per_centroid: 64,
+                colocated_max_bytes: None,
+                ..s3v_index::HierarchicalTrainingOptions::default()
+            },
+            spill_dir: None,
+            max_l1_delta_segments: 0,
+            columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+        }),
+    };
+
+    let base_manifest_obj = save_vector_checkpoint_with_options(
+        &store,
+        &id,
+        &crate::model::Snapshot {
+            cursor: base_cursor,
+            schema: schema.clone(),
+            wal_floor: 0,
+            slot_cut: None,
+            manifest: None,
+            wal: vec![],
+        },
+        &BTreeSet::new(),
+        records.clone(),
+        &budget,
+        Some(centroids),
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("base checkpoint");
+
+    let base_cp: Checkpoint = decode(&store.get(&base_manifest_obj).await.unwrap()).unwrap();
+    let mut base_dir = base_cp.hierarchical_ivf.unwrap();
+    assert_eq!(base_dir.l0_count, 4);
+
+    // Pick a single L0 partition to mutate and convert one reused partition into a legacy
+    // partition (without posting_filters) so reused partitions are mixed legacy + sidecar.
+    let l0_centers = base_dir
+        .hydrate_l0_centers(&store, schema.dimension)
+        .await
+        .unwrap();
+    let target_doc = records["lim-g0-000"].clone();
+    let target_l0 =
+        s3v_index::rank_centers(schema.metric, &l0_centers, &target_doc.document.vector, 1)[0];
+    let legacy_reused_l0 = (target_l0 + 1) % base_dir.l0_count;
+    let legacy_ref = &base_dir.l1_partitions[legacy_reused_l0];
+    let mut legacy_part: hierarchical_ivf::L1PartitionDir =
+        decode(&store.get(legacy_ref).await.unwrap()).unwrap();
+    assert!(legacy_part.posting_filters.is_some());
+    let with_pf_count = hierarchical_ivf::l1_partition_leaf_page_count(&legacy_part).unwrap();
+    legacy_part.posting_filters = None;
+    let without_pf_count = hierarchical_ivf::l1_partition_leaf_page_count(&legacy_part).unwrap();
+    assert_eq!(
+        with_pf_count,
+        without_pf_count + 1,
+        "posting_filters sidecar must count as exactly 1 physical leaf page"
+    );
+
+    // Verify colocated clusters count once rather than double-counting rerank_pages.
+    let mut colocated_probe = legacy_part.clone();
+    colocated_probe.clusters[0].colocated_rerank = true;
+    colocated_probe.clusters[0].rerank_pages = colocated_probe.clusters[0].pages.clone();
+    let expected_delta = legacy_part.clusters[0].rerank_pages.len();
+    assert_eq!(
+        hierarchical_ivf::l1_partition_leaf_page_count(&colocated_probe).unwrap() + expected_delta,
+        without_pf_count
+    );
+
+    // Partition validation requires cluster page keys to share `partition_prefix(l1_partitions[l0])`,
+    // so overwrite the legacy partition dir in a fresh in-memory store with the same prefix.
+    let mem_mixed = Arc::new(object_store::memory::InMemory::new());
+    let mixed_store = crate::storage::ObjectStoreBlob::new(mem_mixed.clone());
+    // Re-populate mixed_store with all base objects, replacing legacy_reused_l0's dir with legacy_part.
+    let base_refs = hierarchical_ivf::collect_all_references(
+        &store,
+        hierarchical_ivf::partition_prefix(&base_dir.l1_partitions[0]).unwrap(),
+        &schema,
+        &base_dir,
+    )
+    .await
+    .unwrap();
+    for obj in &base_refs {
+        if obj.key == legacy_ref.key {
+            continue;
+        }
+        let bytes = store.get(obj).await.unwrap();
+        let _ = mixed_store.put(&obj.key, bytes).await.unwrap();
+    }
+    let legacy_dir_bytes = Bytes::from(serde_json::to_vec(&legacy_part).unwrap());
+    let new_legacy_ref = mixed_store
+        .put(&legacy_ref.key, legacy_dir_bytes)
+        .await
+        .unwrap();
+    base_dir.l1_partitions[legacy_reused_l0] = new_legacy_ref;
+    // Also test legacy directory without persisted l1_partition_leaf_counts AND modern directory
+    // with persisted l1_partition_leaf_counts.
+    let mut legacy_base_dir = base_dir.clone();
+    legacy_base_dir.l1_partition_leaf_counts.clear();
+    base_dir.l1_partition_leaf_counts[legacy_reused_l0] = without_pf_count as u32;
+
+    let mut reused_leaf_pages = 0usize;
+    for l0 in 0..base_dir.l0_count {
+        if l0 == target_l0 {
+            continue;
+        }
+        let part: hierarchical_ivf::L1PartitionDir =
+            decode(&mixed_store.get(&base_dir.l1_partitions[l0]).await.unwrap()).unwrap();
+        reused_leaf_pages += hierarchical_ivf::l1_partition_leaf_page_count(&part).unwrap();
+    }
+    assert!(reused_leaf_pages > 0);
+
+    let mut updated_doc = target_doc.clone();
+    updated_doc.sequence = base_cursor + 1;
+    updated_doc
+        .document
+        .metadata
+        .insert("group".into(), serde_json::json!(99));
+    let old_vectors =
+        BTreeMap::from([(target_doc.document.key.clone(), target_doc.document.vector)]);
+    let new_docs = BTreeMap::from([(updated_doc.document.key.clone(), updated_doc)]);
+    let cpu = Arc::new(tokio::sync::Semaphore::new(2));
+
+    // Measure exact total leaf pages (reused mixed legacy+sidecar + rewritten target_l0).
+    let probe_prefix = format!(
+        "v1/tenants/{}/indexes/{}/checkpoints/{}",
+        id.tenant,
+        id.index,
+        uuid::Uuid::new_v4()
+    );
+    let (probe_dir, _) = hierarchical_ivf::apply_incremental_l1_updates_with_page_limit(
+        &mixed_store,
+        &id,
+        &schema,
+        base_cursor + 1,
+        base_cursor,
+        &probe_prefix,
+        &base_dir,
+        cpu.clone(),
+        old_vectors.clone(),
+        new_docs.clone(),
+        s3v_format::layout::MAX_HIERARCHICAL_TOTAL_PAGES,
+    )
+    .await
+    .unwrap()
+    .expect("incremental update must succeed under default limit");
+
+    let mut expected_total_leaf_pages = 0usize;
+    for l0 in 0..probe_dir.l0_count {
+        let part: hierarchical_ivf::L1PartitionDir =
+            decode(&mixed_store.get(&probe_dir.l1_partitions[l0]).await.unwrap()).unwrap();
+        expected_total_leaf_pages += hierarchical_ivf::l1_partition_leaf_page_count(&part).unwrap();
+    }
+    assert!(expected_total_leaf_pages > reused_leaf_pages);
+
+    // 1. At exact limit (== expected_total_leaf_pages): succeeds for both modern (persisted counts)
+    //    and legacy (empty l1_partition_leaf_counts) directories.
+    for (mode, dir_input) in [("modern", &base_dir), ("legacy", &legacy_base_dir)] {
+        let exact_prefix = format!(
+            "v1/tenants/{}/indexes/{}/checkpoints/{}",
+            id.tenant,
+            id.index,
+            uuid::Uuid::new_v4()
+        );
+        let exact_res = hierarchical_ivf::apply_incremental_l1_updates_with_page_limit(
+            &mixed_store,
+            &id,
+            &schema,
+            base_cursor + 1,
+            base_cursor,
+            &exact_prefix,
+            dir_input,
+            cpu.clone(),
+            old_vectors.clone(),
+            new_docs.clone(),
+            expected_total_leaf_pages,
+        )
+        .await
+        .unwrap();
+        let (exact_dir, _) = exact_res.unwrap_or_else(|| {
+            panic!("{mode}: incremental update at exact total leaf page limit must succeed")
+        });
+        assert_eq!(exact_dir.l1_partition_leaf_counts.len(), base_dir.l0_count);
+        assert_eq!(
+            exact_dir
+                .l1_partition_leaf_counts
+                .iter()
+                .map(|&c| c as usize)
+                .sum::<usize>(),
+            expected_total_leaf_pages,
+            "{mode}: persisted leaf counts must sum to exact total leaf pages"
+        );
+
+        // 2. One page over limit (limit == expected_total_leaf_pages - 1): fails closed with
+        //    Capacity before publishing the rewritten L1 directory.
+        let over_prefix = format!(
+            "v1/tenants/{}/indexes/{}/checkpoints/{}",
+            id.tenant,
+            id.index,
+            uuid::Uuid::new_v4()
+        );
+        let over_res = hierarchical_ivf::apply_incremental_l1_updates_with_page_limit(
+            &mixed_store,
+            &id,
+            &schema,
+            base_cursor + 1,
+            base_cursor,
+            &over_prefix,
+            dir_input,
+            cpu.clone(),
+            old_vectors.clone(),
+            new_docs.clone(),
+            expected_total_leaf_pages - 1,
+        )
+        .await;
+        assert!(
+            matches!(over_res, Err(Error::Capacity(_))),
+            "{mode}: expected Error::Capacity when total leaf pages exceed limit by 1"
+        );
+        let unpublished_dir_path =
+            object_store::path::Path::from(format!("{over_prefix}/l1-dir/{target_l0}"));
+        assert!(
+            object_store::ObjectStoreExt::head(mem_mixed.as_ref(), &unpublished_dir_path)
+                .await
+                .is_err(),
+            "{mode}: rejected incremental update must not publish rewritten L1 directory"
+        );
+
+        // 3. Reused partitions alone exceeding limit also fails closed immediately with Capacity.
+        let reused_over_prefix = format!(
+            "v1/tenants/{}/indexes/{}/checkpoints/{}",
+            id.tenant,
+            id.index,
+            uuid::Uuid::new_v4()
+        );
+        let reused_over_res = hierarchical_ivf::apply_incremental_l1_updates_with_page_limit(
+            &mixed_store,
+            &id,
+            &schema,
+            base_cursor + 1,
+            base_cursor,
+            &reused_over_prefix,
+            dir_input,
+            cpu.clone(),
+            old_vectors.clone(),
+            new_docs.clone(),
+            reused_leaf_pages - 1,
+        )
+        .await;
+        assert!(
+            matches!(reused_over_res, Err(Error::Capacity(_))),
+            "{mode}: expected Error::Capacity when reused leaf pages alone exceed limit"
+        );
+    }
+}
+
+#[test]
+fn finalize_l1_partition_dir_enforces_exact_serialized_json_descriptor_budget() {
+    let prefix = "v1/tenants/t/indexes/i/checkpoints/00000000-0000-4000-8000-000000000001";
+    let dummy_sha = "a".repeat(64);
+    let l1_centers = vec![ObjectRef {
+        key: format!("{prefix}/l1-centers/0/0"),
+        sha256: dummy_sha.clone(),
+        bytes: 1024,
+    }];
+    let pf_ref = s3v_format::PostingFilterRef {
+        object: ObjectRef {
+            key: format!("{prefix}/l1-filters/0"),
+            sha256: dummy_sha.clone(),
+            bytes: 2048,
+        },
+        plaintext_bytes: 1024,
+        row_count: 100,
+        layout_sha256: [0x33; 32],
+    };
+
+    // Use 7-digit encoded/plaintext lengths and 200-byte header with interspersed None slots:
+    // estimated_json_bytes() undercounts the fixed fields + array wrapper + null slots so
+    // 256 descriptors fit under the old estimator while actual serialized JSON exceeds 128 KiB.
+    let desc = s3v_format::EnvelopeRangeDescriptor::from_verified_header(
+        1_000_000,
+        999_999,
+        [0x44; 32],
+        Bytes::from(vec![0xAB_u8; 200]),
+    )
+    .unwrap();
+    let per_desc_est = desc.estimated_json_bytes();
+    let cluster_count = hierarchical_ivf::MAX_L1_DIR_RANGE_DESCRIPTOR_BYTES / per_desc_est;
+    assert!(
+        cluster_count * per_desc_est <= hierarchical_ivf::MAX_L1_DIR_RANGE_DESCRIPTOR_BYTES,
+        "input must pass the legacy per-descriptor estimate"
+    );
+
+    let mut clusters = Vec::with_capacity(cluster_count);
+    for c_idx in 0..cluster_count {
+        let mut rerank_pages = Vec::new();
+        for slot in 0..4usize {
+            rerank_pages.push(ObjectRef {
+                key: format!("{prefix}/l1-rerank/0/{c_idx}/{slot}"),
+                sha256: dummy_sha.clone(),
+                bytes: 1_000_000,
+            });
+        }
+        clusters.push(centroid_blocks::Cluster {
+            center: Vec::new(),
+            pages: vec![ObjectRef {
+                key: format!("{prefix}/l1-postings/0/{c_idx}/0"),
+                sha256: dummy_sha.clone(),
+                bytes: 4096,
+            }],
+            encoding: Some(CompactEncoding::ExRaBitQ4),
+            rerank_pages,
+            filter_terms: None,
+            filter_hints: None,
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: vec![0],
+            rerank_range_descriptors: vec![None, Some(desc.clone()), None, None],
+        });
+    }
+
+    // Confirm untrimmed actual serialized delta strictly exceeds 128 KiB.
+    let untrimmed_with = serde_json::to_vec(&hierarchical_ivf::L1PartitionDir {
+        l0: 0,
+        l1_centers: l1_centers.clone(),
+        clusters: clusters.clone(),
+        posting_filters: Some(pf_ref.clone()),
+    })
+    .unwrap();
+    let untrimmed_without = serde_json::to_vec(&hierarchical_ivf::L1PartitionDir {
+        l0: 0,
+        l1_centers: l1_centers.clone(),
+        clusters: clusters
+            .iter()
+            .cloned()
+            .map(|mut c| {
+                c.rerank_range_descriptors.clear();
+                c
+            })
+            .collect(),
+        posting_filters: Some(pf_ref.clone()),
+    })
+    .unwrap();
+    assert!(
+        untrimmed_with.len() - untrimmed_without.len()
+            > hierarchical_ivf::MAX_L1_DIR_RANGE_DESCRIPTOR_BYTES,
+        "untrimmed directory must exceed 128 KiB actual serialized JSON descriptor delta"
+    );
+
+    let finalized =
+        hierarchical_ivf::finalize_l1_partition_dir(0, l1_centers, clusters, Some(pf_ref.clone()))
+            .unwrap();
+    let decoded: hierarchical_ivf::L1PartitionDir = decode(&finalized).unwrap();
+    assert_eq!(decoded.posting_filters.as_ref(), Some(&pf_ref));
+
+    let mut stripped = decoded.clone();
+    for c in &mut stripped.clusters {
+        c.rerank_range_descriptors.clear();
+    }
+    let without_desc = serde_json::to_vec(&stripped).unwrap();
+    let actual_descriptor_json_bytes = finalized.len() - without_desc.len();
+    assert!(
+        actual_descriptor_json_bytes <= hierarchical_ivf::MAX_L1_DIR_RANGE_DESCRIPTOR_BYTES,
+        "exact serialized descriptor JSON overhead ({actual_descriptor_json_bytes}) exceeded budget ({})",
+        hierarchical_ivf::MAX_L1_DIR_RANGE_DESCRIPTOR_BYTES
+    );
+
+    let kept_desc_count: usize = decoded
+        .clusters
+        .iter()
+        .flat_map(|c| c.rerank_range_descriptors.iter().flatten())
+        .count();
+    assert!(
+        kept_desc_count > 0 && kept_desc_count < cluster_count,
+        "expected partial trimming under exact serialized budget (kept={kept_desc_count}, total={cluster_count})"
+    );
+    assert!(
+        decoded
+            .clusters
+            .iter()
+            .skip(kept_desc_count)
+            .all(|c| c.rerank_range_descriptors.is_empty()),
+        "trimmed clusters must collapse all-None descriptor arrays to empty Vec"
+    );
+}
+
+struct StreamingL1DirTrackingStore {
+    inner: std::sync::Arc<dyn BlobStore>,
+    l1_dir_gets: std::sync::atomic::AtomicUsize,
+    active_l1_dir_gets: std::sync::atomic::AtomicUsize,
+    peak_active_l1_dir_gets: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for StreamingL1DirTrackingStore {
+    async fn put(&self, key: &str, bytes: Bytes) -> Result<ObjectRef> {
+        self.inner.put(key, bytes).await
+    }
+
+    async fn put_with_range_descriptor(
+        &self,
+        key: &str,
+        bytes: Bytes,
+    ) -> Result<crate::storage::UploadedObject> {
+        self.inner.put_with_range_descriptor(key, bytes).await
+    }
+
+    async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
+        if reference.key.contains("/l1-dir/") {
+            self.l1_dir_gets
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let active = self
+                .active_l1_dir_gets
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.peak_active_l1_dir_gets
+                .fetch_max(active, std::sync::atomic::Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            let result = self.inner.get(reference).await;
+            self.active_l1_dir_gets
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            result
+        } else {
+            self.inner.get(reference).await
+        }
+    }
+
+    async fn get_plaintext_ranges(
+        &self,
+        reference: &ObjectRef,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        self.inner.get_plaintext_ranges(reference, ranges).await
+    }
+
+    async fn get_plaintext_ranges_with_descriptor(
+        &self,
+        target: crate::storage::PlaintextRangeTarget<'_>,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        self.inner
+            .get_plaintext_ranges_with_descriptor(target, ranges)
+            .await
+    }
+
+    async fn delete(&self, id: &IndexId, reference: &ObjectRef) -> Result<()> {
+        self.inner.delete(id, reference).await
+    }
+}
+
+#[tokio::test]
+async fn legacy_incremental_update_streams_reused_directories_with_bounded_concurrency_and_early_exit()
+ {
+    use crate::metrics::Metrics;
+    use std::sync::Arc;
+
+    let id = IndexId {
+        tenant: "t-stream".into(),
+        index: "idx-stream".into(),
+    };
+    let schema = IndexSchema {
+        version: crate::model::FORMAT_VERSION,
+        dimension: 8,
+        metric: crate::model::Metric::Cosine,
+    };
+    let base_store: Arc<dyn BlobStore> = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let budget = BuildPageBudget::new(64 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+
+    let mut records = BTreeMap::new();
+    let mut seq = 1u64;
+    for group in 0..12usize {
+        for item in 0..12usize {
+            let mut vec = vec![0.05f32; schema.dimension];
+            vec[group % schema.dimension] = 1.0 + (group as f32) * 0.25;
+            vec[(group + 1) % schema.dimension] = 0.2 + (item as f32) * 0.01;
+            let key = format!("st-g{group:02}-{item:03}");
+            records.insert(
+                key.clone(),
+                VersionedDocument {
+                    sequence: seq,
+                    document: crate::model::Document {
+                        key,
+                        vector: vec,
+                        metadata: BTreeMap::from([("group".into(), serde_json::json!(group))]),
+                        text: None,
+                    },
+                },
+            );
+            seq += 1;
+        }
+    }
+    let base_cursor = seq - 1;
+
+    let training_budget =
+        BuildCentroidTrainingBudget::new(64 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+    let centroids = CentroidBuild {
+        cpu: Arc::new(tokio::sync::Semaphore::new(2)),
+        training_budget,
+        encoding: Some(CompactEncoding::ExRaBitQ4),
+        local_rerank: true,
+        bundle_profile: None,
+        scaled: None,
+        hierarchical_ivf: Some(HierarchicalBuildConfig {
+            options: s3v_index::HierarchicalTrainingOptions {
+                target_posting_bytes: 512,
+                l0_clusters: 12,
+                l1_per_l0: 1,
+                samples_per_centroid: 64,
+                colocated_max_bytes: None,
+                ..s3v_index::HierarchicalTrainingOptions::default()
+            },
+            spill_dir: None,
+            max_l1_delta_segments: 0,
+            columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+        }),
+    };
+
+    let base_manifest_obj = save_vector_checkpoint_with_options(
+        base_store.as_ref(),
+        &id,
+        &crate::model::Snapshot {
+            cursor: base_cursor,
+            schema: schema.clone(),
+            wal_floor: 0,
+            slot_cut: None,
+            manifest: None,
+            wal: vec![],
+        },
+        &BTreeSet::new(),
+        records.clone(),
+        &budget,
+        Some(centroids),
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("base checkpoint");
+
+    let base_cp: Checkpoint = decode(&base_store.get(&base_manifest_obj).await.unwrap()).unwrap();
+    let mut legacy_dir = base_cp.hierarchical_ivf.unwrap();
+    assert!(
+        legacy_dir.l0_count >= 10,
+        "expected at least 10 L0 partitions to exercise streaming early exit, got {}",
+        legacy_dir.l0_count
+    );
+    legacy_dir.l1_partition_leaf_counts.clear();
+
+    let target_doc = records["st-g00-000"].clone();
+    let mut updated_doc = target_doc.clone();
+    updated_doc.sequence = base_cursor + 1;
+    updated_doc
+        .document
+        .metadata
+        .insert("group".into(), serde_json::json!(999));
+    let old_vectors =
+        BTreeMap::from([(target_doc.document.key.clone(), target_doc.document.vector)]);
+    let new_docs = BTreeMap::from([(updated_doc.document.key.clone(), updated_doc)]);
+    let cpu = Arc::new(tokio::sync::Semaphore::new(2));
+
+    let tracking = StreamingL1DirTrackingStore {
+        inner: base_store.clone(),
+        l1_dir_gets: std::sync::atomic::AtomicUsize::new(0),
+        active_l1_dir_gets: std::sync::atomic::AtomicUsize::new(0),
+        peak_active_l1_dir_gets: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let reject_prefix = format!(
+        "v1/tenants/{}/indexes/{}/checkpoints/{}",
+        id.tenant,
+        id.index,
+        uuid::Uuid::new_v4()
+    );
+    let err = match hierarchical_ivf::apply_incremental_l1_updates_with_page_limit(
+        &tracking,
+        &id,
+        &schema,
+        base_cursor + 1,
+        base_cursor,
+        &reject_prefix,
+        &legacy_dir,
+        cpu.clone(),
+        old_vectors.clone(),
+        new_docs.clone(),
+        2,
+    )
+    .await
+    {
+        Err(err) => err,
+        Ok(_) => {
+            panic!(
+                "tight leaf-page cap must reject early while streaming legacy reused directories"
+            )
+        }
+    };
+    assert!(
+        matches!(err, Error::Capacity(_)),
+        "expected Error::Capacity, got {err:?}"
+    );
+    let early_gets = tracking
+        .l1_dir_gets
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let peak_active = tracking
+        .peak_active_l1_dir_gets
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        peak_active <= 4,
+        "legacy reused directory streaming must bound concurrent GETs to <= 4, saw {peak_active}"
+    );
+    assert!(
+        early_gets < legacy_dir.l0_count - 1,
+        "legacy reused directory streaming must fail fast before downloading all {} reused dirs (fetched {early_gets})",
+        legacy_dir.l0_count - 1
+    );
+
+    // Under a sufficient limit, streaming counts all reused partitions with bounded concurrency.
+    let tracking_ok = StreamingL1DirTrackingStore {
+        inner: base_store,
+        l1_dir_gets: std::sync::atomic::AtomicUsize::new(0),
+        active_l1_dir_gets: std::sync::atomic::AtomicUsize::new(0),
+        peak_active_l1_dir_gets: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let ok_prefix = format!(
+        "v1/tenants/{}/indexes/{}/checkpoints/{}",
+        id.tenant,
+        id.index,
+        uuid::Uuid::new_v4()
+    );
+    let (updated_dir, _) = hierarchical_ivf::apply_incremental_l1_updates_with_page_limit(
+        &tracking_ok,
+        &id,
+        &schema,
+        base_cursor + 1,
+        base_cursor,
+        &ok_prefix,
+        &legacy_dir,
+        cpu,
+        old_vectors,
+        new_docs,
+        s3v_format::layout::MAX_HIERARCHICAL_TOTAL_PAGES,
+    )
+    .await
+    .unwrap()
+    .expect("incremental update must succeed under normal limit");
+    assert_eq!(
+        updated_dir.l1_partition_leaf_counts.len(),
+        legacy_dir.l0_count
+    );
+    assert!(
+        tracking_ok
+            .peak_active_l1_dir_gets
+            .load(std::sync::atomic::Ordering::SeqCst)
+            <= 4
+    );
 }

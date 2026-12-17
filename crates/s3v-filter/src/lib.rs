@@ -10,5 +10,5 @@ mod filter;
 pub use filter::{
     Filter, MAX_FILTER_DEPTH, MAX_FILTER_LIST_LEN, MAX_FILTER_NODES, MAX_ID_BYTES,
     MAX_METADATA_BYTES, ValidationError, compare_numbers, is_finite_scalar, matches,
-    validate_filter, validate_key,
+    matches_field_value, scalar_equals, validate_filter, validate_key,
 };
