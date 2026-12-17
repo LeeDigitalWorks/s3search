@@ -224,7 +224,7 @@ const HEDGE_TS_HALF_RANGE_U36: u64 = 1_u64 << (63 - HEDGE_EWMA_US_BITS);
 /// `ReadConsistency::Eventual` snapshot-pinned reads, never to `Strong` reads or mutable
 /// absence probes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct StragglerHedgeConfig {
+pub struct StragglerHedgeConfig {
     pub enabled: bool,
     pub min_hedge_delay: Duration,
     pub max_hedge_delay: Duration,
@@ -290,7 +290,8 @@ impl Default for StragglerHedgePolicy {
 }
 
 impl StragglerHedgePolicy {
-    pub(crate) fn new(config: StragglerHedgeConfig) -> Self {
+    pub(crate) fn new(mut config: StragglerHedgeConfig) -> Self {
+        config.max_hedge_delay = config.max_hedge_delay.max(config.min_hedge_delay);
         Self {
             config,
             created_at: Instant::now(),

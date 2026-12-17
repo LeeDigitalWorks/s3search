@@ -599,7 +599,7 @@ mod wave33_wave34_retention_and_coexistence {
 
     #[tokio::test]
     async fn mixed_16_and_1024_shard_indexes_coexist_with_preserved_routing_and_reads() {
-        assert_eq!(MAX_LOGICAL_SHARDS, 1024);
+        assert_eq!(MAX_LOGICAL_SHARDS, 4096);
 
         let backend = Arc::new(InMemory::new());
         let namespace = "wave33_mixed_16_1024";
@@ -769,7 +769,7 @@ mod wave33_wave34_retention_and_coexistence {
         assert_eq!(rec1024.shard_count(), MAX_LOGICAL_SHARDS);
         assert_eq!(rec1024.effective_shards().len(), MAX_LOGICAL_SHARDS);
 
-        let boundary_ordinals = [0usize, 511, 512, 1023];
+        let boundary_ordinals = [0usize, 511, 512, 1023, 4095];
         let mut boundary_keys = Vec::new();
         for &ord in &boundary_ordinals {
             let key = format!("s{ord}__boundary-doc");
@@ -865,7 +865,10 @@ mod wave33_wave34_retention_and_coexistence {
             }),
         )
         .await;
-        assert_eq!(got_1024["vectors"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            got_1024["vectors"].as_array().unwrap().len(),
+            all_1024_keys.len()
+        );
         for vec_entry in got_1024["vectors"].as_array().unwrap() {
             let key = vec_entry["key"].as_str().unwrap();
             if key != tagged_1024_key {
@@ -927,7 +930,7 @@ mod wave33_wave34_retention_and_coexistence {
         .await;
         assert_eq!(got_1024_after, got_1024);
         let got_1024_vectors = got_1024_after["vectors"].as_array().unwrap();
-        assert_eq!(got_1024_vectors.len(), 5);
+        assert_eq!(got_1024_vectors.len(), all_1024_keys.len());
         for (ord, key) in &boundary_keys {
             let expected_vec = [0.75, 0.25, (*ord as f32) / 1024.0, 0.5];
             assert_1024_key_payload(
@@ -1008,7 +1011,7 @@ mod wave33_wave34_retention_and_coexistence {
         )
         .await;
         let post_got_1024_vectors = post_got_1024["vectors"].as_array().unwrap();
-        assert_eq!(post_got_1024_vectors.len(), 9);
+        assert_eq!(post_got_1024_vectors.len(), post_all_1024_keys.len());
         for (ord, key) in &boundary_keys {
             let expected_vec = [0.5, 0.5, (*ord as f32) / 1024.0, 0.75];
             assert_1024_key_payload(

@@ -748,6 +748,7 @@ struct GlobalRerankPlan {
     per_shard_gather: usize,
     chunk_width: usize,
     shared_cutoff: Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
+    isolate_wave_cutoff: bool,
 }
 
 impl GlobalRerankPlan {
@@ -772,7 +773,13 @@ impl GlobalRerankPlan {
             per_shard_gather,
             chunk_width,
             shared_cutoff,
+            isolate_wave_cutoff: false,
         }
+    }
+
+    fn with_isolated_wave_cutoff(mut self, isolate: bool) -> Self {
+        self.isolate_wave_cutoff = isolate;
+        self
     }
 
     fn shared_cutoff(&self) -> Option<&Arc<s3v_query::snapshot::GlobalApproxCutoff>> {
@@ -784,7 +791,14 @@ impl GlobalRerankPlan {
         chunk_len: usize,
         filtered: bool,
     ) -> Arc<s3v_query::snapshot::GlobalRerankCoordinator> {
-        self.coordinator_with_cutoff(chunk_len, filtered, self.shared_cutoff.clone())
+        let cutoff = if self.isolate_wave_cutoff {
+            self.shared_cutoff
+                .as_ref()
+                .map(|shared| shared.snapshot_isolated())
+        } else {
+            self.shared_cutoff.clone()
+        };
+        self.coordinator_with_cutoff(chunk_len, filtered, cutoff)
     }
 
     fn coordinator_with_cutoff(
@@ -1040,6 +1054,7 @@ struct WaveTracker {
     completed_shards: usize,
     slowest_shard: Duration,
     quorum_or_straggler_ready: bool,
+    coordinator_done: bool,
     overlap_observed: bool,
 }
 
@@ -1082,6 +1097,7 @@ where
         completed_shards: 0,
         slowest_shard: Duration::ZERO,
         quorum_or_straggler_ready: false,
+        coordinator_done: false,
         overlap_observed: false,
     }
 }
@@ -1243,7 +1259,7 @@ where
             waves
                 .values()
                 .next()
-                .filter(|w| !w.quorum_or_straggler_ready)
+                .filter(|w| !w.quorum_or_straggler_ready && !w.coordinator_done)
                 .map(|w| Arc::clone(&w.coordinator))
         } else {
             None
@@ -1254,10 +1270,12 @@ where
                 biased;
                 res = active_futs.next() => res,
                 triggered = coord.wait_quorum_or_done() => {
-                    if triggered
-                        && let Some(earliest) = waves.values_mut().next()
-                    {
-                        earliest.quorum_or_straggler_ready = true;
+                    if let Some(earliest) = waves.values_mut().next() {
+                        if triggered {
+                            earliest.quorum_or_straggler_ready = true;
+                        } else {
+                            earliest.coordinator_done = true;
+                        }
                     }
                     continue;
                 }
@@ -1936,7 +1954,7 @@ fn active_hedge_policy(
     })
 }
 
-fn new_request_hedge_budget(
+pub(super) fn new_request_hedge_budget(
     engine: &Engine,
     consistency: ReadConsistency,
 ) -> Arc<std::sync::atomic::AtomicUsize> {
@@ -1944,6 +1962,24 @@ fn new_request_hedge_budget(
         active_hedge_policy(engine, consistency)
             .map_or(0, |policy| policy.max_hedges_per_request()),
     ))
+}
+
+fn publish_primary_cutoff(
+    shared_cutoff: Option<&Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
+    primary_coord: Option<&(usize, Arc<s3v_query::snapshot::GlobalRerankCoordinator>)>,
+) {
+    if let (Some(shared), Some((slot, coord))) = (shared_cutoff, primary_coord) {
+        coord.merge_slot_cutoff(*slot, shared);
+    }
+}
+
+fn publish_duplicate_cutoff(
+    shared_cutoff: Option<&Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
+    dup_isolated: Option<&Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
+) {
+    if let (Some(shared), Some(iso)) = (shared_cutoff, dup_isolated) {
+        shared.merge_from(iso);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1985,16 +2021,9 @@ async fn run_snapshot_shard_with_optional_hedge(
     };
 
     let shared_cutoff = plan_for_dup.and_then(|(plan, _)| plan.shared_cutoff());
-    let (primary_coord, primary_isolated) = match (coordinator, plan_for_dup, shared_cutoff) {
-        (Some((_, coord)), Some((plan, filtered)), Some(shared))
-            if coord.expected_shards() == 1 =>
-        {
-            let iso = shared.snapshot_isolated();
-            let isolated_coord = plan.coordinator_with_cutoff(1, filtered, Some(Arc::clone(&iso)));
-            (Some((0usize, isolated_coord)), Some(iso))
-        }
-        (coord, _, _) => (coord, None),
-    };
+    let primary_coord = coordinator
+        .as_ref()
+        .map(|(slot, coord)| (*slot, Arc::clone(coord)));
 
     let primary_fut = query_snapshot_once(
         engine,
@@ -2005,7 +2034,7 @@ async fn run_snapshot_shard_with_optional_hedge(
         filter,
         deadline,
         per_shard_rerank,
-        primary_coord,
+        coordinator,
     );
     tokio::pin!(primary_fut);
     let hedge_delay = policy.current_hedge_delay();
@@ -2014,9 +2043,7 @@ async fn run_snapshot_shard_with_optional_hedge(
         biased;
         res = &mut primary_fut => {
             let val = res?;
-            if let (Some(shared), Some(iso)) = (shared_cutoff, primary_isolated.as_deref()) {
-                shared.merge_from(iso);
-            }
+            publish_primary_cutoff(shared_cutoff, primary_coord.as_ref());
             val
         }
         () = tokio::time::sleep(hedge_delay) => {
@@ -2049,11 +2076,7 @@ async fn run_snapshot_shard_with_optional_hedge(
                         res = &mut primary_fut => {
                             match res {
                                 Ok(val) => {
-                                    if let (Some(shared), Some(iso)) =
-                                        (shared_cutoff, primary_isolated.as_deref())
-                                    {
-                                        shared.merge_from(iso);
-                                    }
+                                    publish_primary_cutoff(shared_cutoff, primary_coord.as_ref());
                                     val
                                 }
                                 Err(prim_err) => {
@@ -2061,11 +2084,10 @@ async fn run_snapshot_shard_with_optional_hedge(
                                         match dup_fut.await {
                                             Ok(val) => {
                                                 engine.metrics().observe_sharded_hedge_won();
-                                                if let (Some(shared), Some(iso)) =
-                                                    (shared_cutoff, dup_isolated.as_deref())
-                                                {
-                                                    shared.merge_from(iso);
-                                                }
+                                                publish_duplicate_cutoff(
+                                                    shared_cutoff,
+                                                    dup_isolated.as_ref(),
+                                                );
                                                 val
                                             }
                                             Err(_) => return Err(prim_err),
@@ -2080,21 +2102,16 @@ async fn run_snapshot_shard_with_optional_hedge(
                             match res {
                                 Ok(val) => {
                                     engine.metrics().observe_sharded_hedge_won();
-                                    if let (Some(shared), Some(iso)) =
-                                        (shared_cutoff, dup_isolated.as_deref())
-                                    {
-                                        shared.merge_from(iso);
-                                    }
+                                    publish_duplicate_cutoff(
+                                        shared_cutoff,
+                                        dup_isolated.as_ref(),
+                                    );
                                     val
                                 }
                                 Err(_) => {
                                     drop(hedge_guard);
                                     let val = primary_fut.await?;
-                                    if let (Some(shared), Some(iso)) =
-                                        (shared_cutoff, primary_isolated.as_deref())
-                                    {
-                                        shared.merge_from(iso);
-                                    }
+                                    publish_primary_cutoff(shared_cutoff, primary_coord.as_ref());
                                     val
                                 }
                             }
@@ -2104,21 +2121,13 @@ async fn run_snapshot_shard_with_optional_hedge(
                 super::wave_policy::HedgeAttemptOutcome::SuppressedPressure => {
                     engine.metrics().observe_sharded_hedge_suppressed_pressure();
                     let val = primary_fut.await?;
-                    if let (Some(shared), Some(iso)) =
-                        (shared_cutoff, primary_isolated.as_deref())
-                    {
-                        shared.merge_from(iso);
-                    }
+                    publish_primary_cutoff(shared_cutoff, primary_coord.as_ref());
                     val
                 }
                 super::wave_policy::HedgeAttemptOutcome::BudgetExhausted
                 | super::wave_policy::HedgeAttemptOutcome::Disabled => {
                     let val = primary_fut.await?;
-                    if let (Some(shared), Some(iso)) =
-                        (shared_cutoff, primary_isolated.as_deref())
-                    {
-                        shared.merge_from(iso);
-                    }
+                    publish_primary_cutoff(shared_cutoff, primary_coord.as_ref());
                     val
                 }
             }
@@ -2173,7 +2182,8 @@ async fn probe_vector_snapshots(
     let mut effective_raw_hits = 0usize;
     if should_use_global_rerank(target_len) {
         let filtered = filter.is_some();
-        let plan = GlobalRerankPlan::new(engine, target_len, top_k, filtered);
+        let plan = GlobalRerankPlan::new(engine, target_len, top_k, filtered)
+            .with_isolated_wave_cutoff(hedge_policy.is_some());
         let per_shard_gather = plan.per_shard_gather;
         let plan_ref = &plan;
         let hedge_ref = hedge_policy;
@@ -2587,6 +2597,35 @@ pub(super) async fn execute_native_query_sharded(
     facet_fields: Vec<String>,
     max_facet_buckets_per_field: usize,
 ) -> Result<(NativeQueryResponse, QueryMeterStats)> {
+    let request_hedge_budget = new_request_hedge_budget(&api.engine, consistency);
+    execute_native_query_sharded_with_budget(
+        api,
+        record,
+        snapshots,
+        consistency,
+        snapshot_age_ms,
+        request,
+        text_fields,
+        facet_fields,
+        max_facet_buckets_per_field,
+        &request_hedge_budget,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_native_query_sharded_with_budget(
+    api: &Api,
+    record: &IndexRecord,
+    snapshots: &[Snapshot],
+    consistency: ReadConsistency,
+    snapshot_age_ms: u64,
+    request: NativeQueryRequest,
+    text_fields: Option<BTreeMap<String, f64>>,
+    facet_fields: Vec<String>,
+    max_facet_buckets_per_field: usize,
+    request_hedge_budget: &std::sync::atomic::AtomicUsize,
+) -> Result<(NativeQueryResponse, QueryMeterStats)> {
     let engine = &api.engine;
     let need_facets = !facet_fields.is_empty();
     let need_docs =
@@ -2660,8 +2699,6 @@ pub(super) async fn execute_native_query_sharded(
                         async {
                             let prepared_vector = prepared.vector();
                             let initial_probed = targets.len();
-                            let request_hedge_budget =
-                                new_request_hedge_budget(engine, consistency);
                             let mut deferred_contexts = Vec::new();
                             let initial = probe_vector_snapshots(
                                 engine,
@@ -2672,7 +2709,7 @@ pub(super) async fn execute_native_query_sharded(
                                 consistency,
                                 deadline,
                                 &mut deferred_contexts,
-                                &request_hedge_budget,
+                                request_hedge_budget,
                             )
                             .boxed()
                             .await?;
@@ -2720,7 +2757,7 @@ pub(super) async fn execute_native_query_sharded(
                                         consistency,
                                         deadline,
                                         &mut deferred_contexts,
-                                        &request_hedge_budget,
+                                        request_hedge_budget,
                                     )
                                     .boxed()
                                     .await?;
@@ -3025,8 +3062,6 @@ pub(super) async fn execute_native_query_sharded(
                             if request.filter.is_some()
                                 && let Some(routed) = routed_indices.as_deref()
                             {
-                                let request_hedge_budget =
-                                    new_request_hedge_budget(engine, consistency);
                                 let mut ignored_age = 0u64;
                                 let mut planner = FilteredExpansionPlanner::new(
                                     api,
@@ -3059,7 +3094,7 @@ pub(super) async fn execute_native_query_sharded(
                                         consistency,
                                         deadline,
                                         &mut deferred_contexts,
-                                        &request_hedge_budget,
+                                        request_hedge_budget,
                                     )
                                     .boxed()
                                     .await?;
@@ -10765,8 +10800,8 @@ mod tests {
         async fn native_http_query_route_executes_straggler_hedge_and_reconciles_extra_work() {
             use crate::admission::{AdmissionConfig, LocalAdmission};
             use crate::api::auth::{BearerCredential, SigV4Verifier};
-            use crate::api::wave_policy::{StragglerHedgeConfig, StragglerHedgePolicy};
             use crate::api::{Api, ApiConfig, NativeApi, native_http};
+            use crate::config::server::{ConfigResolver, ServerConfig};
             use crate::policy::{
                 AllocationLease, BudgetClass, EffectivePolicy, Limits, TenantStatus, TierRef,
             };
@@ -10804,17 +10839,28 @@ mod tests {
                 seed: 7,
                 ..Default::default()
             };
-            let policy = Arc::new(StragglerHedgePolicy::new(StragglerHedgeConfig {
-                enabled: true,
-                min_hedge_delay: Duration::from_millis(15),
-                max_hedge_delay: Duration::from_millis(30),
-                ewma_multiplier_bps: 20_000,
-                ewma_half_life_ms: 2_000,
-                max_hedges_per_request: 1,
-                max_global_inflight_hedges: 4,
-                max_queue_delay: Duration::from_millis(5),
-                min_headroom_pct: 50,
-            }));
+            let server_cfg = ServerConfig::from_json_str(
+                r#"{
+                    "indexing": {
+                        "straggler_hedge": {
+                            "enabled": true,
+                            "min_hedge_delay_ms": 15,
+                            "max_hedge_delay_ms": 30,
+                            "ewma_multiplier_bps": 20000,
+                            "ewma_half_life_ms": 2000,
+                            "max_hedges_per_request": 1,
+                            "max_global_inflight_hedges": 4,
+                            "max_queue_delay_ms": 5,
+                            "min_headroom_pct": 50
+                        }
+                    }
+                }"#,
+            )
+            .expect("valid server config with straggler_hedge");
+            let empty_env = std::collections::BTreeMap::<String, String>::new();
+            let hedge_cfg = ConfigResolver::new(Some(&server_cfg), &empty_env)
+                .resolve_straggler_hedge_config()
+                .expect("resolved straggler hedge config");
             let hedged_engine = Arc::new(
                 Engine::with_limits(fixture.metadata.clone(), reader_blobs.clone(), limits)
                     .unwrap()
@@ -10825,7 +10871,7 @@ mod tests {
                     .with_centroid_probes(4)
                     .with_rabitq_compact_candidates(Some(24), true)
                     .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16))
-                    .with_straggler_hedge_policy(policy),
+                    .with_straggler_hedge_config(hedge_cfg),
             );
 
             let proc_id = uuid::Uuid::new_v4().to_string();
@@ -10950,6 +10996,467 @@ mod tests {
                     .remaining_units(fixture.principal.tenant(), BudgetClass::Query)
                     .unwrap(),
                 Some(98)
+            );
+            assert_eq!(admission.snapshot().unwrap().active_requests, 0);
+
+            let prom = String::from_utf8(api.metrics().encode_for_test().unwrap()).unwrap();
+            assert_eq!(stage_event_count(&prom, "hedge_launched"), 1);
+            assert_eq!(stage_event_count(&prom, "hedge_won"), 1);
+            assert!(prom.contains(r#"s3search_admission_reconcile_total{outcome="overrun"} 1"#));
+        }
+
+        #[test]
+        fn h1_current_thread_scheduler_makes_progress_when_stage_a_done_and_stage_b_gated() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("current_thread runtime");
+                let res = rt.block_on(async {
+                    let obj_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+                    let engine = Arc::new(
+                        Engine::with_limits(
+                            Arc::new(MemoryMetadata::new()),
+                            Arc::new(ObjectStoreBlob::new(obj_store)),
+                            EngineLimits {
+                                operations: 4,
+                                cpu_tasks: 4,
+                                background_operations: 2,
+                            },
+                        )
+                        .unwrap()
+                        .with_bounded_wave_overlap(true),
+                    );
+                    let plan = GlobalRerankPlan::new(&engine, 8, 3, false);
+                    let targets: Vec<usize> = (0..8).collect();
+                    let stage_a_done = Arc::new(AtomicUsize::new(0));
+                    let stage_b_entered = Arc::new(AtomicUsize::new(0));
+                    let stage_b_release = Arc::new(tokio::sync::Notify::new());
+                    let stage_b_notify = Arc::new(tokio::sync::Notify::new());
+                    let completed_shards = Arc::new(AtomicUsize::new(0));
+
+                    let entered_check = Arc::clone(&stage_b_entered);
+                    let notify_check = Arc::clone(&stage_b_notify);
+                    let release_handle = Arc::clone(&stage_b_release);
+                    let releaser = tokio::spawn(async move {
+                        while entered_check.load(Ordering::SeqCst) < 4 {
+                            notify_check.notified().await;
+                        }
+                        // Yield once on current_thread so run_coordinated_waves must reach
+                        // active_futs.next().await without spinning on wait_quorum_or_done().
+                        tokio::task::yield_now().await;
+                        release_handle.notify_waiters();
+                    });
+
+                    let mut payloads = Vec::new();
+                    let mut deferred = Vec::new();
+                    let mut scanned = 0u64;
+                    let mut raw_hits = 0usize;
+                    let sa_ref = &stage_a_done;
+                    let sb_entered_ref = &stage_b_entered;
+                    let sb_notify_ref = &stage_b_notify;
+                    let sb_release_ref = &stage_b_release;
+                    let done_ref = &completed_shards;
+
+                    run_coordinated_waves(
+                        &engine,
+                        targets,
+                        &plan,
+                        false,
+                        false,
+                        &mut payloads,
+                        &mut deferred,
+                        &mut scanned,
+                        &mut raw_hits,
+                        None,
+                        3,
+                        0,
+                        |slot, item, coord| {
+                            async move {
+                                // Complete Stage A coordinator submission/exit so pending_count == 0
+                                // for the first wave before entering the Stage B gate.
+                                s3v_query::snapshot::with_global_rerank_shard(
+                                    Arc::clone(&coord),
+                                    slot,
+                                    async {},
+                                )
+                                .await;
+                                sa_ref.fetch_add(1, Ordering::SeqCst);
+                                if item < 4 {
+                                    let released = sb_release_ref.notified();
+                                    tokio::pin!(released);
+                                    released.as_mut().enable();
+                                    sb_entered_ref.fetch_add(1, Ordering::SeqCst);
+                                    sb_notify_ref.notify_one();
+                                    released.await;
+                                }
+                                done_ref.fetch_add(1, Ordering::SeqCst);
+                                Ok((
+                                    IndexId {
+                                        tenant: "t".into(),
+                                        index: format!("s{item}"),
+                                    },
+                                    EngineVectorOutcome::HitsOnly(crate::engine::SearchResult {
+                                        cursor: 0,
+                                        hits: Vec::new(),
+                                    }),
+                                    None,
+                                    0,
+                                    Duration::from_millis(1),
+                                ))
+                            }
+                            .boxed()
+                        },
+                    )
+                    .await?;
+                    releaser.await.expect("releaser joins");
+                    assert_eq!(stage_a_done.load(Ordering::SeqCst), 8);
+                    assert_eq!(completed_shards.load(Ordering::SeqCst), 8);
+                    Ok::<_, Error>(())
+                });
+                let _ = tx.send(res);
+            });
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("current_thread scheduler must yield and complete without spinning")
+                .expect("coordinated waves succeed");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn h2_multi_shard_losing_primary_never_contaminates_shared_cutoff() {
+            let obj_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+            let engine = Arc::new(
+                Engine::with_limits(
+                    Arc::new(MemoryMetadata::new()),
+                    Arc::new(ObjectStoreBlob::new(obj_store)),
+                    EngineLimits {
+                        operations: 8,
+                        cpu_tasks: 8,
+                        background_operations: 2,
+                    },
+                )
+                .unwrap(),
+            );
+            let plan = GlobalRerankPlan::new(&engine, 6, 2, false).with_isolated_wave_cutoff(true);
+            let shared = plan.shared_cutoff().expect("shared cutoff enabled");
+            let coord = plan.coordinator(3, false);
+            assert_eq!(coord.expected_shards(), 3);
+
+            let s0 = IndexId {
+                tenant: "t".into(),
+                index: "s0".into(),
+            };
+            let s1 = IndexId {
+                tenant: "t".into(),
+                index: "s1".into(),
+            };
+            let s2 = IndexId {
+                tenant: "t".into(),
+                index: "s2".into(),
+            };
+            coord.set_slot_shard_id(0, &s0);
+            coord.set_slot_shard_id(1, &s1);
+            coord.set_slot_shard_id(2, &s2);
+
+            // Multi-shard coordinator finalizes all 3 primary slots; slot 0 has distance 0.05 (seq 111)
+            // which would displace all worse entries if primary contaminated shared_cutoff.
+            let (ok0, ok1, ok2) = tokio::join!(
+                coord.submit_test_candidate(0, 0.05, 111, true),
+                coord.submit_test_candidate(1, 0.25, 333, true),
+                coord.submit_test_candidate(2, 0.35, 444, true),
+            );
+            assert!(ok0 && ok1 && ok2);
+            assert!(
+                shared.snapshot_entries_for_test().is_empty(),
+                "coordinator finalization alone must not mutate shared_cutoff"
+            );
+
+            // Slot 0 stalls in Stage B and loses to a hedge duplicate returning (0.15, seq=222);
+            // slots 1 & 2 win as primaries.
+            let dup_iso = shared.snapshot_isolated();
+            let dup_coord = plan.coordinator_with_cutoff(1, false, Some(Arc::clone(&dup_iso)));
+            dup_coord.set_slot_shard_id(0, &s0);
+            assert!(dup_coord.submit_test_candidate(0, 0.15, 222, true).await);
+
+            publish_duplicate_cutoff(Some(shared), Some(&dup_iso));
+            publish_primary_cutoff(Some(shared), Some(&(1usize, Arc::clone(&coord))));
+            publish_primary_cutoff(Some(shared), Some(&(2usize, Arc::clone(&coord))));
+
+            let entries = shared.snapshot_entries_for_test();
+            assert_eq!(entries.len(), 3);
+            assert_eq!(entries[0].1, 222);
+            assert!((entries[0].0 - 0.15).abs() < 1e-12);
+            assert_eq!(entries[1].1, 333);
+            assert!((entries[1].0 - 0.25).abs() < 1e-12);
+            assert_eq!(entries[2].1, 444);
+            assert!((entries[2].0 - 0.35).abs() < 1e-12);
+            assert!(
+                entries.iter().all(|(_, seq, _)| *seq != 111),
+                "losing primary candidate seq=111 must never appear in shared_cutoff: {entries:?}"
+            );
+
+            // A failed primary slot in another multi-shard coordinator also leaves shared_cutoff clean.
+            let coord_next = plan.coordinator(2, false);
+            let s3 = IndexId {
+                tenant: "t".into(),
+                index: "s3".into(),
+            };
+            let s4 = IndexId {
+                tenant: "t".into(),
+                index: "s4".into(),
+            };
+            coord_next.set_slot_shard_id(0, &s3);
+            coord_next.set_slot_shard_id(1, &s4);
+            let (next0, next1) = tokio::join!(
+                coord_next.submit_test_candidate(0, 0.01, 555, true),
+                coord_next.submit_test_candidate(1, 0.50, 666, true),
+            );
+            assert!(next0 && next1);
+            // Slot 0 errors in Stage B before winning -> neither slot 0 nor failed data enters shared.
+            assert_eq!(shared.snapshot_entries_for_test(), entries);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn native_http_query_batch_route_enforces_batch_wide_hedge_budget_and_reconciles() {
+            use crate::admission::{AdmissionConfig, LocalAdmission};
+            use crate::api::auth::{BearerCredential, SigV4Verifier};
+            use crate::api::{Api, ApiConfig, NativeApi, native_http};
+            use crate::config::server::{ConfigResolver, ServerConfig};
+            use crate::policy::{
+                AllocationLease, BudgetClass, EffectivePolicy, Limits, TenantStatus, TierRef,
+            };
+            use axum::{
+                body::{Body, to_bytes},
+                http::Request,
+            };
+            use tower::ServiceExt;
+
+            let shard_count = 4usize;
+            let fixture = setup_cold_encrypted_sharded_fixture_named(
+                "tenant-http-batch-hedge",
+                "http-batch-ns",
+                NativeApi::DEFAULT_INDEX_NAME,
+                shard_count,
+                24,
+            )
+            .await;
+
+            let codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let reader_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(codec),
+            )));
+            let limits = EngineLimits {
+                operations: 16,
+                cpu_tasks: 16,
+                background_operations: 2,
+            };
+            let hier_opts = s3v_index::HierarchicalTrainingOptions {
+                target_posting_bytes: 256 * 1024,
+                l0_clusters: 1,
+                l1_per_l0: 1,
+                samples_per_centroid: 16,
+                colocated_max_bytes: None,
+                seed: 7,
+                ..Default::default()
+            };
+            let server_cfg = ServerConfig::from_json_str(
+                r#"{
+                    "indexing": {
+                        "straggler_hedge": {
+                            "enabled": true,
+                            "min_hedge_delay_ms": 200,
+                            "max_hedge_delay_ms": 250,
+                            "ewma_multiplier_bps": 20000,
+                            "ewma_half_life_ms": 2000,
+                            "max_hedges_per_request": 1,
+                            "max_global_inflight_hedges": 4,
+                            "max_queue_delay_ms": 5,
+                            "min_headroom_pct": 50
+                        }
+                    }
+                }"#,
+            )
+            .expect("valid server config with straggler_hedge");
+            let empty_env = std::collections::BTreeMap::<String, String>::new();
+            let hedge_cfg = ConfigResolver::new(Some(&server_cfg), &empty_env)
+                .resolve_straggler_hedge_config()
+                .expect("resolved straggler hedge config");
+            let hedged_engine = Arc::new(
+                Engine::with_limits(fixture.metadata.clone(), reader_blobs.clone(), limits)
+                    .unwrap()
+                    .with_vector_only_checkpoints(true)
+                    .with_checkpoint_cache_policy(64 * 1024 * 1024, false)
+                    .with_hierarchical_ivf(hier_opts)
+                    .unwrap()
+                    .with_centroid_probes(4)
+                    .with_rabitq_compact_candidates(Some(24), true)
+                    .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16))
+                    .with_straggler_hedge_config(hedge_cfg),
+            );
+
+            let proc_id = uuid::Uuid::new_v4().to_string();
+            let admission = Arc::new(
+                LocalAdmission::new(
+                    AdmissionConfig {
+                        cell: "hedge_batch_cell".into(),
+                        process: proc_id.clone(),
+                        tenants: vec![fixture.principal.tenant().to_owned()],
+                        tenant_foreground_concurrency: 4,
+                        tenant_maintenance_concurrency: 1,
+                        refresh_concurrency: 2,
+                        clock_uncertainty: Duration::from_secs(1),
+                    },
+                    Arc::new(NativeHttpHedgeZeroClock),
+                )
+                .unwrap(),
+            );
+            let attempt = admission
+                .begin_refresh(fixture.principal.tenant(), BudgetClass::Query)
+                .unwrap();
+            let mut pol_limits = Limits::development();
+            pol_limits.max_concurrency = 4;
+            pol_limits.budgets[BudgetClass::Query.index()].burst = 100;
+            pol_limits.budgets[BudgetClass::Query.index()].max_grant_units = 100;
+            admission
+                .install(
+                    &attempt,
+                    AllocationLease {
+                        allocation_id: attempt.allocation_id().into(),
+                        tenant: fixture.principal.tenant().to_owned(),
+                        cell: "hedge_batch_cell".into(),
+                        process: proc_id,
+                        budget: BudgetClass::Query,
+                        epoch: 1,
+                        policy_revision: 1,
+                        issued_at_ms: 60_000,
+                        expires_at_ms: 90_000,
+                        window: 1,
+                        units: 100,
+                        concurrency: 4,
+                        policy: EffectivePolicy {
+                            tenant: fixture.principal.tenant().to_owned(),
+                            revision: 1,
+                            tier: TierRef {
+                                tenant: None,
+                                id: "pro".into(),
+                                version: 1,
+                            },
+                            status: TenantStatus::Active,
+                            limits: pol_limits,
+                            revoked_access_keys: vec![],
+                            effective_by_ms: 30_000,
+                        },
+                    },
+                )
+                .unwrap();
+
+            let api = Arc::new(
+                Api::new(
+                    hedged_engine.clone(),
+                    fixture.catalog.clone(),
+                    ApiConfig {
+                        region: "us-east-1".into(),
+                        account_id: "000000000000".into(),
+                        writer_owner: "native-http-batch-hedge".into(),
+                    },
+                )
+                .unwrap()
+                .with_admission(admission.clone()),
+            );
+            let tok_secret = "s3s_live_httpbatchhedge_secret01".to_string();
+            let verifier = Arc::new(
+                SigV4Verifier::for_directory("us-east-1".into())
+                    .unwrap()
+                    .with_bearer_credentials(vec![BearerCredential::new(
+                        "httpbatchhedge".into(),
+                        tok_secret.clone(),
+                        fixture.principal.tenant().to_owned(),
+                    )])
+                    .unwrap(),
+            );
+            let router = native_http::router(api.clone(), verifier);
+
+            let mut query_vec = vec![0.0_f32; fixture.schema.dimension];
+            query_vec[0] = 0.01;
+            let body_json = serde_json::json!({
+                "consistency": "eventual",
+                "max_staleness_ms": 5000,
+                "queries": [
+                    { "mode": "vector", "vector": query_vec, "top_k": 3 },
+                    { "mode": "vector", "vector": query_vec, "top_k": 3 },
+                    { "mode": "vector", "vector": query_vec, "top_k": 3 }
+                ]
+            });
+
+            // Gate shard 0 primaries for all 3 batch items so only 1 item acquires the
+            // batch-wide max_hedges_per_request=1 budget while the other 2 items wait.
+            reader_blobs.range_gate_remaining.store(3, Ordering::SeqCst);
+            reader_blobs
+                .range_gate_entered_count
+                .store(0, Ordering::SeqCst);
+            *reader_blobs.range_gate_shard.lock().unwrap() = Some(fixture.shards[0].index.clone());
+
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/namespaces/http-batch-ns/queries")
+                .header("authorization", format!("Bearer {tok_secret}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body_json).unwrap()))
+                .unwrap();
+            let batch_task = tokio::spawn(async move { router.oneshot(req).await });
+
+            let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while reader_blobs.range_gate_entered_count.load(Ordering::SeqCst) < 3 {
+                assert!(
+                    tokio::time::Instant::now() < wait_deadline,
+                    "all 3 batch item primaries must enter shard 0 gate"
+                );
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            // Wait deterministically until the single batch-wide hedge duplicate launches and wins,
+            // plus a brief window for the other 2 gated items' hedge timers to hit BudgetExhausted.
+            let hedge_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let prom_mid = String::from_utf8(api.metrics().encode_for_test().unwrap()).unwrap();
+                if stage_event_count(&prom_mid, "hedge_won") >= 1 {
+                    assert_eq!(stage_event_count(&prom_mid, "hedge_launched"), 1);
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < hedge_deadline,
+                    "expected 1 batch-wide hedge to launch and win: {prom_mid}"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert!(
+                !batch_task.is_finished(),
+                "batch must wait on remaining gated items once batch-wide hedge budget=1 is spent"
+            );
+            reader_blobs.range_gate_release.notify_waiters();
+
+            let resp = tokio::time::timeout(Duration::from_secs(5), batch_task)
+                .await
+                .expect("HTTP batch query finishes once gated primaries release")
+                .unwrap()
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let resp_bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let resp_json: serde_json::Value = serde_json::from_slice(&resp_bytes).unwrap();
+            let results = resp_json["results"].as_array().expect("results array");
+            assert_eq!(results.len(), 3);
+            for item_res in results {
+                let hits = item_res["hits"].as_array().expect("hits array");
+                assert_eq!(hits.len(), 3);
+                assert!(hits.iter().any(|h| h["key"] == "s0-doc-0000"));
+            }
+
+            // 3 base batch query units + 1 batch-wide duplicate hedge attempt = 4 units (96 remaining).
+            assert_eq!(
+                admission
+                    .remaining_units(fixture.principal.tenant(), BudgetClass::Query)
+                    .unwrap(),
+                Some(96)
             );
             assert_eq!(admission.snapshot().unwrap().active_requests, 0);
 

@@ -4551,8 +4551,11 @@ impl AdmissionReconcileGuard {
 impl Drop for AdmissionReconcileGuard {
     fn drop(&mut self) {
         if !self.reconciled {
-            self.metrics
-                .observe_admission_cancelled_unreconciled(self.permit.estimated_units());
+            let uncompensated_units = self.permit.cancel_unreconciled();
+            self.metrics.observe_admission_cancelled_unreconciled(
+                self.permit.estimated_units(),
+                uncompensated_units,
+            );
         }
     }
 }
@@ -4640,7 +4643,7 @@ fn actual_s3v_work_units(
             let peek = serde_json::from_slice::<S3vQueryEstimatePeek>(request_body).ok();
             let filtered = peek.as_ref().is_some_and(|p| p.filter.is_some());
             let meta = peek.as_ref().is_some_and(|p| p.return_metadata);
-            let base = if filtered { 2u64 } else { 1u64 };
+            let base = if filtered { 4u64 } else { 1u64 };
             let hit_cost = hits_len.saturating_sub(10).div_ceil(25) as u64;
             let meta_cost = u64::from(meta && hits_len > 0);
             (base + hit_cost + meta_cost).clamp(1, 16)
@@ -5756,6 +5759,99 @@ mod admission_metrics_tests {
             prom_over
                 .contains(r#"s3search_admission_reconcile_units_total{kind="uncompensated"} 3"#)
         );
+    }
+
+    #[test]
+    fn admission_cancelled_unreconciled_overrun_records_uncompensated_metrics() {
+        use crate::admission::{AdmissionClock, AdmissionConfig, LocalAdmission};
+        use crate::policy::{
+            AllocationLease, BudgetClass, EffectivePolicy, Limits, TenantStatus, TierRef,
+        };
+
+        struct FixedZeroClock;
+        impl AdmissionClock for FixedZeroClock {
+            fn now(&self) -> Duration {
+                Duration::ZERO
+            }
+        }
+
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let admission = Arc::new(
+            LocalAdmission::new(
+                AdmissionConfig {
+                    cell: "cell_cancel".into(),
+                    process: uuid::Uuid::new_v4().to_string(),
+                    tenants: vec!["tenant_cancel".into()],
+                    tenant_foreground_concurrency: 4,
+                    tenant_maintenance_concurrency: 1,
+                    refresh_concurrency: 2,
+                    clock_uncertainty: Duration::from_secs(1),
+                },
+                Arc::new(FixedZeroClock),
+            )
+            .unwrap(),
+        );
+
+        let mut limits = Limits::development();
+        limits.max_concurrency = 4;
+        limits.budgets[BudgetClass::Query.index()].burst = 2;
+        limits.budgets[BudgetClass::Query.index()].max_grant_units = 2;
+        let attempt = admission
+            .begin_refresh("tenant_cancel", BudgetClass::Query)
+            .unwrap();
+        admission
+            .install(
+                &attempt,
+                AllocationLease {
+                    allocation_id: attempt.allocation_id().into(),
+                    tenant: "tenant_cancel".into(),
+                    cell: "cell_cancel".into(),
+                    process: admission.process().into(),
+                    budget: BudgetClass::Query,
+                    epoch: 1,
+                    policy_revision: 1,
+                    issued_at_ms: 60_000,
+                    expires_at_ms: 90_000,
+                    window: 1,
+                    units: 2,
+                    concurrency: 4,
+                    policy: EffectivePolicy {
+                        tenant: "tenant_cancel".into(),
+                        revision: 1,
+                        tier: TierRef {
+                            tenant: None,
+                            id: "std".into(),
+                            version: 1,
+                        },
+                        status: TenantStatus::Active,
+                        limits,
+                        revoked_access_keys: vec![],
+                        effective_by_ms: 30_000,
+                    },
+                },
+            )
+            .unwrap();
+        drop(attempt);
+
+        let permit = admission
+            .admit_estimated("tenant_cancel", Some("CRED_CANCEL"), BudgetClass::Query, 2)
+            .unwrap();
+        let guard = AdmissionReconcileGuard::new(permit, metrics.clone());
+        // Bucket is now 0 and debt_cap is 2; 5 extra units leave 3 uncompensated units.
+        guard.work_handle().charge_extra(5);
+        drop(guard);
+
+        let prom = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+        assert!(
+            prom.contains(
+                r#"s3search_admission_reconcile_total{outcome="cancelled_unreconciled"} 1"#
+            )
+        );
+        assert!(prom.contains(r#"s3search_admission_reconcile_units_total{kind="estimated"} 2"#));
+        assert!(
+            prom.contains(r#"s3search_admission_reconcile_units_total{kind="uncompensated"} 3"#)
+        );
+        assert_eq!(admission.snapshot().unwrap().active_requests, 0);
     }
 }
 

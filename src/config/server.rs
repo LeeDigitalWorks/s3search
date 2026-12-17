@@ -56,6 +56,14 @@ const DEFAULT_METERING_BATCH_SIZE: usize = 64;
 const MAX_METERING_BATCH_SIZE: usize = 4_096;
 const DEFAULT_METERING_QUEUE_CAPACITY: usize = 1_024;
 const MAX_METERING_QUEUE_CAPACITY: usize = 65_536;
+const STRAGGLER_HEDGE_MIN_DELAY_MS_RANGE: RangeInclusive<u64> = 1..=5_000;
+const STRAGGLER_HEDGE_MAX_DELAY_MS_RANGE: RangeInclusive<u64> = 1..=30_000;
+const STRAGGLER_HEDGE_EWMA_MULTIPLIER_BPS_RANGE: RangeInclusive<u32> = 10_000..=200_000;
+const STRAGGLER_HEDGE_EWMA_HALF_LIFE_MS_RANGE: RangeInclusive<u64> = 100..=60_000;
+const STRAGGLER_HEDGE_MAX_PER_REQUEST_RANGE: RangeInclusive<usize> = 1..=16;
+const STRAGGLER_HEDGE_MAX_GLOBAL_INFLIGHT_RANGE: RangeInclusive<usize> = 1..=256;
+const STRAGGLER_HEDGE_MAX_QUEUE_DELAY_MS_RANGE: RangeInclusive<u64> = 0..=1_000;
+const STRAGGLER_HEDGE_MIN_HEADROOM_PCT_RANGE: RangeInclusive<usize> = 0..=100;
 
 /// Versioned runtime configuration loaded from JSON (`--config` or `S3SEARCH_CONFIG_FILE`).
 ///
@@ -946,6 +954,90 @@ pub struct IndexingSection {
     pub centroid_probes: usize,
     pub scaled_centroid_probe_cap: usize,
     pub ann_replay_cache: Option<bool>,
+    #[serde(default)]
+    pub straggler_hedge: StragglerHedgeSection,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StragglerHedgeSection {
+    pub enabled: bool,
+    pub min_hedge_delay_ms: u64,
+    pub max_hedge_delay_ms: u64,
+    pub ewma_multiplier_bps: u32,
+    pub ewma_half_life_ms: u64,
+    pub max_hedges_per_request: usize,
+    pub max_global_inflight_hedges: usize,
+    pub max_queue_delay_ms: u64,
+    pub min_headroom_pct: usize,
+}
+
+impl Default for StragglerHedgeSection {
+    fn default() -> Self {
+        let defaults = crate::engine::StragglerHedgeConfig::default();
+        Self {
+            enabled: defaults.enabled,
+            min_hedge_delay_ms: defaults.min_hedge_delay.as_millis() as u64,
+            max_hedge_delay_ms: defaults.max_hedge_delay.as_millis() as u64,
+            ewma_multiplier_bps: defaults.ewma_multiplier_bps,
+            ewma_half_life_ms: defaults.ewma_half_life_ms,
+            max_hedges_per_request: defaults.max_hedges_per_request,
+            max_global_inflight_hedges: defaults.max_global_inflight_hedges,
+            max_queue_delay_ms: defaults.max_queue_delay.as_millis() as u64,
+            min_headroom_pct: defaults.min_headroom_pct,
+        }
+    }
+}
+
+impl StragglerHedgeSection {
+    fn validate(&self) -> Result<()> {
+        validate_u64_range(
+            "indexing.straggler_hedge.min_hedge_delay_ms",
+            self.min_hedge_delay_ms,
+            STRAGGLER_HEDGE_MIN_DELAY_MS_RANGE,
+        )?;
+        validate_u64_range(
+            "indexing.straggler_hedge.max_hedge_delay_ms",
+            self.max_hedge_delay_ms,
+            STRAGGLER_HEDGE_MAX_DELAY_MS_RANGE,
+        )?;
+        if self.max_hedge_delay_ms < self.min_hedge_delay_ms {
+            return Err(Error::Invalid(
+                "indexing.straggler_hedge.max_hedge_delay_ms must be >= min_hedge_delay_ms".into(),
+            ));
+        }
+        validate_u32_range(
+            "indexing.straggler_hedge.ewma_multiplier_bps",
+            self.ewma_multiplier_bps,
+            STRAGGLER_HEDGE_EWMA_MULTIPLIER_BPS_RANGE,
+        )?;
+        validate_u64_range(
+            "indexing.straggler_hedge.ewma_half_life_ms",
+            self.ewma_half_life_ms,
+            STRAGGLER_HEDGE_EWMA_HALF_LIFE_MS_RANGE,
+        )?;
+        validate_usize_range(
+            "indexing.straggler_hedge.max_hedges_per_request",
+            self.max_hedges_per_request,
+            STRAGGLER_HEDGE_MAX_PER_REQUEST_RANGE,
+        )?;
+        validate_usize_range(
+            "indexing.straggler_hedge.max_global_inflight_hedges",
+            self.max_global_inflight_hedges,
+            STRAGGLER_HEDGE_MAX_GLOBAL_INFLIGHT_RANGE,
+        )?;
+        validate_u64_range(
+            "indexing.straggler_hedge.max_queue_delay_ms",
+            self.max_queue_delay_ms,
+            STRAGGLER_HEDGE_MAX_QUEUE_DELAY_MS_RANGE,
+        )?;
+        validate_usize_range(
+            "indexing.straggler_hedge.min_headroom_pct",
+            self.min_headroom_pct,
+            STRAGGLER_HEDGE_MIN_HEADROOM_PCT_RANGE,
+        )?;
+        Ok(())
+    }
 }
 
 impl Default for IndexingSection {
@@ -968,6 +1060,7 @@ impl Default for IndexingSection {
             centroid_probes: DEFAULT_CENTROID_PROBES,
             scaled_centroid_probe_cap: s3v_index::MAX_CLUSTERS,
             ann_replay_cache: None,
+            straggler_hedge: StragglerHedgeSection::default(),
         }
     }
 }
@@ -1071,6 +1164,7 @@ impl IndexingSection {
                     .into(),
             ));
         }
+        self.straggler_hedge.validate()?;
         Ok(())
     }
 }
@@ -1417,6 +1511,42 @@ impl<'a, E: EnvLookup> ConfigResolver<'a, E> {
         }
     }
 
+    pub fn u64_in(
+        &self,
+        name: &str,
+        range: RangeInclusive<u64>,
+        config_default: u64,
+    ) -> Result<u64> {
+        Ok(self
+            .optional_u64_in(name, range, Some(config_default))?
+            .expect("Some(config_default) yields Some"))
+    }
+
+    pub fn u32_in(
+        &self,
+        name: &str,
+        range: RangeInclusive<u32>,
+        config_default: u32,
+    ) -> Result<u32> {
+        match self.env.get_text(name)? {
+            Some(value) => value
+                .parse::<u32>()
+                .ok()
+                .filter(|parsed| range.contains(parsed))
+                .ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "{name} must be {}..={}",
+                        range.start(),
+                        range.end()
+                    ))
+                }),
+            None => {
+                validate_u32_range(name, config_default, range)?;
+                Ok(config_default)
+            }
+        }
+    }
+
     pub fn optional_u64_in(
         &self,
         name: &str,
@@ -1540,6 +1670,68 @@ impl<'a, E: EnvLookup> ConfigResolver<'a, E> {
         Ok(resolved)
     }
 
+    /// Resolves `StragglerHedgeConfig` with `defaults < ServerConfig < explicit env` precedence.
+    pub fn resolve_straggler_hedge_config(&self) -> Result<crate::engine::StragglerHedgeConfig> {
+        let sh = &self.config.indexing.straggler_hedge;
+        let enabled = self.flag("S3SEARCH_STRAGGLER_HEDGE_ENABLED", sh.enabled)?;
+        let min_hedge_delay_ms = self.u64_in(
+            "S3SEARCH_STRAGGLER_HEDGE_MIN_DELAY_MS",
+            STRAGGLER_HEDGE_MIN_DELAY_MS_RANGE,
+            sh.min_hedge_delay_ms,
+        )?;
+        let max_hedge_delay_ms = self.u64_in(
+            "S3SEARCH_STRAGGLER_HEDGE_MAX_DELAY_MS",
+            STRAGGLER_HEDGE_MAX_DELAY_MS_RANGE,
+            sh.max_hedge_delay_ms,
+        )?;
+        if max_hedge_delay_ms < min_hedge_delay_ms {
+            return Err(Error::Invalid(
+                "straggler hedge max_hedge_delay_ms must be >= min_hedge_delay_ms".into(),
+            ));
+        }
+        let ewma_multiplier_bps = self.u32_in(
+            "S3SEARCH_STRAGGLER_HEDGE_EWMA_MULTIPLIER_BPS",
+            STRAGGLER_HEDGE_EWMA_MULTIPLIER_BPS_RANGE,
+            sh.ewma_multiplier_bps,
+        )?;
+        let ewma_half_life_ms = self.u64_in(
+            "S3SEARCH_STRAGGLER_HEDGE_EWMA_HALF_LIFE_MS",
+            STRAGGLER_HEDGE_EWMA_HALF_LIFE_MS_RANGE,
+            sh.ewma_half_life_ms,
+        )?;
+        let max_hedges_per_request = self.usize_in(
+            "S3SEARCH_STRAGGLER_HEDGE_MAX_PER_REQUEST",
+            STRAGGLER_HEDGE_MAX_PER_REQUEST_RANGE,
+            sh.max_hedges_per_request,
+        )?;
+        let max_global_inflight_hedges = self.usize_in(
+            "S3SEARCH_STRAGGLER_HEDGE_MAX_GLOBAL_INFLIGHT",
+            STRAGGLER_HEDGE_MAX_GLOBAL_INFLIGHT_RANGE,
+            sh.max_global_inflight_hedges,
+        )?;
+        let max_queue_delay_ms = self.u64_in(
+            "S3SEARCH_STRAGGLER_HEDGE_MAX_QUEUE_DELAY_MS",
+            STRAGGLER_HEDGE_MAX_QUEUE_DELAY_MS_RANGE,
+            sh.max_queue_delay_ms,
+        )?;
+        let min_headroom_pct = self.usize_in(
+            "S3SEARCH_STRAGGLER_HEDGE_MIN_HEADROOM_PCT",
+            STRAGGLER_HEDGE_MIN_HEADROOM_PCT_RANGE,
+            sh.min_headroom_pct,
+        )?;
+        Ok(crate::engine::StragglerHedgeConfig {
+            enabled,
+            min_hedge_delay: Duration::from_millis(min_hedge_delay_ms),
+            max_hedge_delay: Duration::from_millis(max_hedge_delay_ms),
+            ewma_multiplier_bps,
+            ewma_half_life_ms,
+            max_hedges_per_request,
+            max_global_inflight_hedges,
+            max_queue_delay: Duration::from_millis(max_queue_delay_ms),
+            min_headroom_pct,
+        })
+    }
+
     /// Resolves `EngineLimits` with `defaults < ServerConfig < explicit env` precedence.
     pub fn resolve_engine_limits(&self, cpu_tasks: usize) -> Result<EngineLimits> {
         let engine = &self.config.engine;
@@ -1632,6 +1824,18 @@ fn validate_usize_in_env_range(
 }
 
 fn validate_usize_range(name: &str, value: usize, range: RangeInclusive<usize>) -> Result<()> {
+    if range.contains(&value) {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!(
+            "{name} must be {}..={} (got {value})",
+            range.start(),
+            range.end()
+        )))
+    }
+}
+
+fn validate_u32_range(name: &str, value: u32, range: RangeInclusive<u32>) -> Result<()> {
     if range.contains(&value) {
         Ok(())
     } else {

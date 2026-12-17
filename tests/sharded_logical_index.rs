@@ -974,7 +974,7 @@ async fn sharded_k8_native_api_vector_facets_and_parallel_bm25_rrf_linear_hybrid
 
 #[tokio::test]
 async fn logical_shard_boundary_lifecycle_and_invalid_count_rejection() {
-    assert_eq!(MAX_LOGICAL_SHARDS, 1024);
+    assert_eq!(MAX_LOGICAL_SHARDS, 4096);
     let backend = Arc::new(InMemory::new());
     let metadata = Arc::new(ObjectMetadata::new(backend.clone(), "sh-boundary", None).unwrap());
     let catalog = Arc::new(
@@ -1069,7 +1069,7 @@ async fn logical_shard_boundary_lifecycle_and_invalid_count_rejection() {
     // Lifecycle across boundary shard counts: [1, 511, 512, 513, 768, 1023, 1024].
     // Each shard count runs in its own isolated tenant so accumulated pending retirement receipts
     // do not trip one tenant's MAX_TENANT_RESOURCES ceiling across independent test cases.
-    for &shards in &[1usize, 511, 512, 513, 768, 1023, 1024] {
+    for &shards in &[1usize, 511, 512, 513, 768, 1024, 4095, 4096] {
         let principal = Principal::local(format!("tenant-boundary-{shards}")).unwrap();
         dispatch_ok(
             &api,

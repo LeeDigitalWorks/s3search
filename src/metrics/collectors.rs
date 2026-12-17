@@ -1170,9 +1170,17 @@ impl Metrics {
         }
     }
 
-    pub(crate) fn observe_admission_cancelled_unreconciled(&self, estimated_units: u64) {
+    pub(crate) fn observe_admission_cancelled_unreconciled(
+        &self,
+        estimated_units: u64,
+        uncompensated_units: u64,
+    ) {
         let tel = &self.inner.sharded_telemetry;
         tel.reconcile_cancelled_unreconciled.inc();
         tel.reconcile_estimated_units.inc_by(estimated_units);
+        if uncompensated_units > 0 {
+            tel.reconcile_uncompensated_units
+                .inc_by(uncompensated_units);
+        }
     }
 }

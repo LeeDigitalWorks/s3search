@@ -76,6 +76,7 @@ pub enum FilteredQueryRoute {
     Planner,
 }
 
+pub use crate::api::wave_policy::StragglerHedgeConfig;
 #[doc(hidden)]
 pub use s3v_query::snapshot::{
     CostModelEstimate, FilteredPlanOverride, with_filtered_plan_override,
@@ -677,7 +678,13 @@ impl Engine {
         self.bounded_wave_overlap
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Configures opt-in delayed duplicate hedging for immutable snapshot-pinned eventual reads.
+    pub fn with_straggler_hedge_config(self, config: StragglerHedgeConfig) -> Self {
+        self.with_straggler_hedge_policy(Arc::new(
+            crate::api::wave_policy::StragglerHedgePolicy::new(config),
+        ))
+    }
+
     pub(crate) fn with_straggler_hedge_policy(
         mut self,
         policy: Arc<crate::api::wave_policy::StragglerHedgePolicy>,

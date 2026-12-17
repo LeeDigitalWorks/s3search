@@ -258,6 +258,52 @@ impl AdmissionPermit {
         }
     }
 
+    /// Reconciles any accrued extra work on cancellation under the policy/lease fence and
+    /// returns uncompensated units that exceeded remaining shaping bucket and bounded debt.
+    pub(crate) fn cancel_unreconciled(&mut self) -> u64 {
+        if self.reconciled.load(Ordering::Acquire) {
+            return 0;
+        }
+        if let Ok(mut state) = self.inner.state.lock() {
+            let now = self.inner.clock.now().max(state.last_now);
+            state.last_now = now;
+            self.apply_cancel_debit(&mut state)
+        } else {
+            0
+        }
+    }
+
+    fn apply_cancel_debit(&self, state: &mut State) -> u64 {
+        if self.reconciled.swap(true, Ordering::AcqRel) {
+            return 0;
+        }
+        let extra = self.extra_units.load(Ordering::Acquire);
+        if extra == 0 {
+            return 0;
+        }
+        let Some(tenant) = state.tenants.get_mut(&self.tenant) else {
+            return 0;
+        };
+        if tenant
+            .policy
+            .as_ref()
+            .is_none_or(|policy| policy.revision != self.policy_revision)
+        {
+            return 0;
+        }
+        let budget_idx = self.budget.index();
+        let class = &mut tenant.classes[budget_idx];
+        if let Some(lease) = class.lease.as_ref()
+            && lease.wire.policy_revision == self.policy_revision
+        {
+            let same_epoch = lease.wire.epoch == self.lease_epoch;
+            let (_, uncompensated) = class.apply_overrun_debit(budget_idx, extra, same_epoch);
+            uncompensated
+        } else {
+            0
+        }
+    }
+
     /// Two-phase post-execution reconciliation:
     /// - Refunds unused units (`actual < estimated`, capped at `estimated - 1` so at least 1 unit is charged)
     ///   back into `lease.remaining` and the token bucket.
@@ -300,8 +346,13 @@ impl AdmissionPermit {
                 (policy_rev, lease_info)
             });
             match lease_meta {
-                Some((_, Some((limit_burst, lease_units, same_epoch, lease_policy_rev)))) => {
-                    if lease_policy_rev != self.policy_revision {
+                Some((
+                    policy_rev,
+                    Some((limit_burst, lease_units, same_epoch, lease_policy_rev)),
+                )) => {
+                    if policy_rev != Some(self.policy_revision)
+                        || lease_policy_rev != self.policy_revision
+                    {
                         skipped_stale_policy = true;
                     } else if effective_actual < self.estimated_units {
                         let refund = self.estimated_units - effective_actual;
@@ -349,7 +400,7 @@ impl AdmissionPermit {
                         }
                     }
                 }
-                Some((Some(policy_rev), None)) if policy_rev != self.policy_revision => {
+                Some((policy_rev, None)) if policy_rev != Some(self.policy_revision) => {
                     skipped_stale_policy = true;
                 }
                 _ => {}
@@ -383,6 +434,19 @@ fn identifier(value: &str) -> bool {
 }
 fn canonical_uuid(value: &str) -> bool {
     uuid::Uuid::parse_str(value).is_ok_and(|id| id.to_string() == value)
+}
+impl Tenant {
+    fn record_excess_slot_contention(
+        &mut self,
+        now: Duration,
+        was_idle_in_excess: bool,
+        effective_vtime: u128,
+    ) {
+        self.last_excess_slot_at = Some(now);
+        if was_idle_in_excess {
+            self.weighted_excess_vtime = effective_vtime;
+        }
+    }
 }
 impl Class {
     fn new() -> Self {
@@ -811,6 +875,15 @@ impl LocalAdmission {
                         .saturating_add(protected_for_others)
                         > shared_cap
                 {
+                    let tenant_state = state
+                        .tenants
+                        .get_mut(tenant)
+                        .expect("checked tenant existence");
+                    tenant_state.record_excess_slot_contention(
+                        now,
+                        tenant_was_idle_in_excess,
+                        effective_tenant_vtime,
+                    );
                     return Err(AdmissionError::TenantConcurrency);
                 }
                 let total_held_reserved =
@@ -827,10 +900,11 @@ impl LocalAdmission {
                         .tenants
                         .get_mut(tenant)
                         .expect("checked tenant existence");
-                    tenant_state.last_excess_slot_at = Some(now);
-                    if tenant_was_idle_in_excess {
-                        tenant_state.weighted_excess_vtime = effective_tenant_vtime;
-                    }
+                    tenant_state.record_excess_slot_contention(
+                        now,
+                        tenant_was_idle_in_excess,
+                        effective_tenant_vtime,
+                    );
                     return Err(AdmissionError::TenantConcurrency);
                 }
 
@@ -872,8 +946,11 @@ impl LocalAdmission {
                         .tenants
                         .get_mut(tenant)
                         .expect("checked tenant existence");
-                    tenant_state.last_excess_slot_at = Some(now);
-                    tenant_state.weighted_excess_vtime = effective_tenant_vtime;
+                    tenant_state.record_excess_slot_contention(
+                        now,
+                        tenant_was_idle_in_excess,
+                        effective_tenant_vtime,
+                    );
                     return Err(AdmissionError::TenantConcurrency);
                 }
                 used_borrowed_slot = true;
@@ -1229,27 +1306,33 @@ impl LocalAdmission {
         let same_policy = class
             .lease
             .as_ref()
-            .is_some_and(|prior| prior.wire.policy_revision == lease.policy_revision);
-        let mut bucket = match &class.lease {
-            None => u128::from(lease.units.min(limit.burst)) * SCALE,
-            Some(prior) => {
-                let allowed = tenant.policy.as_ref().is_some_and(|policy| {
-                    policy.revision == prior.wire.policy_revision && policy.permits(attempt.budget)
-                });
-                let elapsed = if allowed {
-                    now.min(prior.deadline)
-                        .saturating_sub(prior.refill_at)
-                        .as_nanos()
-                } else {
-                    0
-                };
-                let rate =
-                    prior.wire.policy.limits.budgets[attempt.budget.index()].units_per_window;
-                prior
-                    .bucket
-                    .saturating_add(elapsed.saturating_mul(u128::from(rate)))
-                    .min(u128::from(lease.units.min(limit.burst)) * SCALE)
-            }
+            .is_some_and(|prior| prior.wire.policy_revision == lease.policy_revision)
+            && tenant
+                .policy
+                .as_ref()
+                .is_none_or(|policy| policy.revision == lease.policy_revision);
+        let mut bucket = if same_policy {
+            let prior = class
+                .lease
+                .as_ref()
+                .expect("same_policy requires a prior lease");
+            let allowed = tenant.policy.as_ref().is_some_and(|policy| {
+                policy.revision == prior.wire.policy_revision && policy.permits(attempt.budget)
+            });
+            let elapsed = if allowed {
+                now.min(prior.deadline)
+                    .saturating_sub(prior.refill_at)
+                    .as_nanos()
+            } else {
+                0
+            };
+            let rate = prior.wire.policy.limits.budgets[attempt.budget.index()].units_per_window;
+            prior
+                .bucket
+                .saturating_add(elapsed.saturating_mul(u128::from(rate)))
+                .min(u128::from(lease.units.min(limit.burst)) * SCALE)
+        } else {
+            u128::from(lease.units.min(limit.burst)) * SCALE
         };
         if same_policy {
             let debt_cap = limit.burst.min(limit.max_grant_units);
@@ -1412,20 +1495,8 @@ impl Drop for AdmissionPermit {
         if let Ok(mut state) = self.inner.state.lock() {
             let now = self.inner.clock.now().max(state.last_now);
             state.last_now = now;
+            let _ = self.apply_cancel_debit(&mut state);
             if let Some(tenant) = state.tenants.get_mut(&self.tenant) {
-                if !self.reconciled.load(Ordering::Acquire) {
-                    let extra = self.extra_units.load(Ordering::Acquire);
-                    if extra > 0 {
-                        let budget_idx = self.budget.index();
-                        let class = &mut tenant.classes[budget_idx];
-                        if let Some(lease) = class.lease.as_ref()
-                            && lease.wire.policy_revision == self.policy_revision
-                        {
-                            let same_epoch = lease.wire.epoch == self.lease_epoch;
-                            let _ = class.apply_overrun_debit(budget_idx, extra, same_epoch);
-                        }
-                    }
-                }
                 tenant.active[self.budget.index()] =
                     tenant.active[self.budget.index()].saturating_sub(1);
                 if self.budget != BudgetClass::Maintenance {
@@ -2527,5 +2598,305 @@ mod retry_tests {
                 .unwrap(),
             Some(30)
         );
+    }
+
+    #[test]
+    fn wfq_single_excess_slot_contender_arriving_at_saturation_shares_by_weight() {
+        use crate::policy::{AllocationLease, EffectivePolicy, Limits, TenantStatus, TierRef};
+
+        let clock = Arc::new(Clock::default());
+        // Single shared excess slot (shared=3, reserved=1 each) with unequal weights (1 vs 4).
+        let admission = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "fixture".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["t-low".into(), "t-high".into()],
+                tenant_foreground_concurrency: 4,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 8,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            clock.clone(),
+        )
+        .unwrap()
+        .with_wfq(WfqConfig {
+            shared_foreground_concurrency: 3,
+            default_reserved_concurrency: 1,
+            reclaim_hold: Duration::from_millis(50),
+            shared_excess_units_per_window: 0,
+            shared_excess_burst: 0,
+        })
+        .unwrap()
+        .with_tenant_share("t-low", 1, 1)
+        .unwrap()
+        .with_tenant_share("t-high", 1, 4)
+        .unwrap();
+
+        let install = |adm: &LocalAdmission, tenant: &str| {
+            let mut limits = Limits::development();
+            limits.max_concurrency = 4;
+            limits.budgets[BudgetClass::Query.index()].units_per_window = 60_000;
+            limits.budgets[BudgetClass::Query.index()].max_grant_units = 512;
+            limits.budgets[BudgetClass::Query.index()].burst = 512;
+            let attempt = adm.begin_refresh(tenant, BudgetClass::Query).unwrap();
+            let lease = AllocationLease {
+                allocation_id: attempt.allocation_id().into(),
+                tenant: tenant.into(),
+                cell: adm.cell().into(),
+                process: adm.process().into(),
+                budget: BudgetClass::Query,
+                epoch: 1,
+                policy_revision: 1,
+                issued_at_ms: 60_000,
+                expires_at_ms: 90_000,
+                window: 1,
+                units: 512,
+                concurrency: 4,
+                policy: EffectivePolicy {
+                    tenant: tenant.into(),
+                    revision: 1,
+                    tier: TierRef {
+                        tenant: None,
+                        id: "pro".into(),
+                        version: 1,
+                    },
+                    status: TenantStatus::Active,
+                    limits,
+                    revoked_access_keys: Vec::new(),
+                    effective_by_ms: 30_000,
+                },
+            };
+            adm.install(&attempt, lease).unwrap();
+        };
+        install(&admission, "t-low");
+        install(&admission, "t-high");
+
+        let low_res = admission
+            .admit("t-low", None, BudgetClass::Query, 1)
+            .unwrap();
+        let high_res = admission
+            .admit("t-high", None, BudgetClass::Query, 1)
+            .unwrap();
+
+        // t-low acquires the sole excess slot first; t-high arrives while the slot is occupied.
+        let low_first = admission
+            .admit("t-low", None, BudgetClass::Query, 1)
+            .unwrap();
+        assert!(low_first.used_borrowed_slot());
+        assert_eq!(
+            admission.admit("t-high", None, BudgetClass::Query, 1).err(),
+            Some(AdmissionError::TenantConcurrency)
+        );
+        drop(low_first);
+
+        // Over sustained rounds where t-low always tries to reacquire first, t-high must not
+        // starve and must receive ~4x the excess admissions of t-low.
+        let mut low_excess = 1u64;
+        let mut high_excess = 0u64;
+        for step in 1..=24u64 {
+            clock.0.store(step * 2, Ordering::Relaxed);
+            if let Ok(p) = admission.admit("t-low", None, BudgetClass::Query, 1) {
+                assert!(p.used_borrowed_slot());
+                low_excess += 1;
+                // Contender arrives while slot is occupied.
+                assert_eq!(
+                    admission.admit("t-high", None, BudgetClass::Query, 1).err(),
+                    Some(AdmissionError::TenantConcurrency)
+                );
+                assert!(admission.wfq_snapshot().unwrap().total_foreground_active <= 3);
+                drop(p);
+                continue;
+            }
+            if let Ok(p) = admission.admit("t-high", None, BudgetClass::Query, 1) {
+                assert!(p.used_borrowed_slot());
+                high_excess += 1;
+                assert_eq!(
+                    admission.admit("t-low", None, BudgetClass::Query, 1).err(),
+                    Some(AdmissionError::TenantConcurrency)
+                );
+                assert!(admission.wfq_snapshot().unwrap().total_foreground_active <= 3);
+                drop(p);
+            }
+        }
+        assert!(
+            low_excess >= 4 && high_excess >= low_excess * 3,
+            "expected ~4x excess slot share without starvation, got high={high_excess}, low={low_excess}"
+        );
+        drop((low_res, high_res));
+
+        // Subcase with reserved=0: saturation registration must NOT inflate protected_for_others
+        // for an idle contender (active == 0 && !reclaim), allowing excess sharing to proceed.
+        let z_clock = Arc::new(Clock::default());
+        let z_adm = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "fixture".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["z-low".into(), "z-high".into()],
+                tenant_foreground_concurrency: 2,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 4,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            z_clock.clone(),
+        )
+        .unwrap()
+        .with_wfq(WfqConfig {
+            shared_foreground_concurrency: 1,
+            default_reserved_concurrency: 0,
+            reclaim_hold: Duration::from_millis(50),
+            shared_excess_units_per_window: 0,
+            shared_excess_burst: 0,
+        })
+        .unwrap()
+        .with_tenant_share("z-low", 0, 1)
+        .unwrap()
+        .with_tenant_share("z-high", 0, 4)
+        .unwrap();
+        install(&z_adm, "z-low");
+        install(&z_adm, "z-high");
+
+        let z_hold = z_adm.admit("z-low", None, BudgetClass::Query, 1).unwrap();
+        assert_eq!(
+            z_adm.admit("z-high", None, BudgetClass::Query, 1).err(),
+            Some(AdmissionError::TenantConcurrency)
+        );
+        drop(z_hold);
+
+        let mut z_low_wins = 1u64;
+        let mut z_high_wins = 0u64;
+        for step in 1..=20u64 {
+            z_clock.0.store(step * 2, Ordering::Relaxed);
+            if let Ok(p) = z_adm.admit("z-low", None, BudgetClass::Query, 1) {
+                z_low_wins += 1;
+                drop(p);
+            } else if let Ok(p) = z_adm.admit("z-high", None, BudgetClass::Query, 1) {
+                z_high_wins += 1;
+                drop(p);
+            }
+        }
+        assert!(
+            z_low_wins >= 4 && z_high_wins >= z_low_wins * 3,
+            "expected ~4x excess share with reserved=0, got high={z_high_wins}, low={z_low_wins}"
+        );
+    }
+
+    #[test]
+    fn cross_budget_policy_replacement_fences_reconcile_cancel_and_debt() {
+        use crate::policy::{AllocationLease, EffectivePolicy, Limits, TenantStatus, TierRef};
+
+        let clock = Arc::new(Clock::default());
+        let admission = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "fixture".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["tenant".into()],
+                tenant_foreground_concurrency: 4,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 4,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            clock.clone(),
+        )
+        .unwrap();
+
+        let install_class = |budget: BudgetClass, epoch: u64, policy_revision: u64| {
+            let mut limits = Limits::development();
+            limits.max_concurrency = 4;
+            for b in &mut limits.budgets {
+                b.units_per_window = 60;
+                b.burst = 5;
+                b.max_grant_units = 10;
+            }
+            let attempt = admission.begin_refresh("tenant", budget).unwrap();
+            let issued_at_ms = 60_000 + clock.now().as_millis() as u64;
+            let lease = AllocationLease {
+                allocation_id: attempt.allocation_id().into(),
+                tenant: "tenant".into(),
+                cell: admission.cell().into(),
+                process: admission.process().into(),
+                budget,
+                epoch,
+                policy_revision,
+                issued_at_ms,
+                expires_at_ms: issued_at_ms + 30_000,
+                window: issued_at_ms / WINDOW_MS,
+                units: 10,
+                concurrency: 4,
+                policy: EffectivePolicy {
+                    tenant: "tenant".into(),
+                    revision: policy_revision,
+                    tier: TierRef {
+                        tenant: None,
+                        id: "pro".into(),
+                        version: 1,
+                    },
+                    status: TenantStatus::Active,
+                    limits,
+                    revoked_access_keys: Vec::new(),
+                    effective_by_ms: 30_000,
+                },
+            };
+            admission.install(&attempt, lease).unwrap();
+        };
+
+        // Install rev 1 on both Query and Write.
+        install_class(BudgetClass::Query, 1, 1);
+        install_class(BudgetClass::Write, 1, 1);
+
+        // Drain Query bucket (5) and accrue bounded overrun debt (4) on Query under rev 1.
+        let p_reconcile = admission
+            .admit_estimated("tenant", None, BudgetClass::Query, 2)
+            .unwrap();
+        let p_cancel = admission
+            .admit_estimated("tenant", None, BudgetClass::Query, 2)
+            .unwrap();
+        p_cancel.charge_extra_units(4);
+        let p_debt = admission
+            .admit_estimated("tenant", None, BudgetClass::Query, 1)
+            .unwrap();
+        let s_debt = p_debt.reconcile_actual(5);
+        assert_eq!(s_debt.overrun_debited_units, 0);
+        assert_eq!(s_debt.uncompensated_units, 0);
+        drop(p_debt);
+        assert_eq!(
+            admission
+                .remaining_units("tenant", BudgetClass::Query)
+                .unwrap(),
+            Some(1)
+        );
+
+        // Replace tenant.policy to rev 2 via Write's refresh while Query's lease stays at rev 1.
+        install_class(BudgetClass::Write, 2, 2);
+
+        // Query reconcile_actual must skip stale rev 1 policy (no refund/debit on old rev 1 lease).
+        let stale_summary = p_reconcile.reconcile_actual(1);
+        assert!(stale_summary.skipped_stale_policy);
+        assert_eq!(stale_summary.refunded_units, 0);
+        assert_eq!(stale_summary.overrun_debited_units, 0);
+        assert_eq!(stale_summary.uncompensated_units, 0);
+        drop(p_reconcile);
+
+        // Cancelled Query permit with extra_units must also skip debiting rev 1 lease/debt.
+        let mut p_cancel = p_cancel;
+        assert_eq!(p_cancel.cancel_unreconciled(), 0);
+        drop(p_cancel);
+        assert_eq!(
+            admission
+                .remaining_units("tenant", BudgetClass::Query)
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            admission.admit("tenant", None, BudgetClass::Query, 1).err(),
+            Some(AdmissionError::StaleLease)
+        );
+
+        // Refresh Query to rev 2 immediately (no clock advance): rev 1 debt & empty bucket must NOT
+        // carry over into rev 2, so a full burst=5 request succeeds immediately.
+        install_class(BudgetClass::Query, 2, 2);
+        let p_rev2 = admission
+            .admit_estimated("tenant", None, BudgetClass::Query, 5)
+            .unwrap();
+        drop(p_rev2);
     }
 }

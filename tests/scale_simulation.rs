@@ -631,7 +631,7 @@ fn run_suite_c() -> Vec<CompactionEnvelope> {
 
 #[test]
 fn suite_a_shard_fanout_and_bucket_rps_saturation_model() {
-    assert_eq!(MAX_LOGICAL_SHARDS, 1024);
+    assert_eq!(MAX_LOGICAL_SHARDS, 4096);
     let results = run_suite_a();
     assert_eq!(results.len(), 4 * 3 * 3 * 5);
 

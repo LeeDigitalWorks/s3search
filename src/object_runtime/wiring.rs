@@ -1337,6 +1337,7 @@ fn configured_engine_resolved<E: EnvLookup>(
     engine = engine
         .with_scaled_centroid_probe_cap(scaled_probe_cap)?
         .with_filtered_query_route(filtered_route)
+        .with_straggler_hedge_config(resolver.resolve_straggler_hedge_config()?)
         .with_compaction_worker_claims(resolver.flag("S3SEARCH_COMPACTION_WORKER_CLAIMS", false)?)
         .with_vector_only_checkpoints(vector_only)
         .with_tree_manifest(tree_manifest)
@@ -1843,5 +1844,95 @@ mod tests {
                 "uncached default candidate_decode_limit for cpu_tasks={cpu_tasks}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn configured_engine_wires_straggler_hedge_config_from_server_config_and_env() {
+        use object_store::memory::InMemory;
+        use std::collections::BTreeMap;
+
+        let store_inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let blob_store = Arc::new(ObjectStoreBlob::new(store_inner.clone()));
+        let metadata = Arc::new(
+            ObjectMetadata::new(store_inner, "wiring-hedge-test", None)
+                .expect("valid object metadata"),
+        );
+        let cpu = Arc::new(Semaphore::new(4));
+
+        // 1. Default config leaves straggler hedging disabled.
+        let default_cfg = ServerConfig::default();
+        let empty_env = BTreeMap::<String, String>::new();
+        let default_engine = configured_engine_with_resolver(
+            &ConfigResolver::new(Some(&default_cfg), &empty_env),
+            metadata.clone(),
+            blob_store.clone(),
+            Arc::new(Metrics::default()),
+            false,
+            cpu.clone(),
+            4,
+        )
+        .expect("default configured engine builds");
+        assert!(
+            !default_engine
+                .straggler_hedge_policy()
+                .is_some_and(|p| p.is_enabled()),
+            "straggler hedging must be disabled by default"
+        );
+
+        // 2. JSON config enables straggler hedging on the production engine path.
+        let enabled_cfg = ServerConfig::from_json_str(
+            r#"{
+                "indexing": {
+                    "straggler_hedge": {
+                        "enabled": true,
+                        "min_hedge_delay_ms": 15,
+                        "max_hedge_delay_ms": 40,
+                        "max_hedges_per_request": 1,
+                        "max_global_inflight_hedges": 4
+                    }
+                }
+            }"#,
+        )
+        .expect("valid hedge server config");
+        let cfg_engine = configured_engine_with_resolver(
+            &ConfigResolver::new(Some(&enabled_cfg), &empty_env),
+            metadata.clone(),
+            blob_store.clone(),
+            Arc::new(Metrics::default()),
+            false,
+            cpu.clone(),
+            4,
+        )
+        .expect("configured engine builds with hedge config");
+        let policy = cfg_engine
+            .straggler_hedge_policy()
+            .expect("straggler hedge policy attached");
+        assert!(policy.is_enabled());
+        assert_eq!(policy.max_hedges_per_request(), 1);
+        assert_eq!(policy.current_hedge_delay(), Duration::from_millis(15));
+
+        // 3. Explicit S3SEARCH_STRAGGLER_HEDGE_* env overrides config cleanly.
+        let override_env = BTreeMap::from([
+            ("S3SEARCH_STRAGGLER_HEDGE_ENABLED".into(), "0".into()),
+            (
+                "S3SEARCH_STRAGGLER_HEDGE_MAX_PER_REQUEST".into(),
+                "3".into(),
+            ),
+        ]);
+        let env_engine = configured_engine_with_resolver(
+            &ConfigResolver::new(Some(&enabled_cfg), &override_env),
+            metadata,
+            blob_store,
+            Arc::new(Metrics::default()),
+            false,
+            cpu,
+            4,
+        )
+        .expect("env-overridden engine builds");
+        let env_policy = env_engine
+            .straggler_hedge_policy()
+            .expect("straggler hedge policy attached");
+        assert!(!env_policy.is_enabled());
+        assert_eq!(env_policy.max_hedges_per_request(), 3);
     }
 }

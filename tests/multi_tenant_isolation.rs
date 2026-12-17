@@ -2666,27 +2666,115 @@ async fn wfq_quiet_tenant_reclaims_borrowed_capacity_deterministically_and_recon
     assert_eq!(sat_snap.total_foreground_active, 4);
     assert!(sat_snap.total_foreground_active <= sat_snap.shared_foreground_concurrency);
 
-    // While all 4 slots are held simultaneously, tenant-quiet arriving via HTTP must NOT breach
-    // shared_foreground_concurrency; it receives 429 and records an active reclaim request.
-    let (pre_reclaim_st, _, _) =
-        post_query_http(&client, &endpoint, &tok_quiet, "ns-wfq", query_body.clone()).await;
-    assert_eq!(pre_reclaim_st, 429);
+    // While all 4 slots are held simultaneously, concurrent HTTP contenders for both
+    // tenant-busy and tenant-quiet race behind a Barrier; none may breach
+    // shared_foreground_concurrency, all receive 429, and tenant-quiet records reclaim.
+    let sat_barrier = Arc::new(tokio::sync::Barrier::new(3));
+    let sat_busy_a = tokio::spawn({
+        let client = client.clone();
+        let endpoint = endpoint.clone();
+        let tok = tok_busy.clone();
+        let body = query_body.clone();
+        let barrier = sat_barrier.clone();
+        async move {
+            barrier.wait().await;
+            post_query_http(&client, &endpoint, &tok, "ns-wfq", body).await
+        }
+    });
+    let sat_busy_b = tokio::spawn({
+        let client = client.clone();
+        let endpoint = endpoint.clone();
+        let tok = tok_busy_quiet.clone();
+        let body = query_body.clone();
+        let barrier = sat_barrier.clone();
+        async move {
+            barrier.wait().await;
+            post_query_http(&client, &endpoint, &tok, "ns-wfq", body).await
+        }
+    });
+    let sat_quiet = tokio::spawn({
+        let client = client.clone();
+        let endpoint = endpoint.clone();
+        let tok = tok_quiet.clone();
+        let body = query_body.clone();
+        let barrier = sat_barrier.clone();
+        async move {
+            barrier.wait().await;
+            post_query_http(&client, &endpoint, &tok, "ns-wfq", body).await
+        }
+    });
+    let (sat_busy_a_res, sat_busy_b_res, sat_quiet_res) =
+        tokio::join!(sat_busy_a, sat_busy_b, sat_quiet);
+    assert_eq!(sat_busy_a_res.unwrap().0, 429);
+    assert_eq!(sat_busy_b_res.unwrap().0, 429);
+    assert_eq!(sat_quiet_res.unwrap().0, 429);
     assert_eq!(admission.wfq_snapshot().unwrap().total_foreground_active, 4);
 
-    // Release 1 borrowed slot: tenant-busy is blocked from re-borrowing due to tenant-quiet's
-    // active reclaim request, so the freed slot is reserved exclusively for tenant-quiet.
+    // Release 1 borrowed slot and race tenant-busy (2 credentials) + tenant-quiet concurrently
+    // behind a Barrier: tenant-busy is blocked from re-borrowing due to tenant-quiet's active
+    // reclaim, tenant-quiet acquires the freed slot with 200, and total_foreground_active <= 4.
     drop(held_b4);
     assert_eq!(admission.wfq_snapshot().unwrap().total_foreground_active, 3);
-    let (busy_reborrow_st, _, _) =
-        post_query_http(&client, &endpoint, &tok_busy, "ns-wfq", query_body.clone()).await;
+    let race_barrier = Arc::new(tokio::sync::Barrier::new(4));
+    let race_busy_a = tokio::spawn({
+        let client = client.clone();
+        let endpoint = endpoint.clone();
+        let tok = tok_busy.clone();
+        let body = query_body.clone();
+        let barrier = race_barrier.clone();
+        async move {
+            barrier.wait().await;
+            post_query_http(&client, &endpoint, &tok, "ns-wfq", body).await
+        }
+    });
+    let race_busy_b = tokio::spawn({
+        let client = client.clone();
+        let endpoint = endpoint.clone();
+        let tok = tok_busy_quiet.clone();
+        let body = query_body.clone();
+        let barrier = race_barrier.clone();
+        async move {
+            barrier.wait().await;
+            post_query_http(&client, &endpoint, &tok, "ns-wfq", body).await
+        }
+    });
+    let race_quiet = tokio::spawn({
+        let client = client.clone();
+        let endpoint = endpoint.clone();
+        let tok = tok_quiet.clone();
+        let body = query_body.clone();
+        let barrier = race_barrier.clone();
+        async move {
+            barrier.wait().await;
+            post_query_http(&client, &endpoint, &tok, "ns-wfq", body).await
+        }
+    });
+    let race_observer = tokio::spawn({
+        let admission = admission.clone();
+        let barrier = race_barrier.clone();
+        async move {
+            barrier.wait().await;
+            let snap = admission.wfq_snapshot().unwrap();
+            assert!(
+                snap.total_foreground_active <= snap.shared_foreground_concurrency,
+                "concurrent barrier race breached shared_foreground_concurrency: {snap:?}"
+            );
+        }
+    });
+    let (race_busy_a_res, race_busy_b_res, race_quiet_res, race_obs_res) =
+        tokio::join!(race_busy_a, race_busy_b, race_quiet, race_observer);
+    race_obs_res.unwrap();
     assert_eq!(
-        busy_reborrow_st, 429,
+        race_busy_a_res.unwrap().0,
+        429,
         "busy tenant must be blocked from re-borrowing while quiet tenant has active reclaim"
     );
-
-    // tenant-quiet acquires the freed slot immediately via HTTP (zero starvation, reclaim_admissions >= 1).
-    let (quiet_reclaim_st, quiet_reclaim_hits, _) =
-        post_query_http(&client, &endpoint, &tok_quiet, "ns-wfq", query_body.clone()).await;
+    assert_eq!(
+        race_busy_b_res.unwrap().0,
+        429,
+        "busy tenant's second credential must also be blocked from re-borrowing"
+    );
+    let (quiet_reclaim_st, quiet_reclaim_hits, _) = race_quiet_res.unwrap();
     assert_eq!(quiet_reclaim_st, 200);
     assert_eq!(quiet_reclaim_hits.len(), 10);
     let after_reclaim_snap = admission.wfq_snapshot().unwrap();
@@ -2800,6 +2888,111 @@ async fn wfq_quiet_tenant_reclaims_borrowed_capacity_deterministically_and_recon
         before_cancel - 5
     );
     assert_eq!(admission.snapshot().unwrap().active_requests, 0);
+
+    // (d) Concurrent Barrier race around excess slot release with unequal weights (1 vs 4):
+    // contenders arrive simultaneously via tokio::sync::Barrier across 24 rounds without sleeps,
+    // enforcing the hard shared_foreground_concurrency ceiling and weighted access share.
+    let w_clock = Arc::new(ManualClock::default());
+    let w_adm = Arc::new(
+        LocalAdmission::new(
+            AdmissionConfig {
+                cell: "wfq_weighted_cell".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["t-low".into(), "t-high".into()],
+                tenant_foreground_concurrency: 4,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 4,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            w_clock.clone(),
+        )
+        .unwrap()
+        .with_wfq(WfqConfig {
+            shared_foreground_concurrency: 3,
+            default_reserved_concurrency: 1,
+            reclaim_hold: Duration::from_millis(50),
+            shared_excess_units_per_window: 0,
+            shared_excess_burst: 0,
+        })
+        .unwrap()
+        .with_tenant_share("t-low", 1, 1)
+        .unwrap()
+        .with_tenant_share("t-high", 1, 4)
+        .unwrap(),
+    );
+    let w_shape = GrantShape {
+        units: 10_000,
+        burst: 10_000,
+        units_per_window: 10_000,
+        max_concurrency: 4,
+    };
+    install_uniform_tenant_leases(&w_adm, "t-low", 1, &w_shape);
+    install_uniform_tenant_leases(&w_adm, "t-high", 1, &w_shape);
+    let low_res = w_adm.admit("t-low", None, BudgetClass::Query, 1).unwrap();
+    let high_res = w_adm.admit("t-high", None, BudgetClass::Query, 1).unwrap();
+
+    let first_low = w_adm.admit("t-low", None, BudgetClass::Query, 1).unwrap();
+    assert!(first_low.used_borrowed_slot());
+    assert_eq!(
+        w_adm.admit("t-high", None, BudgetClass::Query, 1).err(),
+        Some(s3search::admission::AdmissionError::TenantConcurrency)
+    );
+    drop(first_low);
+
+    let mut low_wins = 1u64;
+    let mut high_wins = 0u64;
+    for _ in 0..24 {
+        w_clock.advance_ms(2);
+        let round_barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let t_low = tokio::spawn({
+            let w_adm = w_adm.clone();
+            let barrier = round_barrier.clone();
+            async move {
+                barrier.wait().await;
+                w_adm.admit("t-low", None, BudgetClass::Query, 1)
+            }
+        });
+        let t_high = tokio::spawn({
+            let w_adm = w_adm.clone();
+            let barrier = round_barrier.clone();
+            async move {
+                barrier.wait().await;
+                w_adm.admit("t-high", None, BudgetClass::Query, 1)
+            }
+        });
+        round_barrier.wait().await;
+        let (r_low, r_high) = tokio::join!(t_low, t_high);
+        let r_low = r_low.unwrap();
+        let r_high = r_high.unwrap();
+        let snap = w_adm.wfq_snapshot().unwrap();
+        assert!(
+            snap.total_foreground_active <= snap.shared_foreground_concurrency,
+            "concurrent excess race breached hard ceiling: {snap:?}"
+        );
+        match (r_low, r_high) {
+            (Ok(p), Err(s3search::admission::AdmissionError::TenantConcurrency)) => {
+                assert!(p.used_borrowed_slot());
+                low_wins += 1;
+                drop(p);
+            }
+            (Err(s3search::admission::AdmissionError::TenantConcurrency), Ok(p)) => {
+                assert!(p.used_borrowed_slot());
+                high_wins += 1;
+                drop(p);
+            }
+            (a, b) => panic!(
+                "expected exactly one winner on single excess slot, got low={} high={}",
+                a.is_ok(),
+                b.is_ok()
+            ),
+        }
+    }
+    assert!(
+        low_wins >= 4 && high_wins >= low_wins * 3,
+        "expected ~4x weighted excess share under concurrent barrier race, got high={high_wins}, low={low_wins}"
+    );
+    drop((low_res, high_res));
+    assert_eq!(w_adm.wfq_snapshot().unwrap().total_foreground_active, 0);
 
     server.shutdown().await.unwrap();
 }

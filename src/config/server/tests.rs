@@ -681,3 +681,182 @@ fn layered_json_config_merges_left_to_right_and_validates_native_api_limits() {
         );
     }
 }
+
+#[test]
+fn straggler_hedge_section_defaults_disabled_validates_bounds_and_resolves_env() {
+    let defaults = ServerConfig::default();
+    assert!(!defaults.indexing.straggler_hedge.enabled);
+    assert_eq!(defaults.indexing.straggler_hedge.min_hedge_delay_ms, 5);
+    assert_eq!(defaults.indexing.straggler_hedge.max_hedge_delay_ms, 250);
+    assert_eq!(
+        defaults.indexing.straggler_hedge.ewma_multiplier_bps,
+        20_000
+    );
+    assert_eq!(defaults.indexing.straggler_hedge.ewma_half_life_ms, 2_000);
+    assert_eq!(defaults.indexing.straggler_hedge.max_hedges_per_request, 2);
+    assert_eq!(
+        defaults.indexing.straggler_hedge.max_global_inflight_hedges,
+        8
+    );
+    assert_eq!(defaults.indexing.straggler_hedge.max_queue_delay_ms, 2);
+    assert_eq!(defaults.indexing.straggler_hedge.min_headroom_pct, 50);
+
+    let empty_env = BTreeMap::<String, String>::new();
+    let default_resolved = ConfigResolver::new(Some(&defaults), &empty_env)
+        .resolve_straggler_hedge_config()
+        .expect("default straggler hedge resolves");
+    assert_eq!(
+        default_resolved,
+        crate::engine::StragglerHedgeConfig::default()
+    );
+
+    let configured = ServerConfig::from_json_str(
+        r#"{
+            "indexing": {
+                "straggler_hedge": {
+                    "enabled": true,
+                    "min_hedge_delay_ms": 1,
+                    "max_hedge_delay_ms": 30000,
+                    "ewma_multiplier_bps": 10000,
+                    "ewma_half_life_ms": 100,
+                    "max_hedges_per_request": 16,
+                    "max_global_inflight_hedges": 256,
+                    "max_queue_delay_ms": 0,
+                    "min_headroom_pct": 100
+                }
+            }
+        }"#,
+    )
+    .expect("valid boundary straggler hedge config");
+    let resolved_cfg = ConfigResolver::new(Some(&configured), &empty_env)
+        .resolve_straggler_hedge_config()
+        .expect("boundary straggler hedge resolves");
+    assert!(resolved_cfg.enabled);
+    assert_eq!(resolved_cfg.min_hedge_delay, Duration::from_millis(1));
+    assert_eq!(resolved_cfg.max_hedge_delay, Duration::from_millis(30_000));
+    assert_eq!(resolved_cfg.ewma_multiplier_bps, 10_000);
+    assert_eq!(resolved_cfg.ewma_half_life_ms, 100);
+    assert_eq!(resolved_cfg.max_hedges_per_request, 16);
+    assert_eq!(resolved_cfg.max_global_inflight_hedges, 256);
+    assert_eq!(resolved_cfg.max_queue_delay, Duration::ZERO);
+    assert_eq!(resolved_cfg.min_headroom_pct, 100);
+
+    for (case_name, json) in [
+        (
+            "min_hedge_delay_ms below 1",
+            r#"{"indexing":{"straggler_hedge":{"min_hedge_delay_ms":0}}}"#,
+        ),
+        (
+            "min_hedge_delay_ms above 5000",
+            r#"{"indexing":{"straggler_hedge":{"min_hedge_delay_ms":5001}}}"#,
+        ),
+        (
+            "max_hedge_delay_ms above 30000",
+            r#"{"indexing":{"straggler_hedge":{"max_hedge_delay_ms":30001}}}"#,
+        ),
+        (
+            "max_hedge_delay_ms below min_hedge_delay_ms",
+            r#"{"indexing":{"straggler_hedge":{"min_hedge_delay_ms":50,"max_hedge_delay_ms":25}}}"#,
+        ),
+        (
+            "ewma_multiplier_bps below 10000",
+            r#"{"indexing":{"straggler_hedge":{"ewma_multiplier_bps":9999}}}"#,
+        ),
+        (
+            "ewma_multiplier_bps above 200000",
+            r#"{"indexing":{"straggler_hedge":{"ewma_multiplier_bps":200001}}}"#,
+        ),
+        (
+            "ewma_half_life_ms below 100",
+            r#"{"indexing":{"straggler_hedge":{"ewma_half_life_ms":99}}}"#,
+        ),
+        (
+            "ewma_half_life_ms above 60000",
+            r#"{"indexing":{"straggler_hedge":{"ewma_half_life_ms":60001}}}"#,
+        ),
+        (
+            "max_hedges_per_request below 1",
+            r#"{"indexing":{"straggler_hedge":{"max_hedges_per_request":0}}}"#,
+        ),
+        (
+            "max_hedges_per_request above 16",
+            r#"{"indexing":{"straggler_hedge":{"max_hedges_per_request":17}}}"#,
+        ),
+        (
+            "max_global_inflight_hedges below 1",
+            r#"{"indexing":{"straggler_hedge":{"max_global_inflight_hedges":0}}}"#,
+        ),
+        (
+            "max_global_inflight_hedges above 256",
+            r#"{"indexing":{"straggler_hedge":{"max_global_inflight_hedges":257}}}"#,
+        ),
+        (
+            "max_queue_delay_ms above 1000",
+            r#"{"indexing":{"straggler_hedge":{"max_queue_delay_ms":1001}}}"#,
+        ),
+        (
+            "min_headroom_pct above 100",
+            r#"{"indexing":{"straggler_hedge":{"min_headroom_pct":101}}}"#,
+        ),
+        (
+            "unknown field rejected",
+            r#"{"indexing":{"straggler_hedge":{"bogus":1}}}"#,
+        ),
+    ] {
+        assert!(
+            matches!(ServerConfig::from_json_str(json), Err(Error::Invalid(_))),
+            "{case_name}: {json}"
+        );
+    }
+
+    let env = BTreeMap::from([
+        ("S3SEARCH_STRAGGLER_HEDGE_ENABLED".into(), "0".into()),
+        ("S3SEARCH_STRAGGLER_HEDGE_MIN_DELAY_MS".into(), "12".into()),
+        ("S3SEARCH_STRAGGLER_HEDGE_MAX_DELAY_MS".into(), "80".into()),
+        (
+            "S3SEARCH_STRAGGLER_HEDGE_EWMA_MULTIPLIER_BPS".into(),
+            "25000".into(),
+        ),
+        (
+            "S3SEARCH_STRAGGLER_HEDGE_EWMA_HALF_LIFE_MS".into(),
+            "1500".into(),
+        ),
+        (
+            "S3SEARCH_STRAGGLER_HEDGE_MAX_PER_REQUEST".into(),
+            "3".into(),
+        ),
+        (
+            "S3SEARCH_STRAGGLER_HEDGE_MAX_GLOBAL_INFLIGHT".into(),
+            "12".into(),
+        ),
+        (
+            "S3SEARCH_STRAGGLER_HEDGE_MAX_QUEUE_DELAY_MS".into(),
+            "4".into(),
+        ),
+        (
+            "S3SEARCH_STRAGGLER_HEDGE_MIN_HEADROOM_PCT".into(),
+            "60".into(),
+        ),
+    ]);
+    let overridden = ConfigResolver::new(Some(&configured), &env)
+        .resolve_straggler_hedge_config()
+        .expect("env override resolves");
+    assert!(!overridden.enabled);
+    assert_eq!(overridden.min_hedge_delay, Duration::from_millis(12));
+    assert_eq!(overridden.max_hedge_delay, Duration::from_millis(80));
+    assert_eq!(overridden.ewma_multiplier_bps, 25_000);
+    assert_eq!(overridden.ewma_half_life_ms, 1_500);
+    assert_eq!(overridden.max_hedges_per_request, 3);
+    assert_eq!(overridden.max_global_inflight_hedges, 12);
+    assert_eq!(overridden.max_queue_delay, Duration::from_millis(4));
+    assert_eq!(overridden.min_headroom_pct, 60);
+
+    let inverted_env = BTreeMap::from([
+        ("S3SEARCH_STRAGGLER_HEDGE_MIN_DELAY_MS".into(), "90".into()),
+        ("S3SEARCH_STRAGGLER_HEDGE_MAX_DELAY_MS".into(), "80".into()),
+    ]);
+    assert!(matches!(
+        ConfigResolver::new(Some(&configured), &inverted_env).resolve_straggler_hedge_config(),
+        Err(Error::Invalid(_))
+    ));
+}

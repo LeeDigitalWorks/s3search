@@ -1816,6 +1816,8 @@ impl NativeApi {
             }
             let batch_concurrency = 1 + extra_engine_permits.len();
             let read_ctx = crate::storage::query::ReadContext::capture();
+            let request_hedge_budget =
+                super::sharded::new_request_hedge_budget(&self.engine, consistency);
             let mut outcomes: Vec<Option<(NativeQueryResponse, QueryMeterStats)>> =
                 (0..item_count).map(|_| None).collect();
             {
@@ -1824,9 +1826,10 @@ impl NativeApi {
                     futures::stream::iter(items.into_iter().enumerate().map(|(idx, item)| {
                         let cuts = &snapshots;
                         let item_ctx = read_ctx.clone();
+                        let hedge_budget = &request_hedge_budget;
                         async move {
                             let outcome = item_ctx
-                                .scope(super::sharded::execute_native_query_sharded(
+                                .scope(super::sharded::execute_native_query_sharded_with_budget(
                                     &self.api,
                                     record,
                                     cuts,
@@ -1836,6 +1839,7 @@ impl NativeApi {
                                     item.text_fields,
                                     item.facets,
                                     self.limits.max_facet_buckets_per_field,
+                                    hedge_budget,
                                 ))
                                 .await?;
                             Ok::<_, Error>((idx, outcome))
@@ -2370,7 +2374,7 @@ mod shard_count_tests {
         };
         let bad_tenant = Principal::local("nat-bad-shards".into()).unwrap();
 
-        for invalid_count in [0usize, 1025] {
+        for invalid_count in [0usize, s3v_format::sharding::MAX_LOGICAL_SHARDS + 1] {
             let err = native
                 .create_namespace_with_options(
                     &bad_tenant,
@@ -2411,7 +2415,7 @@ mod shard_count_tests {
             "rejected shard_count must not publish namespace state"
         );
 
-        for valid_count in [511usize, 512, 513, 768, 1023, 1024] {
+        for valid_count in [511usize, 512, 513, 768, 1024, 2048, 4095, 4096] {
             let principal = Principal::local(format!("nat-ok-{valid_count}")).unwrap();
             let ns = NamespaceRef {
                 namespace: "ns-ok".into(),
