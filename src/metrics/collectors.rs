@@ -835,6 +835,10 @@ pub(super) struct ShardedQueryTelemetry {
     uncoordinated_scatter: IntCounter,
     quorum_watermark: IntCounter,
     wave_overlap: IntCounter,
+    work_steal: IntCounter,
+    hedge_launched: IntCounter,
+    hedge_won: IntCounter,
+    hedge_suppressed_pressure: IntCounter,
     stage_b_page_waits: IntCounter,
     stage_b_batches: IntCounter,
     probed_shards: IntCounter,
@@ -844,6 +848,16 @@ pub(super) struct ShardedQueryTelemetry {
     wave_fanout: Histogram,
     route_shadow:
         [[IntCounter; QueryRouteDecision::LABELS.len()]; QueryRouteDecision::LABELS.len()],
+    wfq_borrow: IntCounter,
+    wfq_reclaim: IntCounter,
+    reconcile_exact: IntCounter,
+    reconcile_refund: IntCounter,
+    reconcile_overrun: IntCounter,
+    reconcile_cancelled_unreconciled: IntCounter,
+    reconcile_estimated_units: IntCounter,
+    reconcile_actual_units: IntCounter,
+    reconcile_refunded_units: IntCounter,
+    reconcile_overrun_units: IntCounter,
 }
 
 impl ShardedQueryTelemetry {
@@ -885,6 +899,11 @@ impl ShardedQueryTelemetry {
         let uncoordinated_scatter = stage_events.with_label_values(&["uncoordinated_scatter"]);
         let quorum_watermark = stage_events.with_label_values(&["quorum_watermark"]);
         let wave_overlap = stage_events.with_label_values(&["wave_overlap"]);
+        let work_steal = stage_events.with_label_values(&["work_steal"]);
+        let hedge_launched = stage_events.with_label_values(&["hedge_launched"]);
+        let hedge_won = stage_events.with_label_values(&["hedge_won"]);
+        let hedge_suppressed_pressure =
+            stage_events.with_label_values(&["hedge_suppressed_pressure"]);
         let stage_b_page_waits = stage_events.with_label_values(&["stage_b_page_wait"]);
         let stage_b_batches = stage_events.with_label_values(&["stage_b_batch"]);
 
@@ -936,6 +955,53 @@ impl ShardedQueryTelemetry {
             })
         });
 
+        let wfq_events = IntCounterVec::new(
+            Opts::new(
+                "s3search_admission_wfq_events_total",
+                "Lock-free Weighted Fair Queuing borrow and quiet-tenant reclaim counters.",
+            ),
+            &["event"],
+        )
+        .expect("static WFQ events descriptor");
+        registry
+            .register(Box::new(wfq_events.clone()))
+            .expect("unique metric");
+        let wfq_borrow = wfq_events.with_label_values(&["borrow"]);
+        let wfq_reclaim = wfq_events.with_label_values(&["reclaim"]);
+
+        let reconcile_events = IntCounterVec::new(
+            Opts::new(
+                "s3search_admission_reconcile_total",
+                "Two-phase admission work reconciliation outcomes.",
+            ),
+            &["outcome"],
+        )
+        .expect("static admission reconcile events descriptor");
+        registry
+            .register(Box::new(reconcile_events.clone()))
+            .expect("unique metric");
+        let reconcile_exact = reconcile_events.with_label_values(&["exact"]);
+        let reconcile_refund = reconcile_events.with_label_values(&["refund"]);
+        let reconcile_overrun = reconcile_events.with_label_values(&["overrun"]);
+        let reconcile_cancelled_unreconciled =
+            reconcile_events.with_label_values(&["cancelled_unreconciled"]);
+
+        let reconcile_units = IntCounterVec::new(
+            Opts::new(
+                "s3search_admission_reconcile_units_total",
+                "Estimated, actual, refunded, and overrun admission work units.",
+            ),
+            &["kind"],
+        )
+        .expect("static admission reconcile units descriptor");
+        registry
+            .register(Box::new(reconcile_units.clone()))
+            .expect("unique metric");
+        let reconcile_estimated_units = reconcile_units.with_label_values(&["estimated"]);
+        let reconcile_actual_units = reconcile_units.with_label_values(&["actual"]);
+        let reconcile_refunded_units = reconcile_units.with_label_values(&["refunded"]);
+        let reconcile_overrun_units = reconcile_units.with_label_values(&["overrun"]);
+
         Self {
             admission_wait,
             plan,
@@ -947,6 +1013,10 @@ impl ShardedQueryTelemetry {
             uncoordinated_scatter,
             quorum_watermark,
             wave_overlap,
+            work_steal,
+            hedge_launched,
+            hedge_won,
+            hedge_suppressed_pressure,
             stage_b_page_waits,
             stage_b_batches,
             probed_shards,
@@ -955,6 +1025,16 @@ impl ShardedQueryTelemetry {
             pruned_contexts,
             wave_fanout,
             route_shadow,
+            wfq_borrow,
+            wfq_reclaim,
+            reconcile_exact,
+            reconcile_refund,
+            reconcile_overrun,
+            reconcile_cancelled_unreconciled,
+            reconcile_estimated_units,
+            reconcile_actual_units,
+            reconcile_refunded_units,
+            reconcile_overrun_units,
         }
     }
 
@@ -1028,5 +1108,59 @@ impl ShardedQueryTelemetry {
         proposed: QueryRouteDecision,
     ) {
         self.route_shadow[actual as usize][proposed as usize].inc();
+    }
+}
+
+impl Metrics {
+    pub(crate) fn observe_sharded_work_steal(&self) {
+        self.inner.sharded_telemetry.work_steal.inc();
+    }
+
+    pub(crate) fn observe_sharded_hedge_launched(&self) {
+        self.inner.sharded_telemetry.hedge_launched.inc();
+    }
+
+    pub(crate) fn observe_sharded_hedge_won(&self) {
+        self.inner.sharded_telemetry.hedge_won.inc();
+    }
+
+    pub(crate) fn observe_sharded_hedge_suppressed_pressure(&self) {
+        self.inner.sharded_telemetry.hedge_suppressed_pressure.inc();
+    }
+
+    pub(crate) fn observe_admission_wfq(&self, borrowed: bool, reclaimed: bool) {
+        if borrowed {
+            self.inner.sharded_telemetry.wfq_borrow.inc();
+        }
+        if reclaimed {
+            self.inner.sharded_telemetry.wfq_reclaim.inc();
+        }
+    }
+
+    pub(crate) fn observe_admission_reconcile(&self, summary: &crate::admission::ReconcileSummary) {
+        if summary.already_reconciled {
+            return;
+        }
+        let tel = &self.inner.sharded_telemetry;
+        tel.reconcile_estimated_units
+            .inc_by(summary.estimated_units);
+        tel.reconcile_actual_units
+            .inc_by(summary.effective_actual_units);
+        if summary.refunded_units > 0 {
+            tel.reconcile_refund.inc();
+            tel.reconcile_refunded_units.inc_by(summary.refunded_units);
+        } else if summary.overrun_debited_units > 0 {
+            tel.reconcile_overrun.inc();
+            tel.reconcile_overrun_units
+                .inc_by(summary.overrun_debited_units);
+        } else {
+            tel.reconcile_exact.inc();
+        }
+    }
+
+    pub(crate) fn observe_admission_cancelled_unreconciled(&self, estimated_units: u64) {
+        let tel = &self.inner.sharded_telemetry;
+        tel.reconcile_cancelled_unreconciled.inc();
+        tel.reconcile_estimated_units.inc_by(estimated_units);
     }
 }

@@ -9,10 +9,10 @@ use bytes::Bytes;
 use object_store::memory::InMemory;
 use parking_lot::RwLock;
 use s3search::{
-    admission::{AdmissionClock, AdmissionConfig, LocalAdmission},
+    admission::{AdmissionClock, AdmissionConfig, LocalAdmission, WfqConfig},
     api::{
         AffinityKey, Api, ApiConfig, ReaderAffinityConfig, ReaderAffinityMetrics, ReaderNodeSpec,
-        ReaderPool, ReaderRoutingMode, native_http::NativeApiServer,
+        ReaderPool, ReaderRoutingMode, ResidencyTier, native_http::NativeApiServer,
     },
     auth::{BearerCredential, SigV4Verifier},
     catalog::{Catalog, ObjectCatalog},
@@ -1164,6 +1164,7 @@ impl FleetScenarioMetrics {
         match self.mode {
             ReaderRoutingMode::RoundRobin => "RoundRobin",
             ReaderRoutingMode::SoftNamespaceAffinity => "SoftNamespaceAffinity",
+            ReaderRoutingMode::Adaptive => "Adaptive",
         }
     }
 }
@@ -1716,6 +1717,7 @@ async fn fleet_cache_duplicate_fraction_and_reader_failover_scenarios() {
         ReaderAffinityConfig {
             mode: ReaderRoutingMode::RoundRobin,
             max_primary_inflight: 8,
+            ..ReaderAffinityConfig::default()
         },
         8,
         FleetFaultKind::None,
@@ -1737,6 +1739,7 @@ async fn fleet_cache_duplicate_fraction_and_reader_failover_scenarios() {
         ReaderAffinityConfig {
             mode: ReaderRoutingMode::SoftNamespaceAffinity,
             max_primary_inflight: 8,
+            ..ReaderAffinityConfig::default()
         },
         8,
         FleetFaultKind::None,
@@ -1781,6 +1784,7 @@ async fn fleet_cache_duplicate_fraction_and_reader_failover_scenarios() {
         ReaderAffinityConfig {
             mode: ReaderRoutingMode::SoftNamespaceAffinity,
             max_primary_inflight: 2,
+            ..ReaderAffinityConfig::default()
         },
         8,
         FleetFaultKind::None,
@@ -1810,6 +1814,7 @@ async fn fleet_cache_duplicate_fraction_and_reader_failover_scenarios() {
         ReaderAffinityConfig {
             mode: ReaderRoutingMode::SoftNamespaceAffinity,
             max_primary_inflight: 6,
+            ..ReaderAffinityConfig::default()
         },
     )
     .unwrap();
@@ -1836,6 +1841,7 @@ async fn fleet_cache_duplicate_fraction_and_reader_failover_scenarios() {
         ReaderAffinityConfig {
             mode: ReaderRoutingMode::SoftNamespaceAffinity,
             max_primary_inflight: 6,
+            ..ReaderAffinityConfig::default()
         },
         8,
         FleetFaultKind::ColdReplace {
@@ -1876,6 +1882,7 @@ async fn fleet_cache_duplicate_fraction_and_reader_failover_scenarios() {
         ReaderAffinityConfig {
             mode: ReaderRoutingMode::SoftNamespaceAffinity,
             max_primary_inflight: 6,
+            ..ReaderAffinityConfig::default()
         },
         8,
         FleetFaultKind::FailReader {
@@ -1957,6 +1964,7 @@ async fn cold_replacement_pool_swap_never_drops_in_flight_or_dispatched_metrics(
     let affinity_cfg = ReaderAffinityConfig {
         mode: ReaderRoutingMode::SoftNamespaceAffinity,
         max_primary_inflight: 6,
+        ..ReaderAffinityConfig::default()
     };
     let mut cluster =
         FleetCluster::start(obj_store, verifier, reader_count, cache_bytes, affinity_cfg).await;
@@ -2316,6 +2324,7 @@ async fn soft_reader_affinity_fleet_profile() {
         ReaderAffinityConfig {
             mode: ReaderRoutingMode::SoftNamespaceAffinity,
             max_primary_inflight: 4,
+            ..ReaderAffinityConfig::default()
         },
     )
     .unwrap();
@@ -2408,6 +2417,7 @@ async fn soft_reader_affinity_fleet_profile() {
             ReaderAffinityConfig {
                 mode: ReaderRoutingMode::RoundRobin,
                 max_primary_inflight,
+                ..ReaderAffinityConfig::default()
             },
             concurrency,
             fault,
@@ -2429,6 +2439,7 @@ async fn soft_reader_affinity_fleet_profile() {
             ReaderAffinityConfig {
                 mode: ReaderRoutingMode::SoftNamespaceAffinity,
                 max_primary_inflight,
+                ..ReaderAffinityConfig::default()
             },
             concurrency,
             fault,
@@ -2481,4 +2492,927 @@ async fn soft_reader_affinity_fleet_profile() {
         "Soft Reader Affinity Fleet Profile (4 readers x 24MiB, 8 namespaces)",
         &all_rows,
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn wfq_quiet_tenant_reclaims_borrowed_capacity_with_bounded_p95_and_reconciles_overestimates()
+{
+    let tenants = vec!["tenant-busy".to_string(), "tenant-quiet".to_string()];
+    let admission = Arc::new(
+        LocalAdmission::new(
+            AdmissionConfig {
+                cell: "wfq_cell".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants,
+                tenant_foreground_concurrency: 6,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 4,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            Arc::new(MonotonicClock::default()),
+        )
+        .unwrap()
+        .with_per_credential_concurrency(1)
+        .unwrap()
+        .with_wfq(WfqConfig {
+            shared_foreground_concurrency: 4,
+            default_reserved_concurrency: 2,
+            reclaim_hold: Duration::from_millis(120),
+            shared_excess_units_per_window: 0,
+            shared_excess_burst: 0,
+        })
+        .unwrap(),
+    );
+    install_uniform_tenant_leases(
+        &admission,
+        "tenant-busy",
+        1,
+        &GrantShape {
+            units: 10_000,
+            burst: 10_000,
+            units_per_window: 10_000,
+            max_concurrency: 6,
+        },
+    );
+    install_uniform_tenant_leases(
+        &admission,
+        "tenant-quiet",
+        1,
+        &GrantShape {
+            units: 10_000,
+            burst: 10_000,
+            units_per_window: 10_000,
+            max_concurrency: 6,
+        },
+    );
+
+    let (cred_busy, tok_busy) = make_bearer("cred-busy-a", "tenant-busy");
+    let (cred_busy_quiet, tok_busy_quiet) = make_bearer("cred-quiet-b", "tenant-busy");
+    let (cred_quiet, tok_quiet) = make_bearer("cred-quiet-t", "tenant-quiet");
+
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let metadata = Arc::new(
+        ObjectMetadata::new(store.clone(), "wfq_replay", None)
+            .unwrap()
+            .with_collapsed_direct_wal(true),
+    );
+    let catalog =
+        Arc::new(ObjectCatalog::new(store.clone(), "wfq_replay", None, metadata.clone()).unwrap());
+    let blobs = Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+    let engine = Arc::new(
+        Engine::with_limits(
+            metadata,
+            blobs,
+            EngineLimits {
+                operations: 8,
+                cpu_tasks: 8,
+                background_operations: 2,
+            },
+        )
+        .unwrap()
+        .with_checkpoint_cache_policy(32 * 1024 * 1024, true),
+    );
+    let api = Arc::new(
+        Api::new(
+            engine,
+            catalog,
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "123456789012".into(),
+                writer_owner: "wfq-node".into(),
+            },
+        )
+        .unwrap()
+        .with_operation_limit(8)
+        .with_admission(admission.clone()),
+    );
+    let verifier = Arc::new(
+        SigV4Verifier::for_directory("us-east-1".into())
+            .unwrap()
+            .with_bearer_credentials(vec![cred_busy, cred_busy_quiet, cred_quiet])
+            .unwrap(),
+    );
+    let server = NativeApiServer::bind("127.0.0.1:0".parse().unwrap(), true, api.clone(), verifier)
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", server.local_addr());
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(16)
+        .build()
+        .unwrap();
+
+    // Seed 64 16-dim docs per tenant so debug-mode CPU jitter stays minimal while testing real HTTP+Engine paths.
+    create_namespace_http(&client, &endpoint, &tok_busy, "ns-wfq", 16).await;
+    upsert_docs_http(&client, &endpoint, &tok_busy, "ns-wfq", "bdoc", 64, 16).await;
+    create_namespace_http(&client, &endpoint, &tok_quiet, "ns-wfq", 16).await;
+    upsert_docs_http(&client, &endpoint, &tok_quiet, "ns-wfq", "qdoc", 64, 16).await;
+
+    let query_body = Bytes::from(
+        json!({
+            "vector": make_unit_vec(16, 5),
+            "top_k": 10,
+            "consistency": "eventual",
+        })
+        .to_string(),
+    );
+
+    // Warmup both tenants.
+    for _ in 0..4 {
+        let (st_b, _, _) =
+            post_query_http(&client, &endpoint, &tok_busy, "ns-wfq", query_body.clone()).await;
+        let (st_q, _, _) =
+            post_query_http(&client, &endpoint, &tok_quiet, "ns-wfq", query_body.clone()).await;
+        assert_eq!(st_b, 200);
+        assert_eq!(st_q, 200);
+    }
+
+    // Measure isolated baseline p95 for tenant-quiet after reclaim_hold expires.
+    let mut baseline_us = Vec::with_capacity(60);
+    for _ in 0..60 {
+        let (st, hits, us) =
+            post_query_http(&client, &endpoint, &tok_quiet, "ns-wfq", query_body.clone()).await;
+        assert_eq!(st, 200);
+        assert_eq!(hits.len(), 10);
+        baseline_us.push(us);
+    }
+    baseline_us.sort_by(|a, b| a.total_cmp(b));
+    let baseline_p95_ms = percentile_ms(&baseline_us, 0.95);
+
+    // Wait past reclaim_hold so tenant-busy can borrow tenant-quiet's idle slots.
+    tokio::time::sleep(Duration::from_millis(140)).await;
+
+    // Confirm tenant-busy borrows up to 4 concurrent slots while tenant-quiet is idle.
+    let held_b1 = admission
+        .admit("tenant-busy", Some("c1"), BudgetClass::Query, 1)
+        .unwrap();
+    let held_b2 = admission
+        .admit("tenant-busy", Some("c2"), BudgetClass::Query, 1)
+        .unwrap();
+    let held_b3 = admission
+        .admit("tenant-busy", Some("c3"), BudgetClass::Query, 1)
+        .unwrap();
+    let held_b4 = admission
+        .admit("tenant-busy", Some("c4"), BudgetClass::Query, 1)
+        .unwrap();
+    assert!(held_b3.used_borrowed_slot() && held_b4.used_borrowed_slot());
+
+    // While tenant-busy holds all 4 shared foreground slots, tenant-quiet arrives below its
+    // reserved share and must reclaim immediately with zero 429s and bounded p95!
+    // Also spawn background saturators on tenant-busy to continuously attempt borrowing.
+    drop((held_b3, held_b4));
+    let stop_busy = Arc::new(AtomicBool::new(false));
+    let mut busy_handles = Vec::new();
+    for worker in 0..2 {
+        let c = client.clone();
+        let ep = endpoint.clone();
+        let tok = if worker == 0 {
+            tok_busy.clone()
+        } else {
+            tok_busy_quiet.clone()
+        };
+        let body = query_body.clone();
+        let stop = Arc::clone(&stop_busy);
+        busy_handles.push(tokio::spawn(async move {
+            while !stop.load(Ordering::Acquire) {
+                let _ = post_query_http(&c, &ep, &tok, "ns-wfq", body.clone()).await;
+            }
+        }));
+    }
+    drop((held_b1, held_b2));
+
+    let mut contended_us = Vec::with_capacity(60);
+    for _ in 0..60 {
+        let (st, hits, us) =
+            post_query_http(&client, &endpoint, &tok_quiet, "ns-wfq", query_body.clone()).await;
+        assert_eq!(
+            st, 200,
+            "quiet tenant must never starve under busy neighbor"
+        );
+        assert_eq!(hits.len(), 10);
+        contended_us.push(us);
+    }
+    stop_busy.store(true, Ordering::Release);
+    for h in busy_handles {
+        h.await.unwrap();
+    }
+
+    contended_us.sort_by(|a, b| a.total_cmp(b));
+    let contended_p95_ms = percentile_ms(&contended_us, 0.95);
+    assert!(
+        contended_p95_ms <= (baseline_p95_ms * 1.20).max(baseline_p95_ms + 0.5),
+        "quiet tenant contended p95 ({contended_p95_ms:.2}ms) exceeded 1.20x baseline ({baseline_p95_ms:.2}ms)"
+    );
+    let wfq_snap = admission.wfq_snapshot().unwrap();
+    assert!(wfq_snap.borrow_admissions > 0);
+
+    // (b) Noisy credential cannot crowd out quiet credential on same tenant.
+    let held_cred_busy = admission
+        .admit("tenant-busy", Some("cred-busy-a"), BudgetClass::Query, 1)
+        .unwrap();
+    let (busy_st, _, _) =
+        post_query_http(&client, &endpoint, &tok_busy, "ns-wfq", query_body.clone()).await;
+    assert_eq!(busy_st, 429);
+    let (quiet_st, quiet_hits, _) = post_query_http(
+        &client,
+        &endpoint,
+        &tok_busy_quiet,
+        "ns-wfq",
+        query_body.clone(),
+    )
+    .await;
+    assert_eq!(quiet_st, 200);
+    assert_eq!(quiet_hits.len(), 10);
+    drop(held_cred_busy);
+
+    // (c) Over-estimated S3Vectors QueryVectors refunds unused budget; cancelled permit keeps
+    // initial estimate and releases concurrency slots cleanly.
+    let before_rem = admission
+        .remaining_units("tenant-quiet", BudgetClass::Query)
+        .unwrap()
+        .unwrap();
+    let p_over = admission
+        .admit_estimated("tenant-quiet", Some("cred-quiet-t"), BudgetClass::Query, 9)
+        .unwrap();
+    let summary = p_over.reconcile_actual(1);
+    assert_eq!(summary.refunded_units, 8);
+    drop(p_over);
+    assert_eq!(
+        admission
+            .remaining_units("tenant-quiet", BudgetClass::Query)
+            .unwrap()
+            .unwrap(),
+        before_rem - 1
+    );
+
+    let before_cancel = admission
+        .remaining_units("tenant-quiet", BudgetClass::Query)
+        .unwrap()
+        .unwrap();
+    let p_cancel = admission
+        .admit_estimated("tenant-quiet", Some("cred-quiet-t"), BudgetClass::Query, 5)
+        .unwrap();
+    drop(p_cancel);
+    assert_eq!(
+        admission
+            .remaining_units("tenant-quiet", BudgetClass::Query)
+            .unwrap()
+            .unwrap(),
+        before_cancel - 5
+    );
+    assert_eq!(admission.snapshot().unwrap().active_requests, 0);
+
+    server.shutdown().await.unwrap();
+}
+
+#[derive(Debug)]
+struct SlowReaderStore {
+    inner: Arc<dyn object_store::ObjectStore>,
+    slow_enabled: Arc<AtomicBool>,
+    delay: Duration,
+}
+
+impl std::fmt::Display for SlowReaderStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SlowReaderStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for SlowReaderStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if self.slow_enabled.load(Ordering::Acquire) {
+            tokio::time::sleep(self.delay).await;
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &object_store::path::Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        if self.slow_enabled.load(Ordering::Acquire) {
+            tokio::time::sleep(self.delay).await;
+        }
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adaptive_reader_vs_soft_affinity_and_residency_aware_under_skew_slow_reader_and_loss() {
+    let base_store = Arc::new(CalibratedSpacesStore::new(
+        CalibratedSpacesConfig::zero_rtt_cpu_profile(4),
+    ));
+    let obj_store: Arc<dyn object_store::ObjectStore> = base_store.clone();
+    let namespaces: Vec<String> = (0..4).map(|i| format!("ns-adp-{i}")).collect();
+    let (cred, token) = make_bearer("key-adp-fleet", "tenant-adp");
+    let verifier = Arc::new(
+        SigV4Verifier::for_directory("us-east-1".into())
+            .unwrap()
+            .with_bearer_credentials(vec![cred])
+            .unwrap(),
+    );
+
+    let (_, _, seed_api) = build_server_components(obj_store.clone(), 8 * 1024 * 1024, None, None);
+    let seed_srv = NativeApiServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        true,
+        seed_api,
+        verifier.clone(),
+    )
+    .await
+    .unwrap();
+    let seed_ep = format!("http://{}", seed_srv.local_addr());
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(16)
+        .build()
+        .unwrap();
+    for (idx, ns) in namespaces.iter().enumerate() {
+        create_namespace_http(&client, &seed_ep, &token, ns, 32).await;
+        upsert_docs_http(&client, &seed_ep, &token, ns, &format!("a{idx}"), 64, 32).await;
+    }
+    seed_srv.shutdown().await.unwrap();
+
+    // Find HRW primary reader index for ns-adp-0 so we can degrade that exact reader.
+    let probe_specs: Vec<ReaderNodeSpec> = (0..4)
+        .map(|idx| ReaderNodeSpec {
+            id: format!("adp-reader-{idx}"),
+            endpoint: format!("http://127.0.0.1:{}", 12_000 + idx),
+        })
+        .collect();
+    let probe_pool = ReaderPool::new(probe_specs, ReaderAffinityConfig::default()).unwrap();
+    let hot_key = AffinityKey::new("tenant-adp", &namespaces[0]);
+    let degraded_idx = probe_pool.preferred_warm_target(&hot_key).unwrap().0;
+    let healthy_nvme_idx = (degraded_idx + 1) % 4;
+
+    let slow_flag = Arc::new(AtomicBool::new(true));
+    let mut specs = Vec::with_capacity(4);
+    let mut servers = Vec::with_capacity(4);
+    for idx in 0..4 {
+        let reader_store: Arc<dyn object_store::ObjectStore> = if idx == degraded_idx {
+            Arc::new(SlowReaderStore {
+                inner: obj_store.clone(),
+                slow_enabled: Arc::clone(&slow_flag),
+                delay: Duration::from_millis(25),
+            })
+        } else {
+            obj_store.clone()
+        };
+        // Uncached readers (cache_bytes=0) so every degraded read exercises the slow store cleanly.
+        let (_, _, api) = build_server_components(reader_store, 0, None, None);
+        let srv =
+            NativeApiServer::bind("127.0.0.1:0".parse().unwrap(), true, api, verifier.clone())
+                .await
+                .unwrap();
+        specs.push(ReaderNodeSpec {
+            id: format!("adp-reader-{idx}"),
+            endpoint: format!("http://{}", srv.local_addr()),
+        });
+        servers.push(Some(srv));
+    }
+
+    let query_body = Bytes::from(
+        json!({
+            "vector": make_unit_vec(32, 9),
+            "top_k": 5,
+            "consistency": "eventual",
+        })
+        .to_string(),
+    );
+    // Skewed workload: 75% ns-adp-0 (pinned to degraded_idx), 25% spread over other namespaces.
+    let seq: Vec<usize> = (0..48)
+        .map(|i| if i % 4 != 3 { 0 } else { 1 + (i % 3) })
+        .collect();
+
+    // 1. SoftNamespaceAffinity keeps hitting degraded_idx for hot namespace -> high p99.
+    let soft_pool = ReaderPool::new(
+        specs.clone(),
+        ReaderAffinityConfig {
+            mode: ReaderRoutingMode::SoftNamespaceAffinity,
+            max_primary_inflight: 8,
+            ..ReaderAffinityConfig::default()
+        },
+    )
+    .unwrap();
+    let mut soft_lats = Vec::with_capacity(seq.len());
+    for &ns_idx in &seq {
+        let ns = &namespaces[ns_idx];
+        let dec = soft_pool
+            .route(&AffinityKey::new("tenant-adp", ns))
+            .unwrap();
+        let (st, hits, us) =
+            post_query_http(&client, &dec.endpoint, &token, ns, query_body.clone()).await;
+        assert_eq!(st, 200);
+        assert_eq!(hits.len(), 5);
+        soft_lats.push(us);
+    }
+    soft_lats.sort_by(|a, b| a.total_cmp(b));
+    let soft_p99 = percentile_ms(&soft_lats, 0.99);
+
+    // 2. route_residency_aware with Ram hint on degraded_idx also keeps hitting degraded_idx -> high p99.
+    let res_pool = ReaderPool::new(
+        specs.clone(),
+        ReaderAffinityConfig {
+            mode: ReaderRoutingMode::SoftNamespaceAffinity,
+            max_primary_inflight: 8,
+            ..ReaderAffinityConfig::default()
+        },
+    )
+    .unwrap();
+    res_pool
+        .record_residency(degraded_idx, &hot_key, ResidencyTier::Ram)
+        .unwrap();
+    res_pool
+        .record_residency(healthy_nvme_idx, &hot_key, ResidencyTier::Nvme)
+        .unwrap();
+    let mut res_lats = Vec::with_capacity(seq.len());
+    for &ns_idx in &seq {
+        let ns = &namespaces[ns_idx];
+        let dec = res_pool
+            .route_residency_aware(&AffinityKey::new("tenant-adp", ns))
+            .unwrap();
+        let (st, hits, us) =
+            post_query_http(&client, &dec.endpoint, &token, ns, query_body.clone()).await;
+        assert_eq!(st, 200);
+        assert_eq!(hits.len(), 5);
+        res_lats.push(us);
+    }
+    res_lats.sort_by(|a, b| a.total_cmp(b));
+    let res_p99 = percentile_ms(&res_lats, 0.99);
+
+    // 3. Adaptive observes latencies and diverts skewed hot traffic from degraded_idx to healthy_nvme_idx.
+    let adp_pool = ReaderPool::new(
+        specs.clone(),
+        ReaderAffinityConfig {
+            mode: ReaderRoutingMode::Adaptive,
+            max_primary_inflight: 8,
+            queue_delay_weight_bps: 10_000,
+            service_time_weight_bps: 10_000,
+            nvme_residency_bonus_us: 6_000,
+            ram_residency_bonus_us: 15_000,
+            latency_half_life_ms: 250,
+        },
+    )
+    .unwrap();
+    adp_pool
+        .record_residency(degraded_idx, &hot_key, ResidencyTier::Ram)
+        .unwrap();
+    adp_pool
+        .record_residency(healthy_nvme_idx, &hot_key, ResidencyTier::Nvme)
+        .unwrap();
+    let mut adp_lats = Vec::with_capacity(seq.len());
+    let mut adp_counts = [0usize; 4];
+    for &ns_idx in &seq {
+        let ns = &namespaces[ns_idx];
+        let dec = adp_pool.route(&AffinityKey::new("tenant-adp", ns)).unwrap();
+        adp_counts[dec.reader_index] += 1;
+        let (st, hits, us) =
+            post_query_http(&client, &dec.endpoint, &token, ns, query_body.clone()).await;
+        assert_eq!(st, 200);
+        assert_eq!(hits.len(), 5);
+        adp_pool
+            .observe_reader_latency(
+                dec.reader_index,
+                Duration::ZERO,
+                Duration::from_micros(us as u64),
+            )
+            .unwrap();
+        adp_lats.push(us);
+    }
+    adp_lats.sort_by(|a, b| a.total_cmp(b));
+    let adp_p99 = percentile_ms(&adp_lats, 0.99);
+    assert!(
+        adp_p99 < soft_p99 && adp_p99 < res_p99,
+        "expected Adaptive p99 ({adp_p99:.2}ms) < SoftAffinity ({soft_p99:.2}ms) and ResidencyAware ({res_p99:.2}ms)"
+    );
+    assert!(
+        adp_counts[healthy_nvme_idx] > adp_counts[degraded_idx],
+        "expected Adaptive to divert hot traffic from degraded node {degraded_idx} to healthy Nvme node {healthy_nvme_idx}: {adp_counts:?}"
+    );
+
+    // 4. Reader loss on healthy_nvme_idx fails over cleanly to surviving healthy nodes with zero errors.
+    adp_pool.set_node_health(healthy_nvme_idx, false).unwrap();
+    if let Some(srv) = servers[healthy_nvme_idx].take() {
+        srv.shutdown().await.unwrap();
+    }
+    for _ in 0..8 {
+        let dec = adp_pool.route(&hot_key).unwrap();
+        assert_ne!(dec.reader_index, healthy_nvme_idx);
+        let (st, hits, _) = post_query_http(
+            &client,
+            &dec.endpoint,
+            &token,
+            &namespaces[0],
+            query_body.clone(),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(hits.len(), 5);
+    }
+
+    // 5. Once degraded_idx recovers, staleness decay + normal samples return affinity to degraded_idx.
+    slow_flag.store(false, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    for _ in 0..4 {
+        adp_pool
+            .observe_reader_latency(degraded_idx, Duration::ZERO, Duration::from_millis(1))
+            .unwrap();
+    }
+    let recovered = adp_pool.route(&hot_key).unwrap();
+    assert_eq!(recovered.reader_index, degraded_idx);
+    drop(recovered);
+
+    for srv in servers.into_iter().flatten() {
+        srv.shutdown().await.unwrap();
+    }
+}
+
+#[derive(Debug)]
+struct GatedShardObjectStore {
+    inner: Arc<dyn object_store::ObjectStore>,
+    gate_shard: std::sync::Mutex<Option<String>>,
+    gate_entered: Arc<tokio::sync::Notify>,
+    gate_release: Arc<tokio::sync::Notify>,
+    tail_watch_shard: std::sync::Mutex<Option<String>>,
+    tail_hit: Arc<tokio::sync::Notify>,
+}
+
+impl std::fmt::Display for GatedShardObjectStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GatedShardObjectStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for GatedShardObjectStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        let key = location.as_ref();
+        let watch = self
+            .tail_watch_shard
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|s| key.contains(s));
+        if watch {
+            self.tail_hit.notify_waiters();
+        }
+        let gated = {
+            let mut g = self.gate_shard.lock().unwrap();
+            if g.as_deref().is_some_and(|s| key.contains(s)) && !key.contains("root") {
+                *g = None;
+                true
+            } else {
+                false
+            }
+        };
+        if gated {
+            let rel = self.gate_release.notified();
+            tokio::pin!(rel);
+            rel.as_mut().enable();
+            self.gate_entered.notify_one();
+            rel.await;
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &object_store::path::Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        let key = location.as_ref();
+        let watch = self
+            .tail_watch_shard
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|s| key.contains(s));
+        if watch {
+            self.tail_hit.notify_waiters();
+        }
+        let gated = {
+            let mut g = self.gate_shard.lock().unwrap();
+            if g.as_deref().is_some_and(|s| key.contains(s)) && !key.contains("root") {
+                *g = None;
+                true
+            } else {
+                false
+            }
+        };
+        if gated {
+            let rel = self.gate_release.notified();
+            tokio::pin!(rel);
+            rel.as_mut().enable();
+            self.gate_entered.notify_one();
+            rel.await;
+        }
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn straggler_work_stealing_reduces_sharded_tail_latency_with_identical_results() {
+    let mem: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let gated_store = Arc::new(GatedShardObjectStore {
+        inner: mem.clone(),
+        gate_shard: std::sync::Mutex::new(None),
+        gate_entered: Arc::new(tokio::sync::Notify::new()),
+        gate_release: Arc::new(tokio::sync::Notify::new()),
+        tail_watch_shard: std::sync::Mutex::new(None),
+        tail_hit: Arc::new(tokio::sync::Notify::new()),
+    });
+
+    let metadata = Arc::new(
+        ObjectMetadata::new(mem.clone(), "sharded_steal_it", None)
+            .unwrap()
+            .with_collapsed_direct_wal(true),
+    );
+    let catalog = Arc::new(
+        ObjectCatalog::new(mem.clone(), "sharded_steal_it", None, metadata.clone()).unwrap(),
+    );
+    let writer_blobs = Arc::new(ObjectStoreBlob::new(mem).with_conditional_blobs());
+    let hier_opts = s3v_index::HierarchicalTrainingOptions {
+        target_posting_bytes: 256 * 1024,
+        l0_clusters: 1,
+        l1_per_l0: 1,
+        samples_per_centroid: 16,
+        colocated_max_bytes: None,
+        seed: 7,
+        ..Default::default()
+    };
+    let writer_engine = Arc::new(
+        Engine::with_limits(
+            metadata.clone(),
+            writer_blobs,
+            EngineLimits {
+                operations: 16,
+                cpu_tasks: 8,
+                background_operations: 2,
+            },
+        )
+        .unwrap()
+        .with_vector_only_checkpoints(true)
+        .with_hierarchical_ivf(hier_opts)
+        .unwrap()
+        .with_rabitq_compact_candidates(Some(24), true)
+        .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16)),
+    );
+    let principal = Principal::local("tenant-steal-it".into()).unwrap();
+    catalog
+        .create_bucket(principal.tenant(), "steal-ns")
+        .await
+        .unwrap();
+    let schema = s3search::model::IndexSchema {
+        version: s3search::model::FORMAT_VERSION,
+        dimension: 64,
+        metric: s3search::model::Metric::Euclidean,
+    };
+    let record = catalog
+        .create_sharded_index(
+            principal.tenant(),
+            "steal-ns",
+            "default",
+            &schema,
+            Vec::new(),
+            8,
+        )
+        .await
+        .unwrap();
+    let shards = record.effective_shards().to_vec();
+    let writer_api = Arc::new(
+        Api::new(
+            writer_engine.clone(),
+            catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "123456789012".into(),
+                writer_owner: "steal-writer".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let (cred, token) = make_bearer("key-steal-it", "tenant-steal-it");
+    let verifier = Arc::new(
+        SigV4Verifier::for_directory("us-east-1".into())
+            .unwrap()
+            .with_bearer_credentials(vec![cred])
+            .unwrap(),
+    );
+    let writer_srv = NativeApiServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        true,
+        writer_api,
+        verifier.clone(),
+    )
+    .await
+    .unwrap();
+    let writer_ep = format!("http://{}", writer_srv.local_addr());
+    let client = reqwest::Client::new();
+    upsert_docs_http(&client, &writer_ep, &token, "steal-ns", "doc", 512, 64).await;
+    writer_srv.shutdown().await.unwrap();
+    for shard in &shards {
+        let writer_tok = writer_engine
+            .ensure_api_writer(&principal, shard, "steal-writer")
+            .await
+            .unwrap();
+        writer_engine
+            .checkpoint(&principal, shard, &writer_tok, 0)
+            .await
+            .unwrap();
+    }
+
+    // Cold reader with operations=4 (chunk_width=4 over 8 shards) and gated_store.
+    let reader_blobs = Arc::new(ObjectStoreBlob::new(gated_store.clone()).with_conditional_blobs());
+    let reader_engine = Arc::new(
+        Engine::with_limits(
+            metadata,
+            reader_blobs,
+            EngineLimits {
+                operations: 4,
+                cpu_tasks: 8,
+                background_operations: 2,
+            },
+        )
+        .unwrap()
+        .with_vector_only_checkpoints(true)
+        .with_checkpoint_cache_policy(0, false)
+        .with_hierarchical_ivf(hier_opts)
+        .unwrap()
+        .with_centroid_probes(4)
+        .with_rabitq_compact_candidates(Some(24), true)
+        .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16))
+        .with_bounded_wave_overlap(true),
+    );
+    let reader_api = Arc::new(
+        Api::new(
+            reader_engine.clone(),
+            catalog,
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "123456789012".into(),
+                writer_owner: "steal-reader".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let server = NativeApiServer::bind("127.0.0.1:0".parse().unwrap(), true, reader_api, verifier)
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", server.local_addr());
+
+    let query_body = Bytes::from(
+        json!({
+            "vector": make_unit_vec(64, 1),
+            "top_k": 5,
+            "consistency": "eventual",
+        })
+        .to_string(),
+    );
+    let (st_base, base_keys, _) =
+        post_query_http(&client, &endpoint, &token, "steal-ns", query_body.clone()).await;
+    assert_eq!(st_base, 200);
+    assert_eq!(base_keys.len(), 5);
+
+    // Gate shard 0 and watch tail shard 7: work-stealing workers must pull tail shard 7
+    // while shard 0 is still blocked, then return identical top-k keys once released.
+    *gated_store.gate_shard.lock().unwrap() = Some(shards[0].index.clone());
+    *gated_store.tail_watch_shard.lock().unwrap() = Some(shards[7].index.clone());
+    let gate_entered = gated_store.gate_entered.notified();
+    let tail_hit = gated_store.tail_hit.notified();
+    tokio::pin!(gate_entered);
+    tokio::pin!(tail_hit);
+    gate_entered.as_mut().enable();
+    tail_hit.as_mut().enable();
+
+    let c_req = client.clone();
+    let ep_req = endpoint.clone();
+    let tok_req = token.clone();
+    let body_req = query_body.clone();
+    let req_task = tokio::spawn(async move {
+        post_query_http(&c_req, &ep_req, &tok_req, "steal-ns", body_req).await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), gate_entered)
+        .await
+        .expect("shard 0 must hit gate");
+    tokio::time::timeout(Duration::from_secs(5), tail_hit)
+        .await
+        .expect("work-stealing workers must reach tail shard 7 while shard 0 is gated");
+    gated_store.gate_release.notify_waiters();
+
+    let (st_stolen, stolen_keys, _) = tokio::time::timeout(Duration::from_secs(5), req_task)
+        .await
+        .expect("query completes after gate release")
+        .unwrap();
+    assert_eq!(st_stolen, 200);
+    assert_eq!(stolen_keys, base_keys);
+    server.shutdown().await.unwrap();
 }

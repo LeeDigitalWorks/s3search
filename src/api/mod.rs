@@ -1749,20 +1749,46 @@ impl Api {
         idempotency_key: Option<&str>,
         request_id: String,
     ) -> ApiResponse {
-        let _permit = match self.admit_operation(principal, credential, operation, body) {
+        let permit = match self.admit_operation(principal, credential, operation, body) {
             Ok(permit) => permit,
             Err(error) => return admission_response(error, request_id),
         };
         fifo_put_trace::mark("api_admitted");
-        self.dispatch_with_id(
-            principal,
+        let Some(permit) = permit else {
+            return self
+                .dispatch_with_id(
+                    principal,
+                    operation,
+                    body,
+                    guard,
+                    idempotency_key,
+                    request_id,
+                )
+                .await;
+        };
+        let reconcile_guard = AdmissionReconcileGuard::new(permit, self.metrics());
+        let response = ACTIVE_WORK_ACCOUNTING
+            .scope(
+                reconcile_guard.work_handle(),
+                self.dispatch_with_id(
+                    principal,
+                    operation,
+                    body,
+                    guard,
+                    idempotency_key,
+                    request_id,
+                ),
+            )
+            .await;
+        let actual_units = actual_s3v_work_units(
             operation,
+            response.status,
+            Some(&response.body),
+            reconcile_guard.estimated_units(),
             body,
-            guard,
-            idempotency_key,
-            request_id,
-        )
-        .await
+        );
+        reconcile_guard.finish(actual_units);
+        response
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1776,14 +1802,57 @@ impl Api {
         idempotency_key: Option<&str>,
         request_id: String,
     ) -> http::WireResponse {
-        let _permit = match self.admit_operation(principal, credential, operation, body) {
+        let permit = match self.admit_operation(principal, credential, operation, body) {
             Ok(permit) => permit,
             Err(error) => return admission_response(error, request_id).into(),
         };
         fifo_put_trace::mark("api_admitted");
         let operation = operation.strip_prefix('/').unwrap_or(operation);
+        if let Some(permit) = permit {
+            let reconcile_guard = AdmissionReconcileGuard::new(permit, self.metrics());
+            let (wire_resp, actual_units) = ACTIVE_WORK_ACCOUNTING
+                .scope(
+                    reconcile_guard.work_handle(),
+                    self.dispatch_wire_inner(
+                        principal,
+                        operation,
+                        body,
+                        guard,
+                        idempotency_key,
+                        request_id,
+                        reconcile_guard.estimated_units(),
+                    ),
+                )
+                .await;
+            reconcile_guard.finish(actual_units);
+            return wire_resp;
+        }
+        self.dispatch_wire_inner(
+            principal,
+            operation,
+            body,
+            guard,
+            idempotency_key,
+            request_id,
+            1,
+        )
+        .await
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_wire_inner(
+        &self,
+        principal: &Principal,
+        operation: &str,
+        body: &[u8],
+        guard: Option<&str>,
+        idempotency_key: Option<&str>,
+        request_id: String,
+        estimated_units: u64,
+    ) -> (http::WireResponse, u64) {
         if crate::read_trace::request_enabled(operation) {
-            return crate::read_trace::request(
+            let resp = crate::read_trace::request(
                 operation,
                 Box::pin(self.dispatch_inner(
                     principal,
@@ -1794,8 +1863,15 @@ impl Api {
                     request_id,
                 )),
             )
-            .await
-            .into();
+            .await;
+            let actual = actual_s3v_work_units(
+                operation,
+                resp.status,
+                Some(&resp.body),
+                estimated_units,
+                body,
+            );
+            return (resp.into(), actual);
         }
         let result = self
             .dispatch_inner_result(
@@ -1808,23 +1884,33 @@ impl Api {
             )
             .await;
         match result {
-            Ok((body, resource_id)) => match serde_json::to_vec(&body) {
-                Ok(bytes) if bytes.len() <= MAX_BATCH_BYTES => http::WireResponse {
-                    status: 200,
-                    body: Bytes::from(bytes),
-                    error_code: None,
-                    request_id,
-                    resource_id,
-                    retry_after_ms: None,
-                },
-                _ => {
-                    let failure =
-                        invalid("Response exceeds 1 MiB; request fewer vectors or fields");
-                    http::wire_error(failure.status, failure.code, failure.message, request_id)
-                }
-            },
+            Ok((resp_body, resource_id)) => {
+                let actual =
+                    actual_s3v_work_units(operation, 200, Some(&resp_body), estimated_units, body);
+                let wire = match serde_json::to_vec(&resp_body) {
+                    Ok(bytes) if bytes.len() <= MAX_BATCH_BYTES => http::WireResponse {
+                        status: 200,
+                        body: Bytes::from(bytes),
+                        error_code: None,
+                        request_id,
+                        resource_id,
+                        retry_after_ms: None,
+                    },
+                    _ => {
+                        let failure =
+                            invalid("Response exceeds 1 MiB; request fewer vectors or fields");
+                        http::wire_error(failure.status, failure.code, failure.message, request_id)
+                    }
+                };
+                (wire, actual)
+            }
             Err(failure) => {
-                http::wire_error(failure.status, failure.code, failure.message, request_id)
+                let actual =
+                    actual_s3v_work_units(operation, failure.status, None, estimated_units, body);
+                (
+                    http::wire_error(failure.status, failure.code, failure.message, request_id),
+                    actual,
+                )
             }
         }
     }
@@ -1847,7 +1933,14 @@ impl Api {
             return Ok(None);
         }
         let (class, workload) = classify_s3v_operation(operation, body);
-        self.admit_budget_weighted(principal, credential, class, workload)
+        let estimated_units = estimate_s3v_work_units(operation, body, workload);
+        self.admit_budget_weighted_estimated(
+            principal,
+            credential,
+            class,
+            workload,
+            estimated_units,
+        )
     }
 
     pub(super) fn admit_budget_weighted(
@@ -1860,18 +1953,38 @@ impl Api {
         Option<crate::admission::AdmissionPermit>,
         crate::admission::AdmissionError,
     > {
+        self.admit_budget_weighted_estimated(
+            principal,
+            credential,
+            class,
+            workload,
+            workload.units(),
+        )
+    }
+
+    pub(super) fn admit_budget_weighted_estimated(
+        &self,
+        principal: &Principal,
+        credential: &str,
+        class: crate::policy::BudgetClass,
+        workload: AdmissionWorkloadClass,
+        estimated_units: u64,
+    ) -> std::result::Result<
+        Option<crate::admission::AdmissionPermit>,
+        crate::admission::AdmissionError,
+    > {
         let Some(admission) = &self.admission else {
             return Ok(None);
         };
         let start = std::time::Instant::now();
-        let result = admission.admit(
-            principal.tenant(),
-            Some(credential),
-            class,
-            workload.units(),
-        );
+        let result =
+            admission.admit_estimated(principal.tenant(), Some(credential), class, estimated_units);
         self.metrics()
             .observe_admission_workload(workload.label(), &result, start.elapsed());
+        if let Ok(ref permit) = result {
+            self.metrics()
+                .observe_admission_wfq(permit.used_borrowed_slot(), permit.used_reclaimed_slot());
+        }
         result.map(Some)
     }
 
@@ -4412,10 +4525,70 @@ pub(super) fn deserialize_seq_non_empty<'de, D: Deserializer<'de>>(
     deserializer.deserialize_seq(SeqNonEmptyVisitor)
 }
 
+tokio::task_local! {
+    static ACTIVE_WORK_ACCOUNTING: crate::admission::WorkAccountingHandle;
+}
+
+pub(super) fn charge_active_request_work(units: u64) {
+    let _ = ACTIVE_WORK_ACCOUNTING.try_with(|handle| handle.charge_extra(units));
+}
+
+struct AdmissionReconcileGuard {
+    permit: crate::admission::AdmissionPermit,
+    metrics: Arc<crate::metrics::Metrics>,
+    reconciled: bool,
+}
+
+impl AdmissionReconcileGuard {
+    fn new(
+        permit: crate::admission::AdmissionPermit,
+        metrics: Arc<crate::metrics::Metrics>,
+    ) -> Self {
+        Self {
+            permit,
+            metrics,
+            reconciled: false,
+        }
+    }
+
+    fn estimated_units(&self) -> u64 {
+        self.permit.estimated_units()
+    }
+
+    fn work_handle(&self) -> crate::admission::WorkAccountingHandle {
+        self.permit.work_handle()
+    }
+
+    fn finish(mut self, actual_units: u64) {
+        let summary = self.permit.reconcile_actual(actual_units);
+        self.metrics.observe_admission_reconcile(&summary);
+        self.reconciled = true;
+    }
+}
+
+impl Drop for AdmissionReconcileGuard {
+    fn drop(&mut self) {
+        if !self.reconciled {
+            self.metrics
+                .observe_admission_cancelled_unreconciled(self.permit.estimated_units());
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct S3vQueryWorkloadPeek {
     #[serde(default)]
     filter: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(serde::Deserialize)]
+struct S3vQueryEstimatePeek {
+    #[serde(default)]
+    filter: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "topK")]
+    top_k: Option<usize>,
+    #[serde(default, rename = "returnMetadata")]
+    return_metadata: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -4428,6 +4601,75 @@ struct S3vPutWorkloadPeek {
 struct S3vDeleteWorkloadPeek {
     #[serde(default, deserialize_with = "deserialize_seq_len")]
     keys: usize,
+}
+
+fn estimate_s3v_work_units(operation: &str, body: &[u8], workload: AdmissionWorkloadClass) -> u64 {
+    let op = operation.strip_prefix('/').unwrap_or(operation);
+    match op {
+        "QueryVectors" => {
+            if let Ok(peek) = serde_json::from_slice::<S3vQueryEstimatePeek>(body) {
+                let base = if peek.filter.is_some() { 4u64 } else { 1u64 };
+                let top_k_extra = peek.top_k.unwrap_or(10).saturating_sub(10).div_ceil(25) as u64;
+                let meta_extra = u64::from(peek.return_metadata);
+                (base + top_k_extra + meta_extra).clamp(1, 16)
+            } else {
+                workload.units()
+            }
+        }
+        "GetVectors" => {
+            let batch_len =
+                serde_json::from_slice::<S3vDeleteWorkloadPeek>(body).map_or(1, |peek| peek.keys);
+            u64::try_from(batch_len.max(1).div_ceil(16))
+                .unwrap_or(16)
+                .clamp(1, 16)
+        }
+        _ => workload.units(),
+    }
+}
+
+fn actual_s3v_work_units(
+    operation: &str,
+    status: u16,
+    response_body: Option<&Value>,
+    estimated_units: u64,
+    request_body: &[u8],
+) -> u64 {
+    if (400..500).contains(&status) {
+        return 1;
+    }
+    if status >= 500 {
+        return estimated_units.max(1);
+    }
+    let op = operation.strip_prefix('/').unwrap_or(operation);
+    match op {
+        "QueryVectors" => {
+            let hits_len = response_body
+                .and_then(|v| v.get("vectors"))
+                .and_then(Value::as_array)
+                .map_or(0usize, Vec::len);
+            if hits_len == 0 {
+                return 1;
+            }
+            let peek = serde_json::from_slice::<S3vQueryEstimatePeek>(request_body).ok();
+            let filtered = peek.as_ref().is_some_and(|p| p.filter.is_some());
+            let meta = peek.as_ref().is_some_and(|p| p.return_metadata);
+            let base = if filtered { 2u64 } else { 1u64 };
+            let hit_cost = hits_len.saturating_sub(10).div_ceil(25) as u64;
+            let meta_cost = u64::from(meta && hits_len > 0);
+            (base + hit_cost + meta_cost).clamp(1, 16)
+        }
+        "GetVectors" | "ListVectors" => {
+            let hits_len = response_body
+                .and_then(|v| v.get("vectors"))
+                .and_then(Value::as_array)
+                .map_or(0usize, Vec::len);
+            u64::try_from(hits_len.max(1).div_ceil(16))
+                .unwrap_or(16)
+                .clamp(1, 16)
+        }
+        "PutVectors" | "DeleteVectors" => estimated_units.max(1),
+        _ => 1,
+    }
 }
 
 fn classify_s3v_operation(
@@ -5308,6 +5550,145 @@ mod admission_metrics_tests {
             !after.contains("SENSITIVE_KEY_ALPHA"),
             "credential key leaked into Prometheus metrics: {after}"
         );
+    }
+
+    #[tokio::test]
+    async fn estimation_and_post_execution_reconciliation_wire_and_metrics() {
+        let q_small = br#"{"queryVector":{"float32":[1.0,2.0]},"topK":10}"#;
+        let (_, w_small) = classify_s3v_operation("QueryVectors", q_small);
+        assert_eq!(estimate_s3v_work_units("QueryVectors", q_small, w_small), 1);
+
+        let q_heavy = br#"{"queryVector":{"float32":[1.0,2.0]},"topK":100,"filter":{"tag":"a"},"returnMetadata":true}"#;
+        let (_, w_heavy) = classify_s3v_operation("QueryVectors", q_heavy);
+        assert_eq!(estimate_s3v_work_units("QueryVectors", q_heavy, w_heavy), 9);
+
+        let get_batch = serde_json::to_vec(
+            &json!({ "keys": (0..33).map(|i| format!("k-{i}")).collect::<Vec<_>>() }),
+        )
+        .unwrap();
+        let (_, w_get) = classify_s3v_operation("GetVectors", &get_batch);
+        assert_eq!(estimate_s3v_work_units("GetVectors", &get_batch, w_get), 3);
+
+        let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::new());
+        let catalog = Arc::new(crate::catalog::MemoryCatalog::new(metadata.clone()));
+        let blob = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let engine = Arc::new(Engine::new(metadata, blob));
+        let plain_api = Api::new(
+            engine.clone(),
+            catalog.clone(),
+            ApiConfig {
+                region: "us-west-2".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "api".into(),
+            },
+        )
+        .unwrap();
+        let principal = Principal::local("tenant_rec".into()).unwrap();
+        // With admission: None, dispatch executes without admission overhead or reconcile metrics.
+        let resp_plain = plain_api
+            .dispatch_authenticated_with_id(
+                &principal,
+                "SECRET_CRED",
+                "ListVectorBuckets",
+                b"{}",
+                None,
+                None,
+                "req-plain".into(),
+            )
+            .await;
+        assert_eq!(resp_plain.status, 200);
+        let plain_prom = String::from_utf8(plain_api.metrics().encode_for_test().unwrap()).unwrap();
+        assert!(plain_prom.contains("s3search_admission_enforced 0"));
+        assert!(plain_prom.contains(r#"s3search_admission_reconcile_total{outcome="refund"} 0"#));
+
+        let proc_id = uuid::Uuid::new_v4().to_string();
+        let admission = Arc::new(
+            crate::admission::LocalAdmission::new(
+                crate::admission::AdmissionConfig {
+                    cell: "cell_r".into(),
+                    process: proc_id.clone(),
+                    tenants: vec!["tenant_rec".into()],
+                    tenant_foreground_concurrency: 4,
+                    tenant_maintenance_concurrency: 1,
+                    refresh_concurrency: 2,
+                    clock_uncertainty: Duration::from_secs(1),
+                },
+                Arc::new(ZeroClock),
+            )
+            .unwrap(),
+        );
+        let attempt = admission
+            .begin_refresh("tenant_rec", crate::policy::BudgetClass::Query)
+            .unwrap();
+        let mut limits = crate::policy::Limits::development();
+        limits.max_concurrency = 4;
+        limits.budgets[crate::policy::BudgetClass::Query.index()].burst = 20;
+        limits.budgets[crate::policy::BudgetClass::Query.index()].max_grant_units = 20;
+        admission
+            .install(
+                &attempt,
+                crate::policy::AllocationLease {
+                    allocation_id: attempt.allocation_id().into(),
+                    tenant: "tenant_rec".into(),
+                    cell: "cell_r".into(),
+                    process: proc_id,
+                    budget: crate::policy::BudgetClass::Query,
+                    epoch: 1,
+                    policy_revision: 1,
+                    issued_at_ms: 60_000,
+                    expires_at_ms: 90_000,
+                    window: 1,
+                    units: 20,
+                    concurrency: 4,
+                    policy: crate::policy::EffectivePolicy {
+                        tenant: "tenant_rec".into(),
+                        revision: 1,
+                        tier: crate::policy::TierRef {
+                            tenant: None,
+                            id: "std".into(),
+                            version: 1,
+                        },
+                        status: crate::policy::TenantStatus::Active,
+                        limits,
+                        revoked_access_keys: vec![],
+                        effective_by_ms: 30_000,
+                    },
+                },
+            )
+            .unwrap();
+
+        let api = plain_api.with_admission(admission.clone());
+        // A GetVectors batch of 33 keys estimates 3 units, fails 404 (no bucket/index), and reconciles to 1 (refunds 2).
+        let batch_req = serde_json::to_vec(&json!({
+            "vectorBucketName": "missing",
+            "indexName": "idx",
+            "keys": (0..33).map(|i| format!("k-{i}")).collect::<Vec<_>>()
+        }))
+        .unwrap();
+        let resp_err = api
+            .dispatch_authenticated_with_id(
+                &principal,
+                "SECRET_CRED",
+                "GetVectors",
+                &batch_req,
+                None,
+                None,
+                "req-refund".into(),
+            )
+            .await;
+        assert_eq!(resp_err.status, 404);
+        assert_eq!(
+            admission
+                .remaining_units("tenant_rec", crate::policy::BudgetClass::Query)
+                .unwrap(),
+            Some(19)
+        );
+        let prom = String::from_utf8(api.metrics().encode_for_test().unwrap()).unwrap();
+        assert!(prom.contains(r#"s3search_admission_reconcile_total{outcome="refund"} 1"#));
+        assert!(prom.contains(r#"s3search_admission_reconcile_units_total{kind="refunded"} 2"#));
+        assert!(!prom.contains("SECRET_CRED"));
     }
 }
 

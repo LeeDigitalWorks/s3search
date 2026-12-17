@@ -2,7 +2,10 @@
 use crate::policy::{AllocationLease, BudgetClass, EffectivePolicy, MAX_LEASE_MS, WINDOW_MS};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -79,6 +82,64 @@ pub struct AdmissionConfig {
     pub refresh_concurrency: usize,
     pub clock_uncertainty: Duration,
 }
+/// Weighted Fair Queuing configuration for shared foreground concurrency and excess rate borrowing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WfqConfig {
+    /// Total foreground concurrency shared across all tenants on this process.
+    pub shared_foreground_concurrency: u32,
+    /// Default soft foreground concurrency reservation per tenant.
+    pub default_reserved_concurrency: u32,
+    /// Cooldown duration protecting a quiet/active tenant's reservation from neighbor borrowing.
+    pub reclaim_hold: Duration,
+    /// Shared borrowable excess rate units per 60s window (`0` disables excess rate borrowing).
+    pub shared_excess_units_per_window: u64,
+    /// Shared borrowable excess burst capacity (`0` when excess rate borrowing is disabled).
+    pub shared_excess_burst: u64,
+}
+impl Default for WfqConfig {
+    fn default() -> Self {
+        Self {
+            shared_foreground_concurrency: 8,
+            default_reserved_concurrency: 1,
+            reclaim_hold: Duration::from_millis(50),
+            shared_excess_units_per_window: 0,
+            shared_excess_burst: 0,
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub struct WorkAccountingHandle {
+    extra_units: Arc<AtomicU64>,
+}
+impl WorkAccountingHandle {
+    /// Record additional execution work units (e.g. a hedged duplicate attempt) for
+    /// post-execution reconciliation.
+    pub fn charge_extra(&self, units: u64) {
+        if units > 0 {
+            self.extra_units.fetch_add(units, Ordering::AcqRel);
+        }
+    }
+
+    pub fn extra_units(&self) -> u64 {
+        self.extra_units.load(Ordering::Acquire)
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReconcileSummary {
+    pub estimated_units: u64,
+    pub effective_actual_units: u64,
+    pub refunded_units: u64,
+    pub overrun_debited_units: u64,
+    pub already_reconciled: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WfqSnapshot {
+    pub wfq_enabled: bool,
+    pub total_foreground_active: u32,
+    pub shared_foreground_concurrency: u32,
+    pub borrow_admissions: u64,
+    pub reclaim_admissions: u64,
+}
 pub struct LocalAdmission {
     inner: Arc<Inner>,
 }
@@ -87,6 +148,13 @@ struct Inner {
     clock: Arc<dyn AdmissionClock>,
     state: Mutex<State>,
 }
+struct WfqState {
+    config: WfqConfig,
+    excess_bucket: u128,
+    excess_refill_at: Duration,
+    borrow_admissions: u64,
+    reclaim_admissions: u64,
+}
 struct State {
     tenants: BTreeMap<String, Tenant>,
     last_now: Duration,
@@ -94,12 +162,16 @@ struct State {
     cursor: usize,
     sequence: u64,
     per_credential_foreground_concurrency: Option<u32>,
+    wfq: Option<WfqState>,
 }
 struct Tenant {
     policy: Option<EffectivePolicy>,
     classes: [Class; 5],
     active: [u32; 5],
     active_by_credential: BTreeMap<String, u32>,
+    reserved_concurrency: Option<u32>,
+    weight: u32,
+    last_active_at: Option<Duration>,
 }
 struct Class {
     lease: Option<LocalLease>,
@@ -138,6 +210,137 @@ pub struct AdmissionPermit {
     tenant: String,
     budget: BudgetClass,
     credential: Option<String>,
+    estimated_units: u64,
+    lease_epoch: u64,
+    excess_bucket_used_scaled: u128,
+    extra_units: Arc<AtomicU64>,
+    reconciled: AtomicBool,
+    used_borrowed_slot: bool,
+    used_reclaimed_slot: bool,
+}
+impl AdmissionPermit {
+    /// Initial estimated work units reserved at admission time.
+    pub fn estimated_units(&self) -> u64 {
+        self.estimated_units
+    }
+
+    /// Whether this permit borrowed idle foreground concurrency above the tenant's soft share.
+    pub fn used_borrowed_slot(&self) -> bool {
+        self.used_borrowed_slot
+    }
+
+    /// Whether this permit reclaimed the tenant's reserved foreground concurrency while a neighbor held excess.
+    pub fn used_reclaimed_slot(&self) -> bool {
+        self.used_reclaimed_slot
+    }
+
+    /// Returns a cloneable handle for recording additional work units (e.g. hedged duplicates)
+    /// during request execution.
+    pub fn work_handle(&self) -> WorkAccountingHandle {
+        WorkAccountingHandle {
+            extra_units: Arc::clone(&self.extra_units),
+        }
+    }
+
+    /// Records additional work units executed for this request (such as a hedged duplicate attempt).
+    pub fn charge_extra_units(&self, units: u64) {
+        if units > 0 {
+            self.extra_units.fetch_add(units, Ordering::AcqRel);
+        }
+    }
+
+    /// Two-phase post-execution reconciliation:
+    /// - Refunds unused units (`actual < estimated`, capped at `estimated - 1` so at least 1 unit is charged)
+    ///   back into `lease.remaining` and the token bucket.
+    /// - Debits bounded overrun (`actual > estimated`) without failing an already-completed request.
+    /// - Idempotent: subsequent calls after the first return immediately with no additional mutation.
+    pub fn reconcile_actual(&self, actual_units: u64) -> ReconcileSummary {
+        if self.reconciled.swap(true, Ordering::AcqRel) {
+            return ReconcileSummary {
+                estimated_units: self.estimated_units,
+                effective_actual_units: self.estimated_units,
+                refunded_units: 0,
+                overrun_debited_units: 0,
+                already_reconciled: true,
+            };
+        }
+        let extra = self.extra_units.load(Ordering::Acquire);
+        let effective_actual = actual_units.max(1).saturating_add(extra);
+        let mut refunded_units = 0u64;
+        let mut overrun_debited_units = 0u64;
+
+        if let Ok(mut state) = self.inner.state.lock() {
+            let now = self.inner.clock.now().max(state.last_now);
+            state.last_now = now;
+            let (has_lease_info, limit_burst, limit_max_grant, lease_units, same_epoch) = state
+                .tenants
+                .get(&self.tenant)
+                .and_then(|t| t.classes[self.budget.index()].lease.as_ref())
+                .map_or((false, 0, 0, 0, false), |lease| {
+                    let limit = &lease.wire.policy.limits.budgets[self.budget.index()];
+                    (
+                        true,
+                        limit.burst,
+                        limit.max_grant_units,
+                        lease.wire.units,
+                        lease.wire.epoch == self.lease_epoch,
+                    )
+                });
+            if has_lease_info {
+                if effective_actual < self.estimated_units {
+                    let refund = self.estimated_units - effective_actual;
+                    refunded_units = refund;
+                    let refund_scaled = u128::from(refund) * SCALE;
+                    let mut remaining_refund_scaled = refund_scaled;
+                    if self.excess_bucket_used_scaled > 0
+                        && let Some(wfq) = state.wfq.as_mut()
+                    {
+                        let ex_cap = u128::from(wfq.config.shared_excess_burst) * SCALE;
+                        let ex_refund = remaining_refund_scaled.min(self.excess_bucket_used_scaled);
+                        wfq.excess_bucket = wfq.excess_bucket.saturating_add(ex_refund).min(ex_cap);
+                        remaining_refund_scaled -= ex_refund;
+                    }
+                    if let Some(tenant) = state.tenants.get_mut(&self.tenant)
+                        && let Some(lease) = tenant.classes[self.budget.index()].lease.as_mut()
+                    {
+                        if same_epoch {
+                            lease.remaining =
+                                lease.remaining.saturating_add(refund).min(lease_units);
+                        }
+                        let max_bucket = u128::from(limit_burst.min(lease_units)) * SCALE;
+                        lease.bucket = lease
+                            .bucket
+                            .saturating_add(remaining_refund_scaled)
+                            .min(max_bucket);
+                    }
+                } else if effective_actual > self.estimated_units {
+                    let raw_overrun = effective_actual - self.estimated_units;
+                    let bound = limit_burst.min(limit_max_grant);
+                    let debit = raw_overrun.min(bound);
+                    overrun_debited_units = debit;
+                    if let Some(tenant) = state.tenants.get_mut(&self.tenant)
+                        && let Some(lease) = tenant.classes[self.budget.index()].lease.as_mut()
+                    {
+                        if same_epoch {
+                            lease.remaining = lease.remaining.saturating_sub(debit);
+                            if lease.remaining == 0 {
+                                lease.unmet_demand = true;
+                            }
+                        }
+                        lease.bucket = lease.bucket.saturating_sub(u128::from(debit) * SCALE);
+                    }
+                }
+            }
+        }
+
+        ReconcileSummary {
+            estimated_units: self.estimated_units,
+            effective_actual_units: effective_actual,
+            refunded_units,
+            overrun_debited_units,
+            already_reconciled: false,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmissionSnapshot {
@@ -192,6 +395,9 @@ impl LocalAdmission {
                     classes: std::array::from_fn(|_| Class::new()),
                     active: [0; 5],
                     active_by_credential: BTreeMap::new(),
+                    reserved_concurrency: None,
+                    weight: 1,
+                    last_active_at: None,
                 },
             );
         }
@@ -207,6 +413,7 @@ impl LocalAdmission {
                     cursor: 0,
                     sequence: 0,
                     per_credential_foreground_concurrency: None,
+                    wfq: None,
                 }),
             }),
         })
@@ -223,6 +430,89 @@ impl LocalAdmission {
             .lock()
             .map_err(|_| AdmissionError::StateUnavailable)?;
         state.per_credential_foreground_concurrency = Some(limit);
+        drop(state);
+        Ok(self)
+    }
+    /// Enable Weighted Fair Queuing with per-tenant reservation shares and shared borrowable
+    /// excess capacity for foreground classes (`BudgetClass::Maintenance` stays isolated).
+    pub fn with_wfq(self, wfq_config: WfqConfig) -> AdmissionResult<Self> {
+        if wfq_config.shared_foreground_concurrency == 0
+            || wfq_config.default_reserved_concurrency > wfq_config.shared_foreground_concurrency
+            || (wfq_config.shared_excess_units_per_window > 0
+                && wfq_config.shared_excess_burst == 0)
+            || (wfq_config.shared_excess_units_per_window == 0
+                && wfq_config.shared_excess_burst > 0)
+        {
+            return Err(AdmissionError::InvalidInput);
+        }
+        let (mut state, now) = self.locked()?;
+        let sum_reserved: u64 = state
+            .tenants
+            .values()
+            .map(|t| {
+                u64::from(
+                    t.reserved_concurrency
+                        .unwrap_or(wfq_config.default_reserved_concurrency),
+                )
+            })
+            .sum();
+        if sum_reserved > u64::from(wfq_config.shared_foreground_concurrency) {
+            return Err(AdmissionError::InvalidInput);
+        }
+        let excess_bucket = u128::from(wfq_config.shared_excess_burst) * SCALE;
+        state.wfq = Some(WfqState {
+            config: wfq_config,
+            excess_bucket,
+            excess_refill_at: now,
+            borrow_admissions: 0,
+            reclaim_admissions: 0,
+        });
+        drop(state);
+        Ok(self)
+    }
+    /// Configure an explicit soft foreground concurrency reservation and WFQ weight for `tenant`.
+    pub fn with_tenant_share(
+        self,
+        tenant: &str,
+        reserved_concurrency: u32,
+        weight: u32,
+    ) -> AdmissionResult<Self> {
+        if weight == 0 {
+            return Err(AdmissionError::InvalidInput);
+        }
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| AdmissionError::StateUnavailable)?;
+        if !state.tenants.contains_key(tenant) {
+            return Err(AdmissionError::UnknownTenant);
+        }
+        if let Some(wfq) = &state.wfq {
+            let sum_reserved: u64 = state
+                .tenants
+                .iter()
+                .map(|(name, t)| {
+                    if name == tenant {
+                        u64::from(reserved_concurrency)
+                    } else {
+                        u64::from(
+                            t.reserved_concurrency
+                                .unwrap_or(wfq.config.default_reserved_concurrency),
+                        )
+                    }
+                })
+                .sum();
+            if sum_reserved > u64::from(wfq.config.shared_foreground_concurrency) {
+                return Err(AdmissionError::InvalidInput);
+            }
+        }
+        let tenant_state = state
+            .tenants
+            .get_mut(tenant)
+            .expect("checked tenant existence");
+        tenant_state.reserved_concurrency = Some(reserved_concurrency);
+        tenant_state.weight = weight;
         drop(state);
         Ok(self)
     }
@@ -252,87 +542,223 @@ impl LocalAdmission {
         budget: BudgetClass,
         weight: u64,
     ) -> AdmissionResult<AdmissionPermit> {
-        if weight == 0 || credential.is_some_and(|key| !identifier(key)) {
+        self.admit_estimated(tenant, credential, budget, weight)
+    }
+    /// Admit a request reserving `estimated_units` up front. Callers may later reconcile actual
+    /// consumed work via [`AdmissionPermit::reconcile_actual`]; dropping without reconciliation
+    /// preserves the initial estimate while releasing concurrency slots immediately.
+    pub fn admit_estimated(
+        &self,
+        tenant: &str,
+        credential: Option<&str>,
+        budget: BudgetClass,
+        estimated_units: u64,
+    ) -> AdmissionResult<AdmissionPermit> {
+        if estimated_units == 0 || credential.is_some_and(|key| !identifier(key)) {
             return Err(AdmissionError::InvalidInput);
         }
         let (mut state, now) = self.locked()?;
         let cred_ceiling = state.per_credential_foreground_concurrency;
+        let fg_ceiling_cfg = self.inner.config.tenant_foreground_concurrency;
+        let maint_ceiling_cfg = self.inner.config.tenant_maintenance_concurrency;
+
+        let (active, lease_epoch) = {
+            let tenant_state = state
+                .tenants
+                .get_mut(tenant)
+                .ok_or(AdmissionError::UnknownTenant)?;
+            let policy = tenant_state
+                .policy
+                .as_ref()
+                .ok_or(AdmissionError::PolicyUnavailable)?;
+            if credential.is_some_and(|key| policy.revoked_access_keys.iter().any(|id| id == key)) {
+                return Err(AdmissionError::CredentialRevoked);
+            }
+            if !policy.permits(budget) {
+                return Err(AdmissionError::Blocked);
+            }
+            let lease = tenant_state.classes[budget.index()]
+                .lease
+                .as_mut()
+                .ok_or(AdmissionError::PolicyUnavailable)?;
+            if now >= lease.deadline {
+                return Err(AdmissionError::LeaseExpired);
+            }
+            if lease.wire.policy_revision != policy.revision {
+                return Err(AdmissionError::StaleLease);
+            }
+            // Only reject weights that exceed the policy's own configured capacity; temporary
+            // smaller grants still fail as retryable BudgetExhausted and trigger unmet-demand refresh.
+            let limit = &lease.wire.policy.limits.budgets[budget.index()];
+            let max_admissible = limit.burst.min(limit.max_grant_units);
+            if estimated_units > max_admissible {
+                return Err(AdmissionError::WeightExceedsLimit);
+            }
+            if lease.remaining < estimated_units {
+                lease.unmet_demand = true;
+                return Err(AdmissionError::BudgetExhausted);
+            }
+            let active = if budget == BudgetClass::Maintenance {
+                tenant_state.active[4]
+            } else {
+                tenant_state.active[..4].iter().sum()
+            };
+            let ceiling = if budget == BudgetClass::Maintenance {
+                maint_ceiling_cfg
+            } else {
+                fg_ceiling_cfg
+            };
+            if active >= ceiling.min(lease.wire.concurrency) {
+                return Err(AdmissionError::TenantConcurrency);
+            }
+            if budget != BudgetClass::Maintenance
+                && let (Some(cred_limit), Some(cred)) = (cred_ceiling, credential)
+            {
+                let cred_active = tenant_state
+                    .active_by_credential
+                    .get(cred)
+                    .copied()
+                    .unwrap_or(0);
+                if cred_active >= cred_limit {
+                    return Err(AdmissionError::CredentialConcurrency);
+                }
+            }
+            (active, lease.wire.epoch)
+        };
+
+        let mut used_borrowed_slot = false;
+        let mut used_reclaimed_slot = false;
+        let mut other_tenant_held = false;
+
+        if budget != BudgetClass::Maintenance
+            && let Some(wfq) = &state.wfq
+        {
+            let shared_cap = wfq.config.shared_foreground_concurrency;
+            let default_res = wfq.config.default_reserved_concurrency;
+            let hold = wfq.config.reclaim_hold;
+            let tenant_reserved = state.tenants[tenant]
+                .reserved_concurrency
+                .unwrap_or(default_res);
+            let mut total_fg_active = 0u32;
+            let mut protected_for_others = 0u32;
+            for (name, other) in &state.tenants {
+                let other_active: u32 = other.active[..4].iter().sum();
+                total_fg_active = total_fg_active.saturating_add(other_active);
+                if name != tenant {
+                    let other_reserved = other.reserved_concurrency.unwrap_or(default_res);
+                    let is_held = other_active > 0
+                        || other
+                            .last_active_at
+                            .is_some_and(|ts| now.saturating_sub(ts) < hold);
+                    if is_held {
+                        other_tenant_held = true;
+                        protected_for_others =
+                            protected_for_others.saturating_add(other_active.max(other_reserved));
+                    }
+                }
+            }
+            if active < tenant_reserved {
+                if total_fg_active >= shared_cap {
+                    used_reclaimed_slot = true;
+                }
+            } else {
+                if active
+                    .saturating_add(1)
+                    .saturating_add(protected_for_others)
+                    > shared_cap
+                {
+                    return Err(AdmissionError::TenantConcurrency);
+                }
+                used_borrowed_slot = true;
+            }
+        }
+
+        let required = u128::from(estimated_units) * SCALE;
+        let mut excess_bucket_used_scaled = 0u128;
+        let (own_deficit_nanos, refill_rate, current_bucket_after_refill) = {
+            let tenant_state = state
+                .tenants
+                .get_mut(tenant)
+                .expect("checked tenant existence");
+            let lease = tenant_state.classes[budget.index()]
+                .lease
+                .as_mut()
+                .expect("checked lease existence");
+            let limit = &lease.wire.policy.limits.budgets[budget.index()];
+            let elapsed = now.saturating_sub(lease.refill_at).as_nanos();
+            lease.bucket = lease
+                .bucket
+                .saturating_add(elapsed.saturating_mul(u128::from(limit.units_per_window)))
+                .min(u128::from(limit.burst.min(lease.wire.units)) * SCALE);
+            lease.refill_at = now;
+            if lease.bucket >= required {
+                (0u128, limit.units_per_window, lease.bucket)
+            } else {
+                (
+                    required - lease.bucket,
+                    limit.units_per_window,
+                    lease.bucket,
+                )
+            }
+        };
+
+        if own_deficit_nanos > 0 {
+            let mut rate_satisfied = false;
+            if budget != BudgetClass::Maintenance
+                && !other_tenant_held
+                && let Some(wfq) = state.wfq.as_mut()
+                && wfq.config.shared_excess_units_per_window > 0
+            {
+                let ex_elapsed = now.saturating_sub(wfq.excess_refill_at).as_nanos();
+                let ex_cap = u128::from(wfq.config.shared_excess_burst) * SCALE;
+                wfq.excess_bucket = wfq
+                    .excess_bucket
+                    .saturating_add(
+                        ex_elapsed
+                            .saturating_mul(u128::from(wfq.config.shared_excess_units_per_window)),
+                    )
+                    .min(ex_cap);
+                wfq.excess_refill_at = now;
+                if current_bucket_after_refill + wfq.excess_bucket >= required {
+                    wfq.excess_bucket -= own_deficit_nanos;
+                    excess_bucket_used_scaled = own_deficit_nanos;
+                    rate_satisfied = true;
+                }
+            }
+            if !rate_satisfied {
+                let nanos = own_deficit_nanos.div_ceil(u128::from(refill_rate));
+                let retry_after_ms = u64::try_from(nanos.div_ceil(1_000_000)).unwrap_or(u64::MAX);
+                return Err(AdmissionError::RateLimited { retry_after_ms });
+            }
+        }
+
+        if let Some(wfq) = state.wfq.as_mut() {
+            if used_borrowed_slot {
+                wfq.borrow_admissions = wfq.borrow_admissions.saturating_add(1);
+            }
+            if used_reclaimed_slot {
+                wfq.reclaim_admissions = wfq.reclaim_admissions.saturating_add(1);
+            }
+        }
+
         let tenant_state = state
             .tenants
             .get_mut(tenant)
-            .ok_or(AdmissionError::UnknownTenant)?;
-        let policy = tenant_state
-            .policy
-            .as_ref()
-            .ok_or(AdmissionError::PolicyUnavailable)?;
-        if credential.is_some_and(|key| policy.revoked_access_keys.iter().any(|id| id == key)) {
-            return Err(AdmissionError::CredentialRevoked);
-        }
-        if !policy.permits(budget) {
-            return Err(AdmissionError::Blocked);
-        }
+            .expect("checked tenant existence");
         let lease = tenant_state.classes[budget.index()]
             .lease
             .as_mut()
-            .ok_or(AdmissionError::PolicyUnavailable)?;
-        if now >= lease.deadline {
-            return Err(AdmissionError::LeaseExpired);
-        }
-        if lease.wire.policy_revision != policy.revision {
-            return Err(AdmissionError::StaleLease);
-        }
-        // Only reject weights that exceed the policy's own configured capacity; temporary
-        // smaller grants still fail as retryable BudgetExhausted and trigger unmet-demand refresh.
-        let limit = &lease.wire.policy.limits.budgets[budget.index()];
-        let max_admissible = limit.burst.min(limit.max_grant_units);
-        if weight > max_admissible {
-            return Err(AdmissionError::WeightExceedsLimit);
-        }
-        if lease.remaining < weight {
-            lease.unmet_demand = true;
-            return Err(AdmissionError::BudgetExhausted);
-        }
-        let active = if budget == BudgetClass::Maintenance {
-            tenant_state.active[4]
+            .expect("checked lease existence");
+        if own_deficit_nanos == 0 {
+            lease.bucket -= required;
         } else {
-            tenant_state.active[..4].iter().sum()
-        };
-        let ceiling = if budget == BudgetClass::Maintenance {
-            self.inner.config.tenant_maintenance_concurrency
-        } else {
-            self.inner.config.tenant_foreground_concurrency
-        };
-        if active >= ceiling.min(lease.wire.concurrency) {
-            return Err(AdmissionError::TenantConcurrency);
+            lease.bucket = 0;
         }
-        if budget != BudgetClass::Maintenance
-            && let (Some(cred_limit), Some(cred)) = (cred_ceiling, credential)
-        {
-            let cred_active = tenant_state
-                .active_by_credential
-                .get(cred)
-                .copied()
-                .unwrap_or(0);
-            if cred_active >= cred_limit {
-                return Err(AdmissionError::CredentialConcurrency);
-            }
-        }
-        let limit = &lease.wire.policy.limits.budgets[budget.index()];
-        let elapsed = now.saturating_sub(lease.refill_at).as_nanos();
-        lease.bucket = lease
-            .bucket
-            .saturating_add(elapsed.saturating_mul(u128::from(limit.units_per_window)))
-            .min(u128::from(limit.burst.min(lease.wire.units)) * SCALE);
-        lease.refill_at = now;
-        let required = u128::from(weight) * SCALE;
-        if lease.bucket < required {
-            let nanos = (required - lease.bucket).div_ceil(u128::from(limit.units_per_window));
-            let retry_after_ms = u64::try_from(nanos.div_ceil(1_000_000)).unwrap_or(u64::MAX);
-            return Err(AdmissionError::RateLimited { retry_after_ms });
-        }
-        lease.bucket -= required;
-        lease.remaining -= weight;
+        lease.remaining -= estimated_units;
         tenant_state.active[budget.index()] += 1;
+        if budget != BudgetClass::Maintenance {
+            tenant_state.last_active_at = Some(now);
+        }
         let tracked_cred = (budget != BudgetClass::Maintenance)
             .then_some(credential)
             .flatten()
@@ -349,6 +775,13 @@ impl LocalAdmission {
             tenant: tenant.into(),
             budget,
             credential: tracked_cred,
+            estimated_units,
+            lease_epoch,
+            excess_bucket_used_scaled,
+            extra_units: Arc::new(AtomicU64::new(0)),
+            reconciled: AtomicBool::new(false),
+            used_borrowed_slot,
+            used_reclaimed_slot,
         })
     }
     /// Candidates only; beginning refresh performs the bounded single-flight claim.
@@ -632,6 +1065,48 @@ impl LocalAdmission {
             refreshes: state.refreshes,
         })
     }
+
+    pub fn wfq_snapshot(&self) -> AdmissionResult<WfqSnapshot> {
+        let (state, _) = self.locked()?;
+        let total_foreground_active: u32 = state
+            .tenants
+            .values()
+            .map(|t| t.active[..4].iter().sum::<u32>())
+            .sum();
+        Ok(match &state.wfq {
+            Some(wfq) => WfqSnapshot {
+                wfq_enabled: true,
+                total_foreground_active,
+                shared_foreground_concurrency: wfq.config.shared_foreground_concurrency,
+                borrow_admissions: wfq.borrow_admissions,
+                reclaim_admissions: wfq.reclaim_admissions,
+            },
+            None => WfqSnapshot {
+                wfq_enabled: false,
+                total_foreground_active,
+                shared_foreground_concurrency: 0,
+                borrow_admissions: 0,
+                reclaim_admissions: 0,
+            },
+        })
+    }
+
+    /// Returns the remaining units in `tenant`'s current lease for `budget`, if installed.
+    pub fn remaining_units(
+        &self,
+        tenant: &str,
+        budget: BudgetClass,
+    ) -> AdmissionResult<Option<u64>> {
+        let (state, _) = self.locked()?;
+        let tenant_state = state
+            .tenants
+            .get(tenant)
+            .ok_or(AdmissionError::UnknownTenant)?;
+        Ok(tenant_state.classes[budget.index()]
+            .lease
+            .as_ref()
+            .map(|lease| lease.remaining))
+    }
 }
 impl RefreshAttempt {
     pub fn allocation_id(&self) -> &str {
@@ -663,17 +1138,38 @@ impl Drop for RefreshAttempt {
 
 impl Drop for AdmissionPermit {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.inner.state.lock()
-            && let Some(tenant) = state.tenants.get_mut(&self.tenant)
-        {
-            tenant.active[self.budget.index()] =
-                tenant.active[self.budget.index()].saturating_sub(1);
-            if let Some(cred) = &self.credential
-                && let Some(count) = tenant.active_by_credential.get_mut(cred)
-            {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    tenant.active_by_credential.remove(cred);
+        if let Ok(mut state) = self.inner.state.lock() {
+            let now = self.inner.clock.now().max(state.last_now);
+            state.last_now = now;
+            if let Some(tenant) = state.tenants.get_mut(&self.tenant) {
+                if !self.reconciled.load(Ordering::Acquire) {
+                    let extra = self.extra_units.load(Ordering::Acquire);
+                    if extra > 0
+                        && let Some(lease) = tenant.classes[self.budget.index()].lease.as_mut()
+                    {
+                        let limit = &lease.wire.policy.limits.budgets[self.budget.index()];
+                        let debit = extra.min(limit.burst.min(limit.max_grant_units));
+                        if lease.wire.epoch == self.lease_epoch {
+                            lease.remaining = lease.remaining.saturating_sub(debit);
+                            if lease.remaining == 0 {
+                                lease.unmet_demand = true;
+                            }
+                        }
+                        lease.bucket = lease.bucket.saturating_sub(u128::from(debit) * SCALE);
+                    }
+                }
+                tenant.active[self.budget.index()] =
+                    tenant.active[self.budget.index()].saturating_sub(1);
+                if self.budget != BudgetClass::Maintenance {
+                    tenant.last_active_at = Some(now);
+                }
+                if let Some(cred) = &self.credential
+                    && let Some(count) = tenant.active_by_credential.get_mut(cred)
+                {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        tenant.active_by_credential.remove(cred);
+                    }
                 }
             }
         }
@@ -1011,5 +1507,350 @@ mod retry_tests {
                 .iter()
                 .all(|t| t.budget != BudgetClass::Query)
         );
+    }
+
+    #[test]
+    fn wfq_borrowing_and_quiet_tenant_reclaim_never_starves_quiet_tenant() {
+        use crate::policy::{AllocationLease, EffectivePolicy, Limits, TenantStatus, TierRef};
+
+        let clock = Arc::new(Clock::default());
+        let admission = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "fixture".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["tenant-busy".into(), "tenant-quiet".into()],
+                tenant_foreground_concurrency: 6,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 8,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            clock.clone(),
+        )
+        .unwrap()
+        .with_wfq(WfqConfig {
+            shared_foreground_concurrency: 4,
+            default_reserved_concurrency: 2,
+            reclaim_hold: Duration::from_millis(50),
+            shared_excess_units_per_window: 0,
+            shared_excess_burst: 0,
+        })
+        .unwrap();
+
+        let install = |tenant: &str| {
+            let mut limits = Limits::development();
+            limits.max_concurrency = 6;
+            let attempt = admission.begin_refresh(tenant, BudgetClass::Query).unwrap();
+            let lease = AllocationLease {
+                allocation_id: attempt.allocation_id().into(),
+                tenant: tenant.into(),
+                cell: admission.cell().into(),
+                process: admission.process().into(),
+                budget: BudgetClass::Query,
+                epoch: 1,
+                policy_revision: 1,
+                issued_at_ms: 60_000,
+                expires_at_ms: 90_000,
+                window: 1,
+                units: 64,
+                concurrency: 6,
+                policy: EffectivePolicy {
+                    tenant: tenant.into(),
+                    revision: 1,
+                    tier: TierRef {
+                        tenant: None,
+                        id: "pro".into(),
+                        version: 1,
+                    },
+                    status: TenantStatus::Active,
+                    limits,
+                    revoked_access_keys: Vec::new(),
+                    effective_by_ms: 30_000,
+                },
+            };
+            admission.install(&attempt, lease).unwrap();
+        };
+        install("tenant-busy");
+        install("tenant-quiet");
+
+        // While tenant-quiet is idle, tenant-busy borrows up to shared_foreground_concurrency = 4.
+        let b1 = admission
+            .admit("tenant-busy", None, BudgetClass::Query, 1)
+            .unwrap();
+        let b2 = admission
+            .admit("tenant-busy", None, BudgetClass::Query, 1)
+            .unwrap();
+        let b3 = admission
+            .admit("tenant-busy", None, BudgetClass::Query, 1)
+            .unwrap();
+        let b4 = admission
+            .admit("tenant-busy", None, BudgetClass::Query, 1)
+            .unwrap();
+        assert!(!b1.used_borrowed_slot());
+        assert!(!b2.used_borrowed_slot());
+        assert!(b3.used_borrowed_slot());
+        assert!(b4.used_borrowed_slot());
+        assert_eq!(
+            admission
+                .admit("tenant-busy", None, BudgetClass::Query, 1)
+                .err(),
+            Some(AdmissionError::TenantConcurrency)
+        );
+
+        // tenant-quiet arrives below its reserved share (2) and MUST reclaim immediately ahead
+        // of excess-borrowing tenant-busy without TenantConcurrency or RateLimited.
+        clock.0.store(10, Ordering::Relaxed);
+        let q1 = admission
+            .admit("tenant-quiet", None, BudgetClass::Query, 1)
+            .unwrap();
+        assert!(q1.used_reclaimed_slot());
+        let q2 = admission
+            .admit("tenant-quiet", None, BudgetClass::Query, 1)
+            .unwrap();
+        assert!(q2.used_reclaimed_slot());
+        // Beyond its reserved share (2), quiet tenant cannot borrow while busy holds slots.
+        assert_eq!(
+            admission
+                .admit("tenant-quiet", None, BudgetClass::Query, 1)
+                .err(),
+            Some(AdmissionError::TenantConcurrency)
+        );
+
+        // As busy drains 2 borrowed slots, busy stays capped at its 2 reserved slots while quiet is active/held.
+        drop((b3, b4));
+        assert_eq!(
+            admission
+                .admit("tenant-busy", None, BudgetClass::Query, 1)
+                .err(),
+            Some(AdmissionError::TenantConcurrency)
+        );
+        drop((q1, q2));
+
+        // Within reclaim_hold (50ms), busy still cannot re-borrow quiet's reservation.
+        clock.0.store(30, Ordering::Relaxed);
+        assert_eq!(
+            admission
+                .admit("tenant-busy", None, BudgetClass::Query, 1)
+                .err(),
+            Some(AdmissionError::TenantConcurrency)
+        );
+
+        // Once quiet remains idle past reclaim_hold, busy can borrow idle capacity again.
+        clock.0.store(70, Ordering::Relaxed);
+        let b3_again = admission
+            .admit("tenant-busy", None, BudgetClass::Query, 1)
+            .unwrap();
+        assert!(b3_again.used_borrowed_slot());
+
+        let wfq_snap = admission.wfq_snapshot().unwrap();
+        assert!(wfq_snap.wfq_enabled);
+        assert_eq!(wfq_snap.borrow_admissions, 3);
+        assert_eq!(wfq_snap.reclaim_admissions, 2);
+        drop((b1, b2, b3_again));
+        assert_eq!(admission.wfq_snapshot().unwrap().total_foreground_active, 0);
+    }
+
+    #[test]
+    fn wfq_shared_excess_rate_borrowing_protects_quiet_tenant_bucket() {
+        use crate::policy::{AllocationLease, EffectivePolicy, Limits, TenantStatus, TierRef};
+
+        let clock = Arc::new(Clock::default());
+        let admission = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "fixture".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["tenant-busy".into(), "tenant-quiet".into()],
+                tenant_foreground_concurrency: 4,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 8,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            clock.clone(),
+        )
+        .unwrap()
+        .with_wfq(WfqConfig {
+            shared_foreground_concurrency: 4,
+            default_reserved_concurrency: 2,
+            reclaim_hold: Duration::from_millis(50),
+            shared_excess_units_per_window: 600,
+            shared_excess_burst: 6,
+        })
+        .unwrap();
+
+        let install = |tenant: &str, burst: u64| {
+            let mut limits = Limits::development();
+            limits.max_concurrency = 4;
+            limits.budgets[BudgetClass::Query.index()].units_per_window = 120;
+            limits.budgets[BudgetClass::Query.index()].burst = burst;
+            limits.budgets[BudgetClass::Query.index()].max_grant_units = 64;
+            let attempt = admission.begin_refresh(tenant, BudgetClass::Query).unwrap();
+            let lease = AllocationLease {
+                allocation_id: attempt.allocation_id().into(),
+                tenant: tenant.into(),
+                cell: admission.cell().into(),
+                process: admission.process().into(),
+                budget: BudgetClass::Query,
+                epoch: 1,
+                policy_revision: 1,
+                issued_at_ms: 60_000,
+                expires_at_ms: 90_000,
+                window: 1,
+                units: 64,
+                concurrency: 4,
+                policy: EffectivePolicy {
+                    tenant: tenant.into(),
+                    revision: 1,
+                    tier: TierRef {
+                        tenant: None,
+                        id: "pro".into(),
+                        version: 1,
+                    },
+                    status: TenantStatus::Active,
+                    limits,
+                    revoked_access_keys: Vec::new(),
+                    effective_by_ms: 30_000,
+                },
+            };
+            admission.install(&attempt, lease).unwrap();
+        };
+        install("tenant-busy", 4);
+        install("tenant-quiet", 4);
+
+        // tenant-busy exhausts its own burst (4) + borrows shared excess (6) = 10 units total.
+        for _ in 0..10 {
+            drop(
+                admission
+                    .admit_estimated("tenant-busy", None, BudgetClass::Query, 1)
+                    .unwrap(),
+            );
+        }
+        assert!(matches!(
+            admission.admit_estimated("tenant-busy", None, BudgetClass::Query, 1),
+            Err(AdmissionError::RateLimited { .. })
+        ));
+
+        // tenant-quiet's own reserved burst (4) is completely intact and un-drained.
+        for _ in 0..4 {
+            drop(
+                admission
+                    .admit_estimated("tenant-quiet", None, BudgetClass::Query, 1)
+                    .unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn two_phase_estimated_actual_reconciliation_refund_overrun_and_drop() {
+        use crate::policy::{AllocationLease, EffectivePolicy, Limits, TenantStatus, TierRef};
+
+        let clock = Arc::new(Clock::default());
+        let admission = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "fixture".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["tenant".into()],
+                tenant_foreground_concurrency: 4,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 4,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            clock,
+        )
+        .unwrap();
+
+        let mut limits = Limits::development();
+        limits.max_concurrency = 4;
+        limits.budgets[BudgetClass::Query.index()].units_per_window = 100;
+        limits.budgets[BudgetClass::Query.index()].burst = 20;
+        limits.budgets[BudgetClass::Query.index()].max_grant_units = 20;
+        let attempt = admission
+            .begin_refresh("tenant", BudgetClass::Query)
+            .unwrap();
+        admission
+            .install(
+                &attempt,
+                AllocationLease {
+                    allocation_id: attempt.allocation_id().into(),
+                    tenant: "tenant".into(),
+                    cell: admission.cell().into(),
+                    process: admission.process().into(),
+                    budget: BudgetClass::Query,
+                    epoch: 1,
+                    policy_revision: 1,
+                    issued_at_ms: 60_000,
+                    expires_at_ms: 90_000,
+                    window: 1,
+                    units: 20,
+                    concurrency: 4,
+                    policy: EffectivePolicy {
+                        tenant: "tenant".into(),
+                        revision: 1,
+                        tier: TierRef {
+                            tenant: None,
+                            id: "pro".into(),
+                            version: 1,
+                        },
+                        status: TenantStatus::Active,
+                        limits,
+                        revoked_access_keys: Vec::new(),
+                        effective_by_ms: 30_000,
+                    },
+                },
+            )
+            .unwrap();
+
+        // 1. Over-estimated request with actual=0 refunds estimated-1 (charges minimum 1 unit).
+        let p1 = admission
+            .admit_estimated("tenant", None, BudgetClass::Query, 8)
+            .unwrap();
+        assert_eq!(
+            admission
+                .remaining_units("tenant", BudgetClass::Query)
+                .unwrap(),
+            Some(12)
+        );
+        let summary1 = p1.reconcile_actual(0);
+        assert_eq!(summary1.effective_actual_units, 1);
+        assert_eq!(summary1.refunded_units, 7);
+        assert_eq!(summary1.overrun_debited_units, 0);
+        assert!(!summary1.already_reconciled);
+        // Second reconcile is idempotent.
+        assert!(p1.reconcile_actual(0).already_reconciled);
+        drop(p1);
+        assert_eq!(
+            admission
+                .remaining_units("tenant", BudgetClass::Query)
+                .unwrap(),
+            Some(19)
+        );
+
+        // 2. Under-estimated request with extra hedged unit debits bounded overrun without failing.
+        let p2 = admission
+            .admit_estimated("tenant", None, BudgetClass::Query, 4)
+            .unwrap();
+        p2.charge_extra_units(1);
+        let summary2 = p2.reconcile_actual(6);
+        // effective_actual = 6 + 1 = 7; overrun = 7 - 4 = 3
+        assert_eq!(summary2.effective_actual_units, 7);
+        assert_eq!(summary2.overrun_debited_units, 3);
+        drop(p2);
+        assert_eq!(
+            admission
+                .remaining_units("tenant", BudgetClass::Query)
+                .unwrap(),
+            Some(12)
+        );
+
+        // 3. Dropped without reconcile keeps initial estimate and releases concurrency slots.
+        let p3 = admission
+            .admit_estimated("tenant", None, BudgetClass::Query, 5)
+            .unwrap();
+        drop(p3);
+        assert_eq!(
+            admission
+                .remaining_units("tenant", BudgetClass::Query)
+                .unwrap(),
+            Some(7)
+        );
+        assert_eq!(admission.snapshot().unwrap().active_requests, 0);
     }
 }

@@ -16,6 +16,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 /// Fleet selection policy used by [`ReaderPool::route`].
@@ -23,6 +24,7 @@ use std::{
 pub enum ReaderRoutingMode {
     RoundRobin,
     SoftNamespaceAffinity,
+    Adaptive,
 }
 
 /// Configuration for [`ReaderPool`].
@@ -30,6 +32,16 @@ pub enum ReaderRoutingMode {
 pub struct ReaderAffinityConfig {
     pub mode: ReaderRoutingMode,
     pub max_primary_inflight: usize,
+    /// Weight multiplier in basis points (`10_000` = `1.0x`) applied to node queue delay EWMA.
+    pub queue_delay_weight_bps: u32,
+    /// Weight multiplier in basis points (`10_000` = `1.0x`) applied to load-scaled service time.
+    pub service_time_weight_bps: u32,
+    /// Predicted cost bonus (in microseconds) subtracted for NVMe-resident namespaces.
+    pub nvme_residency_bonus_us: u64,
+    /// Predicted cost bonus (in microseconds) subtracted for RAM-resident namespaces.
+    pub ram_residency_bonus_us: u64,
+    /// Half-life in milliseconds for staleness decay on node latency EWMAs (`0` disables decay).
+    pub latency_half_life_ms: u64,
 }
 
 impl Default for ReaderAffinityConfig {
@@ -37,6 +49,11 @@ impl Default for ReaderAffinityConfig {
         Self {
             mode: ReaderRoutingMode::SoftNamespaceAffinity,
             max_primary_inflight: 64,
+            queue_delay_weight_bps: 10_000,
+            service_time_weight_bps: 10_000,
+            nvme_residency_bonus_us: 5_000,
+            ram_residency_bonus_us: 12_000,
+            latency_half_life_ms: 1_000,
         }
     }
 }
@@ -117,6 +134,90 @@ const DRAINING_BIT: u64 = 1 << 62;
 const INFLIGHT_MASK: u64 = (1 << 62) - 1;
 const MAX_OVERFLOW_RETRIES: usize = 8;
 const MAX_RESIDENCY_HINTS_PER_NODE: usize = 4_096;
+const EWMA_US_BITS: u32 = 28;
+const EWMA_US_MAX: u64 = (1_u64 << EWMA_US_BITS) - 1;
+const TS_MASK_U36: u64 = (1_u64 << (64 - EWMA_US_BITS)) - 1;
+const TS_HALF_RANGE_U36: u64 = 1_u64 << (63 - EWMA_US_BITS);
+
+/// Lock-free atomic EWMA packing `(last_update_ms: u36, ewma_us: u28)` with wrap-aware
+/// staleness decay so a slow or idle reader recovers once latency normalizes.
+struct PackedLatencyEwma {
+    packed: AtomicU64,
+}
+
+impl PackedLatencyEwma {
+    const fn new() -> Self {
+        Self {
+            packed: AtomicU64::new(0),
+        }
+    }
+
+    fn decay(prev_ewma: u64, prev_ms: u64, wrapped_now: u64, half_life_ms: u64) -> (u64, u64) {
+        if prev_ewma == 0 {
+            return (0, wrapped_now);
+        }
+        let elapsed_ms = wrapped_now.wrapping_sub(prev_ms) & TS_MASK_U36;
+        if elapsed_ms > TS_HALF_RANGE_U36 {
+            // Out-of-order stale timestamp: preserve current EWMA and timestamp.
+            return (prev_ewma, prev_ms);
+        }
+        if half_life_ms == 0 || elapsed_ms < half_life_ms {
+            return (prev_ewma, wrapped_now);
+        }
+        let shifts = elapsed_ms / half_life_ms;
+        let decayed = if shifts >= u64::from(EWMA_US_BITS) {
+            0
+        } else {
+            prev_ewma >> shifts
+        };
+        (decayed, wrapped_now)
+    }
+
+    fn record_at_ms(&self, now_ms: u64, sample_us: u64, half_life_ms: u64, init_direct: bool) {
+        let clamped_sample = sample_us.min(EWMA_US_MAX);
+        let wrapped_now = now_ms & TS_MASK_U36;
+        let mut prev = self.packed.load(Ordering::Relaxed);
+        for _ in 0..8 {
+            let prev_ewma = prev & EWMA_US_MAX;
+            if clamped_sample == 0 && prev_ewma == 0 {
+                return;
+            }
+            let prev_ms = (prev >> EWMA_US_BITS) & TS_MASK_U36;
+            let (decayed, next_ms) = Self::decay(prev_ewma, prev_ms, wrapped_now, half_life_ms);
+            let next_ewma = if init_direct && decayed == 0 {
+                clamped_sample
+            } else {
+                // Alpha = 1/4 balances prompt adaptation/recovery with jitter smoothing.
+                ((decayed * 3 + clamped_sample) / 4).min(EWMA_US_MAX)
+            };
+            let next = if next_ewma == 0 {
+                0
+            } else {
+                (next_ms << EWMA_US_BITS) | next_ewma
+            };
+            match self.packed.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    fn current_us_at_ms(&self, now_ms: u64, half_life_ms: u64) -> u64 {
+        let packed = self.packed.load(Ordering::Relaxed);
+        let prev_ewma = packed & EWMA_US_MAX;
+        if prev_ewma == 0 {
+            return 0;
+        }
+        let prev_ms = (packed >> EWMA_US_BITS) & TS_MASK_U36;
+        let (decayed, _) = Self::decay(prev_ewma, prev_ms, now_ms & TS_MASK_U36, half_life_ms);
+        decayed
+    }
+}
 
 #[inline]
 fn is_eligible_bits(bits: u64) -> bool {
@@ -132,6 +233,8 @@ struct NodeSlot {
     id: String,
     endpoint: String,
     state: AtomicU64,
+    queue_delay_ewma_us: PackedLatencyEwma,
+    service_time_ewma_us: PackedLatencyEwma,
     residency: Mutex<LruCache<[u8; 16], ResidencyTier>>,
 }
 
@@ -162,6 +265,7 @@ struct ReaderPoolInner {
     config: ReaderAffinityConfig,
     rr_cursor: AtomicUsize,
     counters: PoolCounters,
+    created_at: Instant,
 }
 
 /// Client/edge-side reader pool implementing soft namespace affinity with load-aware fallback.
@@ -223,6 +327,8 @@ impl ReaderPool {
                 id: spec.id,
                 endpoint: spec.endpoint,
                 state: AtomicU64::new(HEALTHY_BIT),
+                queue_delay_ewma_us: PackedLatencyEwma::new(),
+                service_time_ewma_us: PackedLatencyEwma::new(),
                 residency: Mutex::new(LruCache::new(
                     NonZeroUsize::new(MAX_RESIDENCY_HINTS_PER_NODE)
                         .expect("residency cache capacity must be > 0"),
@@ -235,8 +341,69 @@ impl ReaderPool {
                 config,
                 rr_cursor: AtomicUsize::new(0),
                 counters: PoolCounters::default(),
+                created_at: Instant::now(),
             }),
         })
+    }
+
+    /// Records observed queue delay and service time for `reader_index` in lock-free EWMAs.
+    pub fn observe_reader_latency(
+        &self,
+        reader_index: usize,
+        queue_delay: Duration,
+        service_time: Duration,
+    ) -> Result<()> {
+        let now_ms = u64::try_from(self.inner.created_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.observe_reader_latency_at_ms(reader_index, now_ms, queue_delay, service_time)
+    }
+
+    /// Deterministic clock-injected variant of [`ReaderPool::observe_reader_latency`].
+    pub fn observe_reader_latency_at_ms(
+        &self,
+        reader_index: usize,
+        now_ms: u64,
+        queue_delay: Duration,
+        service_time: Duration,
+    ) -> Result<()> {
+        let slot = self
+            .inner
+            .nodes
+            .get(reader_index)
+            .ok_or_else(|| Error::Invalid("reader index out of bounds".into()))?;
+        let half_life_ms = self.inner.config.latency_half_life_ms;
+        let q_us = u64::try_from(queue_delay.as_micros()).unwrap_or(EWMA_US_MAX);
+        let s_us = u64::try_from(service_time.as_micros()).unwrap_or(EWMA_US_MAX);
+        slot.queue_delay_ewma_us
+            .record_at_ms(now_ms, q_us, half_life_ms, false);
+        slot.service_time_ewma_us
+            .record_at_ms(now_ms, s_us, half_life_ms, true);
+        Ok(())
+    }
+
+    /// Returns decayed `(queue_delay_ewma_us, service_time_ewma_us)` for `reader_index`.
+    pub fn reader_latency_ewma_us(&self, reader_index: usize) -> Result<(u64, u64)> {
+        let now_ms = u64::try_from(self.inner.created_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.reader_latency_ewma_us_at_ms(reader_index, now_ms)
+    }
+
+    /// Deterministic clock-injected snapshot of `(queue_delay_ewma_us, service_time_ewma_us)`.
+    pub fn reader_latency_ewma_us_at_ms(
+        &self,
+        reader_index: usize,
+        now_ms: u64,
+    ) -> Result<(u64, u64)> {
+        let slot = self
+            .inner
+            .nodes
+            .get(reader_index)
+            .ok_or_else(|| Error::Invalid("reader index out of bounds".into()))?;
+        let half_life_ms = self.inner.config.latency_half_life_ms;
+        Ok((
+            slot.queue_delay_ewma_us
+                .current_us_at_ms(now_ms, half_life_ms),
+            slot.service_time_ewma_us
+                .current_us_at_ms(now_ms, half_life_ms),
+        ))
     }
 
     pub fn set_node_health(&self, index: usize, healthy: bool) -> Result<()> {
@@ -503,6 +670,160 @@ impl ReaderPool {
 
         before_metrics();
 
+        let used_fallback = self.record_selection_metrics(
+            primary_idx,
+            primary_eligible,
+            best_eligible_idx,
+            chosen_idx,
+            chosen_tier,
+            best_failure,
+        );
+        Some(self.build_decision(chosen_idx, used_fallback))
+    }
+
+    /// Scores eligible readers using queue-delay EWMA, load-adjusted service-time EWMA,
+    /// and cache residency bonus (`predicted_cost_us = queue_delay_us + service_time_us *
+    /// (1 + inflight / max_primary_inflight) - residency_bonus_us(tier)`), breaking ties
+    /// deterministically by Rendezvous (HRW) affinity and falling back under saturation or
+    /// unhealthy/draining state.
+    pub fn route_adaptive(&self, key: &AffinityKey<'_>) -> Option<RoutingDecision> {
+        let now_ms = u64::try_from(self.inner.created_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.route_adaptive_at_ms(key, now_ms)
+    }
+
+    /// Deterministic clock-injected variant of [`ReaderPool::route_adaptive`].
+    pub fn route_adaptive_at_ms(
+        &self,
+        key: &AffinityKey<'_>,
+        now_ms: u64,
+    ) -> Option<RoutingDecision> {
+        let cfg = &self.inner.config;
+        let key_hash = residency_key_hash(key);
+        let n = self.inner.nodes.len();
+        let mut primary_idx = 0usize;
+        let mut best_global_weight = 0u64;
+        let mut primary_eligible = false;
+        // (predicted_cost_us, hrw_weight, tier, idx)
+        let mut eligible: Vec<(i128, u64, ResidencyTier, usize)> = Vec::with_capacity(n);
+        let cap = cfg.max_primary_inflight.max(1) as i128;
+
+        for (idx, slot) in self.inner.nodes.iter().enumerate() {
+            let w = hrw_weight(&slot.id, key);
+            let bits = slot.state.load(Ordering::Acquire);
+            let is_eligible = is_eligible_bits(bits);
+            if idx == 0
+                || w > best_global_weight
+                || (w == best_global_weight && slot.id < self.inner.nodes[primary_idx].id)
+            {
+                best_global_weight = w;
+                primary_idx = idx;
+                primary_eligible = is_eligible;
+            }
+            if is_eligible {
+                let tier = slot
+                    .residency
+                    .lock()
+                    .peek(&key_hash)
+                    .copied()
+                    .unwrap_or(ResidencyTier::Cold);
+                let inflight = inflight_from_bits(bits) as i128;
+                let queue_delay_us = slot
+                    .queue_delay_ewma_us
+                    .current_us_at_ms(now_ms, cfg.latency_half_life_ms)
+                    as i128;
+                let service_time_us = slot
+                    .service_time_ewma_us
+                    .current_us_at_ms(now_ms, cfg.latency_half_life_ms)
+                    as i128;
+                let q_cost = (queue_delay_us * i128::from(cfg.queue_delay_weight_bps)) / 10_000;
+                let load_adjusted_svc = (service_time_us * (cap + inflight)) / cap;
+                let s_cost = (load_adjusted_svc * i128::from(cfg.service_time_weight_bps)) / 10_000;
+                let bonus = match tier {
+                    ResidencyTier::Cold => 0_i128,
+                    ResidencyTier::Nvme => cfg.nvme_residency_bonus_us as i128,
+                    ResidencyTier::Ram => cfg.ram_residency_bonus_us as i128,
+                };
+                let predicted_cost_us = q_cost + s_cost - bonus;
+                eligible.push((predicted_cost_us, w, tier, idx));
+            }
+        }
+
+        if eligible.is_empty() {
+            self.inner
+                .counters
+                .no_eligible
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+
+        eligible.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| self.inner.nodes[a.3].id.cmp(&self.inner.nodes[b.3].id))
+        });
+
+        let best_eligible_idx = eligible[0].3;
+        let cap_usize = cfg.max_primary_inflight;
+        let mut chosen = None;
+        let mut best_failure = None;
+        for &(_, _, tier, idx) in &eligible {
+            match try_acquire_lease_status(&self.inner.nodes[idx], Some(cap_usize)) {
+                LeaseAttempt::Acquired => {
+                    chosen = Some((tier, idx));
+                    break;
+                }
+                status @ (LeaseAttempt::Ineligible | LeaseAttempt::Saturated) => {
+                    if idx == best_eligible_idx {
+                        best_failure = Some(status);
+                    }
+                }
+            }
+        }
+
+        let (chosen_tier, chosen_idx) = match chosen {
+            Some(selected) => selected,
+            None => {
+                let overflow_candidates: Vec<(u64, usize)> =
+                    eligible.iter().map(|&(_, w, _, idx)| (w, idx)).collect();
+                match self.acquire_saturated_least_loaded(&overflow_candidates) {
+                    Some(idx) => {
+                        let tier = eligible
+                            .iter()
+                            .find_map(|&(_, _, tier, e_idx)| (e_idx == idx).then_some(tier))
+                            .unwrap_or(ResidencyTier::Cold);
+                        (tier, idx)
+                    }
+                    None => {
+                        self.inner
+                            .counters
+                            .no_eligible
+                            .fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
+                }
+            }
+        };
+
+        let used_fallback = self.record_selection_metrics(
+            primary_idx,
+            primary_eligible,
+            best_eligible_idx,
+            chosen_idx,
+            chosen_tier,
+            best_failure,
+        );
+        Some(self.build_decision(chosen_idx, used_fallback))
+    }
+
+    fn record_selection_metrics(
+        &self,
+        primary_idx: usize,
+        primary_eligible: bool,
+        best_eligible_idx: usize,
+        chosen_idx: usize,
+        chosen_tier: ResidencyTier,
+        best_failure: Option<LeaseAttempt>,
+    ) -> bool {
         if chosen_tier != ResidencyTier::Cold {
             self.inner
                 .counters
@@ -543,7 +864,7 @@ impl ReaderPool {
                 .unhealthy_fallbacks
                 .fetch_add(1, Ordering::Relaxed);
         }
-        Some(self.build_decision(chosen_idx, used_fallback))
+        used_fallback
     }
 
     pub fn route(&self, key: &AffinityKey<'_>) -> Option<RoutingDecision> {
@@ -568,6 +889,7 @@ impl ReaderPool {
                 None
             }
             ReaderRoutingMode::SoftNamespaceAffinity => self.route_soft_affinity(key),
+            ReaderRoutingMode::Adaptive => self.route_adaptive(key),
         }
     }
 
@@ -800,6 +1122,7 @@ mod tests {
             ReaderAffinityConfig {
                 mode: ReaderRoutingMode::SoftNamespaceAffinity,
                 max_primary_inflight: 0,
+                ..ReaderAffinityConfig::default()
             }
             .validate()
             .is_err()
@@ -840,6 +1163,7 @@ mod tests {
             ReaderAffinityConfig {
                 mode: ReaderRoutingMode::SoftNamespaceAffinity,
                 max_primary_inflight: 2,
+                ..ReaderAffinityConfig::default()
             },
         )
         .unwrap();
@@ -922,6 +1246,7 @@ mod tests {
             ReaderAffinityConfig {
                 mode: ReaderRoutingMode::RoundRobin,
                 max_primary_inflight: 8,
+                ..ReaderAffinityConfig::default()
             },
         )
         .unwrap();
@@ -944,6 +1269,7 @@ mod tests {
             ReaderAffinityConfig {
                 mode: ReaderRoutingMode::SoftNamespaceAffinity,
                 max_primary_inflight: 64,
+                ..ReaderAffinityConfig::default()
             },
         )
         .unwrap();
@@ -999,6 +1325,7 @@ mod tests {
             ReaderAffinityConfig {
                 mode: ReaderRoutingMode::SoftNamespaceAffinity,
                 max_primary_inflight: 1,
+                ..ReaderAffinityConfig::default()
             },
         )
         .unwrap();
@@ -1031,6 +1358,7 @@ mod tests {
             ReaderAffinityConfig {
                 mode: ReaderRoutingMode::SoftNamespaceAffinity,
                 max_primary_inflight: 2,
+                ..ReaderAffinityConfig::default()
             },
         )
         .unwrap();
@@ -1162,6 +1490,7 @@ mod tests {
             ReaderAffinityConfig {
                 mode: ReaderRoutingMode::SoftNamespaceAffinity,
                 max_primary_inflight: 2,
+                ..ReaderAffinityConfig::default()
             },
         )
         .unwrap();
@@ -1195,6 +1524,7 @@ mod tests {
             ReaderAffinityConfig {
                 mode: ReaderRoutingMode::SoftNamespaceAffinity,
                 max_primary_inflight: 1,
+                ..ReaderAffinityConfig::default()
             },
         )
         .unwrap();
@@ -1220,5 +1550,118 @@ mod tests {
             0
         );
         drop((hold_primary, dbl_decision));
+    }
+
+    #[test]
+    fn adaptive_routing_ewma_wrap_decay_and_slow_reader_recovery() {
+        let pool = ReaderPool::new(
+            sample_nodes(4),
+            ReaderAffinityConfig {
+                mode: ReaderRoutingMode::Adaptive,
+                max_primary_inflight: 8,
+                queue_delay_weight_bps: 10_000,
+                service_time_weight_bps: 10_000,
+                nvme_residency_bonus_us: 2_000,
+                ram_residency_bonus_us: 5_000,
+                latency_half_life_ms: 500,
+            },
+        )
+        .unwrap();
+        let key = AffinityKey::new("tenant-adp", "ns-hot");
+        let (primary_idx, _, _) = pool.preferred_warm_target(&key).unwrap();
+        let secondary_idx = (primary_idx + 1) % 4;
+
+        // Cold start ties on 0 cost -> deterministic HRW primary wins.
+        let d0 = pool.route_adaptive_at_ms(&key, 0).unwrap();
+        assert_eq!(d0.reader_index, primary_idx);
+        assert!(!d0.used_fallback);
+        drop(d0);
+
+        // Record Ram residency on primary and Nvme on secondary.
+        pool.record_residency(primary_idx, &key, ResidencyTier::Ram)
+            .unwrap();
+        pool.record_residency(secondary_idx, &key, ResidencyTier::Nvme)
+            .unwrap();
+
+        // Healthy baseline: primary (1ms svc - 5ms ram = -4ms) beats secondary (1ms svc - 2ms nvme = -1ms).
+        pool.observe_reader_latency_at_ms(
+            primary_idx,
+            10,
+            Duration::ZERO,
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        pool.observe_reader_latency_at_ms(
+            secondary_idx,
+            10,
+            Duration::ZERO,
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        let d1 = pool.route_adaptive_at_ms(&key, 10).unwrap();
+        assert_eq!(d1.reader_index, primary_idx);
+        drop(d1);
+
+        // Degrade primary with sustained queue delay + slow service time -> shifts to healthy secondary.
+        for step in 1..=4 {
+            pool.observe_reader_latency_at_ms(
+                primary_idx,
+                10 + step * 10,
+                Duration::from_millis(20),
+                Duration::from_millis(25),
+            )
+            .unwrap();
+        }
+        let d2 = pool.route_adaptive_at_ms(&key, 50).unwrap();
+        assert_ne!(
+            d2.reader_index, primary_idx,
+            "degraded primary should be avoided"
+        );
+        assert_eq!(
+            d2.reader_index, secondary_idx,
+            "healthy Nvme secondary (-1ms) beats Cold peers (0ms)"
+        );
+        drop(d2);
+
+        // Once primary latency normalizes (via staleness decay across 36-bit timestamp rollover),
+        // primary recovers and reclaims its Ram residency affinity.
+        let rollover = (1_u64 << 36) - 100;
+        pool.observe_reader_latency_at_ms(
+            primary_idx,
+            rollover,
+            Duration::from_millis(20),
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        // Out-of-order older timestamp does not corrupt EWMA.
+        let stale_check = pool
+            .reader_latency_ewma_us_at_ms(primary_idx, rollover - 10)
+            .unwrap();
+        assert!(stale_check.1 > 5_000);
+        // Advancing past rollover + multiple half-lives decays EWMA down toward zero.
+        let after_decay = pool
+            .reader_latency_ewma_us_at_ms(primary_idx, (1_u64 << 36) + 5_000)
+            .unwrap();
+        assert!(
+            after_decay.0 < 100 && after_decay.1 < 100,
+            "expected wrap-aware staleness decay to recover slow node, got {after_decay:?}"
+        );
+        let recovered = pool
+            .route_adaptive_at_ms(&key, (1_u64 << 36) + 5_000)
+            .unwrap();
+        assert_eq!(recovered.reader_index, primary_idx);
+        drop(recovered);
+
+        // Unhealthy/draining failover still works in Adaptive mode.
+        pool.set_node_draining(primary_idx, true).unwrap();
+        let failover = pool
+            .route_adaptive_at_ms(&key, (1_u64 << 36) + 5_010)
+            .unwrap();
+        assert_eq!(failover.reader_index, secondary_idx);
+        drop(failover);
+        for idx in 0..4 {
+            let _ = pool.set_node_health(idx, false);
+        }
+        assert!(pool.route(&key).is_none());
     }
 }

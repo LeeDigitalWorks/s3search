@@ -2,7 +2,13 @@
 
 //! Adaptive shard probe wave admission policy.
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 pub(crate) const MAX_SHARD_WAVE_WIDTH: usize = 64;
 pub(crate) const QUEUE_DELAY_DEADBAND: Duration = Duration::from_millis(2);
@@ -208,6 +214,296 @@ fn is_memory_recovered(pressure: WavePressure) -> bool {
         used.saturating_mul(100) <= limit.saturating_mul(82)
     };
     ws_ok && pool_ok
+}
+
+const HEDGE_EWMA_US_BITS: u32 = 28;
+const HEDGE_EWMA_US_MAX: u64 = (1_u64 << HEDGE_EWMA_US_BITS) - 1;
+const HEDGE_TS_MASK_U36: u64 = (1_u64 << (64 - HEDGE_EWMA_US_BITS)) - 1;
+const HEDGE_TS_HALF_RANGE_U36: u64 = 1_u64 << (63 - HEDGE_EWMA_US_BITS);
+
+/// Configuration for opt-in delayed duplicate (hedging) on immutable, snapshot-pinned reads.
+///
+/// Hedging is disabled by default (`enabled = false`) and must only be applied to
+/// `ReadConsistency::Eventual` snapshot-pinned reads, never to `Strong` reads or mutable
+/// absence probes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StragglerHedgeConfig {
+    pub enabled: bool,
+    pub min_hedge_delay: Duration,
+    pub max_hedge_delay: Duration,
+    pub ewma_multiplier_bps: u32,
+    pub ewma_half_life_ms: u64,
+    pub max_hedges_per_request: usize,
+    pub max_global_inflight_hedges: usize,
+    pub max_queue_delay: Duration,
+    pub min_headroom_pct: usize,
+}
+
+impl Default for StragglerHedgeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_hedge_delay: Duration::from_millis(5),
+            max_hedge_delay: Duration::from_millis(250),
+            ewma_multiplier_bps: 20_000,
+            ewma_half_life_ms: 2_000,
+            max_hedges_per_request: 2,
+            max_global_inflight_hedges: 8,
+            max_queue_delay: QUEUE_DELAY_DEADBAND,
+            min_headroom_pct: 50,
+        }
+    }
+}
+
+pub(crate) enum HedgeAttemptOutcome<'a> {
+    Acquired(HedgeSlotGuard<'a>),
+    SuppressedPressure,
+    BudgetExhausted,
+    Disabled,
+}
+
+pub(crate) struct HedgeSlotGuard<'a> {
+    inflight: &'a AtomicUsize,
+}
+
+impl Drop for HedgeSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.inflight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Lock-free straggler hedge policy tracking recent shard service-time EWMA and bounding
+/// global/per-request duplicate attempts under healthy reader pressure.
+pub(crate) struct StragglerHedgePolicy {
+    config: StragglerHedgeConfig,
+    created_at: Instant,
+    service_ewma: AtomicU64,
+    global_inflight: AtomicUsize,
+}
+
+impl Default for StragglerHedgePolicy {
+    fn default() -> Self {
+        Self::new(StragglerHedgeConfig::default())
+    }
+}
+
+impl StragglerHedgePolicy {
+    pub(crate) fn new(config: StragglerHedgeConfig) -> Self {
+        Self {
+            config,
+            created_at: Instant::now(),
+            service_ewma: AtomicU64::new(0),
+            global_inflight: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.config.enabled
+    }
+
+    pub(crate) fn can_hedge_read(
+        consistency: crate::engine::ReadConsistency,
+        snapshot_pinned: bool,
+    ) -> bool {
+        snapshot_pinned && matches!(consistency, crate::engine::ReadConsistency::Eventual { .. })
+    }
+
+    pub(crate) fn is_pressure_healthy(&self, pressure: WavePressure) -> bool {
+        if pressure.queue_delay > self.config.max_queue_delay {
+            return false;
+        }
+        let min_pct = self.config.min_headroom_pct.min(100);
+        if pressure.max_operations > 0
+            && pressure.operation_headroom.saturating_mul(100)
+                < pressure.max_operations.saturating_mul(min_pct)
+        {
+            return false;
+        }
+        if pressure.cpu_tasks > 0
+            && pressure.cpu_headroom.saturating_mul(100)
+                < pressure.cpu_tasks.saturating_mul(min_pct)
+        {
+            return false;
+        }
+        if pressure.workspace_limit_bytes > 0
+            && pressure.workspace_headroom_bytes.saturating_mul(100)
+                < pressure.workspace_limit_bytes.saturating_mul(min_pct)
+        {
+            return false;
+        }
+        if pressure.pool_limit_bytes > 0 {
+            let pool_headroom = pressure
+                .pool_limit_bytes
+                .saturating_sub(pressure.pool_used_bytes);
+            if pool_headroom.saturating_mul(100) < pressure.pool_limit_bytes.saturating_mul(min_pct)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn record_shard_service_time(&self, elapsed: Duration) {
+        let now_ms = u64::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let us = u64::try_from(elapsed.as_micros()).unwrap_or(HEDGE_EWMA_US_MAX);
+        self.record_shard_service_time_at_ms(now_ms, us);
+    }
+
+    pub(crate) fn record_shard_service_time_at_ms(&self, now_ms: u64, sample_us: u64) {
+        let sample = sample_us.min(HEDGE_EWMA_US_MAX);
+        let wrapped_now = now_ms & HEDGE_TS_MASK_U36;
+        let mut prev = self.service_ewma.load(Ordering::Relaxed);
+        for _ in 0..8 {
+            let prev_ewma = prev & HEDGE_EWMA_US_MAX;
+            if sample == 0 && prev_ewma == 0 {
+                return;
+            }
+            let prev_ms = (prev >> HEDGE_EWMA_US_BITS) & HEDGE_TS_MASK_U36;
+            let (decayed, next_ms) = Self::decay_ewma(
+                prev_ewma,
+                prev_ms,
+                wrapped_now,
+                self.config.ewma_half_life_ms,
+            );
+            let next_ewma = if decayed == 0 {
+                sample
+            } else {
+                ((decayed * 3 + sample) / 4).min(HEDGE_EWMA_US_MAX)
+            };
+            let next = if next_ewma == 0 {
+                0
+            } else {
+                (next_ms << HEDGE_EWMA_US_BITS) | next_ewma
+            };
+            match self.service_ewma.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    pub(crate) fn current_hedge_delay(&self) -> Duration {
+        let now_ms = u64::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.current_hedge_delay_at_ms(now_ms)
+    }
+
+    pub(crate) fn current_hedge_delay_at_ms(&self, now_ms: u64) -> Duration {
+        let packed = self.service_ewma.load(Ordering::Relaxed);
+        let prev_ewma = packed & HEDGE_EWMA_US_MAX;
+        if prev_ewma == 0 {
+            return self.config.min_hedge_delay;
+        }
+        let prev_ms = (packed >> HEDGE_EWMA_US_BITS) & HEDGE_TS_MASK_U36;
+        let (decayed, _) = Self::decay_ewma(
+            prev_ewma,
+            prev_ms,
+            now_ms & HEDGE_TS_MASK_U36,
+            self.config.ewma_half_life_ms,
+        );
+        if decayed == 0 {
+            return self.config.min_hedge_delay;
+        }
+        let scaled_us =
+            (decayed.saturating_mul(u64::from(self.config.ewma_multiplier_bps))) / 10_000;
+        Duration::from_micros(scaled_us)
+            .clamp(self.config.min_hedge_delay, self.config.max_hedge_delay)
+    }
+
+    pub(crate) fn max_hedges_per_request(&self) -> usize {
+        self.config.max_hedges_per_request
+    }
+
+    pub(crate) fn try_acquire_hedge(
+        &self,
+        request_remaining: &AtomicUsize,
+        pressure: WavePressure,
+    ) -> HedgeAttemptOutcome<'_> {
+        if !self.config.enabled {
+            return HedgeAttemptOutcome::Disabled;
+        }
+        if !self.is_pressure_healthy(pressure) {
+            return HedgeAttemptOutcome::SuppressedPressure;
+        }
+        if self.config.max_hedges_per_request == 0 || self.config.max_global_inflight_hedges == 0 {
+            return HedgeAttemptOutcome::BudgetExhausted;
+        }
+        let mut req_cur = request_remaining.load(Ordering::Acquire);
+        loop {
+            if req_cur == 0 {
+                return HedgeAttemptOutcome::BudgetExhausted;
+            }
+            match request_remaining.compare_exchange_weak(
+                req_cur,
+                req_cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => req_cur = actual,
+            }
+        }
+        let mut global_cur = self.global_inflight.load(Ordering::Acquire);
+        loop {
+            if global_cur >= self.config.max_global_inflight_hedges {
+                request_remaining.fetch_add(1, Ordering::AcqRel);
+                return HedgeAttemptOutcome::BudgetExhausted;
+            }
+            match self.global_inflight.compare_exchange_weak(
+                global_cur,
+                global_cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return HedgeAttemptOutcome::Acquired(HedgeSlotGuard {
+                        inflight: &self.global_inflight,
+                    });
+                }
+                Err(actual) => global_cur = actual,
+            }
+        }
+    }
+
+    fn decay_ewma(prev_ewma: u64, prev_ms: u64, wrapped_now: u64, half_life_ms: u64) -> (u64, u64) {
+        if prev_ewma == 0 {
+            return (0, wrapped_now);
+        }
+        let elapsed_ms = wrapped_now.wrapping_sub(prev_ms) & HEDGE_TS_MASK_U36;
+        if elapsed_ms > HEDGE_TS_HALF_RANGE_U36 {
+            return (prev_ewma, prev_ms);
+        }
+        if half_life_ms == 0 || elapsed_ms < half_life_ms {
+            return (prev_ewma, wrapped_now);
+        }
+        let shifts = elapsed_ms / half_life_ms;
+        let decayed = if shifts >= u64::from(HEDGE_EWMA_US_BITS) {
+            0
+        } else {
+            prev_ewma >> shifts
+        };
+        (decayed, wrapped_now)
+    }
+}
+
+tokio::task_local! {
+    static STRAGGLER_HEDGE_POLICY: Arc<StragglerHedgePolicy>;
+}
+
+#[allow(dead_code)]
+pub(crate) fn with_straggler_hedge_policy<F: std::future::Future>(
+    policy: Arc<StragglerHedgePolicy>,
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    STRAGGLER_HEDGE_POLICY.scope(policy, future)
+}
+
+pub(crate) fn active_straggler_hedge_policy() -> Option<Arc<StragglerHedgePolicy>> {
+    STRAGGLER_HEDGE_POLICY.try_with(Arc::clone).ok()
 }
 
 #[cfg(test)]
@@ -633,5 +929,108 @@ mod tests {
             let _permit = engine.admit_operation().expect("admit");
         }
         assert!(engine.wave_pressure().queue_delay <= QUEUE_DELAY_DEADBAND);
+    }
+
+    #[test]
+    fn straggler_hedge_policy_ewma_pressure_consistency_and_budget_gates() {
+        use crate::engine::ReadConsistency;
+
+        let default_policy = StragglerHedgePolicy::default();
+        assert!(!default_policy.is_enabled());
+        assert!(!StragglerHedgePolicy::can_hedge_read(
+            ReadConsistency::Strong,
+            true
+        ));
+        assert!(!StragglerHedgePolicy::can_hedge_read(
+            ReadConsistency::Eventual {
+                max_staleness_ms: 1_000,
+            },
+            false
+        ));
+        assert!(StragglerHedgePolicy::can_hedge_read(
+            ReadConsistency::Eventual {
+                max_staleness_ms: 1_000,
+            },
+            true
+        ));
+
+        let policy = StragglerHedgePolicy::new(StragglerHedgeConfig {
+            enabled: true,
+            min_hedge_delay: Duration::from_millis(5),
+            max_hedge_delay: Duration::from_millis(100),
+            ewma_multiplier_bps: 20_000,
+            ewma_half_life_ms: 500,
+            max_hedges_per_request: 2,
+            max_global_inflight_hedges: 1,
+            max_queue_delay: Duration::from_millis(2),
+            min_headroom_pct: 50,
+        });
+
+        // EWMA updates and scales hedge delay within [min, max], decaying across rollover.
+        policy.record_shard_service_time_at_ms(10, 15_000);
+        assert_eq!(
+            policy.current_hedge_delay_at_ms(10),
+            Duration::from_millis(30)
+        );
+        let roll = (1_u64 << 36) - 10;
+        policy.record_shard_service_time_at_ms(roll, 40_000);
+        assert!(
+            policy.current_hedge_delay_at_ms((1_u64 << 36) + 2_000) < Duration::from_millis(20)
+        );
+
+        // Pressure gates: requires >= 50% headroom across ops/cpu/workspace/pool and low queue delay.
+        let healthy = uncontended_pressure(16, 16);
+        assert!(policy.is_pressure_healthy(healthy));
+
+        let mut low_ops = healthy;
+        low_ops.operation_headroom = 7; // 7/16 < 50%
+        assert!(!policy.is_pressure_healthy(low_ops));
+
+        let mut low_cpu = healthy;
+        low_cpu.cpu_headroom = 7; // 7/16 < 50%
+        assert!(!policy.is_pressure_healthy(low_cpu));
+
+        let mut high_q = healthy;
+        high_q.queue_delay = Duration::from_millis(3);
+        assert!(!policy.is_pressure_healthy(high_q));
+
+        let mut low_ws = healthy;
+        low_ws.workspace_headroom_bytes = low_ws.workspace_limit_bytes / 3; // 33% < 50%
+        assert!(!policy.is_pressure_healthy(low_ws));
+
+        let mut high_pool = healthy;
+        high_pool.pool_used_bytes = (high_pool.pool_limit_bytes * 51) / 100; // 49% headroom < 50%
+        assert!(!policy.is_pressure_healthy(high_pool));
+
+        // Budget gating and pressure suppression.
+        let req_budget = AtomicUsize::new(policy.max_hedges_per_request());
+        assert!(matches!(
+            policy.try_acquire_hedge(&req_budget, low_ops),
+            HedgeAttemptOutcome::SuppressedPressure
+        ));
+        assert_eq!(req_budget.load(Ordering::Acquire), 2);
+
+        let guard = match policy.try_acquire_hedge(&req_budget, healthy) {
+            HedgeAttemptOutcome::Acquired(g) => g,
+            _ => panic!("expected hedge slot acquisition"),
+        };
+        // Global cap = 1 blocks concurrent 2nd hedge without consuming request budget.
+        assert!(matches!(
+            policy.try_acquire_hedge(&req_budget, healthy),
+            HedgeAttemptOutcome::BudgetExhausted
+        ));
+        assert_eq!(req_budget.load(Ordering::Acquire), 1);
+        drop(guard);
+
+        // Second request hedge succeeds after global slot releases; 3rd exhausts per-request cap.
+        let guard2 = match policy.try_acquire_hedge(&req_budget, healthy) {
+            HedgeAttemptOutcome::Acquired(g) => g,
+            _ => panic!("expected 2nd hedge slot acquisition"),
+        };
+        drop(guard2);
+        assert!(matches!(
+            policy.try_acquire_hedge(&req_budget, healthy),
+            HedgeAttemptOutcome::BudgetExhausted
+        ));
     }
 }
