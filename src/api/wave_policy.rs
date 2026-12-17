@@ -3,10 +3,7 @@
 //! Adaptive shard probe wave admission policy.
 
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
@@ -272,6 +269,11 @@ impl Drop for HedgeSlotGuard<'_> {
     }
 }
 
+enum DecayResult {
+    Updated { decayed: u64, next_ms: u64 },
+    Stale,
+}
+
 /// Lock-free straggler hedge policy tracking recent shard service-time EWMA and bounding
 /// global/per-request duplicate attempts under healthy reader pressure.
 pub(crate) struct StragglerHedgePolicy {
@@ -359,12 +361,15 @@ impl StragglerHedgePolicy {
                 return;
             }
             let prev_ms = (prev >> HEDGE_EWMA_US_BITS) & HEDGE_TS_MASK_U36;
-            let (decayed, next_ms) = Self::decay_ewma(
+            let (decayed, next_ms) = match Self::decay_ewma(
                 prev_ewma,
                 prev_ms,
                 wrapped_now,
                 self.config.ewma_half_life_ms,
-            );
+            ) {
+                DecayResult::Stale => return,
+                DecayResult::Updated { decayed, next_ms } => (decayed, next_ms),
+            };
             let next_ewma = if decayed == 0 {
                 sample
             } else {
@@ -399,12 +404,15 @@ impl StragglerHedgePolicy {
             return self.config.min_hedge_delay;
         }
         let prev_ms = (packed >> HEDGE_EWMA_US_BITS) & HEDGE_TS_MASK_U36;
-        let (decayed, _) = Self::decay_ewma(
+        let decayed = match Self::decay_ewma(
             prev_ewma,
             prev_ms,
             now_ms & HEDGE_TS_MASK_U36,
             self.config.ewma_half_life_ms,
-        );
+        ) {
+            DecayResult::Stale => prev_ewma,
+            DecayResult::Updated { decayed, .. } => decayed,
+        };
         if decayed == 0 {
             return self.config.min_hedge_delay;
         }
@@ -469,16 +477,27 @@ impl StragglerHedgePolicy {
         }
     }
 
-    fn decay_ewma(prev_ewma: u64, prev_ms: u64, wrapped_now: u64, half_life_ms: u64) -> (u64, u64) {
+    fn decay_ewma(
+        prev_ewma: u64,
+        prev_ms: u64,
+        wrapped_now: u64,
+        half_life_ms: u64,
+    ) -> DecayResult {
         if prev_ewma == 0 {
-            return (0, wrapped_now);
+            return DecayResult::Updated {
+                decayed: 0,
+                next_ms: wrapped_now,
+            };
         }
         let elapsed_ms = wrapped_now.wrapping_sub(prev_ms) & HEDGE_TS_MASK_U36;
         if elapsed_ms > HEDGE_TS_HALF_RANGE_U36 {
-            return (prev_ewma, prev_ms);
+            return DecayResult::Stale;
         }
         if half_life_ms == 0 || elapsed_ms < half_life_ms {
-            return (prev_ewma, wrapped_now);
+            return DecayResult::Updated {
+                decayed: prev_ewma,
+                next_ms: wrapped_now,
+            };
         }
         let shifts = elapsed_ms / half_life_ms;
         let decayed = if shifts >= u64::from(HEDGE_EWMA_US_BITS) {
@@ -486,24 +505,11 @@ impl StragglerHedgePolicy {
         } else {
             prev_ewma >> shifts
         };
-        (decayed, wrapped_now)
+        DecayResult::Updated {
+            decayed,
+            next_ms: wrapped_now,
+        }
     }
-}
-
-tokio::task_local! {
-    static STRAGGLER_HEDGE_POLICY: Arc<StragglerHedgePolicy>;
-}
-
-#[allow(dead_code)]
-pub(crate) fn with_straggler_hedge_policy<F: std::future::Future>(
-    policy: Arc<StragglerHedgePolicy>,
-    future: F,
-) -> impl std::future::Future<Output = F::Output> {
-    STRAGGLER_HEDGE_POLICY.scope(policy, future)
-}
-
-pub(crate) fn active_straggler_hedge_policy() -> Option<Arc<StragglerHedgePolicy>> {
-    STRAGGLER_HEDGE_POLICY.try_with(Arc::clone).ok()
 }
 
 #[cfg(test)]
@@ -976,6 +982,50 @@ mod tests {
         policy.record_shard_service_time_at_ms(roll, 40_000);
         assert!(
             policy.current_hedge_delay_at_ms((1_u64 << 36) + 2_000) < Duration::from_millis(20)
+        );
+
+        // Stale out-of-order samples must NOT modify the packed EWMA or timestamp,
+        // both immediately before and immediately after the 36-bit wrap boundary.
+        let stale_policy = StragglerHedgePolicy::new(StragglerHedgeConfig {
+            enabled: true,
+            min_hedge_delay: Duration::from_millis(1),
+            max_hedge_delay: Duration::from_millis(500),
+            ewma_multiplier_bps: 10_000,
+            ewma_half_life_ms: 1_000,
+            max_hedges_per_request: 2,
+            max_global_inflight_hedges: 4,
+            max_queue_delay: Duration::from_millis(2),
+            min_headroom_pct: 50,
+        });
+        let pre_wrap = (1_u64 << 36) - 10;
+        stale_policy.record_shard_service_time_at_ms(pre_wrap, 1_000);
+        let packed_before_pre = stale_policy.service_ewma.load(Ordering::Relaxed);
+        stale_policy.record_shard_service_time_at_ms(pre_wrap - 5, 101_000);
+        assert_eq!(
+            stale_policy.service_ewma.load(Ordering::Relaxed),
+            packed_before_pre,
+            "stale sample before 36-bit wrap must leave packed EWMA unchanged"
+        );
+        assert_eq!(
+            stale_policy.current_hedge_delay_at_ms(pre_wrap),
+            Duration::from_millis(1)
+        );
+
+        // Advance across the 36-bit wrap boundary, then reject a stale sample from pre-wrap.
+        let post_wrap = (1_u64 << 36) + 5;
+        stale_policy.record_shard_service_time_at_ms(post_wrap, 1_000);
+        let packed_after_wrap = stale_policy.service_ewma.load(Ordering::Relaxed);
+        stale_policy.record_shard_service_time_at_ms(pre_wrap, 101_000);
+        assert_eq!(
+            stale_policy.service_ewma.load(Ordering::Relaxed),
+            packed_after_wrap,
+            "stale pre-wrap sample after 36-bit wrap must leave packed EWMA unchanged"
+        );
+        stale_policy.record_shard_service_time_at_ms(post_wrap - 2, 101_000);
+        assert_eq!(
+            stale_policy.service_ewma.load(Ordering::Relaxed),
+            packed_after_wrap,
+            "stale post-wrap sample must leave packed EWMA unchanged"
         );
 
         // Pressure gates: requires >= 50% headroom across ops/cpu/workspace/pool and low queue delay.

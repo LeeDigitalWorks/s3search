@@ -266,6 +266,7 @@ pub struct Engine {
     retirement_delete_concurrency: usize,
     global_approx_cutoff_enabled: bool,
     bounded_wave_overlap: bool,
+    straggler_hedge_policy: Option<Arc<crate::api::wave_policy::StragglerHedgePolicy>>,
     queue_delay_ewma: Arc<s3v_query::snapshot::QueueDelayEwma>,
     pub(crate) cell_placement: Option<Arc<crate::cell_placement::CellPlacementFence>>,
 }
@@ -402,6 +403,7 @@ impl Engine {
             retirement_delete_concurrency: 1,
             global_approx_cutoff_enabled: true,
             bounded_wave_overlap: true,
+            straggler_hedge_policy: None,
             queue_delay_ewma: Arc::new(s3v_query::snapshot::QueueDelayEwma::new()),
             cell_placement: None,
         })
@@ -673,6 +675,21 @@ impl Engine {
 
     pub(crate) fn bounded_wave_overlap_enabled(&self) -> bool {
         self.bounded_wave_overlap
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_straggler_hedge_policy(
+        mut self,
+        policy: Arc<crate::api::wave_policy::StragglerHedgePolicy>,
+    ) -> Self {
+        self.straggler_hedge_policy = Some(policy);
+        self
+    }
+
+    pub(crate) fn straggler_hedge_policy(
+        &self,
+    ) -> Option<&Arc<crate::api::wave_policy::StragglerHedgePolicy>> {
+        self.straggler_hedge_policy.as_ref()
     }
 
     pub(crate) fn with_shared_ann_query_workspace_budget(mut self, bytes: usize) -> Result<Self> {

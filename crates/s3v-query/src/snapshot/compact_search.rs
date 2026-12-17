@@ -132,8 +132,20 @@ struct QuorumWatermark {
     preserve_cutoff_ties: bool,
 }
 
+#[derive(Clone, Copy)]
+struct ProvenCutoffCandidate {
+    distance: f64,
+    sequence: u64,
+    slot_order: usize,
+    local_idx: usize,
+    shard_tag: u64,
+    entry_id: Option<u64>,
+    current_slot_local: Option<(usize, usize)>,
+}
+
 struct GlobalRerankInner {
     slots: Vec<GlobalSlotState>,
+    shard_tags: Vec<u64>,
     proven_counts: Vec<usize>,
     pending_count: usize,
     left_count: usize,
@@ -151,10 +163,40 @@ enum GlobalSubmitOutcome {
     Ready(Option<GlobalRerankSelection>),
 }
 
+static NEXT_CUTOFF_ENTRY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_cutoff_entry_id() -> u64 {
+    NEXT_CUTOFF_ENTRY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn shard_provenance_tag(shard_id: &IndexId) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    for &byte in shard_id
+        .tenant
+        .as_bytes()
+        .iter()
+        .chain(&[0xff_u8])
+        .chain(shard_id.index.as_bytes())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3_u64);
+    }
+    hash.max(1)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CutoffBestEntry {
+    distance: f64,
+    sequence: u64,
+    shard_tag: u64,
+    entry_id: u64,
+}
+
+#[derive(Clone)]
 struct GlobalApproxCutoffInner {
     encoding: Option<s3v_index::Encoding>,
     mixed_encoding: bool,
-    best: Vec<(f64, u64)>,
+    best: Vec<CutoffBestEntry>,
 }
 
 /// Bounded cross-wave approximate candidate cutoff shared across sequential
@@ -174,6 +216,74 @@ impl GlobalApproxCutoff {
                 best: Vec::new(),
             }),
         }
+    }
+
+    /// Returns an isolated snapshot of this cutoff's current state so speculative
+    /// attempts cannot contaminate the shared cutoff until one wins.
+    pub fn snapshot_isolated(&self) -> Arc<Self> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Arc::new(Self {
+            budget: self.budget,
+            inner: Mutex::new(inner),
+        })
+    }
+
+    /// Merges the winning isolated cutoff's bounded best candidates into `self`
+    /// while preserving encoding compatibility and deduplicating shared provenance.
+    pub fn merge_from(&self, other: &Self) {
+        if std::ptr::eq(self, other) {
+            return;
+        }
+        let other_inner = other
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut self_inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self_inner.mixed_encoding {
+            return;
+        }
+        if other_inner.mixed_encoding {
+            self_inner.mixed_encoding = true;
+            self_inner.best.clear();
+            return;
+        }
+        match (self_inner.encoding, other_inner.encoding) {
+            (Some(a), Some(b)) if a != b => {
+                self_inner.mixed_encoding = true;
+                self_inner.best.clear();
+                return;
+            }
+            (None, Some(b)) => {
+                self_inner.encoding = Some(b);
+            }
+            _ => {}
+        }
+        for entry in other_inner.best {
+            let duplicate = self_inner.best.iter().any(|existing| {
+                existing.entry_id == entry.entry_id
+                    || (entry.shard_tag != 0
+                        && existing.shard_tag == entry.shard_tag
+                        && existing.sequence == entry.sequence)
+            });
+            if !duplicate {
+                self_inner.best.push(entry);
+            }
+        }
+        self_inner.best.sort_unstable_by(|a, b| {
+            a.distance
+                .total_cmp(&b.distance)
+                .then_with(|| a.sequence.cmp(&b.sequence))
+                .then_with(|| a.entry_id.cmp(&b.entry_id))
+        });
+        self_inner.best.truncate(self.budget);
     }
 }
 
@@ -268,6 +378,7 @@ impl GlobalRerankCoordinator {
             cutoff,
             inner: Mutex::new(GlobalRerankInner {
                 slots,
+                shard_tags: vec![0; expected_shards],
                 proven_counts: vec![0; expected_shards],
                 pending_count: expected_shards,
                 left_count: 0,
@@ -332,7 +443,7 @@ impl GlobalRerankCoordinator {
                 _ => None,
             })
             .sum();
-        let mut proven: Vec<(f64, u64, usize, usize)> =
+        let mut proven: Vec<ProvenCutoffCandidate> =
             Vec::with_capacity(proven_scores.saturating_add(cutoff.map_or(0, |c| c.budget)));
         for (slot, state) in inner.slots.iter().enumerate() {
             if let GlobalSlotState::Submitted {
@@ -357,14 +468,18 @@ impl GlobalRerankCoordinator {
                 } else {
                     expected_encoding = Some(*encoding);
                 }
+                let shard_tag = inner.shard_tags.get(slot).copied().unwrap_or(0);
                 for candidate in candidates {
                     if candidate.proven_match {
-                        proven.push((
-                            candidate.distance,
-                            candidate.sequence,
-                            slot + 1,
-                            candidate.local_idx,
-                        ));
+                        proven.push(ProvenCutoffCandidate {
+                            distance: candidate.distance,
+                            sequence: candidate.sequence,
+                            slot_order: slot + 1,
+                            local_idx: candidate.local_idx,
+                            shard_tag,
+                            entry_id: None,
+                            current_slot_local: Some((slot + 1, candidate.local_idx)),
+                        });
                     }
                 }
             }
@@ -385,30 +500,52 @@ impl GlobalRerankCoordinator {
                 shared_inner.mixed_encoding = true;
                 shared_inner.best.clear();
             } else if !shared_inner.mixed_encoding {
-                for &(distance, sequence) in &shared_inner.best {
+                for &existing in &shared_inner.best {
+                    if existing.shard_tag != 0
+                        && let Some(matched) = proven.iter_mut().find(|cand| {
+                            cand.shard_tag == existing.shard_tag
+                                && cand.sequence == existing.sequence
+                        })
+                    {
+                        // Existing cross-wave survivor wins tie-break (`slot_order = 0`) and
+                        // keeps its entry identity without double-counting the shard candidate.
+                        matched.slot_order = 0;
+                        matched.local_idx = 0;
+                        matched.entry_id = Some(existing.entry_id);
+                        continue;
+                    }
                     // Slot order `0` lets existing cross-wave survivors win exact `(distance, sequence)` ties.
-                    proven.push((distance, sequence, 0, 0));
+                    proven.push(ProvenCutoffCandidate {
+                        distance: existing.distance,
+                        sequence: existing.sequence,
+                        slot_order: 0,
+                        local_idx: 0,
+                        shard_tag: existing.shard_tag,
+                        entry_id: Some(existing.entry_id),
+                        current_slot_local: None,
+                    });
                 }
             }
         }
-        let cmp = |a: &(f64, u64, usize, usize), b: &(f64, u64, usize, usize)| {
-            a.0.total_cmp(&b.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-                .then_with(|| a.3.cmp(&b.3))
+        let cmp = |a: &ProvenCutoffCandidate, b: &ProvenCutoffCandidate| {
+            a.distance
+                .total_cmp(&b.distance)
+                .then_with(|| a.sequence.cmp(&b.sequence))
+                .then_with(|| a.slot_order.cmp(&b.slot_order))
+                .then_with(|| a.local_idx.cmp(&b.local_idx))
         };
         let cutoff_distance = if global_budget == 0 {
             proven.clear();
             None
         } else if proven.len() > global_budget {
             proven.select_nth_unstable_by(global_budget - 1, cmp);
-            let cutoff = proven[global_budget - 1].0;
+            let cutoff = proven[global_budget - 1].distance;
             proven.truncate(global_budget);
             Some(cutoff)
         } else if proven.len() == global_budget {
             proven
                 .iter()
-                .map(|(distance, ..)| *distance)
+                .map(|cand| cand.distance)
                 .max_by(f64::total_cmp)
         } else {
             None
@@ -422,12 +559,19 @@ impl GlobalRerankCoordinator {
             }
             shared_inner.encoding = Some(enc);
             shared_inner.best.clear();
-            shared_inner.best.extend(
-                proven
-                    .iter()
-                    .take(shared.budget)
-                    .map(|&(distance, sequence, ..)| (distance, sequence)),
-            );
+            shared_inner
+                .best
+                .extend(
+                    proven
+                        .iter()
+                        .take(shared.budget)
+                        .map(|cand| CutoffBestEntry {
+                            distance: cand.distance,
+                            sequence: cand.sequence,
+                            shard_tag: cand.shard_tag,
+                            entry_id: cand.entry_id.unwrap_or_else(next_cutoff_entry_id),
+                        }),
+                );
         }
         drop(cutoff_guard);
         let mut selection = vec![GlobalRerankSelection::default(); inner.slots.len()];
@@ -445,8 +589,10 @@ impl GlobalRerankCoordinator {
                 }
             }
         } else {
-            for (_, _, slot_plus_one, local_idx) in proven {
-                if slot_plus_one > 0 {
+            for cand in proven {
+                if let Some((slot_plus_one, local_idx)) = cand.current_slot_local
+                    && slot_plus_one > 0
+                {
                     selection[slot_plus_one - 1].keep.push(local_idx);
                 }
             }
@@ -564,6 +710,27 @@ impl GlobalRerankCoordinator {
         };
         if notify {
             self.notify.notify_waiters();
+        }
+    }
+
+    /// Returns the number of shard slots registered on this coordinator.
+    pub fn expected_shards(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .slots
+            .len()
+    }
+
+    /// Attaches stable shard provenance to `slot` so speculative retries against
+    /// a shared `GlobalApproxCutoff` never double-count candidates from the same shard.
+    pub fn set_slot_shard_id(&self, slot: usize, shard_id: &IndexId) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tag) = inner.shard_tags.get_mut(slot) {
+            *tag = shard_provenance_tag(shard_id);
         }
     }
 
@@ -7143,6 +7310,89 @@ mod global_rerank_tests {
         assert!(res.is_none());
         assert_eq!(skip_coord.slot_proven_count(0), 2);
         assert_eq!(skip_coord.slot_proven_count(1), 0);
+    }
+
+    #[tokio::test]
+    async fn global_approx_cutoff_snapshot_isolated_and_merge_from_deduplicates_shard_attempts() {
+        let cand = |distance: f64, sequence: u64, local_idx: usize| GlobalRerankCandidate {
+            distance,
+            sequence,
+            local_idx,
+            proven_match: true,
+        };
+        let shard0 = IndexId {
+            tenant: "t".into(),
+            index: "s0".into(),
+        };
+        let shard1 = IndexId {
+            tenant: "t".into(),
+            index: "s1".into(),
+        };
+        let shard2 = IndexId {
+            tenant: "t".into(),
+            index: "s2".into(),
+        };
+        let shared = Arc::new(GlobalApproxCutoff::new(3));
+
+        // Initial wave establishes (0.10, s0), (0.20, s1), (0.30, s2).
+        let init_coord = Arc::new(GlobalRerankCoordinator::new_with_cutoff(
+            3,
+            3,
+            Some(Arc::clone(&shared)),
+        ));
+        init_coord.set_slot_shard_id(0, &shard0);
+        init_coord.set_slot_shard_id(1, &shard1);
+        init_coord.set_slot_shard_id(2, &shard2);
+        let _ = tokio::join!(
+            with_global_rerank_shard(init_coord.clone(), 0, async {
+                init_coord
+                    .submit_and_wait(0, s3v_index::Encoding::ExRaBitQ4, vec![cand(0.10, 1, 0)])
+                    .await
+            }),
+            with_global_rerank_shard(init_coord.clone(), 1, async {
+                init_coord
+                    .submit_and_wait(1, s3v_index::Encoding::ExRaBitQ4, vec![cand(0.20, 1, 0)])
+                    .await
+            }),
+            with_global_rerank_shard(init_coord.clone(), 2, async {
+                init_coord
+                    .submit_and_wait(2, s3v_index::Encoding::ExRaBitQ4, vec![cand(0.30, 1, 0)])
+                    .await
+            }),
+        );
+
+        // Speculative duplicate on shard0 uses isolated cutoff snapshot: must not duplicate
+        // shard0's (0.10, seq=1) candidate or drop shard2's (0.30, seq=1) cutoff slot.
+        let iso = shared.snapshot_isolated();
+        let dup_coord = Arc::new(GlobalRerankCoordinator::new_with_cutoff(
+            1,
+            3,
+            Some(Arc::clone(&iso)),
+        ));
+        dup_coord.set_slot_shard_id(0, &shard0);
+        let dup_sel = with_global_rerank_shard(dup_coord.clone(), 0, async {
+            dup_coord
+                .submit_and_wait(
+                    0,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    vec![cand(0.10, 1, 0), cand(0.25, 2, 1)],
+                )
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(dup_sel.keep, vec![0, 1]);
+        shared.merge_from(&iso);
+
+        let entries: Vec<(f64, u64)> = {
+            let guard = shared.inner.lock().unwrap();
+            guard
+                .best
+                .iter()
+                .map(|entry| (entry.distance, entry.sequence))
+                .collect()
+        };
+        assert_eq!(entries, vec![(0.10, 1), (0.20, 1), (0.25, 2)]);
     }
 
     #[test]

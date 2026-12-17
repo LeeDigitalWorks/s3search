@@ -775,22 +775,35 @@ impl GlobalRerankPlan {
         }
     }
 
+    fn shared_cutoff(&self) -> Option<&Arc<s3v_query::snapshot::GlobalApproxCutoff>> {
+        self.shared_cutoff.as_ref()
+    }
+
     fn coordinator(
         &self,
         chunk_len: usize,
         filtered: bool,
     ) -> Arc<s3v_query::snapshot::GlobalRerankCoordinator> {
+        self.coordinator_with_cutoff(chunk_len, filtered, self.shared_cutoff.clone())
+    }
+
+    fn coordinator_with_cutoff(
+        &self,
+        chunk_len: usize,
+        filtered: bool,
+        cutoff: Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
+    ) -> Arc<s3v_query::snapshot::GlobalRerankCoordinator> {
         Arc::new(if filtered {
             s3v_query::snapshot::GlobalRerankCoordinator::new_filtered_with_cutoff(
                 chunk_len,
                 self.global_rerank_budget,
-                self.shared_cutoff.clone(),
+                cutoff,
             )
         } else {
             s3v_query::snapshot::GlobalRerankCoordinator::new_with_cutoff(
                 chunk_len,
                 self.global_rerank_budget,
-                self.shared_cutoff.clone(),
+                cutoff,
             )
         })
     }
@@ -1021,51 +1034,25 @@ type WaveShardResult = (
     Duration,
 );
 
-struct InFlightShardState {
-    count: std::sync::atomic::AtomicUsize,
-    notify: tokio::sync::Notify,
-}
-
-impl InFlightShardState {
-    fn new() -> Self {
-        Self {
-            count: std::sync::atomic::AtomicUsize::new(0),
-            notify: tokio::sync::Notify::new(),
-        }
-    }
-
-    fn load(&self) -> usize {
-        self.count.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    fn add(&self, n: usize) {
-        self.count.fetch_add(n, std::sync::atomic::Ordering::AcqRel);
-    }
-}
-
-struct InFlightShardGuard(Arc<InFlightShardState>);
-
-impl Drop for InFlightShardGuard {
-    fn drop(&mut self) {
-        self.0
-            .count
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-        self.0.notify.notify_waiters();
-    }
-}
-
-struct ActiveCoordinatedWave<'a> {
+struct WaveTracker {
     coordinator: Arc<s3v_query::snapshot::GlobalRerankCoordinator>,
-    fut: futures::future::BoxFuture<'a, Result<Vec<WaveShardResult>>>,
+    total_shards: usize,
+    completed_shards: usize,
+    slowest_shard: Duration,
+    quorum_or_straggler_ready: bool,
+    overlap_observed: bool,
 }
 
 fn spawn_coordinated_wave<'a, T, F>(
+    wave_id: usize,
     chunk: Vec<T>,
     plan: &GlobalRerankPlan,
     filtered: bool,
-    in_flight: &Arc<InFlightShardState>,
+    futs: &mut futures::stream::FuturesUnordered<
+        futures::future::BoxFuture<'a, Result<(usize, WaveShardResult)>>,
+    >,
     run_shard: &F,
-) -> ActiveCoordinatedWave<'a>
+) -> WaveTracker
 where
     T: Send + 'a,
     F: Fn(
@@ -1076,64 +1063,27 @@ where
         + Sync
         + 'a,
 {
-    let coordinator = plan.coordinator(chunk.len(), filtered);
-    in_flight.add(chunk.len());
-    let fut = futures::future::try_join_all(chunk.into_iter().enumerate().map(|(slot, item)| {
+    let total_shards = chunk.len();
+    let coordinator = plan.coordinator(total_shards, filtered);
+    for (slot, item) in chunk.into_iter().enumerate() {
         let coord = Arc::clone(&coordinator);
-        let in_flight = Arc::clone(in_flight);
         let shard_fut = run_shard(slot, item, coord);
-        async move {
-            let _guard = InFlightShardGuard(in_flight);
-            shard_fut.await
-        }
-        .boxed()
-    }))
-    .boxed();
-    ActiveCoordinatedWave { coordinator, fut }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finish_coordinated_wave(
-    engine: &Engine,
-    coordinator: &s3v_query::snapshot::GlobalRerankCoordinator,
-    chunk_res: Vec<WaveShardResult>,
-    payloads: &mut Vec<ShardHitPayload>,
-    deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
-    scanned: &mut u64,
-    effective_raw_hits: &mut usize,
-    stage: Option<&mut VectorReadStage>,
-    top_k: usize,
-    base_deferred_len: usize,
-    wave_finished: tokio::time::Instant,
-) {
-    let slowest_shard = chunk_res
-        .iter()
-        .map(|(_, _, _, _, elapsed)| *elapsed)
-        .max()
-        .unwrap_or(Duration::ZERO);
-    let quorum_gap = coordinator
-        .quorum_ready_at()
-        .map(|ready| wave_finished.saturating_duration_since(ready));
-    engine.metrics().observe_sharded_wave(
-        true,
-        chunk_res.len(),
-        slowest_shard,
-        quorum_gap,
-        coordinator.quorum_deadline_triggered(),
-    );
-    let pruned = fold_and_prune_wave(
-        chunk_res
-            .into_iter()
-            .map(|(id, out, st, hits, _)| (id, out, st, hits)),
-        payloads,
-        deferred_contexts,
-        scanned,
-        effective_raw_hits,
-        stage,
-        top_k,
-        base_deferred_len,
-    );
-    engine.metrics().observe_sharded_pruned_contexts(pruned);
+        futs.push(
+            async move {
+                let res = shard_fut.await?;
+                Ok::<_, Error>((wave_id, res))
+            }
+            .boxed(),
+        );
+    }
+    WaveTracker {
+        coordinator,
+        total_shards,
+        completed_shards: 0,
+        slowest_shard: Duration::ZERO,
+        quorum_or_straggler_ready: false,
+        overlap_observed: false,
+    }
 }
 
 async fn run_work_stealing_fanout<'a, T, F>(
@@ -1151,52 +1101,37 @@ where
         return Ok(Vec::new());
     }
     let worker_count = fanout.clamp(1, total);
-    let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let slots: Arc<Vec<parking_lot::Mutex<Option<T>>>> = Arc::new(
-        targets
-            .into_iter()
-            .map(|t| parking_lot::Mutex::new(Some(t)))
-            .collect(),
-    );
-    let results: Arc<Vec<parking_lot::Mutex<Option<WaveShardResult>>>> =
-        Arc::new((0..total).map(|_| parking_lot::Mutex::new(None)).collect());
-    futures::future::try_join_all((0..worker_count).map(|_| {
-        let cursor = Arc::clone(&cursor);
-        let slots = Arc::clone(&slots);
-        let results = Arc::clone(&results);
-        let run_shard = &run_shard;
-        async move {
-            loop {
-                let idx = cursor.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                if idx >= total {
-                    break;
-                }
-                if idx >= worker_count {
-                    engine.metrics().observe_sharded_work_steal();
-                }
-                let Some(item) = slots[idx].lock().take() else {
-                    break;
-                };
-                let res = run_shard(idx, item).await?;
-                *results[idx].lock() = Some(res);
+    let mut iter = targets.into_iter().enumerate();
+    let mut futs: futures::stream::FuturesUnordered<
+        futures::future::BoxFuture<'a, Result<(usize, WaveShardResult)>>,
+    > = futures::stream::FuturesUnordered::new();
+    for (idx, item) in iter.by_ref().take(worker_count) {
+        let shard_fut = run_shard(idx, item);
+        futs.push(
+            async move {
+                let res = shard_fut.await?;
+                Ok::<_, Error>((idx, res))
             }
-            Ok::<(), Error>(())
-        }
-    }))
-    .await?;
-    let mut ordered = Vec::with_capacity(total);
-    for slot in results.iter() {
-        if let Some(res) = slot.lock().take() {
-            ordered.push(res);
+            .boxed(),
+        );
+    }
+    let mut results: Vec<Option<WaveShardResult>> = (0..total).map(|_| None).collect();
+    while let Some(item_res) = futs.next().await {
+        let (idx, res) = item_res?;
+        results[idx] = Some(res);
+        if let Some((next_idx, next_item)) = iter.next() {
+            engine.metrics().observe_sharded_work_steal();
+            let shard_fut = run_shard(next_idx, next_item);
+            futs.push(
+                async move {
+                    let res = shard_fut.await?;
+                    Ok::<_, Error>((next_idx, res))
+                }
+                .boxed(),
+            );
         }
     }
-    Ok(ordered)
-}
-
-struct StealPool<'a> {
-    coordinator: Arc<s3v_query::snapshot::GlobalRerankCoordinator>,
-    results: Arc<Vec<parking_lot::Mutex<Option<WaveShardResult>>>>,
-    fut: std::pin::Pin<Box<dyn futures::Future<Output = Result<()>> + Send + 'a>>,
+    Ok(results.into_iter().flatten().collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1228,263 +1163,143 @@ where
     let mut admission =
         super::wave_policy::WaveAdmission::new(plan.chunk_width, filtered, enforces_per_shard_ops);
     let overlap_enabled = engine.bounded_wave_overlap_enabled() && plan.chunk_width > 1;
-    let in_flight = Arc::new(InFlightShardState::new());
+    let max_stragglers = (plan.chunk_width / 4).max(1);
     let mut iter = targets.into_iter();
-    let mut front: Option<ActiveCoordinatedWave<'a>> = None;
+    let mut active_futs: futures::stream::FuturesUnordered<
+        futures::future::BoxFuture<'a, Result<(usize, WaveShardResult)>>,
+    > = futures::stream::FuturesUnordered::new();
+    let mut waves: BTreeMap<usize, WaveTracker> = BTreeMap::new();
+    let mut next_wave_id = 0usize;
 
     loop {
-        if front.is_none() {
-            if iter.len() > 0 {
-                let width = admission.admitted_width(iter.len(), engine.wave_pressure());
-                let chunk: Vec<T> = iter.by_ref().take(width).collect();
-                front = Some(spawn_coordinated_wave(
-                    chunk, plan, filtered, &in_flight, &run_shard,
-                ));
-            } else {
+        let in_flight = active_futs.len();
+        if in_flight == 0 {
+            if iter.len() == 0 {
                 break;
             }
+            let width = admission.admitted_width(iter.len(), engine.wave_pressure());
+            let chunk: Vec<T> = iter.by_ref().take(width).collect();
+            let wave_id = next_wave_id;
+            next_wave_id += 1;
+            let tracker = spawn_coordinated_wave(
+                wave_id,
+                chunk,
+                plan,
+                filtered,
+                &mut active_futs,
+                &run_shard,
+            );
+            waves.insert(wave_id, tracker);
+            continue;
         }
-
-        let mut active = front.take().expect("front wave initialized");
-        let mut steal_pool: Option<StealPool<'_>> = None;
 
         if overlap_enabled && iter.len() > 0 {
-            let coord = Arc::clone(&active.coordinator);
-            let mut finished_chunk: Option<Vec<WaveShardResult>> = None;
-            let mut quorum_ready = false;
-            let max_stragglers = (plan.chunk_width / 4).max(1);
-            loop {
-                if !quorum_ready {
-                    let notified = in_flight.notify.notified();
-                    let currently_active = in_flight.load();
-                    if currently_active > 0 && currently_active <= max_stragglers {
-                        quorum_ready = true;
+            let straggler_ready = waves
+                .values()
+                .next()
+                .is_some_and(|earliest| earliest.quorum_or_straggler_ready)
+                || in_flight <= max_stragglers;
+            if straggler_ready {
+                if let Some(earliest) = waves.values_mut().next() {
+                    earliest.quorum_or_straggler_ready = true;
+                }
+                let pressure = engine.wave_pressure();
+                let ws_healthy = pressure.workspace_limit_bytes == 0
+                    || pressure.workspace_headroom_bytes.saturating_mul(2)
+                        >= pressure.workspace_limit_bytes;
+                if ws_healthy {
+                    let budget_width =
+                        admission.admitted_width(iter.len().saturating_add(in_flight), pressure);
+                    let avail = budget_width.saturating_sub(in_flight).min(iter.len());
+                    if avail > 0 {
+                        if let Some(earliest) = waves.values_mut().next()
+                            && !earliest.overlap_observed
+                        {
+                            earliest.overlap_observed = true;
+                            engine.metrics().observe_sharded_wave_overlap();
+                        }
+                        for _ in 0..avail {
+                            engine.metrics().observe_sharded_work_steal();
+                        }
+                        let chunk: Vec<T> = iter.by_ref().take(avail).collect();
+                        let wave_id = next_wave_id;
+                        next_wave_id += 1;
+                        let tracker = spawn_coordinated_wave(
+                            wave_id,
+                            chunk,
+                            plan,
+                            filtered,
+                            &mut active_futs,
+                            &run_shard,
+                        );
+                        waves.insert(wave_id, tracker);
                         continue;
                     }
-                    tokio::select! {
-                        biased;
-                        res = &mut active.fut => {
-                            finished_chunk = Some(res?);
-                            break;
-                        }
-                        _ = coord.wait_quorum_or_done() => {
-                            quorum_ready = true;
-                        }
-                        () = notified => {}
-                    }
-                } else {
-                    let notified = in_flight.notify.notified();
-                    let currently_active = in_flight.load();
-                    if currently_active > 0 && currently_active <= max_stragglers {
-                        let pressure = engine.wave_pressure();
-                        let ws_healthy = pressure.workspace_limit_bytes == 0
-                            || pressure.workspace_headroom_bytes.saturating_mul(2)
-                                >= pressure.workspace_limit_bytes;
-                        if ws_healthy {
-                            let budget_width = admission.admitted_width(
-                                iter.len().saturating_add(currently_active),
-                                pressure,
-                            );
-                            let overlap_width = budget_width
-                                .saturating_sub(currently_active)
-                                .min(iter.len());
-                            if overlap_width > 0 {
-                                engine.metrics().observe_sharded_wave_overlap();
-                                let remaining_items: Vec<T> = iter.by_ref().collect();
-                                let remaining_len = remaining_items.len();
-                                let worker_count = overlap_width.clamp(1, remaining_len);
-                                let overlap_coord = plan.coordinator(worker_count, filtered);
-                                let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                                let slots = Arc::new(
-                                    remaining_items
-                                        .into_iter()
-                                        .map(|item| parking_lot::Mutex::new(Some(item)))
-                                        .collect::<Vec<_>>(),
-                                );
-                                let results = Arc::new(
-                                    (0..remaining_len)
-                                        .map(|_| parking_lot::Mutex::new(None))
-                                        .collect::<Vec<_>>(),
-                                );
-                                let run_shard_ref = &run_shard;
-                                let in_flight_ref = Arc::clone(&in_flight);
-                                let results_outer = Arc::clone(&results);
-                                let overlap_coord_outer = Arc::clone(&overlap_coord);
-                                let steal_fut: std::pin::Pin<
-                                    Box<dyn futures::Future<Output = Result<()>> + Send + '_>,
-                                > = Box::pin(async move {
-                                    futures::future::try_join_all((0..worker_count).map(|_| {
-                                        let cursor = Arc::clone(&cursor);
-                                        let slots = Arc::clone(&slots);
-                                        let results_ref = Arc::clone(&results_outer);
-                                        let overlap_coord = Arc::clone(&overlap_coord_outer);
-                                        let in_flight = Arc::clone(&in_flight_ref);
-                                        async move {
-                                            loop {
-                                                let idx = cursor.fetch_add(
-                                                    1,
-                                                    std::sync::atomic::Ordering::AcqRel,
-                                                );
-                                                if idx >= remaining_len {
-                                                    break;
-                                                }
-                                                if idx >= worker_count {
-                                                    engine.metrics().observe_sharded_work_steal();
-                                                }
-                                                let Some(item) = slots[idx].lock().take() else {
-                                                    break;
-                                                };
-                                                let (slot, shard_coord) = if idx < worker_count {
-                                                    (idx, Arc::clone(&overlap_coord))
-                                                } else {
-                                                    (0, plan.coordinator(1, filtered))
-                                                };
-                                                in_flight.add(1);
-                                                let _guard =
-                                                    InFlightShardGuard(Arc::clone(&in_flight));
-                                                let res =
-                                                    run_shard_ref(slot, item, shard_coord).await?;
-                                                *results_ref[idx].lock() = Some(res);
-                                            }
-                                            Ok::<(), Error>(())
-                                        }
-                                    }))
-                                    .await?;
-                                    Ok::<(), Error>(())
-                                });
-                                steal_pool = Some(StealPool {
-                                    coordinator: overlap_coord,
-                                    results,
-                                    fut: steal_fut,
-                                });
-                            }
-                        }
-                        break;
-                    }
-                    tokio::select! {
-                        biased;
-                        res = &mut active.fut => {
-                            finished_chunk = Some(res?);
-                            break;
-                        }
-                        () = notified => {}
-                    }
                 }
-            }
-            if let Some(chunk_res) = finished_chunk {
-                finish_coordinated_wave(
-                    engine,
-                    &active.coordinator,
-                    chunk_res,
-                    payloads,
-                    deferred_contexts,
-                    scanned,
-                    effective_raw_hits,
-                    stage.as_deref_mut(),
-                    top_k,
-                    base_deferred_len,
-                    tokio::time::Instant::now(),
-                );
-                continue;
             }
         }
 
-        if let Some(StealPool {
-            coordinator: overlap_coord,
-            results: steal_results,
-            fut: mut steal_fut,
-        }) = steal_pool.take()
-        {
+        let earliest_quorum = if overlap_enabled && iter.len() > 0 {
+            waves
+                .values()
+                .next()
+                .filter(|w| !w.quorum_or_straggler_ready)
+                .map(|w| Arc::clone(&w.coordinator))
+        } else {
+            None
+        };
+
+        let completed = if let Some(coord) = earliest_quorum {
             tokio::select! {
                 biased;
-                res = &mut active.fut => {
-                    let front_finished = tokio::time::Instant::now();
-                    let chunk_res = res?;
-                    finish_coordinated_wave(
-                        engine,
-                        &active.coordinator,
-                        chunk_res,
-                        payloads,
-                        deferred_contexts,
-                        scanned,
-                        effective_raw_hits,
-                        stage.as_deref_mut(),
-                        top_k,
-                        base_deferred_len,
-                        front_finished,
-                    );
-                    steal_fut.await?;
-                    let steal_finished = tokio::time::Instant::now();
-                    let ordered_steal: Vec<WaveShardResult> = steal_results
-                        .iter()
-                        .filter_map(|slot| slot.lock().take())
-                        .collect();
-                    finish_coordinated_wave(
-                        engine,
-                        &overlap_coord,
-                        ordered_steal,
-                        payloads,
-                        deferred_contexts,
-                        scanned,
-                        effective_raw_hits,
-                        stage.as_deref_mut(),
-                        top_k,
-                        base_deferred_len,
-                        steal_finished,
-                    );
-                }
-                res = &mut steal_fut => {
-                    let steal_finished = tokio::time::Instant::now();
-                    res?;
-                    let front_res = active.fut.await?;
-                    let front_finished = tokio::time::Instant::now();
-                    finish_coordinated_wave(
-                        engine,
-                        &active.coordinator,
-                        front_res,
-                        payloads,
-                        deferred_contexts,
-                        scanned,
-                        effective_raw_hits,
-                        stage.as_deref_mut(),
-                        top_k,
-                        base_deferred_len,
-                        front_finished,
-                    );
-                    let ordered_steal: Vec<WaveShardResult> = steal_results
-                        .iter()
-                        .filter_map(|slot| slot.lock().take())
-                        .collect();
-                    finish_coordinated_wave(
-                        engine,
-                        &overlap_coord,
-                        ordered_steal,
-                        payloads,
-                        deferred_contexts,
-                        scanned,
-                        effective_raw_hits,
-                        stage.as_deref_mut(),
-                        top_k,
-                        base_deferred_len,
-                        steal_finished,
-                    );
+                res = active_futs.next() => res,
+                triggered = coord.wait_quorum_or_done() => {
+                    if triggered
+                        && let Some(earliest) = waves.values_mut().next()
+                    {
+                        earliest.quorum_or_straggler_ready = true;
+                    }
+                    continue;
                 }
             }
         } else {
-            let chunk_res = active.fut.await?;
-            finish_coordinated_wave(
-                engine,
-                &active.coordinator,
-                chunk_res,
-                payloads,
-                deferred_contexts,
-                scanned,
-                effective_raw_hits,
-                stage.as_deref_mut(),
-                top_k,
-                base_deferred_len,
-                tokio::time::Instant::now(),
-            );
+            active_futs.next().await
+        };
+
+        let Some(res) = completed else {
+            continue;
+        };
+        let (wave_id, (shard_id, outcome, local_stage, effective_hits, elapsed)) = res?;
+        let pruned = fold_and_prune_wave(
+            std::iter::once((shard_id, outcome, local_stage, effective_hits)),
+            payloads,
+            deferred_contexts,
+            scanned,
+            effective_raw_hits,
+            stage.as_deref_mut(),
+            top_k,
+            base_deferred_len,
+        );
+        engine.metrics().observe_sharded_pruned_contexts(pruned);
+
+        if let Some(tracker) = waves.get_mut(&wave_id) {
+            tracker.completed_shards += 1;
+            tracker.slowest_shard = tracker.slowest_shard.max(elapsed);
+            if tracker.completed_shards == tracker.total_shards {
+                let tracker = waves.remove(&wave_id).expect("wave present");
+                let wave_finished = tokio::time::Instant::now();
+                let quorum_gap = tracker
+                    .coordinator
+                    .quorum_ready_at()
+                    .map(|ready| wave_finished.saturating_duration_since(ready));
+                engine.metrics().observe_sharded_wave(
+                    true,
+                    tracker.total_shards,
+                    tracker.slowest_shard,
+                    quorum_gap,
+                    tracker.coordinator.quorum_deadline_triggered(),
+                );
+            }
         }
     }
     Ok(())
@@ -1660,6 +1475,7 @@ async fn probe_vector_shards(
                             &mut local_stage,
                         )
                         .boxed();
+                    coordinator.set_slot_shard_id(slot, &shard_id);
                     let outcome = s3v_query::snapshot::with_compact_rerank_override(
                         per_shard_gather,
                         s3v_query::snapshot::with_global_rerank_shard(
@@ -2085,6 +1901,7 @@ async fn query_snapshot_once(
         .map(|(slot, coord)| (*slot, Arc::clone(coord)));
     let outcome = match (per_shard_rerank, coordinator) {
         (Some(rerank), Some((slot, coord))) => {
+            coord.set_slot_shard_id(slot, &shard_id);
             s3v_query::snapshot::with_compact_rerank_override(
                 rerank,
                 s3v_query::snapshot::with_global_rerank_shard(coord, slot, query_fut),
@@ -2095,6 +1912,7 @@ async fn query_snapshot_once(
             s3v_query::snapshot::with_compact_rerank_override(rerank, query_fut).await?
         }
         (None, Some((slot, coord))) => {
+            coord.set_slot_shard_id(slot, &shard_id);
             s3v_query::snapshot::with_global_rerank_shard(coord, slot, query_fut).await?
         }
         (None, None) => query_fut.await?,
@@ -2102,6 +1920,30 @@ async fn query_snapshot_once(
     let proven = coord_slot_ref.map_or(0, |(slot, coord)| coord.slot_proven_count(slot).min(top_k));
     let effective_hits = outcome_hit_len(&outcome).max(proven);
     Ok((outcome, effective_hits))
+}
+
+fn is_retryable_hedge_error(err: &Error) -> bool {
+    matches!(err, Error::Dependency(_) | Error::Capacity(_))
+}
+
+fn active_hedge_policy(
+    engine: &Engine,
+    consistency: ReadConsistency,
+) -> Option<&Arc<super::wave_policy::StragglerHedgePolicy>> {
+    engine.straggler_hedge_policy().filter(|policy| {
+        policy.is_enabled()
+            && super::wave_policy::StragglerHedgePolicy::can_hedge_read(consistency, true)
+    })
+}
+
+fn new_request_hedge_budget(
+    engine: &Engine,
+    consistency: ReadConsistency,
+) -> Arc<std::sync::atomic::AtomicUsize> {
+    Arc::new(std::sync::atomic::AtomicUsize::new(
+        active_hedge_policy(engine, consistency)
+            .map_or(0, |policy| policy.max_hedges_per_request()),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2142,6 +1984,18 @@ async fn run_snapshot_shard_with_optional_hedge(
         ));
     };
 
+    let shared_cutoff = plan_for_dup.and_then(|(plan, _)| plan.shared_cutoff());
+    let (primary_coord, primary_isolated) = match (coordinator, plan_for_dup, shared_cutoff) {
+        (Some((_, coord)), Some((plan, filtered)), Some(shared))
+            if coord.expected_shards() == 1 =>
+        {
+            let iso = shared.snapshot_isolated();
+            let isolated_coord = plan.coordinator_with_cutoff(1, filtered, Some(Arc::clone(&iso)));
+            (Some((0usize, isolated_coord)), Some(iso))
+        }
+        (coord, _, _) => (coord, None),
+    };
+
     let primary_fut = query_snapshot_once(
         engine,
         shard_id.clone(),
@@ -2151,21 +2005,33 @@ async fn run_snapshot_shard_with_optional_hedge(
         filter,
         deadline,
         per_shard_rerank,
-        coordinator,
+        primary_coord,
     );
     tokio::pin!(primary_fut);
     let hedge_delay = policy.current_hedge_delay();
 
     let (outcome, effective_hits) = tokio::select! {
         biased;
-        res = &mut primary_fut => res?,
+        res = &mut primary_fut => {
+            let val = res?;
+            if let (Some(shared), Some(iso)) = (shared_cutoff, primary_isolated.as_deref()) {
+                shared.merge_from(iso);
+            }
+            val
+        }
         () = tokio::time::sleep(hedge_delay) => {
             let pressure = engine.wave_pressure();
             match policy.try_acquire_hedge(request_hedge_budget, pressure) {
-                super::wave_policy::HedgeAttemptOutcome::Acquired(_hedge_guard) => {
+                super::wave_policy::HedgeAttemptOutcome::Acquired(hedge_guard) => {
                     engine.metrics().observe_sharded_hedge_launched();
                     super::charge_active_request_work(1);
-                    let dup_coord = plan_for_dup.map(|(plan, filtered)| (0usize, plan.coordinator(1, filtered)));
+                    let dup_isolated = shared_cutoff.map(|shared| shared.snapshot_isolated());
+                    let dup_coord = plan_for_dup.map(|(plan, filtered)| {
+                        let cutoff = dup_isolated
+                            .clone()
+                            .or_else(|| plan.shared_cutoff().cloned());
+                        (0usize, plan.coordinator_with_cutoff(1, filtered, cutoff))
+                    });
                     let dup_fut = query_snapshot_once(
                         engine,
                         shard_id.clone(),
@@ -2180,20 +2046,80 @@ async fn run_snapshot_shard_with_optional_hedge(
                     tokio::pin!(dup_fut);
                     tokio::select! {
                         biased;
-                        res = &mut primary_fut => res?,
+                        res = &mut primary_fut => {
+                            match res {
+                                Ok(val) => {
+                                    if let (Some(shared), Some(iso)) =
+                                        (shared_cutoff, primary_isolated.as_deref())
+                                    {
+                                        shared.merge_from(iso);
+                                    }
+                                    val
+                                }
+                                Err(prim_err) => {
+                                    if is_retryable_hedge_error(&prim_err) {
+                                        match dup_fut.await {
+                                            Ok(val) => {
+                                                engine.metrics().observe_sharded_hedge_won();
+                                                if let (Some(shared), Some(iso)) =
+                                                    (shared_cutoff, dup_isolated.as_deref())
+                                                {
+                                                    shared.merge_from(iso);
+                                                }
+                                                val
+                                            }
+                                            Err(_) => return Err(prim_err),
+                                        }
+                                    } else {
+                                        return Err(prim_err);
+                                    }
+                                }
+                            }
+                        }
                         res = &mut dup_fut => {
-                            engine.metrics().observe_sharded_hedge_won();
-                            res?
+                            match res {
+                                Ok(val) => {
+                                    engine.metrics().observe_sharded_hedge_won();
+                                    if let (Some(shared), Some(iso)) =
+                                        (shared_cutoff, dup_isolated.as_deref())
+                                    {
+                                        shared.merge_from(iso);
+                                    }
+                                    val
+                                }
+                                Err(_) => {
+                                    drop(hedge_guard);
+                                    let val = primary_fut.await?;
+                                    if let (Some(shared), Some(iso)) =
+                                        (shared_cutoff, primary_isolated.as_deref())
+                                    {
+                                        shared.merge_from(iso);
+                                    }
+                                    val
+                                }
+                            }
                         }
                     }
                 }
                 super::wave_policy::HedgeAttemptOutcome::SuppressedPressure => {
                     engine.metrics().observe_sharded_hedge_suppressed_pressure();
-                    primary_fut.await?
+                    let val = primary_fut.await?;
+                    if let (Some(shared), Some(iso)) =
+                        (shared_cutoff, primary_isolated.as_deref())
+                    {
+                        shared.merge_from(iso);
+                    }
+                    val
                 }
                 super::wave_policy::HedgeAttemptOutcome::BudgetExhausted
                 | super::wave_policy::HedgeAttemptOutcome::Disabled => {
-                    primary_fut.await?
+                    let val = primary_fut.await?;
+                    if let (Some(shared), Some(iso)) =
+                        (shared_cutoff, primary_isolated.as_deref())
+                    {
+                        shared.merge_from(iso);
+                    }
+                    val
                 }
             }
         }
@@ -2213,6 +2139,7 @@ async fn probe_vector_snapshots(
     consistency: ReadConsistency,
     deadline: tokio::time::Instant,
     deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
+    request_hedge_budget: &std::sync::atomic::AtomicUsize,
 ) -> Result<VectorProbeOutcome> {
     let targets: Vec<(IndexId, Snapshot)> = if let Some(active_filter) = filter {
         let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
@@ -2238,15 +2165,7 @@ async fn probe_vector_snapshots(
     if target_len == 0 {
         return Ok(VectorProbeOutcome::default());
     }
-    let hedge_policy = super::wave_policy::active_straggler_hedge_policy().filter(|policy| {
-        policy.is_enabled()
-            && super::wave_policy::StragglerHedgePolicy::can_hedge_read(consistency, true)
-    });
-    let request_hedge_budget = Arc::new(std::sync::atomic::AtomicUsize::new(
-        hedge_policy
-            .as_ref()
-            .map_or(0, |policy| policy.max_hedges_per_request()),
-    ));
+    let hedge_policy = active_hedge_policy(engine, consistency);
     let fanout = shard_cpu_fanout(engine);
     let base_deferred_len = deferred_contexts.len();
     let mut payloads = Vec::new();
@@ -2257,8 +2176,8 @@ async fn probe_vector_snapshots(
         let plan = GlobalRerankPlan::new(engine, target_len, top_k, filtered);
         let per_shard_gather = plan.per_shard_gather;
         let plan_ref = &plan;
-        let hedge_ref = hedge_policy.as_ref();
-        let budget_ref = &request_hedge_budget;
+        let hedge_ref = hedge_policy;
+        let budget_ref = request_hedge_budget;
         run_coordinated_waves(
             engine,
             targets,
@@ -2294,8 +2213,8 @@ async fn probe_vector_snapshots(
     } else {
         let per_shard_rerank =
             sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), target_len, top_k);
-        let hedge_ref = hedge_policy.as_ref();
-        let budget_ref = &request_hedge_budget;
+        let hedge_ref = hedge_policy;
+        let budget_ref = request_hedge_budget;
         let results = run_work_stealing_fanout(engine, targets, fanout, |_, (shard_id, cut)| {
             run_snapshot_shard_with_optional_hedge(
                 engine,
@@ -2475,6 +2394,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
                 async {
                     let prepared_vector = prepared.vector();
                     let initial_probed = targets.len();
+                    let request_hedge_budget = new_request_hedge_budget(engine, consistency);
                     let mut deferred_contexts = Vec::new();
                     let initial = {
                         let admit_started = std::time::Instant::now();
@@ -2491,6 +2411,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
                             consistency,
                             deadline,
                             &mut deferred_contexts,
+                            &request_hedge_budget,
                         )
                         .boxed()
                         .await?
@@ -2555,6 +2476,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
                                     consistency,
                                     deadline,
                                     &mut deferred_contexts,
+                                    &request_hedge_budget,
                                 )
                                 .boxed()
                                 .await?
@@ -2738,6 +2660,8 @@ pub(super) async fn execute_native_query_sharded(
                         async {
                             let prepared_vector = prepared.vector();
                             let initial_probed = targets.len();
+                            let request_hedge_budget =
+                                new_request_hedge_budget(engine, consistency);
                             let mut deferred_contexts = Vec::new();
                             let initial = probe_vector_snapshots(
                                 engine,
@@ -2748,6 +2672,7 @@ pub(super) async fn execute_native_query_sharded(
                                 consistency,
                                 deadline,
                                 &mut deferred_contexts,
+                                &request_hedge_budget,
                             )
                             .boxed()
                             .await?;
@@ -2795,6 +2720,7 @@ pub(super) async fn execute_native_query_sharded(
                                         consistency,
                                         deadline,
                                         &mut deferred_contexts,
+                                        &request_hedge_budget,
                                     )
                                     .boxed()
                                     .await?;
@@ -3099,6 +3025,8 @@ pub(super) async fn execute_native_query_sharded(
                             if request.filter.is_some()
                                 && let Some(routed) = routed_indices.as_deref()
                             {
+                                let request_hedge_budget =
+                                    new_request_hedge_budget(engine, consistency);
                                 let mut ignored_age = 0u64;
                                 let mut planner = FilteredExpansionPlanner::new(
                                     api,
@@ -3131,6 +3059,7 @@ pub(super) async fn execute_native_query_sharded(
                                         consistency,
                                         deadline,
                                         &mut deferred_contexts,
+                                        &request_hedge_budget,
                                     )
                                     .boxed()
                                     .await?;
@@ -6234,6 +6163,7 @@ mod tests {
             .await
             .unwrap();
             let mut deferred_contexts = Vec::new();
+            let hedge_budget = new_request_hedge_budget(&engine, ReadConsistency::Strong);
             let st_probe = probe_vector_snapshots(
                 &engine,
                 shards.into_iter().zip(strong_snaps).collect(),
@@ -6243,6 +6173,7 @@ mod tests {
                 ReadConsistency::Strong,
                 vector_read_deadline(),
                 &mut deferred_contexts,
+                &hedge_budget,
             )
             .await
             .expect("strong filtered multi-wave search must not trigger capacity error");
@@ -6411,8 +6342,12 @@ mod tests {
             stage_b_entered: Arc<Notify>,
             stage_b_release: Arc<Notify>,
             range_gate_shard: Mutex<Option<String>>,
+            range_gate_remaining: AtomicUsize,
+            range_gate_entered_count: AtomicUsize,
             range_gate_entered: Arc<Notify>,
             range_gate_release: Arc<Notify>,
+            range_fail_shard: Mutex<Option<String>>,
+            range_fail_entered: Arc<Notify>,
             wave_watch_prefixes: Mutex<Vec<String>>,
             wave_watch_hit: Arc<Notify>,
             stage_b_inflight: AtomicUsize,
@@ -6449,8 +6384,12 @@ mod tests {
                     stage_b_entered: Arc::new(Notify::new()),
                     stage_b_release: Arc::new(Notify::new()),
                     range_gate_shard: Mutex::new(None),
+                    range_gate_remaining: AtomicUsize::new(1),
+                    range_gate_entered_count: AtomicUsize::new(0),
                     range_gate_entered: Arc::new(Notify::new()),
                     range_gate_release: Arc::new(Notify::new()),
+                    range_fail_shard: Mutex::new(None),
+                    range_fail_entered: Arc::new(Notify::new()),
                     wave_watch_prefixes: Mutex::new(Vec::new()),
                     wave_watch_hit: Arc::new(Notify::new()),
                     stage_b_inflight: AtomicUsize::new(0),
@@ -6535,7 +6474,7 @@ mod tests {
                 &self,
                 key: &str,
                 ranges: &[std::ops::Range<u64>],
-            ) -> (bool, bool, InflightCounterGuard<'_>) {
+            ) -> (bool, bool, InflightCounterGuard<'_>, bool) {
                 self.rerank_range_calls.fetch_add(1, Ordering::SeqCst);
                 self.rerank_range_slices
                     .fetch_add(ranges.len(), Ordering::SeqCst);
@@ -6582,7 +6521,10 @@ mod tests {
                     let gate_hit = {
                         let mut gate = self.range_gate_shard.lock().unwrap();
                         if gate.as_deref().is_some_and(|sub| key.contains(sub)) {
-                            *gate = None;
+                            let prev = self.range_gate_remaining.fetch_sub(1, Ordering::SeqCst);
+                            if prev <= 1 {
+                                *gate = None;
+                            }
                             true
                         } else {
                             false
@@ -6592,12 +6534,26 @@ mod tests {
                         let released = self.range_gate_release.notified();
                         tokio::pin!(released);
                         released.as_mut().enable();
+                        self.range_gate_entered_count.fetch_add(1, Ordering::SeqCst);
                         self.range_gate_entered.notify_one();
                         released.await;
                     }
+                    let fail_hit = {
+                        let mut fail = self.range_fail_shard.lock().unwrap();
+                        if fail.as_deref().is_some_and(|sub| key.contains(sub)) {
+                            *fail = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if fail_hit {
+                        self.range_fail_entered.notify_waiters();
+                        return (is_stage_b, is_offset_probe, guard, true);
+                    }
                 }
                 self.maybe_gate_stage_b(key, ranges).await;
-                (is_stage_b, is_offset_probe, guard)
+                (is_stage_b, is_offset_probe, guard, false)
             }
 
             async fn maybe_gate_stage_b(&self, key: &str, ranges: &[std::ops::Range<u64>]) {
@@ -6695,8 +6651,11 @@ mod tests {
                 ranges: &[std::ops::Range<u64>],
             ) -> Result<Vec<Bytes>> {
                 if reference.key.contains("l1-rerank") {
-                    let (is_stage_b, is_offset_probe, _guard) =
+                    let (is_stage_b, is_offset_probe, _guard, inject_fail) =
                         self.enter_rerank_range_call(&reference.key, ranges).await;
+                    if inject_fail {
+                        return Err(Error::Dependency("injected range failure".into()));
+                    }
                     let res = self.inner.get_plaintext_ranges(reference, ranges).await;
                     if is_stage_b
                         && !is_offset_probe
@@ -6718,9 +6677,12 @@ mod tests {
                 ranges: &[std::ops::Range<u64>],
             ) -> Result<Vec<Bytes>> {
                 if target.reference.key.contains("l1-rerank") {
-                    let (is_stage_b, is_offset_probe, _guard) = self
+                    let (is_stage_b, is_offset_probe, _guard, inject_fail) = self
                         .enter_rerank_range_call(&target.reference.key, ranges)
                         .await;
+                    if inject_fail {
+                        return Err(Error::Dependency("injected range failure".into()));
+                    }
                     let res = self
                         .inner
                         .get_plaintext_ranges_with_descriptor(target, ranges)
@@ -9198,9 +9160,7 @@ mod tests {
         async fn snapshot_pinned_eventual_hedge_cuts_straggler_and_cancels_loser_and_charges_work()
         {
             use crate::admission::{AdmissionClock, AdmissionConfig, LocalAdmission};
-            use crate::api::wave_policy::{
-                StragglerHedgeConfig, StragglerHedgePolicy, with_straggler_hedge_policy,
-            };
+            use crate::api::wave_policy::{StragglerHedgeConfig, StragglerHedgePolicy};
             use crate::catalog::Catalog;
             use crate::policy::{
                 AllocationLease, BudgetClass, EffectivePolicy, Limits, TenantStatus, TierRef,
@@ -9238,17 +9198,34 @@ mod tests {
                 seed: 7,
                 ..Default::default()
             };
-            let engine = Arc::new(
-                Engine::with_limits(fixture.metadata.clone(), reader_blobs.clone(), limits)
-                    .unwrap()
-                    .with_vector_only_checkpoints(true)
-                    .with_checkpoint_cache_policy(64 * 1024 * 1024, false)
-                    .with_hierarchical_ivf(hier_opts)
-                    .unwrap()
-                    .with_centroid_probes(4)
-                    .with_rabitq_compact_candidates(Some(24), true)
-                    .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16)),
-            );
+            let policy = Arc::new(StragglerHedgePolicy::new(StragglerHedgeConfig {
+                enabled: true,
+                min_hedge_delay: Duration::from_millis(20),
+                max_hedge_delay: Duration::from_millis(40),
+                ewma_multiplier_bps: 20_000,
+                ewma_half_life_ms: 2_000,
+                max_hedges_per_request: 1,
+                max_global_inflight_hedges: 4,
+                max_queue_delay: Duration::from_millis(5),
+                min_headroom_pct: 50,
+            }));
+            let build_engine = |with_policy: bool| {
+                let mut eng =
+                    Engine::with_limits(fixture.metadata.clone(), reader_blobs.clone(), limits)
+                        .unwrap()
+                        .with_vector_only_checkpoints(true)
+                        .with_checkpoint_cache_policy(64 * 1024 * 1024, false)
+                        .with_hierarchical_ivf(hier_opts)
+                        .unwrap()
+                        .with_centroid_probes(4)
+                        .with_rabitq_compact_candidates(Some(24), true)
+                        .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16));
+                if with_policy {
+                    eng = eng.with_straggler_hedge_policy(Arc::clone(&policy));
+                }
+                Arc::new(eng)
+            };
+            let engine = build_engine(false);
 
             let record = fixture
                 .catalog
@@ -9271,6 +9248,7 @@ mod tests {
 
             // Ungated baseline.
             let mut base_deferred = Vec::new();
+            let base_budget = new_request_hedge_budget(&engine, eventual);
             let baseline = probe_vector_snapshots(
                 &engine,
                 targets.clone(),
@@ -9280,9 +9258,11 @@ mod tests {
                 eventual,
                 vector_read_deadline(),
                 &mut base_deferred,
+                &base_budget,
             )
             .await
             .unwrap();
+            let hedged_engine = build_engine(true);
 
             // Setup AdmissionPermit to confirm both primary + hedge attempts are charged.
             let proc_id = uuid::Uuid::new_v4().to_string();
@@ -9342,38 +9322,24 @@ mod tests {
                 .admit_estimated(fixture.principal.tenant(), None, BudgetClass::Query, 2)
                 .unwrap();
 
-            // Gate shard 0 on first entry; duplicate hedge bypasses gate and finishes without
-            // waiting for range_gate_release!
             *reader_blobs.range_gate_shard.lock().unwrap() = Some(fixture.shards[0].index.clone());
-            let policy = Arc::new(StragglerHedgePolicy::new(StragglerHedgeConfig {
-                enabled: true,
-                min_hedge_delay: Duration::from_millis(20),
-                max_hedge_delay: Duration::from_millis(40),
-                ewma_multiplier_bps: 20_000,
-                ewma_half_life_ms: 2_000,
-                max_hedges_per_request: 1,
-                max_global_inflight_hedges: 4,
-                max_queue_delay: Duration::from_millis(5),
-                min_headroom_pct: 50,
-            }));
 
             let mut hedged_deferred = Vec::new();
+            let hedged_budget = new_request_hedge_budget(&hedged_engine, eventual);
             let hedged = tokio::time::timeout(
                 Duration::from_secs(3),
-                with_straggler_hedge_policy(
-                    Arc::clone(&policy),
-                    crate::api::ACTIVE_WORK_ACCOUNTING.scope(
-                        permit.work_handle(),
-                        probe_vector_snapshots(
-                            &engine,
-                            targets,
-                            &query_vec,
-                            top_k,
-                            None,
-                            eventual,
-                            vector_read_deadline(),
-                            &mut hedged_deferred,
-                        ),
+                crate::api::ACTIVE_WORK_ACCOUNTING.scope(
+                    permit.work_handle(),
+                    probe_vector_snapshots(
+                        &hedged_engine,
+                        targets,
+                        &query_vec,
+                        top_k,
+                        None,
+                        eventual,
+                        vector_read_deadline(),
+                        &mut hedged_deferred,
+                        &hedged_budget,
                     ),
                 ),
             )
@@ -9393,7 +9359,8 @@ mod tests {
             assert_eq!(summary.effective_actual_units, 3);
             assert_eq!(summary.overrun_debited_units, 1);
 
-            let prom = String::from_utf8(engine.metrics().encode_for_test().unwrap()).unwrap();
+            let prom =
+                String::from_utf8(hedged_engine.metrics().encode_for_test().unwrap()).unwrap();
             assert_eq!(stage_event_count(&prom, "hedge_launched"), 1);
             assert_eq!(stage_event_count(&prom, "hedge_won"), 1);
             assert_eq!(stage_event_count(&prom, "hedge_suppressed_pressure"), 0);
@@ -9401,16 +9368,14 @@ mod tests {
             // Cancelled loser released all engine permits cleanly.
             drop(hedged_deferred);
             drop(base_deferred);
-            let pressure = engine.wave_pressure();
+            let pressure = hedged_engine.wave_pressure();
             assert_eq!(pressure.operation_headroom, pressure.max_operations);
             assert_eq!(pressure.cpu_headroom, pressure.cpu_tasks);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn straggler_hedging_suppressed_under_pressure_and_strong_reads_never_hedge() {
-            use crate::api::wave_policy::{
-                StragglerHedgeConfig, StragglerHedgePolicy, with_straggler_hedge_policy,
-            };
+            use crate::api::wave_policy::{StragglerHedgeConfig, StragglerHedgePolicy};
             use crate::catalog::Catalog;
 
             let shard_count = 4usize;
@@ -9438,6 +9403,17 @@ mod tests {
                 seed: 7,
                 ..Default::default()
             };
+            let policy = Arc::new(StragglerHedgePolicy::new(StragglerHedgeConfig {
+                enabled: true,
+                min_hedge_delay: Duration::from_millis(5),
+                max_hedge_delay: Duration::from_millis(10),
+                ewma_multiplier_bps: 20_000,
+                ewma_half_life_ms: 2_000,
+                max_hedges_per_request: 2,
+                max_global_inflight_hedges: 4,
+                max_queue_delay: Duration::from_millis(5),
+                min_headroom_pct: 50,
+            }));
             let engine = Arc::new(
                 Engine::with_limits(fixture.metadata.clone(), reader_blobs.clone(), limits)
                     .unwrap()
@@ -9447,7 +9423,8 @@ mod tests {
                     .unwrap()
                     .with_centroid_probes(4)
                     .with_rabitq_compact_candidates(Some(24), true)
-                    .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16)),
+                    .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16))
+                    .with_straggler_hedge_policy(Arc::clone(&policy)),
             );
 
             let record = fixture
@@ -9469,18 +9446,6 @@ mod tests {
                 .zip(ev_snaps)
                 .collect();
 
-            let policy = Arc::new(StragglerHedgePolicy::new(StragglerHedgeConfig {
-                enabled: true,
-                min_hedge_delay: Duration::from_millis(5),
-                max_hedge_delay: Duration::from_millis(10),
-                ewma_multiplier_bps: 20_000,
-                ewma_half_life_ms: 2_000,
-                max_hedges_per_request: 2,
-                max_global_inflight_hedges: 4,
-                max_queue_delay: Duration::from_millis(5),
-                min_headroom_pct: 50,
-            }));
-
             // 1. Pressure suppression: hold 5/8 operation permits (< 50% headroom).
             let held_ops: Vec<_> = (0..5).map(|_| engine.admit_operation().unwrap()).collect();
             *reader_blobs.range_gate_shard.lock().unwrap() = Some(fixture.shards[0].index.clone());
@@ -9489,22 +9454,20 @@ mod tests {
             gate_entered.as_mut().enable();
 
             let eng1 = Arc::clone(&engine);
-            let pol1 = Arc::clone(&policy);
             let qv1 = query_vec.clone();
             let task_pressure = tokio::spawn(async move {
                 let mut def = Vec::new();
-                with_straggler_hedge_policy(
-                    pol1,
-                    probe_vector_snapshots(
-                        &eng1,
-                        ev_targets,
-                        &qv1,
-                        top_k,
-                        None,
-                        eventual,
-                        vector_read_deadline(),
-                        &mut def,
-                    ),
+                let budget = new_request_hedge_budget(&eng1, eventual);
+                probe_vector_snapshots(
+                    &eng1,
+                    ev_targets,
+                    &qv1,
+                    top_k,
+                    None,
+                    eventual,
+                    vector_read_deadline(),
+                    &mut def,
+                    &budget,
                 )
                 .await
             });
@@ -9550,22 +9513,20 @@ mod tests {
             gate_entered2.as_mut().enable();
 
             let eng2 = Arc::clone(&engine);
-            let pol2 = Arc::clone(&policy);
             let qv2 = query_vec.clone();
             let task_strong = tokio::spawn(async move {
                 let mut def = Vec::new();
-                with_straggler_hedge_policy(
-                    pol2,
-                    probe_vector_snapshots(
-                        &eng2,
-                        strong_targets,
-                        &qv2,
-                        top_k,
-                        None,
-                        ReadConsistency::Strong,
-                        vector_read_deadline(),
-                        &mut def,
-                    ),
+                let budget = new_request_hedge_budget(&eng2, ReadConsistency::Strong);
+                probe_vector_snapshots(
+                    &eng2,
+                    strong_targets,
+                    &qv2,
+                    top_k,
+                    None,
+                    ReadConsistency::Strong,
+                    vector_read_deadline(),
+                    &mut def,
+                    &budget,
                 )
                 .await
             });
@@ -9592,6 +9553,1184 @@ mod tests {
                 String::from_utf8(engine.metrics().encode_for_test().unwrap()).unwrap();
             assert_eq!(stage_event_count(&prom_final, "hedge_launched"), 0);
             assert_eq!(stage_event_count(&prom_final, "hedge_won"), 0);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn h1_bounded_replenishing_scheduler_completes_hundreds_of_shards_while_shard_zero_gated()
+         {
+            use crate::catalog::Catalog;
+
+            let shard_count = 4usize;
+            let total_probed = 200usize;
+            let top_k = 3usize;
+            let metadata = Arc::new(MemoryMetadata::new());
+            let catalog = Arc::new(MemoryCatalog::new(metadata.clone()));
+            let obj_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+            let keys = Arc::new(
+                LocalKeyManager::new(
+                    "tenant-h1-bounded".into(),
+                    "kek-h1".into(),
+                    SecretKey::new([9; 32]),
+                )
+                .unwrap(),
+            );
+            let write_codec = Arc::new(EnvelopeCodec::new(keys.clone()));
+            let blobs =
+                Arc::new(ObjectStoreBlob::new(obj_store.clone()).with_encryption(write_codec));
+            let principal = Principal::local("tenant-h1-bounded".into()).unwrap();
+            catalog
+                .create_bucket(principal.tenant(), "bucket")
+                .await
+                .unwrap();
+
+            let dim = 16usize;
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: dim,
+                metric: Metric::Euclidean,
+            };
+            let hier_opts = s3v_index::HierarchicalTrainingOptions {
+                target_posting_bytes: 256 * 1024,
+                l0_clusters: 1,
+                l1_per_l0: 1,
+                samples_per_centroid: 16,
+                colocated_max_bytes: None,
+                seed: 7,
+                ..Default::default()
+            };
+            let writer_engine = Engine::with_limits(
+                metadata.clone(),
+                blobs,
+                EngineLimits {
+                    operations: 8,
+                    cpu_tasks: 4,
+                    background_operations: 2,
+                },
+            )
+            .unwrap()
+            .with_vector_only_checkpoints(true)
+            .with_hierarchical_ivf(hier_opts)
+            .unwrap()
+            .with_rabitq_compact_candidates(Some(16), true)
+            .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16));
+
+            let record = catalog
+                .create_sharded_index(
+                    principal.tenant(),
+                    "bucket",
+                    "h1-idx",
+                    &schema,
+                    Vec::new(),
+                    shard_count,
+                )
+                .await
+                .unwrap();
+            let shards = record.effective_shards().to_vec();
+            let total_docs = s3v_index::MIN_RECORDS.max(256);
+            let big_text = "t".repeat(20 * 1024);
+            for (s, id) in shards.iter().enumerate() {
+                let w = writer_engine
+                    .claim_writer(&principal, id, "w-h1")
+                    .await
+                    .unwrap();
+                for start in (0..total_docs).step_by(32) {
+                    let mutations: Vec<Mutation> = (start..(start + 32).min(total_docs))
+                        .map(|row| {
+                            let mut vector = vec![0.0_f32; dim];
+                            vector[0] = if row == 0 {
+                                0.05 * (s as f32 + 1.0)
+                            } else {
+                                (row + 10) as f32
+                            };
+                            let (tag, text) = if row == 0 {
+                                ("keep", Some(big_text.clone()))
+                            } else {
+                                ("drop", None)
+                            };
+                            Mutation::Upsert {
+                                document: Document {
+                                    key: format!("s{s}-doc-{row:04}"),
+                                    vector,
+                                    text,
+                                    metadata: BTreeMap::from([
+                                        ("tag".into(), serde_json::json!(tag)),
+                                        (
+                                            "n".into(),
+                                            serde_json::json!(if row == 0 { 10 } else { row }),
+                                        ),
+                                    ]),
+                                },
+                            }
+                        })
+                        .collect();
+                    writer_engine
+                        .apply(&principal, id, &w, &format!("h1-{s}-{start}"), mutations)
+                        .await
+                        .unwrap();
+                }
+                writer_engine
+                    .checkpoint(&principal, id, &w, 0)
+                    .await
+                    .unwrap();
+            }
+
+            let codec = Arc::new(EnvelopeCodec::new(keys));
+            let reader_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(obj_store).with_encryption(codec),
+            )));
+            let workspace_limit = 1024 * 1024_u64;
+            let engine = Arc::new(
+                Engine::with_limits(
+                    metadata,
+                    reader_blobs.clone(),
+                    EngineLimits {
+                        operations: 4,
+                        cpu_tasks: 4,
+                        background_operations: 1,
+                    },
+                )
+                .unwrap()
+                .with_vector_only_checkpoints(true)
+                .with_checkpoint_cache_policy(64 * 1024 * 1024, false)
+                .with_hierarchical_ivf(hier_opts)
+                .unwrap()
+                .with_centroid_probes(4)
+                .with_rabitq_compact_candidates(Some(16), true)
+                .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16))
+                .with_compact_workspace_budget(workspace_limit)
+                .unwrap()
+                .with_bounded_wave_overlap(true),
+            );
+
+            let (snaps, _) = select_sharded_query_snapshots(
+                &engine,
+                &principal,
+                &record,
+                ReadConsistency::Eventual {
+                    max_staleness_ms: 5_000,
+                },
+            )
+            .await
+            .unwrap();
+            let targets: Vec<(IndexId, Snapshot)> = (0..total_probed)
+                .map(|i| {
+                    let idx = i % shard_count;
+                    (shards[idx].clone(), snaps[idx].clone())
+                })
+                .collect();
+
+            // Gate shard 0 on first entry; remaining 199 targets must complete incrementally
+            // within the tight workspace without accumulating unpruned WaveShardResults.
+            *reader_blobs.range_gate_shard.lock().unwrap() = Some(shards[0].index.clone());
+            let gate_entered = reader_blobs.range_gate_entered.notified();
+            tokio::pin!(gate_entered);
+            gate_entered.as_mut().enable();
+
+            let query_vec = vec![0.0_f32; dim];
+            let unresolved_filter = Filter::And {
+                filters: vec![
+                    Filter::Eq {
+                        field: "tag".into(),
+                        value: serde_json::json!("keep"),
+                    },
+                    Filter::NumericEq {
+                        field: "n".into(),
+                        value: serde_json::Number::from(10),
+                    },
+                ],
+            };
+            let eng_probe = Arc::clone(&engine);
+            let qv_probe = query_vec.clone();
+            let probe_task = tokio::spawn(async move {
+                let mut deferred = Vec::new();
+                let budget = new_request_hedge_budget(
+                    &eng_probe,
+                    ReadConsistency::Eventual {
+                        max_staleness_ms: 5_000,
+                    },
+                );
+                let out = probe_vector_snapshots(
+                    &eng_probe,
+                    targets,
+                    &qv_probe,
+                    top_k,
+                    Some(&unresolved_filter),
+                    ReadConsistency::Eventual {
+                        max_staleness_ms: 5_000,
+                    },
+                    vector_read_deadline(),
+                    &mut deferred,
+                    &budget,
+                )
+                .await;
+                (out, deferred)
+            });
+
+            tokio::time::timeout(Duration::from_secs(5), gate_entered)
+                .await
+                .expect("shard 0 must enter gate");
+
+            let mut peak_reserved = 0usize;
+            let wait_start = tokio::time::Instant::now();
+            while reader_blobs.stage_a_totals().0 < total_probed {
+                peak_reserved =
+                    peak_reserved.max(engine.compact_workspace_budget().reserved_bytes());
+                assert!(
+                    wait_start.elapsed() < Duration::from_secs(10),
+                    "remaining shards must make progress while shard 0 is gated; stage_a={:?}",
+                    reader_blobs.stage_a_totals()
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Wait briefly for in-flight non-gated shards to finish folding while shard 0 stays gated.
+            let fold_start = tokio::time::Instant::now();
+            while engine.compact_workspace_budget().reserved_bytes() > 256 * 1024 {
+                if fold_start.elapsed() > Duration::from_secs(2) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let retained_while_gated = engine.compact_workspace_budget().reserved_bytes();
+            assert!(
+                retained_while_gated <= (workspace_limit as usize),
+                "retained workspace {retained_while_gated} exceeded budget {workspace_limit}"
+            );
+            assert!(
+                peak_reserved <= (workspace_limit as usize),
+                "peak workspace {peak_reserved} exceeded budget {workspace_limit}"
+            );
+
+            reader_blobs.range_gate_release.notify_waiters();
+            let (probe_res, deferred) = tokio::time::timeout(Duration::from_secs(5), probe_task)
+                .await
+                .expect("probe completes after gate release")
+                .unwrap();
+            let outcome = probe_res.expect("bounded scheduler must succeed under tight workspace");
+            assert_eq!(outcome.payloads.len(), top_k);
+            assert_eq!(outcome.payloads[0].search_hit().key, "s0-doc-0000");
+            drop(outcome);
+            drop(deferred);
+            assert_eq!(engine.compact_workspace_budget().reserved_bytes(), 0);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn m1_mid_query_pressure_spike_throttles_replenishment() {
+            let obj_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+            let engine = Arc::new(
+                Engine::with_limits(
+                    Arc::new(MemoryMetadata::new()),
+                    Arc::new(ObjectStoreBlob::new(obj_store)),
+                    EngineLimits {
+                        operations: 8,
+                        cpu_tasks: 8,
+                        background_operations: 2,
+                    },
+                )
+                .unwrap()
+                .with_bounded_wave_overlap(true),
+            );
+            let plan = GlobalRerankPlan::new(&engine, 24, 3, false);
+            let mut payloads = Vec::new();
+            let mut deferred = Vec::new();
+            let mut scanned = 0u64;
+            let mut raw_hits = 0usize;
+
+            let shard0_entered = Arc::new(Notify::new());
+            let shard0_release = Arc::new(Notify::new());
+            let batch2_entered = Arc::new(Notify::new());
+            let batch2_release = Arc::new(Notify::new());
+            let active_count = Arc::new(AtomicUsize::new(0));
+            let started_count = Arc::new(AtomicUsize::new(0));
+            let max_inflight_after_spike = Arc::new(AtomicUsize::new(0));
+            let spike_injected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+            let s0_ent = shard0_entered.clone();
+            let s0_rel = shard0_release.clone();
+            let b2_ent = batch2_entered.clone();
+            let b2_rel = batch2_release.clone();
+            let act_ref = active_count.clone();
+            let start_ref = started_count.clone();
+            let max_after_ref = max_inflight_after_spike.clone();
+            let spike_ref = spike_injected.clone();
+
+            let targets: Vec<usize> = (0..24).collect();
+            let eng_run = Arc::clone(&engine);
+            let runner = tokio::spawn(async move {
+                run_coordinated_waves(
+                    &eng_run,
+                    targets,
+                    &plan,
+                    false,
+                    false,
+                    &mut payloads,
+                    &mut deferred,
+                    &mut scanned,
+                    &mut raw_hits,
+                    None,
+                    3,
+                    0,
+                    move |_, item, _| {
+                        let s0_ent = s0_ent.clone();
+                        let s0_rel = s0_rel.clone();
+                        let b2_ent = b2_ent.clone();
+                        let b2_rel = b2_rel.clone();
+                        let act = act_ref.clone();
+                        let started = start_ref.clone();
+                        let max_after = max_after_ref.clone();
+                        let spike = spike_ref.clone();
+                        async move {
+                            started.fetch_add(1, Ordering::SeqCst);
+                            let cur = act.fetch_add(1, Ordering::SeqCst) + 1;
+                            if spike.load(Ordering::SeqCst) {
+                                max_after.fetch_max(cur, Ordering::SeqCst);
+                            }
+                            if item == 0 {
+                                let rel = s0_rel.notified();
+                                tokio::pin!(rel);
+                                rel.as_mut().enable();
+                                s0_ent.notify_one();
+                                rel.await;
+                            } else if (8..15).contains(&item) {
+                                let rel = b2_rel.notified();
+                                tokio::pin!(rel);
+                                rel.as_mut().enable();
+                                b2_ent.notify_waiters();
+                                rel.await;
+                            }
+                            act.fetch_sub(1, Ordering::SeqCst);
+                            let id = IndexId {
+                                tenant: "t".into(),
+                                index: format!("s{item}"),
+                            };
+                            Ok((
+                                id,
+                                EngineVectorOutcome::HitsOnly(crate::engine::SearchResult {
+                                    cursor: 0,
+                                    hits: Vec::new(),
+                                }),
+                                None,
+                                0,
+                                Duration::from_millis(1),
+                            ))
+                        }
+                        .boxed()
+                    },
+                )
+                .await
+            });
+
+            // Wait for shard 0 and overlap shards (8..15) to be concurrently active.
+            let s0_wait = shard0_entered.notified();
+            tokio::pin!(s0_wait);
+            s0_wait.as_mut().enable();
+            tokio::time::timeout(Duration::from_secs(2), s0_wait)
+                .await
+                .unwrap();
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while active_count.load(Ordering::SeqCst) < 5 {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+
+            // Inject mid-query pressure spike: hold 6/8 operation permits and record queue delay.
+            let held_ops: Vec<_> = (0..6).map(|_| engine.admit_operation().unwrap()).collect();
+            engine.record_permit_wait(Duration::from_millis(50));
+            spike_injected.store(true, Ordering::SeqCst);
+
+            // Release overlap batch (8..15): under pressure (admitted width <= 2), scheduler must
+            // let active shards drain and throttle replenishment rather than launching up to 8.
+            batch2_release.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            assert!(
+                active_count.load(Ordering::SeqCst) <= 2,
+                "active shards must drain to throttled width <= 2, got {}",
+                active_count.load(Ordering::SeqCst)
+            );
+            assert!(
+                started_count.load(Ordering::SeqCst) < 24,
+                "replenishment must throttle instead of draining remaining targets under pressure"
+            );
+
+            // Clear pressure spike and release shard 0: all remaining targets complete.
+            drop(held_ops);
+            let _ = engine.admit_operation().unwrap();
+            shard0_release.notify_waiters();
+            tokio::time::timeout(Duration::from_secs(2), runner)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(started_count.load(Ordering::SeqCst), 24);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn m2_large_worker_pool_propagates_error_immediately_while_worker_zero_gated() {
+            struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for DropFlag {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+
+            let obj_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+            let engine = Arc::new(
+                Engine::with_limits(
+                    Arc::new(MemoryMetadata::new()),
+                    Arc::new(ObjectStoreBlob::new(obj_store)),
+                    EngineLimits {
+                        operations: 32,
+                        cpu_tasks: 32,
+                        background_operations: 2,
+                    },
+                )
+                .unwrap(),
+            );
+
+            // 1. run_work_stealing_fanout with 32+ workers: worker 0 gated forever, worker 31 errors.
+            let fanout_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fanout_dropped_clone = fanout_dropped.clone();
+            let fanout_targets: Vec<usize> = (0..36).collect();
+            let fanout_res = tokio::time::timeout(
+                Duration::from_secs(2),
+                run_work_stealing_fanout(&engine, fanout_targets, 32, move |idx, _| {
+                    let dropped = fanout_dropped_clone.clone();
+                    async move {
+                        if idx == 0 {
+                            let _guard = DropFlag(dropped);
+                            futures::future::pending::<()>().await;
+                        } else if idx == 31 {
+                            return Err(Error::Dependency("worker 31 immediate failure".into()));
+                        }
+                        Ok((
+                            IndexId {
+                                tenant: "t".into(),
+                                index: format!("s{idx}"),
+                            },
+                            EngineVectorOutcome::HitsOnly(crate::engine::SearchResult {
+                                cursor: 0,
+                                hits: Vec::new(),
+                            }),
+                            None,
+                            0,
+                            Duration::from_millis(1),
+                        ))
+                    }
+                    .boxed()
+                }),
+            )
+            .await
+            .expect(
+                "work-stealing fanout must propagate worker 31 error without waiting on worker 0",
+            );
+            assert!(matches!(fanout_res, Err(Error::Dependency(_))));
+            assert!(
+                fanout_dropped.load(Ordering::SeqCst),
+                "gated worker 0 future must be dropped promptly on error"
+            );
+
+            // 2. run_coordinated_waves with 32+ workers: shard 0 gated forever, shard 31 errors.
+            let coord_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let coord_dropped_clone = coord_dropped.clone();
+            let plan = GlobalRerankPlan::new(&engine, 36, 3, false);
+            let mut payloads = Vec::new();
+            let mut deferred = Vec::new();
+            let mut scanned = 0u64;
+            let mut raw_hits = 0usize;
+            let coord_targets: Vec<usize> = (0..36).collect();
+            let coord_res = tokio::time::timeout(
+                Duration::from_secs(2),
+                run_coordinated_waves(
+                    &engine,
+                    coord_targets,
+                    &plan,
+                    false,
+                    false,
+                    &mut payloads,
+                    &mut deferred,
+                    &mut scanned,
+                    &mut raw_hits,
+                    None,
+                    3,
+                    0,
+                    move |_, item, _| {
+                        let dropped = coord_dropped_clone.clone();
+                        async move {
+                            if item == 0 {
+                                let _guard = DropFlag(dropped);
+                                futures::future::pending::<()>().await;
+                            } else if item == 31 {
+                                return Err(Error::Dependency("shard 31 immediate failure".into()));
+                            }
+                            Ok((
+                                IndexId {
+                                    tenant: "t".into(),
+                                    index: format!("s{item}"),
+                                },
+                                EngineVectorOutcome::HitsOnly(crate::engine::SearchResult {
+                                    cursor: 0,
+                                    hits: Vec::new(),
+                                }),
+                                None,
+                                0,
+                                Duration::from_millis(1),
+                            ))
+                        }
+                        .boxed()
+                    },
+                ),
+            )
+            .await
+            .expect("coordinated waves must propagate shard 31 error without waiting on shard 0");
+            assert!(matches!(coord_res, Err(Error::Dependency(_))));
+            assert!(
+                coord_dropped.load(Ordering::SeqCst),
+                "gated shard 0 future must be dropped promptly on error"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn h2_hedged_shared_cutoff_with_three_plus_shards_matches_unhedged_tie_keys() {
+            use crate::api::wave_policy::{StragglerHedgeConfig, StragglerHedgePolicy};
+            use crate::catalog::Catalog;
+
+            let shard_count = 6usize;
+            let top_k = 4usize;
+            let metadata = Arc::new(MemoryMetadata::new());
+            let catalog = Arc::new(MemoryCatalog::new(metadata.clone()));
+            let obj_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+            let keys = Arc::new(
+                LocalKeyManager::new(
+                    "tenant-h2-cutoff-ties".into(),
+                    "kek-h2".into(),
+                    SecretKey::new([9; 32]),
+                )
+                .unwrap(),
+            );
+            let write_codec = Arc::new(EnvelopeCodec::new(keys.clone()));
+            let blobs =
+                Arc::new(ObjectStoreBlob::new(obj_store.clone()).with_encryption(write_codec));
+            let principal = Principal::local("tenant-h2-cutoff-ties".into()).unwrap();
+            catalog
+                .create_bucket(principal.tenant(), "bucket")
+                .await
+                .unwrap();
+
+            let dim = 16usize;
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: dim,
+                metric: Metric::Euclidean,
+            };
+            let hier_opts = s3v_index::HierarchicalTrainingOptions {
+                target_posting_bytes: 256 * 1024,
+                l0_clusters: 1,
+                l1_per_l0: 1,
+                samples_per_centroid: 16,
+                colocated_max_bytes: None,
+                seed: 7,
+                ..Default::default()
+            };
+            let writer_engine = Engine::with_limits(
+                metadata.clone(),
+                blobs,
+                EngineLimits {
+                    operations: 8,
+                    cpu_tasks: 6,
+                    background_operations: 2,
+                },
+            )
+            .unwrap()
+            .with_vector_only_checkpoints(true)
+            .with_hierarchical_ivf(hier_opts)
+            .unwrap()
+            .with_rabitq_compact_candidates(Some(16), true)
+            .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16));
+
+            let record = catalog
+                .create_sharded_index(
+                    principal.tenant(),
+                    "bucket",
+                    "h2-idx",
+                    &schema,
+                    Vec::new(),
+                    shard_count,
+                )
+                .await
+                .unwrap();
+            let shards = record.effective_shards().to_vec();
+            let total_docs = s3v_index::MIN_RECORDS.max(128);
+            for (s, id) in shards.iter().enumerate() {
+                let w = writer_engine
+                    .claim_writer(&principal, id, "w-h2")
+                    .await
+                    .unwrap();
+                for start in (0..total_docs).step_by(32) {
+                    let mutations: Vec<Mutation> = (start..(start + 32).min(total_docs))
+                        .map(|row| {
+                            let mut vector = vec![0.0_f32; dim];
+                            // Equal-distance tie across all 6 shards for row == 0.
+                            vector[0] = if row == 0 {
+                                0.50
+                            } else if row == 1 {
+                                0.25 + 0.05 * (s as f32)
+                            } else {
+                                (row + 10) as f32
+                            };
+                            Mutation::Upsert {
+                                document: Document {
+                                    key: format!("s{s}-doc-{row:04}"),
+                                    vector,
+                                    text: None,
+                                    metadata: BTreeMap::new(),
+                                },
+                            }
+                        })
+                        .collect();
+                    writer_engine
+                        .apply(&principal, id, &w, &format!("h2-{s}-{start}"), mutations)
+                        .await
+                        .unwrap();
+                }
+                writer_engine
+                    .checkpoint(&principal, id, &w, 0)
+                    .await
+                    .unwrap();
+            }
+
+            let codec = Arc::new(EnvelopeCodec::new(keys));
+            let reader_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(obj_store).with_encryption(codec),
+            )));
+            let limits = EngineLimits {
+                operations: 3,
+                cpu_tasks: 6,
+                background_operations: 2,
+            };
+            let policy = Arc::new(StragglerHedgePolicy::new(StragglerHedgeConfig {
+                enabled: true,
+                min_hedge_delay: Duration::from_millis(10),
+                max_hedge_delay: Duration::from_millis(20),
+                ewma_multiplier_bps: 20_000,
+                ewma_half_life_ms: 2_000,
+                max_hedges_per_request: 1,
+                max_global_inflight_hedges: 4,
+                max_queue_delay: Duration::from_millis(5),
+                min_headroom_pct: 50,
+            }));
+            let build_engine = |with_policy: bool| {
+                let mut eng = Engine::with_limits(metadata.clone(), reader_blobs.clone(), limits)
+                    .unwrap()
+                    .with_vector_only_checkpoints(true)
+                    .with_checkpoint_cache_policy(64 * 1024 * 1024, false)
+                    .with_hierarchical_ivf(hier_opts)
+                    .unwrap()
+                    .with_centroid_probes(4)
+                    .with_rabitq_compact_candidates(Some(4), true)
+                    .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16));
+                if with_policy {
+                    eng = eng.with_straggler_hedge_policy(Arc::clone(&policy));
+                }
+                Arc::new(eng)
+            };
+
+            let eventual = ReadConsistency::Eventual {
+                max_staleness_ms: 5_000,
+            };
+            let unhedged_engine = build_engine(false);
+            let (snapshots, _) =
+                select_sharded_query_snapshots(&unhedged_engine, &principal, &record, eventual)
+                    .await
+                    .unwrap();
+            let targets: Vec<(IndexId, Snapshot)> = shards.iter().cloned().zip(snapshots).collect();
+            let query_vec = vec![0.0_f32; dim];
+
+            let mut base_deferred = Vec::new();
+            let base_budget = new_request_hedge_budget(&unhedged_engine, eventual);
+            let baseline = probe_vector_snapshots(
+                &unhedged_engine,
+                targets.clone(),
+                &query_vec,
+                top_k,
+                None,
+                eventual,
+                vector_read_deadline(),
+                &mut base_deferred,
+                &base_budget,
+            )
+            .await
+            .unwrap();
+            let baseline_keys: Vec<String> = baseline
+                .payloads
+                .iter()
+                .map(|p| p.search_hit().key.clone())
+                .collect();
+
+            // Gate BOTH primary and duplicate attempts on shard 0 after candidate submission
+            // (Stage A rerank range read happens after GlobalRerankCoordinator::submit_and_wait).
+            let hedged_engine = build_engine(true);
+            reader_blobs.range_gate_remaining.store(2, Ordering::SeqCst);
+            reader_blobs
+                .range_gate_entered_count
+                .store(0, Ordering::SeqCst);
+            *reader_blobs.range_gate_shard.lock().unwrap() = Some(shards[0].index.clone());
+
+            let eng_run = Arc::clone(&hedged_engine);
+            let qv_run = query_vec.clone();
+            let hedged_task = tokio::spawn(async move {
+                let mut def = Vec::new();
+                let budget = new_request_hedge_budget(&eng_run, eventual);
+                probe_vector_snapshots(
+                    &eng_run,
+                    targets,
+                    &qv_run,
+                    top_k,
+                    None,
+                    eventual,
+                    vector_read_deadline(),
+                    &mut def,
+                    &budget,
+                )
+                .await
+            });
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while reader_blobs.range_gate_entered_count.load(Ordering::SeqCst) < 2 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "both primary and speculative duplicate must enter Stage A gate after submit"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            reader_blobs.range_gate_release.notify_waiters();
+
+            let hedged = tokio::time::timeout(Duration::from_secs(5), hedged_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let hedged_keys: Vec<String> = hedged
+                .payloads
+                .iter()
+                .map(|p| p.search_hit().key.clone())
+                .collect();
+            assert_eq!(hedged_keys, baseline_keys);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn m8_request_hedge_budget_bounds_total_hedges_across_initial_and_expansion_waves() {
+            use crate::api::wave_policy::{StragglerHedgeConfig, StragglerHedgePolicy};
+            use crate::catalog::Catalog;
+
+            let shard_count = 6usize;
+            let top_k = 3usize;
+            let metadata = Arc::new(MemoryMetadata::new());
+            let catalog = Arc::new(MemoryCatalog::new(metadata.clone()));
+            let obj_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+            let keys = Arc::new(
+                LocalKeyManager::new(
+                    "tenant-m8-budget".into(),
+                    "kek-m8".into(),
+                    SecretKey::new([9; 32]),
+                )
+                .unwrap(),
+            );
+            let write_codec = Arc::new(EnvelopeCodec::new(keys.clone()));
+            let blobs =
+                Arc::new(ObjectStoreBlob::new(obj_store.clone()).with_encryption(write_codec));
+            let principal = Principal::local("tenant-m8-budget".into()).unwrap();
+            catalog
+                .create_bucket(principal.tenant(), "bucket")
+                .await
+                .unwrap();
+
+            let dim = 16usize;
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: dim,
+                metric: Metric::Euclidean,
+            };
+            let hier_opts = s3v_index::HierarchicalTrainingOptions {
+                target_posting_bytes: 256 * 1024,
+                l0_clusters: 1,
+                l1_per_l0: 1,
+                samples_per_centroid: 16,
+                colocated_max_bytes: None,
+                seed: 7,
+                ..Default::default()
+            };
+            let writer_engine = Engine::with_limits(
+                metadata.clone(),
+                blobs,
+                EngineLimits {
+                    operations: 8,
+                    cpu_tasks: 6,
+                    background_operations: 2,
+                },
+            )
+            .unwrap()
+            .with_vector_only_checkpoints(true)
+            .with_hierarchical_ivf(hier_opts)
+            .unwrap()
+            .with_rabitq_compact_candidates(Some(16), true)
+            .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16));
+
+            let record = catalog
+                .create_sharded_index(
+                    principal.tenant(),
+                    "bucket",
+                    "m8-idx",
+                    &schema,
+                    Vec::new(),
+                    shard_count,
+                )
+                .await
+                .unwrap();
+            let shards = record.effective_shards().to_vec();
+            let total_docs = s3v_index::MIN_RECORDS.max(128);
+            for (s, id) in shards.iter().enumerate() {
+                let w = writer_engine
+                    .claim_writer(&principal, id, "w-m8")
+                    .await
+                    .unwrap();
+                for start in (0..total_docs).step_by(32) {
+                    let mutations: Vec<Mutation> = (start..(start + 32).min(total_docs))
+                        .map(|row| {
+                            let mut vector = vec![0.0_f32; dim];
+                            vector[0] = (row + 1) as f32;
+                            // Give shard 0 a single match (< top_k=3) so it is not pruned
+                            // before Stage A while still triggering filtered expansion.
+                            let group_val = if s >= 2 || (s == 0 && row == 0) { 1 } else { 0 };
+                            Mutation::Upsert {
+                                document: Document {
+                                    key: format!("s{s}-doc-{row:04}"),
+                                    vector,
+                                    text: None,
+                                    metadata: BTreeMap::from([(
+                                        "group".into(),
+                                        serde_json::json!(group_val),
+                                    )]),
+                                },
+                            }
+                        })
+                        .collect();
+                    writer_engine
+                        .apply(&principal, id, &w, &format!("m8-{s}-{start}"), mutations)
+                        .await
+                        .unwrap();
+                }
+                writer_engine
+                    .checkpoint(&principal, id, &w, 0)
+                    .await
+                    .unwrap();
+            }
+
+            let codec = Arc::new(EnvelopeCodec::new(keys));
+            let reader_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(obj_store).with_encryption(codec),
+            )));
+            let policy = Arc::new(StragglerHedgePolicy::new(StragglerHedgeConfig {
+                enabled: true,
+                min_hedge_delay: Duration::from_millis(10),
+                max_hedge_delay: Duration::from_millis(15),
+                ewma_multiplier_bps: 20_000,
+                ewma_half_life_ms: 2_000,
+                max_hedges_per_request: 1,
+                max_global_inflight_hedges: 4,
+                max_queue_delay: Duration::from_millis(5),
+                min_headroom_pct: 50,
+            }));
+            let engine = Arc::new(
+                Engine::with_limits(
+                    metadata,
+                    reader_blobs.clone(),
+                    EngineLimits {
+                        operations: 8,
+                        cpu_tasks: 6,
+                        background_operations: 2,
+                    },
+                )
+                .unwrap()
+                .with_vector_only_checkpoints(true)
+                .with_checkpoint_cache_policy(64 * 1024 * 1024, false)
+                .with_hierarchical_ivf(hier_opts)
+                .unwrap()
+                .with_centroid_probes(4)
+                .with_rabitq_compact_candidates(Some(16), true)
+                .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16))
+                .with_straggler_hedge_policy(Arc::clone(&policy)),
+            );
+            let api = Arc::new(
+                Api::new(
+                    engine.clone(),
+                    catalog,
+                    ApiConfig {
+                        region: "us-east-1".into(),
+                        account_id: "000000000000".into(),
+                        writer_owner: "m8-reader".into(),
+                    },
+                )
+                .unwrap(),
+            );
+
+            let eventual = ReadConsistency::Eventual {
+                max_staleness_ms: 5_000,
+            };
+            let (initial_snaps, snapshot_age_ms) = select_sharded_query_snapshots_for(
+                &engine,
+                &principal,
+                &record,
+                eventual,
+                Some(&[0, 1]),
+            )
+            .await
+            .unwrap();
+
+            // Gate shard 0 in initial probe so the single request hedge budget (1) is consumed.
+            *reader_blobs.range_gate_shard.lock().unwrap() = Some(shards[0].index.clone());
+            let gate_entered = reader_blobs.range_gate_entered.notified();
+            tokio::pin!(gate_entered);
+            gate_entered.as_mut().enable();
+
+            let req = NativeQueryRequest {
+                namespace: NamespaceRef {
+                    namespace: "bucket".into(),
+                    index: "m8-idx".into(),
+                },
+                mode: NativeQueryMode::Vector,
+                vector: Some(vec![0.0_f32; dim]),
+                text_query: None,
+                top_k,
+                filter: Some(Filter::NumericEq {
+                    field: "group".into(),
+                    value: serde_json::Number::from(1),
+                }),
+                fusion: FusionStrategy::default(),
+                include_vector: false,
+                include_metadata: false,
+                include_text: false,
+            };
+
+            let api_run = Arc::clone(&api);
+            let principal_run = principal.clone();
+            let rec_run = record.clone();
+            let query_task = tokio::spawn(async move {
+                execute_native_vector_query_sharded_with_eligibility(
+                    &api_run,
+                    &principal_run,
+                    &rec_run,
+                    Some(vec![0, 1]),
+                    initial_snaps,
+                    eventual,
+                    snapshot_age_ms,
+                    None,
+                    req,
+                    Vec::new(),
+                    0,
+                )
+                .await
+            });
+
+            // Wait for shard 0 gate, then arm shard 2 gate for the expansion probe, and wait
+            // until the initial hedge is launched before releasing shard 0.
+            tokio::time::timeout(Duration::from_secs(5), gate_entered)
+                .await
+                .unwrap();
+            let wait_launch = tokio::time::Instant::now();
+            loop {
+                let prom = String::from_utf8(engine.metrics().encode_for_test().unwrap()).unwrap();
+                if stage_event_count(&prom, "hedge_launched") == 1 {
+                    break;
+                }
+                assert!(wait_launch.elapsed() < Duration::from_secs(2));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            *reader_blobs.range_gate_shard.lock().unwrap() = Some(shards[2].index.clone());
+            let gate_entered2 = reader_blobs.range_gate_entered.notified();
+            tokio::pin!(gate_entered2);
+            gate_entered2.as_mut().enable();
+            reader_blobs.range_gate_release.notify_waiters();
+
+            // Wait for expansion wave to gate shard 2; confirm budget=1 prevents a 2nd hedge.
+            tokio::time::timeout(Duration::from_secs(5), gate_entered2)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            reader_blobs.range_gate_release.notify_waiters();
+
+            let (resp, _, probed) = tokio::time::timeout(Duration::from_secs(5), query_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(resp.hits.len(), top_k);
+            assert!(probed.len() > 2, "must have expanded past initial shards");
+            let prom_final =
+                String::from_utf8(engine.metrics().encode_for_test().unwrap()).unwrap();
+            assert_eq!(
+                stage_event_count(&prom_final, "hedge_launched"),
+                1,
+                "max_hedges_per_request=1 must bound total hedges across initial + expansion probes"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn m9_failed_duplicate_preserves_successful_primary_without_counting_hedge_win() {
+            use crate::api::wave_policy::{StragglerHedgeConfig, StragglerHedgePolicy};
+            use crate::catalog::Catalog;
+
+            let shard_count = 4usize;
+            let top_k = 3usize;
+            let fixture =
+                setup_cold_encrypted_sharded_fixture("tenant-m9-dup-fail", shard_count, 24).await;
+            let mut query_vec = vec![0.0_f32; fixture.schema.dimension];
+            query_vec[0] = 0.01;
+
+            let codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let reader_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(codec),
+            )));
+            let limits = EngineLimits {
+                operations: 8,
+                cpu_tasks: 8,
+                background_operations: 2,
+            };
+            let hier_opts = s3v_index::HierarchicalTrainingOptions {
+                target_posting_bytes: 256 * 1024,
+                l0_clusters: 1,
+                l1_per_l0: 1,
+                samples_per_centroid: 16,
+                colocated_max_bytes: None,
+                seed: 7,
+                ..Default::default()
+            };
+            let policy = Arc::new(StragglerHedgePolicy::new(StragglerHedgeConfig {
+                enabled: true,
+                min_hedge_delay: Duration::from_millis(10),
+                max_hedge_delay: Duration::from_millis(20),
+                ewma_multiplier_bps: 20_000,
+                ewma_half_life_ms: 2_000,
+                max_hedges_per_request: 1,
+                max_global_inflight_hedges: 4,
+                max_queue_delay: Duration::from_millis(5),
+                min_headroom_pct: 50,
+            }));
+            let build_engine = |with_policy: bool| {
+                let mut eng =
+                    Engine::with_limits(fixture.metadata.clone(), reader_blobs.clone(), limits)
+                        .unwrap()
+                        .with_vector_only_checkpoints(true)
+                        .with_checkpoint_cache_policy(64 * 1024 * 1024, false)
+                        .with_hierarchical_ivf(hier_opts)
+                        .unwrap()
+                        .with_centroid_probes(4)
+                        .with_rabitq_compact_candidates(Some(24), true)
+                        .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16));
+                if with_policy {
+                    eng = eng.with_straggler_hedge_policy(Arc::clone(&policy));
+                }
+                Arc::new(eng)
+            };
+            let base_engine = build_engine(false);
+            let engine = build_engine(true);
+
+            let record = fixture
+                .catalog
+                .get_index(fixture.principal.tenant(), "bucket", "idx")
+                .await
+                .unwrap();
+            let eventual = ReadConsistency::Eventual {
+                max_staleness_ms: 5_000,
+            };
+            let (snapshots, _) =
+                select_sharded_query_snapshots(&base_engine, &fixture.principal, &record, eventual)
+                    .await
+                    .unwrap();
+            let targets: Vec<(IndexId, Snapshot)> = record
+                .effective_shards()
+                .iter()
+                .cloned()
+                .zip(snapshots)
+                .collect();
+
+            // Ungated baseline keys.
+            let mut base_def = Vec::new();
+            let base_budget = new_request_hedge_budget(&base_engine, eventual);
+            let baseline = probe_vector_snapshots(
+                &base_engine,
+                targets.clone(),
+                &query_vec,
+                top_k,
+                None,
+                eventual,
+                vector_read_deadline(),
+                &mut base_def,
+                &base_budget,
+            )
+            .await
+            .unwrap();
+            let baseline_keys: Vec<String> = baseline
+                .payloads
+                .iter()
+                .map(|p| p.search_hit().key.clone())
+                .collect();
+
+            // Gate primary shard 0, then inject immediate Dependency failure on the duplicate attempt.
+            *reader_blobs.range_gate_shard.lock().unwrap() = Some(fixture.shards[0].index.clone());
+            *reader_blobs.range_fail_shard.lock().unwrap() = Some(fixture.shards[0].index.clone());
+            let gate_entered = reader_blobs.range_gate_entered.notified();
+            let fail_entered = reader_blobs.range_fail_entered.notified();
+            tokio::pin!(gate_entered);
+            tokio::pin!(fail_entered);
+            gate_entered.as_mut().enable();
+            fail_entered.as_mut().enable();
+
+            let eng_run = Arc::clone(&engine);
+            let qv_run = query_vec.clone();
+            let targets_run = targets.clone();
+            let query_task = tokio::spawn(async move {
+                let mut def = Vec::new();
+                let budget = new_request_hedge_budget(&eng_run, eventual);
+                probe_vector_snapshots(
+                    &eng_run,
+                    targets_run,
+                    &qv_run,
+                    top_k,
+                    None,
+                    eventual,
+                    vector_read_deadline(),
+                    &mut def,
+                    &budget,
+                )
+                .await
+            });
+
+            tokio::time::timeout(Duration::from_secs(5), gate_entered)
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), fail_entered)
+                .await
+                .expect("duplicate attempt must hit injected immediate failure");
+            // Give the select loop a moment to process duplicate Err before releasing primary.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            reader_blobs.range_gate_release.notify_waiters();
+
+            let res = tokio::time::timeout(Duration::from_secs(5), query_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .expect("failed duplicate must fall back to primary and succeed");
+            let res_keys: Vec<String> = res
+                .payloads
+                .iter()
+                .map(|p| p.search_hit().key.clone())
+                .collect();
+            assert_eq!(res_keys, baseline_keys);
+
+            let prom = String::from_utf8(engine.metrics().encode_for_test().unwrap()).unwrap();
+            assert_eq!(stage_event_count(&prom, "hedge_launched"), 1);
+            assert_eq!(stage_event_count(&prom, "hedge_won"), 0);
         }
     }
 }
