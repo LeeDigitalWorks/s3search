@@ -18,25 +18,21 @@
 
 - **Dual API & Agent Memory Listeners:** S3 Vectors compatible `s3search-api`, Native Hybrid Search & Agent Memory `s3search-native-api` ([OpenAPI spec](openapi/native-v1.yaml)), and the MCP adapter ([`s3search-mcp`](../integrations/s3search-mcp/README.md)).
 
-- **Hybrid Retrieval & Local Caching:** Sharded tree manifests, 2-level hierarchical IVF, `RaBitQ` / `Int8` / `OneBit` quantization, Tantivy BM25 + RRF/linear fusion, and encrypted NVMe L2 S3-FIFO disk caching.
+- **Hierarchical IVF, Quantization & Columnar Execution:** Sharded tree manifests, 2-level hierarchical IVF, `RaBitQ` / `ExRaBitQ` (`2`-bit / `4`-bit) / `Int8` / `OneBit` quantization, `S3VR\x01` columnar rerank codecs, `S3CB\x01` colocated cluster blocks, chunk-authenticated `S3SE` byte-range decryption with persisted range descriptors, persistent posting-aligned filter indexes (`S3PF\x01`), two-stage late metadata materialization, adaptive cache/wave policies, Tantivy BM25 + RRF/linear fusion, and encrypted NVMe L2 S3-FIFO disk caching.
 
-- **Horizontal & Multi-Bucket Scale:** `K`-shard logical routing, per-tenant multi-bucket striping, linearizable strong-read coalescing, and decoupled Global Read Tree shard pruning.
+- **Horizontal Scale & Maintenance:** `K`-shard logical routing (`<= 1,024`), per-tenant multi-bucket striping, linearizable strong-read coalescing, predecessor-fenced `GlobalReadTree` pruning with incremental delta updates, localized `L1` partition splits, resumable paginated orphan scanning, persisted shard lexical stats, operational Tokio runtime isolation, `S3QB\x01` binary vector query ingress, `hint_cache_warm`, and residency-aware reader affinity.
 
 - **Composition & Shared-Ingress Overlays:** Public `RuntimeHooks` / `RuntimeBuilder` binary embedding plus `base`, `single-worker`, and [`shared-gateway`](../kubernetes/overlays/shared-gateway/kustomization.yaml) Kubernetes manifests.
 
 ## Planned `v1.x` OSS Milestones
-
-- **Columnar Rerank, Selective Range Reads & `ExRaBitQ` Integration:** Wire the `ExRaBitQ` (`2`-bit / `4`-bit) residual quantizer, `S3VR\x01` columnar metadata-free rerank codec, and chunk-authenticated `S3SE` byte-range decryption into live query execution with verified header caching, manifest-bound object digest validation, and end-to-end physical GET telemetry.
-
-- **Maintenance Durability, Fencing & Incremental Partitioning:** Resumable paginated orphan scanning with routing-tree artifact cleanup, predecessor-fenced `GlobalReadTree` CAS publication, localized immutable `L1` partition splits with delta routing updates, and persisted shard lexical statistics for accurate distributed BM25/hybrid scoring.
-
-- **Runtime & Query Execution Isolation:** Separate operational health/metrics executors from storage I/O and CPU search pools, optimize filter-selectivity planning, and add a binary vector query fast path to cut request JSON parsing overhead.
 
 - **Typed SDKs & AI Framework Integrations:** First-class Python, TypeScript, and Go SDKs alongside LangChain, LlamaIndex, and MCP agent-memory templates.
 
 - **Bulk Offline Ingestion:** Chunked Parquet and Apache Arrow corpus loader for high-throughput initial backfills outside online request paths.
 
 - **Query & Schema Polish:** Vectorless (BM25-only) namespaces, phrase and fuzzy lexical query operators, and online schema evolution.
+
+- **High-Shard Scaling & Online Rebalancing:** Expand sharded routing, tenant catalogs, and global tree manifests beyond `1,024` shards (to `4,096+` shards) with versioned virtual-partition rebalancing.
 
 - **Security & Post-Quantum Hardening:** Dynamic AWS KMS STS/IRSA credential rotation, `S3SE` `alg_id = 2` hybrid `ML-KEM-1024 + AES-256-GCM` key wrapping, and upstream TLS 1.3 minimum floors.
 
