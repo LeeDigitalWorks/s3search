@@ -263,7 +263,7 @@ async fn e2e_serving_simulator_smoke() {
     let cold_h1 = run_fixed_http_queries(
         &cluster,
         &corpus.queries,
-        eventual.clone(),
+        eventual,
         HttpProtocol::Http1,
         4,
         corpus.queries.len(),
@@ -302,7 +302,7 @@ async fn e2e_serving_simulator_smoke() {
     let warm_h2 = run_fixed_http_queries(
         &cluster,
         &corpus.queries,
-        eventual.clone(),
+        eventual,
         HttpProtocol::Http2,
         8,
         corpus.queries.len(),
@@ -325,7 +325,7 @@ async fn e2e_serving_simulator_smoke() {
     let warm_h2_bin = run_fixed_http_queries_with_encoding(
         &cluster,
         &corpus.queries,
-        eventual.clone(),
+        eventual,
         HttpProtocol::Http2,
         QueryEncoding::BinaryS3qb,
         8,
@@ -375,7 +375,7 @@ async fn e2e_serving_simulator_smoke() {
     let res_4 = run_fixed_http_queries(
         &cluster_4,
         &corpus.queries,
-        eventual.clone(),
+        eventual,
         HttpProtocol::Http1,
         8,
         corpus.queries.len(),
@@ -388,7 +388,7 @@ async fn e2e_serving_simulator_smoke() {
     let res_8 = run_fixed_http_queries(
         &cluster_8,
         &corpus.queries,
-        eventual.clone(),
+        eventual,
         HttpProtocol::Http1,
         8,
         corpus.queries.len(),
@@ -429,7 +429,7 @@ async fn e2e_serving_simulator_smoke() {
     let col_cold = run_fixed_http_queries(
         &col_cluster,
         &col_corpus.queries,
-        eventual.clone(),
+        eventual,
         HttpProtocol::Http1,
         4,
         col_corpus.queries.len(),
@@ -447,7 +447,7 @@ async fn e2e_serving_simulator_smoke() {
         col_cold.mean_recall_at_10
     );
 
-    warm_cluster_cache(&col_cluster, &col_corpus.queries, eventual.clone()).await;
+    warm_cluster_cache(&col_cluster, &col_corpus.queries, eventual).await;
     let col_warm = run_fixed_http_queries(
         &col_cluster,
         &col_corpus.queries,
