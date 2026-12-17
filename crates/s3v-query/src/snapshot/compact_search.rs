@@ -276,12 +276,14 @@ impl GlobalApproxCutoff {
         if self_inner.mixed_encoding || !Self::check_and_set_encoding(&mut self_inner, encoding) {
             return;
         }
-        let entries = proven_candidates.iter().map(|&(distance, sequence)| CutoffBestEntry {
-            distance,
-            sequence,
-            shard_tag,
-            entry_id: next_cutoff_entry_id(),
-        });
+        let entries = proven_candidates
+            .iter()
+            .map(|&(distance, sequence)| CutoffBestEntry {
+                distance,
+                sequence,
+                shard_tag,
+                entry_id: next_cutoff_entry_id(),
+            });
         Self::insert_dedup_sorted(&mut self_inner, entries, self.budget);
     }
 

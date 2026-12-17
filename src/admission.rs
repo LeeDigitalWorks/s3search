@@ -922,12 +922,27 @@ impl LocalAdmission {
                     if other_active <= other_reserved && !recent_excess {
                         continue;
                     }
-                    let other_fg_lease_cap = other.classes[..4]
-                        .iter()
-                        .filter_map(|cls| cls.lease.as_ref().map(|l| l.wire.concurrency))
-                        .max()
-                        .unwrap_or(fg_ceiling_cfg);
-                    let other_ceiling = fg_ceiling_cfg.min(other_fg_lease_cap);
+                    let other_fg_lease_cap = other.policy.as_ref().and_then(|policy| {
+                        CLASSES[..4]
+                            .iter()
+                            .copied()
+                            .filter(|&cls_budget| policy.permits(cls_budget))
+                            .filter_map(|cls_budget| {
+                                other.classes[cls_budget.index()]
+                                    .lease
+                                    .as_ref()
+                                    .filter(|l| {
+                                        now < l.deadline
+                                            && l.wire.policy_revision == policy.revision
+                                    })
+                                    .map(|l| l.wire.concurrency)
+                            })
+                            .max()
+                    });
+                    let other_ceiling = match other_fg_lease_cap {
+                        Some(cap) => fg_ceiling_cfg.min(cap),
+                        None => other_active,
+                    };
                     let other_excess = other_active.saturating_sub(other_reserved);
                     let other_max_usable = other_ceiling.saturating_sub(other_reserved);
                     let other_weight = u64::from(other.weight.max(1));
@@ -3237,16 +3252,26 @@ mod retry_tests {
         let b_e2 = adm_b.admit("b", None, BudgetClass::Query, 1).unwrap();
         let b_e3 = adm_b.admit("b", None, BudgetClass::Query, 1).unwrap();
         // Now at 6/7 (A at floor=1, B at floor=3); full 7/7 utilization must be reachable
-        // without stranding, and repeated remainder rounds must respect ~1:2 weighting.
+        // without stranding. Advance past any initial setup vtime skew, then measure 24
+        // steady-state remainder rounds where 1:2 weights must produce exact 8:16 sharing.
         let rem_7 = adm_b
             .admit("b", None, BudgetClass::Query, 1)
             .or_else(|_| adm_b.admit("a", None, BudgetClass::Query, 1))
             .unwrap();
         assert_eq!(adm_b.wfq_snapshot().unwrap().total_foreground_active, 7);
         drop(rem_7);
+        for _ in 0..3 {
+            clock_b.0.fetch_add(1, Ordering::Relaxed);
+            let p = adm_b
+                .admit("a", None, BudgetClass::Query, 1)
+                .or_else(|_| adm_b.admit("b", None, BudgetClass::Query, 1))
+                .unwrap();
+            assert_eq!(adm_b.wfq_snapshot().unwrap().total_foreground_active, 7);
+            drop(p);
+        }
         let mut a_b_wins = 0usize;
         let mut b_b_wins = 0usize;
-        for _ in 0..9 {
+        for _ in 0..24 {
             clock_b.0.fetch_add(1, Ordering::Relaxed);
             if let Ok(p) = adm_b.admit("a", None, BudgetClass::Query, 1) {
                 a_b_wins += 1;
@@ -3259,9 +3284,10 @@ mod retry_tests {
                 drop(p);
             }
         }
-        assert!(
-            a_b_wins >= 2 && b_b_wins >= a_b_wins,
-            "expected weighted remainder distribution for 1:2 weights: a={a_b_wins}, b={b_b_wins}"
+        assert_eq!(
+            (a_b_wins, b_b_wins),
+            (8, 16),
+            "expected exact 1:2 steady-state remainder distribution across 24 rounds"
         );
         drop((a_r, b_r, a_e1, b_e1, b_e2, b_e3));
 
@@ -3415,5 +3441,132 @@ mod retry_tests {
         let c_floor = adm_c.admit("c", None, BudgetClass::Query, 1).unwrap();
         assert_eq!(adm_c.wfq_snapshot().unwrap().total_foreground_active, 4);
         drop((a1, b1, b2, c_floor));
+
+        // Case E: Expired or policy-stale peer foreground leases must not strand shared capacity:
+        // 6 shared slots, equal weight-1 tenants, reserved=0. A holds 3 Query (lease conc=6).
+        // B holds 1 Query (valid lease conc=1) and retains an expired Write lease (conc=5).
+        // A must still reach full 6/6 capacity (5 slots total), both before and after reclaim_hold.
+        let install_lease = |adm: &LocalAdmission,
+                             tenant: &str,
+                             budget: BudgetClass,
+                             concurrency: u32,
+                             epoch: u64,
+                             revision: u64,
+                             policy_revision: u64,
+                             ttl_ms: u64| {
+            let mut limits = crate::policy::Limits::development();
+            limits.max_concurrency = 6;
+            for cls in &CLASSES[..4] {
+                limits.budgets[cls.index()].units_per_window = 60_000;
+                limits.budgets[cls.index()].burst = 512;
+                limits.budgets[cls.index()].max_grant_units = 512;
+            }
+            let attempt = adm.begin_refresh(tenant, budget).unwrap();
+            adm.install(
+                &attempt,
+                crate::policy::AllocationLease {
+                    allocation_id: attempt.allocation_id().into(),
+                    tenant: tenant.into(),
+                    cell: "fixture".into(),
+                    process: adm.process().into(),
+                    budget,
+                    epoch,
+                    policy_revision,
+                    issued_at_ms: 60_000,
+                    expires_at_ms: 60_000 + ttl_ms,
+                    window: 1,
+                    units: 512,
+                    concurrency,
+                    policy: crate::policy::EffectivePolicy {
+                        tenant: tenant.into(),
+                        revision,
+                        tier: crate::policy::TierRef {
+                            tenant: None,
+                            id: "pro".into(),
+                            version: 1,
+                        },
+                        status: crate::policy::TenantStatus::Active,
+                        limits,
+                        revoked_access_keys: vec![],
+                        effective_by_ms: 30_000,
+                    },
+                },
+            )
+            .unwrap();
+        };
+        let clock_e = Arc::new(Clock::default());
+        let adm_e = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "fixture".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["a".into(), "b".into()],
+                tenant_foreground_concurrency: 6,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 4,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            clock_e.clone(),
+        )
+        .unwrap()
+        .with_wfq(WfqConfig {
+            shared_foreground_concurrency: 6,
+            default_reserved_concurrency: 0,
+            reclaim_hold: Duration::from_millis(50),
+            shared_excess_units_per_window: 0,
+            shared_excess_burst: 0,
+        })
+        .unwrap()
+        .with_tenant_share("a", 0, 1)
+        .unwrap()
+        .with_tenant_share("b", 0, 1)
+        .unwrap();
+        install_lease(&adm_e, "a", BudgetClass::Query, 6, 1, 1, 1, 30_000);
+        install_lease(&adm_e, "b", BudgetClass::Query, 1, 1, 1, 1, 30_000);
+        install_lease(&adm_e, "b", BudgetClass::Write, 5, 1, 1, 1, 5_000);
+
+        // Advance to 3,995ms (Write expires at 4,000ms), acquire 3 A + 1 B Query slots.
+        clock_e.0.fetch_add(3_995, Ordering::Relaxed);
+        let ea1 = adm_e.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let ea2 = adm_e.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let ea3 = adm_e.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let eb1 = adm_e.admit("b", None, BudgetClass::Query, 1).unwrap();
+
+        // Advance 10ms to 4,005ms: B's Write lease is expired while B is still inside reclaim_hold.
+        clock_e.0.fetch_add(10, Ordering::Relaxed);
+        assert_eq!(
+            adm_e.admit("b", None, BudgetClass::Write, 1).err(),
+            Some(AdmissionError::LeaseExpired)
+        );
+        let ea4 = adm_e.admit("a", None, BudgetClass::Query, 1).unwrap();
+        // Beyond reclaim_hold while B stays active: A must also claim the 6th slot (no stranding).
+        clock_e.0.fetch_add(60, Ordering::Relaxed);
+        let ea5 = adm_e.admit("a", None, BudgetClass::Query, 1).unwrap();
+        assert_eq!(adm_e.wfq_snapshot().unwrap().total_foreground_active, 6);
+        drop((ea4, ea5));
+
+        // Stale policy_revision subcase: B Write at epoch=2 rev=1 (stale) vs Query at epoch=2 rev=2.
+        install_lease(&adm_e, "b", BudgetClass::Write, 5, 2, 1, 1, 30_000);
+        install_lease(&adm_e, "b", BudgetClass::Query, 1, 2, 2, 2, 30_000);
+        assert_eq!(
+            adm_e.admit("b", None, BudgetClass::Write, 1).err(),
+            Some(AdmissionError::StaleLease)
+        );
+        let ea4_stale = adm_e.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let ea5_stale = adm_e.admit("a", None, BudgetClass::Query, 1).unwrap();
+        assert_eq!(adm_e.wfq_snapshot().unwrap().total_foreground_active, 6);
+        drop((ea4_stale, ea5_stale));
+
+        // No-eligible-lease fallback (`None => other_active`): expire B's Query lease while `eb1`
+        // remains active, refresh A's Query lease, and verify A still reaches 6/6.
+        clock_e.0.fetch_add(30_000, Ordering::Relaxed);
+        assert_eq!(
+            adm_e.admit("b", None, BudgetClass::Query, 1).err(),
+            Some(AdmissionError::LeaseExpired)
+        );
+        install_lease(&adm_e, "a", BudgetClass::Query, 6, 2, 1, 1, 30_000);
+        let ea4_none = adm_e.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let ea5_none = adm_e.admit("a", None, BudgetClass::Query, 1).unwrap();
+        assert_eq!(adm_e.wfq_snapshot().unwrap().total_foreground_active, 6);
+        drop((ea1, ea2, ea3, ea4_none, ea5_none, eb1));
     }
 }
