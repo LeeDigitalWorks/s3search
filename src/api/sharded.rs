@@ -6521,8 +6521,12 @@ mod tests {
                     let gate_hit = {
                         let mut gate = self.range_gate_shard.lock().unwrap();
                         if gate.as_deref().is_some_and(|sub| key.contains(sub)) {
-                            let prev = self.range_gate_remaining.fetch_sub(1, Ordering::SeqCst);
-                            if prev <= 1 {
+                            let rem = self
+                                .range_gate_remaining
+                                .load(Ordering::SeqCst)
+                                .saturating_sub(1);
+                            self.range_gate_remaining.store(rem, Ordering::SeqCst);
+                            if rem == 0 {
                                 *gate = None;
                             }
                             true
@@ -6813,6 +6817,23 @@ mod tests {
             shard_count: usize,
             rerank_limit: usize,
         ) -> ShardedColdFixture {
+            setup_cold_encrypted_sharded_fixture_named(
+                tenant,
+                "bucket",
+                "idx",
+                shard_count,
+                rerank_limit,
+            )
+            .await
+        }
+
+        async fn setup_cold_encrypted_sharded_fixture_named(
+            tenant: &str,
+            bucket_name: &str,
+            index_name: &str,
+            shard_count: usize,
+            rerank_limit: usize,
+        ) -> ShardedColdFixture {
             use crate::catalog::Catalog;
 
             let metadata = Arc::new(MemoryMetadata::default());
@@ -6854,14 +6875,14 @@ mod tests {
                 metric: Metric::Euclidean,
             };
             catalog
-                .create_bucket(principal.tenant(), "bucket")
+                .create_bucket(principal.tenant(), bucket_name)
                 .await
                 .unwrap();
             let record = catalog
                 .create_sharded_index(
                     principal.tenant(),
-                    "bucket",
-                    "idx",
+                    bucket_name,
+                    index_name,
                     &schema,
                     Vec::new(),
                     shard_count,
@@ -10487,11 +10508,13 @@ mod tests {
             .await
             .unwrap();
 
-            // Gate shard 0 in initial probe so the single request hedge budget (1) is consumed.
+            // Gate both primary and duplicate on shard 0 so neither exits Stage A before
+            // shard 2 is armed for the expansion wave, deterministically eliminating any race.
+            reader_blobs.range_gate_remaining.store(2, Ordering::SeqCst);
+            reader_blobs
+                .range_gate_entered_count
+                .store(0, Ordering::SeqCst);
             *reader_blobs.range_gate_shard.lock().unwrap() = Some(shards[0].index.clone());
-            let gate_entered = reader_blobs.range_gate_entered.notified();
-            tokio::pin!(gate_entered);
-            gate_entered.as_mut().enable();
 
             let req = NativeQueryRequest {
                 namespace: NamespaceRef {
@@ -10532,20 +10555,17 @@ mod tests {
                 .await
             });
 
-            // Wait for shard 0 gate, then arm shard 2 gate for the expansion probe, and wait
-            // until the initial hedge is launched before releasing shard 0.
-            tokio::time::timeout(Duration::from_secs(5), gate_entered)
-                .await
-                .unwrap();
+            // Wait until BOTH primary and duplicate attempts on shard 0 have entered the gate,
+            // then arm shard 2 before releasing shard 0 so the expansion gate is guaranteed armed.
             let wait_launch = tokio::time::Instant::now();
-            loop {
-                let prom = String::from_utf8(engine.metrics().encode_for_test().unwrap()).unwrap();
-                if stage_event_count(&prom, "hedge_launched") == 1 {
-                    break;
-                }
-                assert!(wait_launch.elapsed() < Duration::from_secs(2));
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            while reader_blobs.range_gate_entered_count.load(Ordering::SeqCst) < 2 {
+                assert!(
+                    wait_launch.elapsed() < Duration::from_secs(5),
+                    "timed out waiting for primary + duplicate shard 0 attempts"
+                );
+                tokio::time::sleep(Duration::from_millis(2)).await;
             }
+            reader_blobs.range_gate_remaining.store(1, Ordering::SeqCst);
             *reader_blobs.range_gate_shard.lock().unwrap() = Some(shards[2].index.clone());
             let gate_entered2 = reader_blobs.range_gate_entered.notified();
             tokio::pin!(gate_entered2);
@@ -10731,6 +10751,212 @@ mod tests {
             let prom = String::from_utf8(engine.metrics().encode_for_test().unwrap()).unwrap();
             assert_eq!(stage_event_count(&prom, "hedge_launched"), 1);
             assert_eq!(stage_event_count(&prom, "hedge_won"), 0);
+        }
+
+        struct NativeHttpHedgeZeroClock;
+
+        impl crate::admission::AdmissionClock for NativeHttpHedgeZeroClock {
+            fn now(&self) -> Duration {
+                Duration::ZERO
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn native_http_query_route_executes_straggler_hedge_and_reconciles_extra_work() {
+            use crate::admission::{AdmissionConfig, LocalAdmission};
+            use crate::api::auth::{BearerCredential, SigV4Verifier};
+            use crate::api::wave_policy::{StragglerHedgeConfig, StragglerHedgePolicy};
+            use crate::api::{Api, ApiConfig, NativeApi, native_http};
+            use crate::policy::{
+                AllocationLease, BudgetClass, EffectivePolicy, Limits, TenantStatus, TierRef,
+            };
+            use axum::{
+                body::{Body, to_bytes},
+                http::Request,
+            };
+            use tower::ServiceExt;
+
+            let shard_count = 4usize;
+            let fixture = setup_cold_encrypted_sharded_fixture_named(
+                "tenant-http-hedge",
+                "http-ns",
+                NativeApi::DEFAULT_INDEX_NAME,
+                shard_count,
+                24,
+            )
+            .await;
+
+            let codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let reader_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(codec),
+            )));
+            let limits = EngineLimits {
+                operations: 16,
+                cpu_tasks: 16,
+                background_operations: 2,
+            };
+            let hier_opts = s3v_index::HierarchicalTrainingOptions {
+                target_posting_bytes: 256 * 1024,
+                l0_clusters: 1,
+                l1_per_l0: 1,
+                samples_per_centroid: 16,
+                colocated_max_bytes: None,
+                seed: 7,
+                ..Default::default()
+            };
+            let policy = Arc::new(StragglerHedgePolicy::new(StragglerHedgeConfig {
+                enabled: true,
+                min_hedge_delay: Duration::from_millis(15),
+                max_hedge_delay: Duration::from_millis(30),
+                ewma_multiplier_bps: 20_000,
+                ewma_half_life_ms: 2_000,
+                max_hedges_per_request: 1,
+                max_global_inflight_hedges: 4,
+                max_queue_delay: Duration::from_millis(5),
+                min_headroom_pct: 50,
+            }));
+            let hedged_engine = Arc::new(
+                Engine::with_limits(fixture.metadata.clone(), reader_blobs.clone(), limits)
+                    .unwrap()
+                    .with_vector_only_checkpoints(true)
+                    .with_checkpoint_cache_policy(64 * 1024 * 1024, false)
+                    .with_hierarchical_ivf(hier_opts)
+                    .unwrap()
+                    .with_centroid_probes(4)
+                    .with_rabitq_compact_candidates(Some(24), true)
+                    .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16))
+                    .with_straggler_hedge_policy(policy),
+            );
+
+            let proc_id = uuid::Uuid::new_v4().to_string();
+            let admission = Arc::new(
+                LocalAdmission::new(
+                    AdmissionConfig {
+                        cell: "hedge_http_cell".into(),
+                        process: proc_id.clone(),
+                        tenants: vec![fixture.principal.tenant().to_owned()],
+                        tenant_foreground_concurrency: 4,
+                        tenant_maintenance_concurrency: 1,
+                        refresh_concurrency: 2,
+                        clock_uncertainty: Duration::from_secs(1),
+                    },
+                    Arc::new(NativeHttpHedgeZeroClock),
+                )
+                .unwrap(),
+            );
+            let attempt = admission
+                .begin_refresh(fixture.principal.tenant(), BudgetClass::Query)
+                .unwrap();
+            let mut pol_limits = Limits::development();
+            pol_limits.max_concurrency = 4;
+            pol_limits.budgets[BudgetClass::Query.index()].burst = 100;
+            pol_limits.budgets[BudgetClass::Query.index()].max_grant_units = 100;
+            admission
+                .install(
+                    &attempt,
+                    AllocationLease {
+                        allocation_id: attempt.allocation_id().into(),
+                        tenant: fixture.principal.tenant().to_owned(),
+                        cell: "hedge_http_cell".into(),
+                        process: proc_id,
+                        budget: BudgetClass::Query,
+                        epoch: 1,
+                        policy_revision: 1,
+                        issued_at_ms: 60_000,
+                        expires_at_ms: 90_000,
+                        window: 1,
+                        units: 100,
+                        concurrency: 4,
+                        policy: EffectivePolicy {
+                            tenant: fixture.principal.tenant().to_owned(),
+                            revision: 1,
+                            tier: TierRef {
+                                tenant: None,
+                                id: "pro".into(),
+                                version: 1,
+                            },
+                            status: TenantStatus::Active,
+                            limits: pol_limits,
+                            revoked_access_keys: vec![],
+                            effective_by_ms: 30_000,
+                        },
+                    },
+                )
+                .unwrap();
+
+            let api = Arc::new(
+                Api::new(
+                    hedged_engine.clone(),
+                    fixture.catalog.clone(),
+                    ApiConfig {
+                        region: "us-east-1".into(),
+                        account_id: "000000000000".into(),
+                        writer_owner: "native-http-hedge".into(),
+                    },
+                )
+                .unwrap()
+                .with_admission(admission.clone()),
+            );
+            let tok_secret = "s3s_live_httphedge_secretvalue0001".to_string();
+            let verifier = Arc::new(
+                SigV4Verifier::for_directory("us-east-1".into())
+                    .unwrap()
+                    .with_bearer_credentials(vec![BearerCredential::new(
+                        "httphedge".into(),
+                        tok_secret.clone(),
+                        fixture.principal.tenant().to_owned(),
+                    )])
+                    .unwrap(),
+            );
+            let router = native_http::router(api.clone(), verifier);
+
+            let mut query_vec = vec![0.0_f32; fixture.schema.dimension];
+            query_vec[0] = 0.01;
+            let body_json = serde_json::json!({
+                "mode": "vector",
+                "vector": query_vec,
+                "top_k": 3,
+                "consistency": "eventual",
+                "max_staleness_ms": 5000
+            });
+            *reader_blobs.range_gate_shard.lock().unwrap() = Some(fixture.shards[0].index.clone());
+
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/namespaces/http-ns/query")
+                .header("authorization", format!("Bearer {tok_secret}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body_json).unwrap()))
+                .unwrap();
+            let resp = tokio::time::timeout(Duration::from_secs(5), router.oneshot(req))
+                .await
+                .expect("native HTTP query with hedged straggler must complete before gate opens")
+                .unwrap();
+            reader_blobs.range_gate_release.notify_waiters();
+
+            assert_eq!(resp.status(), 200);
+            let resp_bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let resp_json: serde_json::Value = serde_json::from_slice(&resp_bytes).unwrap();
+            let hits = resp_json["hits"].as_array().expect("hits array");
+            assert_eq!(hits.len(), 3);
+            assert!(
+                hits.iter().any(|h| h["key"] == "s0-doc-0000"),
+                "expected hedged shard 0 nearest hit s0-doc-0000 in HTTP results: {resp_json}"
+            );
+
+            // Base vector query costs 1 unit + 1 duplicate hedge attempt = 2 units total (98 remaining).
+            assert_eq!(
+                admission
+                    .remaining_units(fixture.principal.tenant(), BudgetClass::Query)
+                    .unwrap(),
+                Some(98)
+            );
+            assert_eq!(admission.snapshot().unwrap().active_requests, 0);
+
+            let prom = String::from_utf8(api.metrics().encode_for_test().unwrap()).unwrap();
+            assert_eq!(stage_event_count(&prom, "hedge_launched"), 1);
+            assert_eq!(stage_event_count(&prom, "hedge_won"), 1);
+            assert!(prom.contains(r#"s3search_admission_reconcile_total{outcome="overrun"} 1"#));
         }
     }
 }
