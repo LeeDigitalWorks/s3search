@@ -29,6 +29,11 @@ fn cas_retry_backoff(attempt: usize) -> Duration {
 
 use s3v_format::TENANT_CATALOG_RESOURCE_LIMIT as MAX_TENANT_RESOURCES;
 const MAX_RETAINED_RETIRED_RECEIPTS: usize = 64;
+/// Exact conditional-storage payload ceiling (`MAX_BATCH_BYTES - 16 = 1_048_560` bytes),
+/// reserving 16 bytes for `s3v_objstore::ConditionalState`'s anti-ABA nonce inside the
+/// `MAX_BATCH_BYTES = 1 MiB` (`1_048_576` bytes) conditional envelope. Plain JSON payloads up to
+/// `CATALOG_CAS_PAYLOAD_LIMIT` are emitted verbatim for rollback compatibility; larger catalogs
+/// use `S3CZ\x01` zstd framing bounded by this same ceiling.
 const CATALOG_CAS_PAYLOAD_LIMIT: usize = s3v_proto::MAX_BATCH_BYTES - 16;
 const CATALOG_ZSTD_MAGIC: &[u8; 5] = b"S3CZ\x01";
 const CATALOG_ZSTD_HEADER_BYTES: usize = CATALOG_ZSTD_MAGIC.len() + std::mem::size_of::<u32>();
@@ -3654,6 +3659,132 @@ mod tests {
                 Err(other) => panic!("case {case_name} expected Corrupt, got {other:?}"),
                 Ok(_) => panic!("case {case_name} unexpectedly succeeded"),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_cas_payload_limit_exact_byte_boundaries() {
+        assert_eq!(s3v_proto::MAX_BATCH_BYTES, 1_048_576);
+        assert_eq!(CATALOG_CAS_PAYLOAD_LIMIT, 1_048_560);
+
+        let tenant = "tenant-cas-boundary";
+        let mut base = CatalogState::empty(tenant).unwrap();
+        base.revision = 1;
+
+        let mut bucket_idx = 0usize;
+        let bulk_policy = format!(r#"{{"pad":"{}"}}"#, "p".repeat(10_000));
+        loop {
+            let bname = format!("bkt-{bucket_idx:05}");
+            let bid = uuid::Uuid::new_v4().simple().to_string();
+            let policy = if bucket_idx == 0 {
+                None
+            } else {
+                Some(bulk_policy.clone())
+            };
+            base.buckets.insert(
+                bname.clone(),
+                StoredBucket {
+                    record: BucketRecord {
+                        id: bid,
+                        name: bname,
+                        created_at_ms: 1_700_000_000_000,
+                        policy,
+                        tags: BTreeMap::new(),
+                    },
+                    indexes: BTreeMap::new(),
+                },
+            );
+            bucket_idx += 1;
+            let len = serde_json::to_vec(&base).unwrap().len();
+            if len + 12_000 >= CATALOG_CAS_PAYLOAD_LIMIT {
+                break;
+            }
+        }
+        assert!(base.buckets.len() <= MAX_CATALOG_ITEMS);
+        assert!(base.resource_count() <= MAX_TENANT_RESOURCES);
+
+        let pad_bucket_key = "bkt-00000".to_string();
+        let mut state = base;
+        let set_exact_json_len = |state: &mut CatalogState, target_bytes: usize| {
+            state
+                .buckets
+                .get_mut(&pad_bucket_key)
+                .unwrap()
+                .record
+                .policy = Some(r#"{"pad":""}"#.to_string());
+            let base_len = serde_json::to_vec(state).unwrap().len();
+            assert!(
+                base_len <= target_bytes,
+                "base_len={base_len} exceeded target={target_bytes}"
+            );
+            let pad_needed = target_bytes - base_len;
+            state
+                .buckets
+                .get_mut(&pad_bucket_key)
+                .unwrap()
+                .record
+                .policy = Some(format!(r#"{{"pad":"{}"}}"#, "x".repeat(pad_needed)));
+            let exact_len = serde_json::to_vec(state).unwrap().len();
+            assert_eq!(exact_len, target_bytes);
+        };
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let conditional =
+            ConditionalState::new::<SharedObjectCipher>(store, "cas-boundary", None).unwrap();
+        let coord_id = IndexId {
+            tenant: tenant.into(),
+            index: "boundary".into(),
+        };
+        let mut prior = None;
+
+        for (target_len, expect_plain_json) in [
+            (CATALOG_CAS_PAYLOAD_LIMIT - 1, true),
+            (CATALOG_CAS_PAYLOAD_LIMIT, true),
+            (CATALOG_CAS_PAYLOAD_LIMIT + 1, false),
+            (s3v_proto::MAX_BATCH_BYTES, false),
+        ] {
+            set_exact_json_len(&mut state, target_len);
+            let payload = state.encode_cas_payload().unwrap();
+            if expect_plain_json {
+                assert_eq!(
+                    payload.len(),
+                    target_len,
+                    "plain JSON boundary mismatch at {target_len}"
+                );
+                assert!(payload.starts_with(b"{"));
+            } else {
+                assert!(
+                    payload.starts_with(CATALOG_ZSTD_MAGIC),
+                    "expected S3CZ\\x01 at plain JSON length {target_len}"
+                );
+                assert!(payload.len() <= CATALOG_CAS_PAYLOAD_LIMIT);
+            }
+
+            let decoded = CatalogState::decode(tenant, &payload).unwrap();
+            assert_eq!(decoded.revision, state.revision);
+            assert_eq!(
+                decoded.buckets[&pad_bucket_key].record.policy,
+                state.buckets[&pad_bucket_key].record.policy
+            );
+
+            assert!(
+                conditional
+                    .write(&coord_id, "catalog", prior.as_ref(), payload)
+                    .await
+                    .unwrap(),
+                "ConditionalState CAS write failed at plain JSON length {target_len}"
+            );
+            let read_back = conditional
+                .read(&coord_id, "catalog")
+                .await
+                .unwrap()
+                .unwrap();
+            let decoded_from_cas = CatalogState::decode(tenant, &read_back.bytes).unwrap();
+            assert_eq!(
+                decoded_from_cas.buckets[&pad_bucket_key].record.policy,
+                state.buckets[&pad_bucket_key].record.policy
+            );
+            prior = Some(read_back);
         }
     }
 }

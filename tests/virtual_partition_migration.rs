@@ -1,32 +1,53 @@
-//! Integration test fixture exercising `VirtualPartitionMap` and `RebalancePlan`
-//! across `4 -> 8` expansion and single hot-shard split (`4 -> 5`) over real `Engine`
-//! shards and `ObjectCatalog` bucket-pool pins.
+//! Single-process migration harness exercising `VirtualPartitionMap` and
+//! `RebalancePlan` across `4 -> 8` expansion and single hot-shard split (`4 -> 5`).
+//!
+//! This harness uses real `Engine` shards, `ObjectMetadata`, `ObjectCatalog`
+//! bucket-pool pins, and `s3v_objstore::ConditionalState` ETag-fenced CAS
+//! map cutover over a shared `InMemory` `ObjectStore`. Concurrent upserts and
+//! deletions are derived strictly from persisted `engine.read()` shard state
+//! against pre-copy shard key snapshots (without any external deletion oracle).
+//! Search parity uses explicit harness-level shard ownership filtering over
+//! per-shard `Engine::search` calls prior to source reclamation.
 
+use bytes::Bytes;
 use object_store::memory::InMemory;
 use s3search::{
     catalog::{Catalog, ObjectCatalog},
+    crypto::EnvelopeCodec,
     engine::{Engine, Principal},
-    metadata::object::ObjectMetadata,
+    metadata::{Metadata, object::ObjectMetadata},
     model::{Document, FORMAT_VERSION, IndexId, IndexSchema, Metric, Mutation, WriterToken},
     storage::ObjectStoreBlob,
 };
 use s3v_format::{
     PartitionMove, RebalancePlan, ShardRouting, VirtualPartitionMap, bucket_index_for_index,
 };
+use s3v_objstore::{ConditionalState, Versioned};
 use s3v_query::{SearchHit, compare_search_hits};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
+const MAP_COORD_NAMESPACE: &str = "vpm-mig-map";
+const MAP_COORD_KIND: &str = "head";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FenceError {
     StaleMapVersion { expected: u64, active: u64 },
     InvalidPlan(String),
-    InterruptedCutover,
+    CasConflict,
+}
+
+struct ShardCopySnapshot {
+    watermark: u64,
+    keys: BTreeSet<String>,
 }
 
 struct FencedCluster {
+    store: Arc<dyn object_store::ObjectStore>,
+    conditional: ConditionalState,
+    map_coord_id: IndexId,
     engine: Arc<Engine>,
     principal: Principal,
     shard_ids: Vec<IndexId>,
@@ -34,6 +55,7 @@ struct FencedCluster {
     writers: Vec<WriterToken>,
     generations: Vec<u64>,
     active_map: VirtualPartitionMap,
+    active_map_versioned: Versioned,
     request_seq: u64,
 }
 
@@ -53,7 +75,7 @@ impl FencedCluster {
                 .unwrap()
                 .with_bucket_pool(bucket_pool.to_vec()),
         );
-        let blobs = Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+        let blobs = Arc::new(ObjectStoreBlob::new(store.clone()).with_conditional_blobs());
         let engine = Arc::new(Engine::new(metadata, blobs).with_checkpoint_cache(8 * 1024 * 1024));
         let principal = Principal::local(tenant.into()).unwrap();
         let schema = IndexSchema {
@@ -108,10 +130,35 @@ impl FencedCluster {
 
         let active_map =
             VirtualPartitionMap::uniform(initial_shards, virtual_partitions, routing).unwrap();
+        let conditional =
+            ConditionalState::new::<EnvelopeCodec>(store.clone(), MAP_COORD_NAMESPACE, None)
+                .unwrap();
+        let map_coord_id = IndexId {
+            tenant: tenant.into(),
+            index: "logical-vpm-map".into(),
+        };
+        let encoded_map = Bytes::from(serde_json::to_vec(&active_map).unwrap());
+        assert!(
+            conditional
+                .write(&map_coord_id, MAP_COORD_KIND, None, encoded_map)
+                .await
+                .unwrap()
+        );
+        let active_map_versioned = conditional
+            .read(&map_coord_id, MAP_COORD_KIND)
+            .await
+            .unwrap()
+            .expect("initial virtual partition map must persist in ConditionalState");
+        let persisted_map: VirtualPartitionMap =
+            serde_json::from_slice(&active_map_versioned.bytes).unwrap();
+        assert_eq!(persisted_map, active_map);
 
         let generations = vec![0u64; max_shards];
 
         Self {
+            store,
+            conditional,
+            map_coord_id,
             engine,
             principal,
             shard_ids,
@@ -119,7 +166,67 @@ impl FencedCluster {
             writers,
             generations,
             active_map,
+            active_map_versioned,
             request_seq: 0,
+        }
+    }
+
+    async fn reopen(
+        store: Arc<dyn object_store::ObjectStore>,
+        tenant: &str,
+        shard_ids: Vec<IndexId>,
+        shard_buckets: Vec<String>,
+        request_seq: u64,
+    ) -> Self {
+        let metadata = Arc::new(ObjectMetadata::new(store.clone(), "vpm-mig", None).unwrap());
+        let blobs = Arc::new(ObjectStoreBlob::new(store.clone()).with_conditional_blobs());
+        let engine =
+            Arc::new(Engine::new(metadata.clone(), blobs).with_checkpoint_cache(8 * 1024 * 1024));
+        let principal = Principal::local(tenant.into()).unwrap();
+        let conditional =
+            ConditionalState::new::<EnvelopeCodec>(store.clone(), MAP_COORD_NAMESPACE, None)
+                .unwrap();
+        let map_coord_id = IndexId {
+            tenant: tenant.into(),
+            index: "logical-vpm-map".into(),
+        };
+        let active_map_versioned = conditional
+            .read(&map_coord_id, MAP_COORD_KIND)
+            .await
+            .unwrap()
+            .expect("durable virtual partition map must exist on reopen");
+        let active_map: VirtualPartitionMap =
+            serde_json::from_slice(&active_map_versioned.bytes).unwrap();
+
+        let mut writers = Vec::with_capacity(shard_ids.len());
+        let mut generations = Vec::with_capacity(shard_ids.len());
+        for (idx, shard_id) in shard_ids.iter().enumerate() {
+            let writer = engine
+                .claim_writer(
+                    &principal,
+                    shard_id,
+                    &format!("vpm-reopen-writer-{idx}-{request_seq}"),
+                )
+                .await
+                .unwrap();
+            let snapshot = metadata.snapshot(shard_id).await.unwrap();
+            generations.push(snapshot.manifest.as_ref().map_or(0, |m| m.generation));
+            writers.push(writer);
+        }
+
+        Self {
+            store,
+            conditional,
+            map_coord_id,
+            engine,
+            principal,
+            shard_ids,
+            shard_buckets,
+            writers,
+            generations,
+            active_map,
+            active_map_versioned,
+            request_seq,
         }
     }
 
@@ -206,7 +313,7 @@ impl FencedCluster {
     async fn copy_moved_partitions(
         &mut self,
         plan: &RebalancePlan,
-    ) -> (BTreeMap<usize, u64>, BTreeMap<usize, usize>) {
+    ) -> (BTreeMap<usize, ShardCopySnapshot>, BTreeMap<usize, usize>) {
         let next_map = plan.next_map();
         let src_shards: BTreeSet<usize> = plan
             .moves()
@@ -214,7 +321,7 @@ impl FencedCluster {
             .map(|mv| usize::from(mv.from_shard))
             .collect();
 
-        let mut copy_watermarks = BTreeMap::new();
+        let mut copy_snapshots = BTreeMap::new();
         let mut copied_per_dst: BTreeMap<usize, Vec<Mutation>> = BTreeMap::new();
         let mut copied_counts = BTreeMap::new();
 
@@ -224,7 +331,13 @@ impl FencedCluster {
                 .read(&self.principal, &self.shard_ids[src])
                 .await
                 .unwrap();
-            copy_watermarks.insert(src, read_res.cursor);
+            copy_snapshots.insert(
+                src,
+                ShardCopySnapshot {
+                    watermark: read_res.cursor,
+                    keys: read_res.records.keys().cloned().collect(),
+                },
+            );
             for versioned in read_res.records.values() {
                 let target = next_map.shard_for_key(&versioned.document.key);
                 if target != src {
@@ -255,28 +368,25 @@ impl FencedCluster {
             }
         }
 
-        (copy_watermarks, copied_counts)
+        (copy_snapshots, copied_counts)
     }
 
     async fn replay_concurrent_delta(
         &mut self,
         plan: &RebalancePlan,
-        copy_watermarks: &BTreeMap<usize, u64>,
-        concurrent_keys: &[String],
+        copy_snapshots: &BTreeMap<usize, ShardCopySnapshot>,
     ) {
         let next_map = plan.next_map();
-        let src_shards: BTreeSet<usize> = copy_watermarks.keys().copied().collect();
         let mut dst_mutations: BTreeMap<usize, Vec<Mutation>> = BTreeMap::new();
 
-        for src in src_shards {
-            let watermark = copy_watermarks[&src];
+        for (&src, snapshot) in copy_snapshots {
             let read_res = self
                 .engine
                 .read(&self.principal, &self.shard_ids[src])
                 .await
                 .unwrap();
             for versioned in read_res.records.values() {
-                if versioned.sequence > watermark {
+                if versioned.sequence > snapshot.watermark {
                     let target = next_map.shard_for_key(&versioned.document.key);
                     if target != src {
                         dst_mutations
@@ -288,10 +398,9 @@ impl FencedCluster {
                     }
                 }
             }
-            for key in concurrent_keys {
-                let was_on_src = self.active_map.shard_for_key(key) == src;
+            for key in &snapshot.keys {
                 let dst = next_map.shard_for_key(key);
-                if was_on_src && dst != src && !read_res.records.contains_key(key) {
+                if dst != src && !read_res.records.contains_key(key) {
                     dst_mutations
                         .entry(dst)
                         .or_default()
@@ -301,25 +410,26 @@ impl FencedCluster {
         }
 
         for (dst, mutations) in dst_mutations {
-            let req_id = self.next_req_id("replay");
-            self.engine
-                .apply(
-                    &self.principal,
-                    &self.shard_ids[dst],
-                    &self.writers[dst],
-                    &req_id,
-                    mutations,
-                )
-                .await
-                .unwrap();
+            for chunk in mutations.chunks(64) {
+                let req_id = self.next_req_id("replay");
+                self.engine
+                    .apply(
+                        &self.principal,
+                        &self.shard_ids[dst],
+                        &self.writers[dst],
+                        &req_id,
+                        chunk.to_vec(),
+                    )
+                    .await
+                    .unwrap();
+            }
         }
     }
 
-    fn try_cutover(
+    async fn try_cutover(
         &mut self,
         expected_version: u64,
         plan: &RebalancePlan,
-        inject_failure: bool,
     ) -> Result<(), FenceError> {
         if expected_version != self.active_map.map_version() {
             return Err(FenceError::StaleMapVersion {
@@ -329,13 +439,67 @@ impl FencedCluster {
         }
         plan.validate_against(&self.active_map)
             .map_err(FenceError::InvalidPlan)?;
-        if inject_failure {
-            // Simulate crash / CAS failure before advancing active_map; clean rollback leaves
-            // `active_map` at `expected_version` with zero lost ACKs.
-            return Err(FenceError::InterruptedCutover);
+        let encoded_next = Bytes::from(serde_json::to_vec(plan.next_map()).unwrap());
+        let committed = self
+            .conditional
+            .write(
+                &self.map_coord_id,
+                MAP_COORD_KIND,
+                Some(&self.active_map_versioned),
+                encoded_next,
+            )
+            .await
+            .unwrap();
+        if !committed {
+            return Err(FenceError::CasConflict);
         }
-        self.active_map = plan.next_map().clone();
+        let persisted = self
+            .conditional
+            .read(&self.map_coord_id, MAP_COORD_KIND)
+            .await
+            .unwrap()
+            .expect("committed map must be readable");
+        let decoded: VirtualPartitionMap = serde_json::from_slice(&persisted.bytes).unwrap();
+        assert_eq!(decoded, *plan.next_map());
+        self.active_map = decoded;
+        self.active_map_versioned = persisted;
         Ok(())
+    }
+
+    async fn try_create_cutover_conflict(&self, plan: &RebalancePlan) -> Result<(), FenceError> {
+        let encoded_next = Bytes::from(serde_json::to_vec(plan.next_map()).unwrap());
+        let committed = self
+            .conditional
+            .write(&self.map_coord_id, MAP_COORD_KIND, None, encoded_next)
+            .await
+            .unwrap();
+        if !committed {
+            return Err(FenceError::CasConflict);
+        }
+        Ok(())
+    }
+
+    async fn advance_competing_v1_cas_etag(&self) {
+        let competing =
+            ConditionalState::new::<EnvelopeCodec>(self.store.clone(), MAP_COORD_NAMESPACE, None)
+                .unwrap();
+        let current = competing
+            .read(&self.map_coord_id, MAP_COORD_KIND)
+            .await
+            .unwrap()
+            .expect("v1 map must exist");
+        assert!(
+            competing
+                .write(
+                    &self.map_coord_id,
+                    MAP_COORD_KIND,
+                    Some(&current),
+                    current.bytes.clone(),
+                )
+                .await
+                .unwrap(),
+            "competing ConditionalState CAS write must advance ETag"
+        );
     }
 
     async fn reclaim_moved_source_keys(&mut self, previous_map: &VirtualPartitionMap) {
@@ -598,11 +762,10 @@ async fn virtual_partition_4_to_8_expansion_copy_replay_fenced_cutover_rollback_
     );
 
     // Phase 1: Copy selected VPs from shards 0..4 to destination shards 4..8.
-    let (copy_watermarks, copied_counts) = cluster.copy_moved_partitions(&plan).await;
+    let (copy_snapshots, copied_counts) = cluster.copy_moved_partitions(&plan).await;
     assert!(copied_counts.values().sum::<usize>() > 0);
 
     // Phase 2: Concurrent writes and deletes under v1 while copy was taken.
-    let mut concurrent_keys = Vec::new();
     // Stale v0 write must be rejected/fenced even during v1.
     assert!(matches!(
         cluster
@@ -623,14 +786,12 @@ async fn virtual_partition_4_to_8_expansion_copy_replay_fenced_cutover_rollback_
         let dst = plan.next_map().shard_for_key(k);
         if src != dst && moved_deletes < 6 {
             cluster.fenced_delete(1, k, &mut oracle).await.unwrap();
-            concurrent_keys.push(k.clone());
             moved_deletes += 1;
         } else if src != dst && moved_upserts < 6 {
             cluster
                 .fenced_upsert(1, make_doc(k, 1_200 + moved_upserts), &mut oracle)
                 .await
                 .unwrap();
-            concurrent_keys.push(k.clone());
             moved_upserts += 1;
         }
     }
@@ -643,46 +804,93 @@ async fn virtual_partition_4_to_8_expansion_copy_replay_fenced_cutover_rollback_
             .fenced_upsert(1, make_doc(&key, 2_000 + j), &mut oracle)
             .await
             .unwrap();
-        all_keys.push(key.clone());
-        concurrent_keys.push(key);
+        all_keys.push(key);
     }
     // Concurrent update to explicit pin & hash-tag co-located key.
     cluster
         .fenced_upsert(1, make_doc("s2__explicit-pin-gamma", 2_500), &mut oracle)
         .await
         .unwrap();
-    concurrent_keys.push("s2__explicit-pin-gamma".into());
     cluster
         .fenced_upsert(1, make_doc("ht_customer-77__d", 2_501), &mut oracle)
         .await
         .unwrap();
     all_keys.push("ht_customer-77__d".into());
-    concurrent_keys.push("ht_customer-77__d".into());
 
-    // Phase 3: Interrupted cutover + clean rollback (zero lost ACKs, full v1 parity before reclaim).
-    let interrupted = cluster.try_cutover(1, &plan, true);
-    assert_eq!(interrupted, Err(FenceError::InterruptedCutover));
+    // Phase 3: Real ConditionalState CAS conflict/failure + durable rollback verified across reopen.
+    // 1) A competing ConditionalState writer advances the v1 ETag in the shared ObjectStore,
+    //    so cluster.try_cutover(1, &plan) fails with a genuine ETag CAS mismatch.
+    cluster.advance_competing_v1_cas_etag().await;
+    assert_eq!(
+        cluster.try_cutover(1, &plan).await,
+        Err(FenceError::CasConflict)
+    );
+    // 2) PutMode::Create (prior = None) also fails closed when v1 already exists.
+    assert_eq!(
+        cluster.try_create_cutover_conflict(&plan).await,
+        Err(FenceError::CasConflict)
+    );
+    assert_eq!(cluster.active_map.map_version(), 1);
+
+    // Reopen a fresh harness view from the shared ObjectStore to verify durable v1 rollback.
+    cluster = FencedCluster::reopen(
+        cluster.store.clone(),
+        "tenant-vpm-4to8",
+        cluster.shard_ids.clone(),
+        cluster.shard_buckets.clone(),
+        cluster.request_seq,
+    )
+    .await;
     assert_eq!(cluster.active_map.map_version(), 1);
     cluster
         .verify_point_read_and_search_parity(&oracle, &all_keys, &queries, 10)
         .await;
 
-    // Replay concurrent writes/deletes onto destination shards before retrying cutover.
+    // Replay concurrent writes/deletes derived strictly from persisted shard state.
     cluster
-        .replay_concurrent_delta(&plan, &copy_watermarks, &concurrent_keys)
+        .replay_concurrent_delta(&plan, &copy_snapshots)
         .await;
 
     // Stale cutover attempt (expected_version = 0) is rejected/fenced.
     assert_eq!(
-        cluster.try_cutover(0, &plan, false),
+        cluster.try_cutover(0, &plan).await,
         Err(FenceError::StaleMapVersion {
             expected: 0,
             active: 1
         })
     );
 
-    // Phase 4: Fenced cutover v1 -> v2 succeeds.
-    cluster.try_cutover(1, &plan, false).unwrap();
+    // Phase 4: Fenced ConditionalState CAS cutover v1 -> v2 succeeds; stale v1 ETag CAS fails.
+    let v1_prior_before_cutover = cluster
+        .conditional
+        .read(&cluster.map_coord_id, MAP_COORD_KIND)
+        .await
+        .unwrap()
+        .unwrap();
+    cluster.try_cutover(1, &plan).await.unwrap();
+    assert_eq!(cluster.active_map.map_version(), 2);
+    assert!(
+        !cluster
+            .conditional
+            .write(
+                &cluster.map_coord_id,
+                MAP_COORD_KIND,
+                Some(&v1_prior_before_cutover),
+                Bytes::from(serde_json::to_vec(&v1_map).unwrap()),
+            )
+            .await
+            .unwrap()
+    );
+
+    // Reopen fresh harness view from the shared ObjectStore to verify durable v2 cutover.
+    cluster = FencedCluster::reopen(
+        cluster.store.clone(),
+        "tenant-vpm-4to8",
+        cluster.shard_ids.clone(),
+        cluster.shard_buckets.clone(),
+        cluster.request_seq,
+    )
+    .await;
     assert_eq!(cluster.active_map.map_version(), 2);
 
     // Stale v1 write after cutover is rejected/fenced.
@@ -814,15 +1022,14 @@ async fn virtual_partition_hot_shard_split_isolates_cold_shards_and_enforces_fen
         })
         .collect();
 
-    let (copy_watermarks, copied_counts) = cluster.copy_moved_partitions(&plan).await;
+    let (copy_snapshots, copied_counts) = cluster.copy_moved_partitions(&plan).await;
     assert_eq!(
-        copy_watermarks.keys().copied().collect::<Vec<_>>(),
+        copy_snapshots.keys().copied().collect::<Vec<_>>(),
         vec![hot_shard]
     );
     assert!(copied_counts.get(&4).copied().unwrap_or(0) > 0);
 
     // Concurrent writes/deletes targeting hot_shard's moved VPs during copy.
-    let mut concurrent_keys = Vec::new();
     let mut deleted_on_moved = 0usize;
     let mut updated_on_moved = 0usize;
     for k in &all_keys {
@@ -831,35 +1038,52 @@ async fn virtual_partition_hot_shard_split_isolates_cold_shards_and_enforces_fen
         if src == hot_shard && dst == 4 {
             if deleted_on_moved < 3 {
                 cluster.fenced_delete(1, k, &mut oracle).await.unwrap();
-                concurrent_keys.push(k.clone());
                 deleted_on_moved += 1;
             } else if updated_on_moved < 3 {
                 cluster
                     .fenced_upsert(1, make_doc(k, 4_000 + updated_on_moved), &mut oracle)
                     .await
                     .unwrap();
-                concurrent_keys.push(k.clone());
                 updated_on_moved += 1;
             }
         }
     }
     assert!(deleted_on_moved > 0 && updated_on_moved > 0);
 
-    // Interrupted cutover rolls back cleanly with full parity.
+    // Real ConditionalState CAS conflict rolls back cleanly and persists across reopen.
+    cluster.advance_competing_v1_cas_etag().await;
     assert_eq!(
-        cluster.try_cutover(1, &plan, true),
-        Err(FenceError::InterruptedCutover)
+        cluster.try_cutover(1, &plan).await,
+        Err(FenceError::CasConflict)
     );
+    cluster = FencedCluster::reopen(
+        cluster.store.clone(),
+        "tenant-vpm-hot",
+        cluster.shard_ids.clone(),
+        cluster.shard_buckets.clone(),
+        cluster.request_seq,
+    )
+    .await;
+    assert_eq!(cluster.active_map.map_version(), 1);
     let queries = vec![unit_vec(8, 1), unit_vec(8, 5), unit_vec(8, 802)];
     cluster
         .verify_point_read_and_search_parity(&oracle, &all_keys, &queries, 10)
         .await;
 
-    // Replay concurrent deltas, commit fenced cutover v1 -> v2, verify parity before reclaim.
+    // Replay concurrent deltas from persisted shard state, commit CAS cutover v1 -> v2,
+    // verify durable cutover across reopen before reclaim.
     cluster
-        .replay_concurrent_delta(&plan, &copy_watermarks, &concurrent_keys)
+        .replay_concurrent_delta(&plan, &copy_snapshots)
         .await;
-    cluster.try_cutover(1, &plan, false).unwrap();
+    cluster.try_cutover(1, &plan).await.unwrap();
+    cluster = FencedCluster::reopen(
+        cluster.store.clone(),
+        "tenant-vpm-hot",
+        cluster.shard_ids.clone(),
+        cluster.shard_buckets.clone(),
+        cluster.request_seq,
+    )
+    .await;
     assert_eq!(cluster.active_map.map_version(), 2);
 
     cluster

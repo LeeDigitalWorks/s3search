@@ -24,6 +24,7 @@ use s3v_format::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::{Cursor, Read},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -35,6 +36,93 @@ pub const DEFAULT_GLOBAL_TREE_MULTI_ASSIGN: usize = 2;
 const SHARD_SAMPLE_CONCURRENCY: usize = 16;
 const MAX_SAMPLES_PER_SHARD: usize = 64;
 const MAX_GLOBAL_TRAIN_SAMPLES: usize = 32_768;
+const GLOBAL_TREE_MANIFEST_ZSTD_MAGIC: &[u8; 5] = b"S3GM\x01";
+const GLOBAL_TREE_MANIFEST_ZSTD_HEADER_BYTES: usize =
+    GLOBAL_TREE_MANIFEST_ZSTD_MAGIC.len() + size_of::<u32>();
+const MAX_GLOBAL_TREE_MANIFEST_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+const GLOBAL_TREE_MANIFEST_ZSTD_LEVEL: i32 = 3;
+
+fn encode_global_tree_manifest(manifest: &GlobalReadTreeManifest) -> Result<Bytes> {
+    let encoded = serde_json::to_vec(manifest)?;
+    if encoded.len() <= MAX_BATCH_BYTES {
+        return Ok(Bytes::from(encoded));
+    }
+    if encoded.len() > MAX_GLOBAL_TREE_MANIFEST_UNCOMPRESSED_BYTES {
+        return Err(Error::Capacity(
+            "global read tree manifest exceeds maximum uncompressed size".into(),
+        ));
+    }
+    let uncompressed_len = u32::try_from(encoded.len()).map_err(|_| {
+        Error::Capacity("global read tree manifest exceeds maximum framing length".into())
+    })?;
+    let compressed = zstd::bulk::compress(&encoded, GLOBAL_TREE_MANIFEST_ZSTD_LEVEL)
+        .map_err(|_| corrupt("global read tree manifest compression failed"))?;
+    let mut framed = Vec::with_capacity(GLOBAL_TREE_MANIFEST_ZSTD_HEADER_BYTES + compressed.len());
+    framed.extend_from_slice(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC);
+    framed.extend_from_slice(&uncompressed_len.to_le_bytes());
+    framed.extend_from_slice(&compressed);
+    if framed.len() > MAX_BATCH_BYTES {
+        return Err(Error::Capacity(
+            "global read tree manifest exceeds 1 MiB object limit".into(),
+        ));
+    }
+    Ok(Bytes::from(framed))
+}
+
+fn decode_global_tree_manifest(bytes: &[u8]) -> Result<GlobalReadTreeManifest> {
+    if bytes.len() > MAX_BATCH_BYTES {
+        return Err(corrupt("payload exceeds 1 MiB"));
+    }
+    if bytes.starts_with(b"{") {
+        return serde_json::from_slice(bytes)
+            .map_err(|_| corrupt("invalid global read tree manifest JSON encoding"));
+    }
+    if bytes.starts_with(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC) {
+        if bytes.len() <= GLOBAL_TREE_MANIFEST_ZSTD_HEADER_BYTES {
+            return Err(corrupt(
+                "truncated global read tree manifest framing header",
+            ));
+        }
+        let len_bytes: [u8; 4] = bytes
+            [GLOBAL_TREE_MANIFEST_ZSTD_MAGIC.len()..GLOBAL_TREE_MANIFEST_ZSTD_HEADER_BYTES]
+            .try_into()
+            .map_err(|_| corrupt("invalid global read tree manifest framing length"))?;
+        let uncompressed_len = u32::from_le_bytes(len_bytes) as usize;
+        if uncompressed_len == 0 || uncompressed_len > MAX_GLOBAL_TREE_MANIFEST_UNCOMPRESSED_BYTES {
+            return Err(corrupt(
+                "global read tree manifest uncompressed length invalid",
+            ));
+        }
+        let compressed = &bytes[GLOBAL_TREE_MANIFEST_ZSTD_HEADER_BYTES..];
+        let decoder = zstd::stream::read::Decoder::new(Cursor::new(compressed))
+            .map_err(|_| corrupt("invalid global read tree manifest zstd stream"))?
+            .single_frame();
+        let mut decompressed = Vec::with_capacity(uncompressed_len);
+        let mut limited = decoder.take((uncompressed_len + 1) as u64);
+        limited
+            .read_to_end(&mut decompressed)
+            .map_err(|_| corrupt("corrupt global read tree manifest zstd payload"))?;
+        if decompressed.len() != uncompressed_len || !decompressed.starts_with(b"{") {
+            return Err(corrupt(
+                "global read tree manifest decompressed payload mismatch",
+            ));
+        }
+        let mut reader = limited.into_inner().finish();
+        let mut trailing = [0u8; 1];
+        if reader
+            .read(&mut trailing)
+            .map_err(|_| corrupt("invalid trailing global read tree manifest zstd bytes"))?
+            != 0
+        {
+            return Err(corrupt(
+                "trailing bytes after global read tree manifest zstd frame",
+            ));
+        }
+        return serde_json::from_slice(&decompressed)
+            .map_err(|_| corrupt("invalid global read tree manifest JSON encoding"));
+    }
+    Err(corrupt("invalid global read tree manifest framing"))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -654,12 +742,24 @@ async fn fetch_and_decode_cached_shard_reps_with_chunk_bytes(
             "global read tree shard rep manifest length mismatch",
         ));
     }
+    if manifest
+        .shard_rep_counts
+        .iter()
+        .any(|&c| c > MAX_SAMPLES_PER_SHARD as u32)
+    {
+        return Err(corrupt("global read tree shard rep count exceeds limit"));
+    }
     let total_vecs = manifest
         .shard_rep_counts
         .iter()
         .try_fold(0usize, |acc, &c| acc.checked_add(c as usize))
         .ok_or_else(|| corrupt("global read tree shard rep count overflow"))?;
     if total_vecs == 0 {
+        if !manifest.shard_rep_objects.is_empty() {
+            return Err(corrupt(
+                "global read tree zero shard reps with non-empty objects",
+            ));
+        }
         return Ok(vec![(String::new(), Vec::new()); manifest.shard_count]);
     }
     let expected_bytes = total_vecs
@@ -733,7 +833,7 @@ async fn try_load_prior_manifest_body(
     let expected_manifest_key = format!("{base_prefix}/{}/manifest", head.tree_uuid);
     checked_reference(&head.manifest, &expected_manifest_key).ok()?;
     let manifest_payload = blobs.get(&head.manifest).await.ok()?;
-    let manifest = decode::<GlobalReadTreeManifest>(&manifest_payload).ok()?;
+    let manifest = decode_global_tree_manifest(&manifest_payload).ok()?;
     if manifest.shard_ids != shard_ids
         || manifest.shard_manifest_digests.len() != shard_ids.len()
         || manifest.shard_rep_counts.len() != shard_ids.len()
@@ -1578,10 +1678,8 @@ async fn publish_global_read_tree(
     };
     validate_tree_manifest(&manifest, tenant, logical_index, &tree_uuid)?;
     let manifest_key = format!("{tree_prefix}/manifest");
-    let manifest_bytes = serde_json::to_vec(&manifest)?;
-    let manifest_ref = blobs
-        .put(&manifest_key, Bytes::from(manifest_bytes))
-        .await?;
+    let manifest_bytes = encode_global_tree_manifest(&manifest)?;
+    let manifest_ref = blobs.put(&manifest_key, manifest_bytes).await?;
     checked_reference(&manifest_ref, &manifest_key)?;
 
     let head = GlobalReadTreeHead {
@@ -1791,13 +1889,39 @@ fn validate_tree_manifest(
             }
         }
     }
-    if !manifest.shard_rep_objects.is_empty() {
-        if manifest.shard_manifest_digests.len() != manifest.shard_count
-            || manifest.shard_rep_counts.len() != manifest.shard_count
-            || manifest.shard_rep_objects.len() > MAX_GLOBAL_TREE_SHARD_REP_OBJECTS
-        {
-            return Err(corrupt("global read tree shard rep cache bounds invalid"));
+    if (!manifest.shard_manifest_digests.is_empty()
+        && manifest.shard_manifest_digests.len() != manifest.shard_count)
+        || (!manifest.shard_rep_counts.is_empty()
+            && manifest.shard_rep_counts.len() != manifest.shard_count)
+    {
+        return Err(corrupt("global read tree shard rep cache length mismatch"));
+    }
+    if manifest
+        .shard_rep_counts
+        .iter()
+        .any(|&c| c > MAX_SAMPLES_PER_SHARD as u32)
+    {
+        return Err(corrupt("global read tree shard rep count exceeds limit"));
+    }
+    let total_vecs = manifest
+        .shard_rep_counts
+        .iter()
+        .try_fold(0usize, |acc, &c| acc.checked_add(c as usize))
+        .ok_or_else(|| corrupt("global read tree shard rep count overflow"))?;
+    if total_vecs == 0 {
+        if !manifest.shard_rep_objects.is_empty() {
+            return Err(corrupt(
+                "global read tree zero shard reps with non-empty objects",
+            ));
         }
+    } else if manifest.shard_rep_objects.is_empty()
+        || manifest.shard_rep_objects.len() > MAX_GLOBAL_TREE_SHARD_REP_OBJECTS
+        || manifest.shard_manifest_digests.len() != manifest.shard_count
+        || manifest.shard_rep_counts.len() != manifest.shard_count
+    {
+        return Err(corrupt("global read tree shard rep cache bounds invalid"));
+    }
+    if !manifest.shard_rep_objects.is_empty() {
         for (page, reference) in manifest.shard_rep_objects.iter().enumerate() {
             checked_reference(reference, &format!("{tree_prefix}/shard-reps/{page}"))?;
         }
@@ -1831,7 +1955,7 @@ pub async fn load_global_read_tree(
     checked_reference(&head.manifest, &expected_manifest_key)?;
 
     let manifest_payload = blobs.get(&head.manifest).await?;
-    let manifest: GlobalReadTreeManifest = decode(&manifest_payload)?;
+    let manifest = decode_global_tree_manifest(&manifest_payload)?;
     if head.shard_count != manifest.shard_count {
         return Err(corrupt("global read tree head shard_count mismatch"));
     }
@@ -2854,7 +2978,7 @@ mod tests {
 
         let loaded1 = {
             let bytes = raw_blobs.get(&head1.manifest).await.unwrap();
-            decode::<GlobalReadTreeManifest>(&bytes).unwrap()
+            decode_global_tree_manifest(&bytes).unwrap()
         };
         let loaded2 = load_global_read_tree(raw_blobs.as_ref(), tenant, logical_index)
             .await
@@ -5857,7 +5981,7 @@ mod tests {
         .await
         .unwrap();
         let manifest1_bytes = raw_blobs.get(&head1.manifest).await.unwrap();
-        let manifest1: GlobalReadTreeManifest = decode(&manifest1_bytes).unwrap();
+        let manifest1 = decode_global_tree_manifest(&manifest1_bytes).unwrap();
         assert_eq!(manifest1.shard_rep_objects.len(), 2);
 
         // Mutate shard 0 only and trigger delta rebuild; verify cached multi-chunk reps are reused.
@@ -5903,7 +6027,7 @@ mod tests {
         .unwrap();
         assert_ne!(head2.tree_uuid, head1.tree_uuid);
         let manifest2_bytes = raw_blobs.get(&head2.manifest).await.unwrap();
-        let manifest2: GlobalReadTreeManifest = decode(&manifest2_bytes).unwrap();
+        let manifest2 = decode_global_tree_manifest(&manifest2_bytes).unwrap();
         assert_eq!(manifest2.shard_rep_objects.len(), 3);
         assert_eq!(manifest2.shard_rep_counts[0], 33);
         assert_eq!(
@@ -5918,5 +6042,390 @@ mod tests {
             manifest2.shard_manifest_digests[1..],
             manifest1.shard_manifest_digests[1..]
         );
+    }
+
+    #[tokio::test]
+    async fn global_read_tree_4096_max_tenant_512_l0_zstd_manifest_roundtrip_and_malformed_decode()
+    {
+        let tenant_owned = "t".repeat(128);
+        let tenant = tenant_owned.as_str();
+        let logical_index = "idx-max-tenant-4096-l0-512";
+        let tree_uuid = "22222222-2222-4222-8222-222222222222";
+        let shard_count = MAX_LOGICAL_SHARDS;
+        let l0_count = MAX_GLOBAL_READ_TREE_L0_CLUSTERS;
+        assert_eq!(shard_count, 4096);
+        assert_eq!(l0_count, 512);
+        assert_eq!(MAX_GLOBAL_TREE_SHARD_REP_OBJECTS, 256);
+
+        let shard_ids: Vec<IndexId> = (0..shard_count)
+            .map(|i| IndexId {
+                tenant: tenant.into(),
+                index: format!("{i:032x}"),
+            })
+            .collect();
+        let digests: Vec<String> = (0..shard_count).map(|i| format!("{i:064x}")).collect();
+        let tree_prefix = format!("v1/tenants/{tenant}/global-trees/{logical_index}/{tree_uuid}");
+        let shard_rep_objects: Vec<ObjectRef> = (0..MAX_GLOBAL_TREE_SHARD_REP_OBJECTS)
+            .map(|page| ObjectRef {
+                key: format!("{tree_prefix}/shard-reps/{page}"),
+                sha256: format!("{page:064x}"),
+                bytes: MAX_BATCH_BYTES as u64,
+            })
+            .collect();
+        let l0_centers_refs: Vec<ObjectRef> = (0..2)
+            .map(|page| ObjectRef {
+                key: format!("{tree_prefix}/l0-centers/{page}"),
+                sha256: format!("{page:064x}"),
+                bytes: MAX_BATCH_BYTES as u64,
+            })
+            .collect();
+        let mut coarse_shard_routing = vec![Vec::new(); l0_count];
+        for s in 0..shard_count {
+            coarse_shard_routing[s % l0_count].push(s);
+            coarse_shard_routing[(s + 1) % l0_count].push(s);
+        }
+
+        let max_manifest = GlobalReadTreeManifest {
+            format_version: GLOBAL_READ_TREE_FORMAT_VERSION,
+            tenant: tenant.into(),
+            logical_index: logical_index.into(),
+            shard_count,
+            shard_ids: shard_ids.clone(),
+            l0_count,
+            l0_centers: l0_centers_refs,
+            coarse_shard_routing,
+            shard_manifest_digests: digests.clone(),
+            shard_rep_counts: vec![MAX_SAMPLES_PER_SHARD as u32; shard_count],
+            shard_rep_objects,
+            created_at_ms: 1_700_000_000_000,
+        };
+        validate_tree_manifest(&max_manifest, tenant, logical_index, tree_uuid).unwrap();
+
+        let plain_json = serde_json::to_vec(&max_manifest).unwrap();
+        assert!(
+            plain_json.len() > MAX_BATCH_BYTES,
+            "expected 128-byte tenant 4,096-shard manifest JSON ({}) > MAX_BATCH_BYTES ({MAX_BATCH_BYTES})",
+            plain_json.len()
+        );
+        let compressed_manifest = encode_global_tree_manifest(&max_manifest).unwrap();
+        assert!(compressed_manifest.starts_with(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC));
+        assert!(
+            compressed_manifest.len() <= MAX_BATCH_BYTES / 2,
+            "expected S3GM\\x01 manifest ({}) comfortably under MAX_BATCH_BYTES ({MAX_BATCH_BYTES})",
+            compressed_manifest.len()
+        );
+        assert_eq!(
+            decode_global_tree_manifest(&compressed_manifest).unwrap(),
+            max_manifest
+        );
+
+        // Small manifests remain plain JSON for V1 rollback compatibility.
+        let mut small_manifest = max_manifest.clone();
+        small_manifest.shard_count = 1;
+        small_manifest.shard_ids.truncate(1);
+        small_manifest.l0_count = 1;
+        small_manifest.l0_centers.truncate(1);
+        small_manifest.coarse_shard_routing = vec![vec![0]];
+        small_manifest.shard_manifest_digests.truncate(1);
+        small_manifest.shard_rep_counts = vec![1];
+        small_manifest.shard_rep_objects.truncate(1);
+        let small_encoded = encode_global_tree_manifest(&small_manifest).unwrap();
+        assert!(small_encoded.starts_with(b"{"));
+        assert_eq!(
+            decode_global_tree_manifest(&small_encoded).unwrap(),
+            small_manifest
+        );
+
+        // Full publish -> load -> route -> delta rebuild round-trip with 128-byte tenant,
+        // 4,096 shards, 512 L0 clusters, full 4,096 SHA-256 digests, and rep metadata.
+        let backend = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(backend).with_conditional_blobs());
+        let dim = 16usize;
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: dim,
+            metric: Metric::Cosine,
+        };
+        let corner_vec = |cluster: usize| -> Vec<f32> {
+            let mut v = vec![0.0_f32; dim];
+            for (bit, slot) in v.iter_mut().take(9).enumerate() {
+                *slot = if (cluster >> bit) & 1 == 1 { 1.0 } else { -1.0 };
+            }
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut v {
+                *x /= norm;
+            }
+            v
+        };
+        let l0_centers_512: Vec<Vec<f64>> = (0..l0_count)
+            .map(|c| corner_vec(c).into_iter().map(f64::from).collect())
+            .collect();
+        let mut per_shard_reps: Vec<Vec<Vec<f32>>> = (0..shard_count)
+            .map(|s| vec![corner_vec(s % l0_count)])
+            .collect();
+        let head1 = build_and_publish_global_read_tree_with_prior_centers(
+            blobs.as_ref(),
+            tenant,
+            logical_index,
+            &schema,
+            &shard_ids,
+            per_shard_reps.clone(),
+            digests.clone(),
+            l0_count,
+            2,
+            Some(l0_centers_512),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let raw_manifest_1 = blobs.get(&head1.manifest).await.unwrap();
+        assert!(raw_manifest_1.starts_with(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC));
+        assert!(raw_manifest_1.len() <= MAX_BATCH_BYTES);
+
+        let loaded1 = load_global_read_tree(blobs.as_ref(), tenant, logical_index)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded1.manifest.shard_count, shard_count);
+        assert_eq!(loaded1.manifest.l0_count, l0_count);
+        assert_eq!(loaded1.manifest.shard_manifest_digests.len(), shard_count);
+        assert_eq!(loaded1.manifest.shard_rep_counts.len(), shard_count);
+        assert!(!loaded1.manifest.shard_rep_objects.is_empty());
+
+        let query = corner_vec(3);
+        let routed1 = loaded1.route_shards(Metric::Cosine, &query, 16);
+        assert!(!routed1.is_empty());
+        assert!(routed1.contains(&3));
+
+        // Delta rebuild from S3GM\x01 prior manifest via try_load_prior_manifest_body.
+        let prior_state =
+            load_prior_tree_manifest(blobs.as_ref(), tenant, logical_index, &shard_ids)
+                .await
+                .unwrap();
+        let prior_manifest = prior_state
+            .manifest
+            .expect("S3GM\\x01 prior manifest must decode");
+        let cached = fetch_and_decode_cached_shard_reps(blobs.as_ref(), &prior_manifest, dim)
+            .await
+            .unwrap();
+        assert_eq!(cached.len(), shard_count);
+
+        let q5 = corner_vec(5);
+        per_shard_reps[0] = vec![q5.clone()];
+        let mut updated_digests = digests;
+        updated_digests[0] = format!("{:064x}", 0xffff_ffff_usize);
+        let prior_centers =
+            fetch_and_decode_global_centers(blobs.as_ref(), &prior_manifest.l0_centers, l0_count)
+                .await
+                .unwrap();
+        let updated_routing = apply_delta_routing_update(
+            Metric::Cosine,
+            &prior_centers,
+            &prior_manifest.coarse_shard_routing,
+            &per_shard_reps,
+            &[0],
+            2,
+        )
+        .unwrap();
+        let head2 = publish_global_read_tree(
+            blobs.as_ref(),
+            tenant,
+            logical_index,
+            &schema,
+            &shard_ids,
+            prior_centers,
+            updated_routing,
+            per_shard_reps,
+            updated_digests.clone(),
+            2,
+            prior_state.head_etag,
+        )
+        .await
+        .unwrap();
+        assert_ne!(head1.tree_uuid, head2.tree_uuid);
+
+        let loaded2 = load_global_read_tree(blobs.as_ref(), tenant, logical_index)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            loaded2.manifest.shard_manifest_digests[0],
+            updated_digests[0]
+        );
+        let routed2 = loaded2.route_shards(Metric::Cosine, &q5, 4096);
+        assert!(routed2.contains(&0));
+
+        // Fail-closed rejection of malformed / truncated / bomb / trailing-byte S3GM\x01 payloads.
+        let valid_json = serde_json::to_vec(&small_manifest).unwrap();
+        let valid_compressed =
+            zstd::bulk::compress(&valid_json, GLOBAL_TREE_MANIFEST_ZSTD_LEVEL).unwrap();
+
+        let mut wrong_smaller_len = Vec::new();
+        wrong_smaller_len.extend_from_slice(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC);
+        wrong_smaller_len.extend_from_slice(&((valid_json.len() - 1) as u32).to_le_bytes());
+        wrong_smaller_len.extend_from_slice(&valid_compressed);
+
+        let mut wrong_larger_len = Vec::new();
+        wrong_larger_len.extend_from_slice(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC);
+        wrong_larger_len.extend_from_slice(&((valid_json.len() + 1) as u32).to_le_bytes());
+        wrong_larger_len.extend_from_slice(&valid_compressed);
+
+        let mut zero_len = Vec::new();
+        zero_len.extend_from_slice(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC);
+        zero_len.extend_from_slice(&0u32.to_le_bytes());
+        zero_len.extend_from_slice(&valid_compressed);
+
+        let mut over_max_len = Vec::new();
+        over_max_len.extend_from_slice(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC);
+        over_max_len.extend_from_slice(
+            &((MAX_GLOBAL_TREE_MANIFEST_UNCOMPRESSED_BYTES + 1) as u32).to_le_bytes(),
+        );
+        over_max_len.extend_from_slice(&valid_compressed);
+
+        let non_json_payload = b"not-json-manifest";
+        let non_json_compressed =
+            zstd::bulk::compress(non_json_payload, GLOBAL_TREE_MANIFEST_ZSTD_LEVEL).unwrap();
+        let mut non_json_framed = Vec::new();
+        non_json_framed.extend_from_slice(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC);
+        non_json_framed.extend_from_slice(&(non_json_payload.len() as u32).to_le_bytes());
+        non_json_framed.extend_from_slice(&non_json_compressed);
+
+        let mut trailing_garbage = Vec::new();
+        trailing_garbage.extend_from_slice(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC);
+        trailing_garbage.extend_from_slice(&(valid_json.len() as u32).to_le_bytes());
+        trailing_garbage.extend_from_slice(&valid_compressed);
+        trailing_garbage.extend_from_slice(b"extra");
+
+        let empty_zstd_frame = zstd::bulk::compress(&[], GLOBAL_TREE_MANIFEST_ZSTD_LEVEL).unwrap();
+        let mut trailing_second_frame = Vec::new();
+        trailing_second_frame.extend_from_slice(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC);
+        trailing_second_frame.extend_from_slice(&(valid_json.len() as u32).to_le_bytes());
+        trailing_second_frame.extend_from_slice(&valid_compressed);
+        trailing_second_frame.extend_from_slice(&empty_zstd_frame);
+
+        let mut corrupt_zstd_payload = Vec::new();
+        corrupt_zstd_payload.extend_from_slice(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC);
+        corrupt_zstd_payload.extend_from_slice(&(valid_json.len() as u32).to_le_bytes());
+        corrupt_zstd_payload.extend_from_slice(b"\xde\xad\xbe\xef\x00\x01");
+
+        let bomb_payload = vec![b' '; 64 * 1024];
+        let bomb_compressed =
+            zstd::bulk::compress(&bomb_payload, GLOBAL_TREE_MANIFEST_ZSTD_LEVEL).unwrap();
+        let mut bomb_framed = Vec::new();
+        bomb_framed.extend_from_slice(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC);
+        bomb_framed.extend_from_slice(&64u32.to_le_bytes());
+        bomb_framed.extend_from_slice(&bomb_compressed);
+
+        for (case_name, bad_bytes) in [
+            ("empty", Vec::new()),
+            ("unknown-magic", b"S3GM\x02\x01\x00\x00\x00{}".to_vec()),
+            ("truncated-magic", b"S3GM".to_vec()),
+            ("truncated-header", b"S3GM\x01\x01\x00".to_vec()),
+            ("header-only", b"S3GM\x01\x10\x00\x00\x00".to_vec()),
+            ("claimed-zero-len", zero_len),
+            ("claimed-oversized-len", over_max_len),
+            ("claimed-smaller-than-actual", wrong_smaller_len),
+            ("claimed-larger-than-actual", wrong_larger_len),
+            ("missing-json-brace-prefix", non_json_framed),
+            ("trailing-garbage", trailing_garbage),
+            ("trailing-second-frame", trailing_second_frame),
+            ("corrupt-zstd-stream", corrupt_zstd_payload),
+            ("zstd-bomb-small-claim", bomb_framed),
+            ("over-1mib-raw", vec![b'{'; MAX_BATCH_BYTES + 1]),
+        ] {
+            match decode_global_tree_manifest(&bad_bytes) {
+                Err(Error::Corrupt(_)) => {}
+                Err(other) => panic!("case {case_name} expected Error::Corrupt, got {other:?}"),
+                Ok(_) => panic!("case {case_name} unexpectedly succeeded"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn global_read_tree_rejects_inconsistent_shard_rep_counts_and_objects() {
+        let tenant = "tenant-rep-bounds";
+        let logical_index = "idx-rep-bounds";
+        let tree_uuid = "33333333-3333-4333-8333-333333333333";
+        let tree_prefix = format!("v1/tenants/{tenant}/global-trees/{logical_index}/{tree_uuid}");
+        let shard_count = 2usize;
+        let base_manifest = GlobalReadTreeManifest {
+            format_version: GLOBAL_READ_TREE_FORMAT_VERSION,
+            tenant: tenant.into(),
+            logical_index: logical_index.into(),
+            shard_count,
+            shard_ids: (0..shard_count)
+                .map(|i| IndexId {
+                    tenant: tenant.into(),
+                    index: format!("s{i}"),
+                })
+                .collect(),
+            l0_count: 1,
+            l0_centers: vec![ObjectRef {
+                key: format!("{tree_prefix}/l0-centers/0"),
+                sha256: "0".repeat(64),
+                bytes: 32,
+            }],
+            coarse_shard_routing: vec![vec![0, 1]],
+            shard_manifest_digests: vec!["0".repeat(64); shard_count],
+            shard_rep_counts: vec![0; shard_count],
+            shard_rep_objects: Vec::new(),
+            created_at_ms: 1,
+        };
+        validate_tree_manifest(&base_manifest, tenant, logical_index, tree_uuid).unwrap();
+
+        let backend = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(backend).with_conditional_blobs());
+
+        // 1. Zero total vectors with non-empty shard_rep_objects must fail closed.
+        let mut zero_count_with_objects = base_manifest.clone();
+        zero_count_with_objects.shard_rep_objects = vec![ObjectRef {
+            key: format!("{tree_prefix}/shard-reps/0"),
+            sha256: "a".repeat(64),
+            bytes: 32,
+        }];
+        assert!(matches!(
+            validate_tree_manifest(&zero_count_with_objects, tenant, logical_index, tree_uuid),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            fetch_and_decode_cached_shard_reps(blobs.as_ref(), &zero_count_with_objects, 4).await,
+            Err(Error::Corrupt(_))
+        ));
+
+        // 2. Non-zero total vectors with empty shard_rep_objects must fail closed.
+        let mut nonzero_count_without_objects = base_manifest.clone();
+        nonzero_count_without_objects.shard_rep_counts = vec![1, 0];
+        assert!(matches!(
+            validate_tree_manifest(
+                &nonzero_count_without_objects,
+                tenant,
+                logical_index,
+                tree_uuid,
+            ),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            fetch_and_decode_cached_shard_reps(blobs.as_ref(), &nonzero_count_without_objects, 4)
+                .await,
+            Err(Error::Corrupt(_))
+        ));
+
+        // 3. Per-shard count > MAX_SAMPLES_PER_SHARD must fail closed.
+        let mut over_per_shard_cap = base_manifest;
+        over_per_shard_cap.shard_rep_counts = vec![MAX_SAMPLES_PER_SHARD as u32 + 1, 0];
+        over_per_shard_cap.shard_rep_objects = vec![ObjectRef {
+            key: format!("{tree_prefix}/shard-reps/0"),
+            sha256: "b".repeat(64),
+            bytes: (MAX_SAMPLES_PER_SHARD + 1) as u64 * 16 + 16,
+        }];
+        assert!(matches!(
+            validate_tree_manifest(&over_per_shard_cap, tenant, logical_index, tree_uuid),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            fetch_and_decode_cached_shard_reps(blobs.as_ref(), &over_per_shard_cap, 4).await,
+            Err(Error::Corrupt(_))
+        ));
     }
 }
