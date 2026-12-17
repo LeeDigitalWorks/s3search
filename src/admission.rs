@@ -435,7 +435,108 @@ fn identifier(value: &str) -> bool {
 fn canonical_uuid(value: &str) -> bool {
     uuid::Uuid::parse_str(value).is_ok_and(|id| id.to_string() == value)
 }
+#[derive(Clone, Copy, Default)]
+struct SlotBorrower {
+    weight: u64,
+    max_usable: u32,
+    other_excess: u32,
+    can_admit: bool,
+    recent_excess: bool,
+    weighted_excess_vtime: u128,
+    floor: u32,
+    ceil: u32,
+}
+
+fn compute_wfq_excess_bounds(excess_pool: u32, borrowers: &mut [SlotBorrower]) {
+    let mut remaining_pool = excess_pool;
+    let mut unclamped = [true; MAX_TENANTS];
+    loop {
+        let active_weight: u64 = borrowers
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| unclamped[*i])
+            .map(|(_, b)| b.weight)
+            .sum();
+        if active_weight == 0 || remaining_pool == 0 {
+            for (i, b) in borrowers.iter_mut().enumerate() {
+                if unclamped[i] {
+                    b.floor = 0;
+                    b.ceil = 0;
+                }
+            }
+            return;
+        }
+        let mut clamped_any = false;
+        for (i, b) in borrowers.iter_mut().enumerate() {
+            if !unclamped[i] {
+                continue;
+            }
+            let raw_floor = u32::try_from((u64::from(remaining_pool) * b.weight) / active_weight)
+                .unwrap_or(u32::MAX);
+            let raw_ceil = u32::try_from(
+                (u64::from(remaining_pool) * b.weight)
+                    .div_ceil(active_weight)
+                    .max(1),
+            )
+            .unwrap_or(u32::MAX);
+            if b.max_usable <= raw_floor {
+                b.floor = b.max_usable;
+                b.ceil = b.max_usable;
+                remaining_pool = remaining_pool.saturating_sub(b.max_usable);
+                unclamped[i] = false;
+                clamped_any = true;
+            } else {
+                b.floor = raw_floor;
+                b.ceil = raw_ceil.min(b.max_usable);
+            }
+        }
+        if !clamped_any {
+            return;
+        }
+    }
+}
+
 impl Tenant {
+    /// Returns `(reachable_fg_concurrency, can_admit_additional_fg)` from currently eligible
+    /// foreground leases (permitted, unexpired, current revision, remaining > 0, positive limits).
+    fn eligible_foreground_headroom(&self, now: Duration, fg_ceiling_cfg: u32) -> (u32, bool) {
+        let active: u32 = self.active[..4].iter().sum();
+        let Some(policy) = self.policy.as_ref() else {
+            return (active, false);
+        };
+        let mut entries = [(0u32, 0u64); 4];
+        let mut len = 0usize;
+        for &cls_budget in &CLASSES[..4] {
+            if !policy.permits(cls_budget) {
+                continue;
+            }
+            let Some(lease) = self.classes[cls_budget.index()].lease.as_ref() else {
+                continue;
+            };
+            if now >= lease.deadline || lease.wire.policy_revision != policy.revision {
+                continue;
+            }
+            let limit = &lease.wire.policy.limits.budgets[cls_budget.index()];
+            if lease.remaining == 0 || limit.burst == 0 || limit.max_grant_units == 0 {
+                continue;
+            }
+            let cls_cap = fg_ceiling_cfg.min(lease.wire.concurrency);
+            if cls_cap > active {
+                entries[len] = (cls_cap, lease.remaining);
+                len += 1;
+            }
+        }
+        entries[..len].sort_unstable_by_key(|&(cap, _)| cap);
+        let mut reachable = active;
+        for &(cls_cap, rem) in &entries[..len] {
+            let add = cls_cap
+                .saturating_sub(reachable)
+                .min(u32::try_from(rem).unwrap_or(u32::MAX));
+            reachable = reachable.saturating_add(add);
+        }
+        (reachable, reachable > active)
+    }
+
     fn record_excess_slot_contention(
         &mut self,
         now: Duration,
@@ -792,12 +893,12 @@ impl LocalAdmission {
                     .last_excess_rate_at
                     .is_none_or(|ts| now.saturating_sub(ts) >= rate_window);
 
+            let caller_ceiling = caller.eligible_foreground_headroom(now, fg_ceiling_cfg).0;
             let mut total_fg_active = 0u32;
             let mut protected_for_others = 0u32;
             let mut protected_reserved_for_others = 0u32;
             let mut other_borrowing_above_reserved = false;
             let mut any_other_reclaim_active = false;
-            let mut active_slot_borrowers_weight = tenant_weight;
             let mut min_active_vtime: Option<u128> = None;
 
             for (name, other) in &state.tenants {
@@ -826,17 +927,17 @@ impl LocalAdmission {
                     if other_reclaim_active {
                         any_other_reclaim_active = true;
                     }
-                    let other_is_slot_borrower = other_active > other_reserved
-                        || other
-                            .last_excess_slot_at
-                            .is_some_and(|ts| now.saturating_sub(ts) < hold);
-                    if other_is_slot_borrower {
-                        active_slot_borrowers_weight = active_slot_borrowers_weight
-                            .saturating_add(u64::from(other.weight.max(1)));
-                    }
-                    let other_is_rate_contender = other
-                        .last_excess_rate_at
-                        .is_some_and(|ts| now.saturating_sub(ts) < rate_window);
+                    let (_, other_can_admit) =
+                        other.eligible_foreground_headroom(now, fg_ceiling_cfg);
+                    let other_is_slot_borrower = other_can_admit
+                        && (other_active > other_reserved
+                            || other
+                                .last_excess_slot_at
+                                .is_some_and(|ts| now.saturating_sub(ts) < hold));
+                    let other_is_rate_contender = other_can_admit
+                        && other
+                            .last_excess_rate_at
+                            .is_some_and(|ts| now.saturating_sub(ts) < rate_window);
                     if other_is_rate_contender {
                         min_rate_contender_vtime = Some(
                             min_rate_contender_vtime.map_or(other.weighted_excess_vtime, |v| {
@@ -890,16 +991,6 @@ impl LocalAdmission {
                 let total_held_reserved =
                     tenant_reserved.saturating_add(protected_reserved_for_others);
                 let excess_pool = shared_cap.saturating_sub(total_held_reserved);
-                let tenant_floor = u32::try_from(
-                    (u64::from(excess_pool) * tenant_weight) / active_slot_borrowers_weight,
-                )
-                .unwrap_or(u32::MAX);
-                let tenant_ceil = u32::try_from(
-                    (u64::from(excess_pool) * tenant_weight)
-                        .div_ceil(active_slot_borrowers_weight)
-                        .max(1),
-                )
-                .unwrap_or(u32::MAX);
                 let current_excess_slots = active.saturating_sub(tenant_reserved);
                 let slots_remaining_after_grant = shared_cap.saturating_sub(
                     active
@@ -907,9 +998,15 @@ impl LocalAdmission {
                         .saturating_add(protected_for_others),
                 );
 
-                let mut min_slot_contender_vtime: Option<u128> = None;
-                let mut other_unfilled_floor = 0u32;
-                let mut has_other_contender_with_headroom = false;
+                let mut borrowers = [SlotBorrower::default(); MAX_TENANTS];
+                borrowers[0] = SlotBorrower {
+                    weight: tenant_weight,
+                    max_usable: caller_ceiling
+                        .max(active.saturating_add(1))
+                        .saturating_sub(tenant_reserved),
+                    ..SlotBorrower::default()
+                };
+                let mut n_borrowers = 1usize;
                 for (name, other) in &state.tenants {
                     if name == tenant {
                         continue;
@@ -922,54 +1019,36 @@ impl LocalAdmission {
                     if other_active <= other_reserved && !recent_excess {
                         continue;
                     }
-                    let other_fg_lease_cap = other.policy.as_ref().and_then(|policy| {
-                        CLASSES[..4]
-                            .iter()
-                            .copied()
-                            .filter(|&cls_budget| policy.permits(cls_budget))
-                            .filter_map(|cls_budget| {
-                                other.classes[cls_budget.index()]
-                                    .lease
-                                    .as_ref()
-                                    .filter(|l| {
-                                        now < l.deadline
-                                            && l.wire.policy_revision == policy.revision
-                                            && l.remaining > 0
-                                            && l.wire.policy.limits.budgets[cls_budget.index()]
-                                                .burst
-                                                > 0
-                                    })
-                                    .map(|l| l.wire.concurrency)
-                            })
-                            .max()
-                    });
-                    let other_ceiling = match other_fg_lease_cap {
-                        Some(cap) => fg_ceiling_cfg.min(cap),
-                        None => other_active,
+                    let (other_ceiling, other_can_admit) =
+                        other.eligible_foreground_headroom(now, fg_ceiling_cfg);
+                    borrowers[n_borrowers] = SlotBorrower {
+                        weight: u64::from(other.weight.max(1)),
+                        max_usable: other_ceiling.saturating_sub(other_reserved),
+                        other_excess: other_active.saturating_sub(other_reserved),
+                        can_admit: other_can_admit,
+                        recent_excess,
+                        weighted_excess_vtime: other.weighted_excess_vtime,
+                        floor: 0,
+                        ceil: 0,
                     };
-                    let other_excess = other_active.saturating_sub(other_reserved);
-                    let other_max_usable = other_ceiling.saturating_sub(other_reserved);
-                    let other_weight = u64::from(other.weight.max(1));
-                    let other_floor = u32::try_from(
-                        (u64::from(excess_pool) * other_weight) / active_slot_borrowers_weight,
-                    )
-                    .unwrap_or(u32::MAX)
-                    .min(other_max_usable);
-                    let other_ceil = u32::try_from(
-                        (u64::from(excess_pool) * other_weight)
-                            .div_ceil(active_slot_borrowers_weight)
-                            .max(1),
-                    )
-                    .unwrap_or(u32::MAX)
-                    .min(other_max_usable);
-                    other_unfilled_floor = other_unfilled_floor
-                        .saturating_add(other_floor.saturating_sub(other_excess));
-                    if other_excess < other_ceil && other_active < other_ceiling {
+                    n_borrowers += 1;
+                }
+                compute_wfq_excess_bounds(excess_pool, &mut borrowers[..n_borrowers]);
+                let tenant_floor = borrowers[0].floor;
+                let tenant_ceil = borrowers[0].ceil;
+
+                let mut min_slot_contender_vtime: Option<u128> = None;
+                let mut other_unfilled_floor = 0u32;
+                let mut has_other_contender_with_headroom = false;
+                for b in &borrowers[1..n_borrowers] {
+                    other_unfilled_floor =
+                        other_unfilled_floor.saturating_add(b.floor.saturating_sub(b.other_excess));
+                    if b.other_excess < b.ceil && b.can_admit {
                         has_other_contender_with_headroom = true;
-                        if recent_excess {
+                        if b.recent_excess {
                             min_slot_contender_vtime = Some(
-                                min_slot_contender_vtime.map_or(other.weighted_excess_vtime, |v| {
-                                    v.min(other.weighted_excess_vtime)
+                                min_slot_contender_vtime.map_or(b.weighted_excess_vtime, |v| {
+                                    v.min(b.weighted_excess_vtime)
                                 }),
                             );
                         }
@@ -3616,12 +3695,17 @@ mod retry_tests {
             adm_f.admit("b", None, BudgetClass::Query, 1).err(),
             Some(AdmissionError::BudgetExhausted)
         );
-        // Inside reclaim_hold and beyond reclaim_hold while B remains active with exhausted lease:
+        // Independently verify 6/6 utilization inside reclaim_hold AND beyond reclaim_hold:
         let fa4 = adm_f.admit("a", None, BudgetClass::Query, 1).unwrap();
-        clock_f.0.fetch_add(60, Ordering::Relaxed);
         let fa5 = adm_f.admit("a", None, BudgetClass::Query, 1).unwrap();
         assert_eq!(adm_f.wfq_snapshot().unwrap().total_foreground_active, 6);
         drop((fa4, fa5));
+
+        clock_f.0.fetch_add(60, Ordering::Relaxed);
+        let fa4_beyond = adm_f.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let fa5_beyond = adm_f.admit("a", None, BudgetClass::Query, 1).unwrap();
+        assert_eq!(adm_f.wfq_snapshot().unwrap().total_foreground_active, 6);
+        drop((fa4_beyond, fa5_beyond));
 
         // Refresh B's Query lease: protected floor=3 resumes so B reclaims 2 more slots while A is
         // prevented from taking a 4th slot (`TenantConcurrency`).
@@ -3635,5 +3719,170 @@ mod retry_tests {
         let fb3 = adm_f.admit("b", None, BudgetClass::Query, 1).unwrap();
         assert_eq!(adm_f.wfq_snapshot().unwrap().total_foreground_active, 6);
         drop((fa1, fa2, fa3, fb1, fb2, fb3));
+
+        // Case F2: Partially depleted leases waterfill unused capacity without dropping B's
+        // fundable floor: A (conc=6, units=512) holds 3, B (conc=6, units=2) holds 1 (`rem=1`).
+        // A must claim its 4th slot (5/6), be rejected on its 5th (`TenantConcurrency`), leaving B's
+        // remaining unit (2nd slot) protected for 6/6. Also verify mixed-class bounded headroom.
+        install_lease(&adm_f, "a", BudgetClass::Query, 6, 2, 1, 1, 30_000, 512);
+        install_lease(&adm_f, "b", BudgetClass::Query, 6, 3, 1, 1, 30_000, 2);
+        let p_a1 = adm_f.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let p_a2 = adm_f.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let p_a3 = adm_f.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let p_b1 = adm_f.admit("b", None, BudgetClass::Query, 1).unwrap();
+        let p_a4 = adm_f.admit("a", None, BudgetClass::Query, 1).unwrap();
+        assert_eq!(
+            adm_f.admit("a", None, BudgetClass::Query, 1).err(),
+            Some(AdmissionError::TenantConcurrency)
+        );
+        let p_b2 = adm_f.admit("b", None, BudgetClass::Query, 1).unwrap();
+        assert_eq!(adm_f.wfq_snapshot().unwrap().total_foreground_active, 6);
+        drop((p_a1, p_a2, p_a3, p_a4, p_b1, p_b2));
+
+        // Mixed-class cap: B holds Query (conc=1, units=10) + Write (conc=6, units=1) -> at
+        // active=1 only Write can add 1 slot (max reachable = 2), so A still reaches 4 slots (6/6).
+        let clock_m = Arc::new(Clock::default());
+        let adm_m = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "fixture".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["a".into(), "b".into()],
+                tenant_foreground_concurrency: 6,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 4,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            clock_m,
+        )
+        .unwrap()
+        .with_wfq(WfqConfig {
+            shared_foreground_concurrency: 6,
+            default_reserved_concurrency: 0,
+            reclaim_hold: Duration::from_millis(50),
+            shared_excess_units_per_window: 0,
+            shared_excess_burst: 0,
+        })
+        .unwrap()
+        .with_tenant_share("a", 0, 1)
+        .unwrap()
+        .with_tenant_share("b", 0, 1)
+        .unwrap();
+        install_lease(&adm_m, "a", BudgetClass::Query, 6, 1, 1, 1, 30_000, 512);
+        install_lease(&adm_m, "b", BudgetClass::Query, 1, 1, 1, 1, 30_000, 10);
+        install_lease(&adm_m, "b", BudgetClass::Write, 6, 1, 1, 1, 30_000, 1);
+        let m_a1 = adm_m.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let m_a2 = adm_m.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let m_a3 = adm_m.admit("a", None, BudgetClass::Query, 1).unwrap();
+        let m_b1 = adm_m.admit("b", None, BudgetClass::Query, 1).unwrap();
+        let m_a4 = adm_m.admit("a", None, BudgetClass::Query, 1).unwrap();
+        assert_eq!(
+            adm_m.admit("a", None, BudgetClass::Query, 1).err(),
+            Some(AdmissionError::TenantConcurrency)
+        );
+        let m_b2 = adm_m.admit("b", None, BudgetClass::Write, 1).unwrap();
+        assert_eq!(adm_m.wfq_snapshot().unwrap().total_foreground_active, 6);
+        drop((m_a1, m_a2, m_a3, m_a4, m_b1, m_b2));
+    }
+
+    #[test]
+    fn wfq_exhausted_peer_does_not_block_shared_excess_rate_borrowing() {
+        use crate::policy::{AllocationLease, EffectivePolicy, Limits, TenantStatus, TierRef};
+
+        let clock = Arc::new(Clock::default());
+        let admission = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "fixture".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["a".into(), "b".into()],
+                tenant_foreground_concurrency: 4,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 4,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            clock.clone(),
+        )
+        .unwrap()
+        .with_wfq(WfqConfig {
+            shared_foreground_concurrency: 4,
+            default_reserved_concurrency: 2,
+            reclaim_hold: Duration::from_millis(50),
+            shared_excess_units_per_window: 600,
+            shared_excess_burst: 10,
+        })
+        .unwrap()
+        .with_tenant_share("a", 2, 1)
+        .unwrap()
+        .with_tenant_share("b", 2, 1)
+        .unwrap();
+
+        let install = |tenant: &str, epoch: u64, units: u64| {
+            let mut limits = Limits::development();
+            limits.max_concurrency = 4;
+            limits.budgets[BudgetClass::Query.index()].units_per_window = 512;
+            limits.budgets[BudgetClass::Query.index()].burst = 1;
+            limits.budgets[BudgetClass::Query.index()].max_grant_units = 512;
+            let attempt = admission.begin_refresh(tenant, BudgetClass::Query).unwrap();
+            admission
+                .install(
+                    &attempt,
+                    AllocationLease {
+                        allocation_id: attempt.allocation_id().into(),
+                        tenant: tenant.into(),
+                        cell: "fixture".into(),
+                        process: admission.process().into(),
+                        budget: BudgetClass::Query,
+                        epoch,
+                        policy_revision: 1,
+                        issued_at_ms: 60_000,
+                        expires_at_ms: 90_000,
+                        window: 1,
+                        units,
+                        concurrency: 4,
+                        policy: EffectivePolicy {
+                            tenant: tenant.into(),
+                            revision: 1,
+                            tier: TierRef {
+                                tenant: None,
+                                id: "pro".into(),
+                                version: 1,
+                            },
+                            status: TenantStatus::Active,
+                            limits,
+                            revoked_access_keys: Vec::new(),
+                            effective_by_ms: 30_000,
+                        },
+                    },
+                )
+                .unwrap();
+        };
+
+        install("a", 1, 512);
+        install("b", 1, 2);
+
+        // B drains its 1-unit own burst and consumes its final unit from shared excess
+        // (`rem=0`, `last_excess_rate_at` stamped at vtime=1*SCALE).
+        drop(admission.admit("b", None, BudgetClass::Query, 1).unwrap());
+        drop(admission.admit("b", None, BudgetClass::Query, 1).unwrap());
+        assert_eq!(
+            admission.admit("b", None, BudgetClass::Query, 1).err(),
+            Some(AdmissionError::BudgetExhausted)
+        );
+
+        // A drains its 1-unit own burst and borrows twice from shared excess (`a.vtime = 2*SCALE
+        // > b.vtime = 1*SCALE`): even within rate_window, exhausted B must NOT gate A.
+        clock.0.fetch_add(1, Ordering::Relaxed);
+        for _ in 0..4 {
+            drop(admission.admit("a", None, BudgetClass::Query, 1).unwrap());
+        }
+
+        // Once B refreshes (`remaining > 0`) still within `rate_window`, B resumes as an eligible
+        // rate contender and its lower vtime gates A (`RateLimited`) while B borrows cleanly.
+        install("b", 2, 512);
+        clock.0.fetch_add(1, Ordering::Relaxed);
+        assert!(matches!(
+            admission.admit("a", None, BudgetClass::Query, 1).err(),
+            Some(AdmissionError::RateLimited { .. })
+        ));
+        drop(admission.admit("b", None, BudgetClass::Query, 1).unwrap());
     }
 }
