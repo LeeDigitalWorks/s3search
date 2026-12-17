@@ -438,6 +438,7 @@ impl Engine {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn materialize_deferred_shard_winners(
         &self,
         shard_id: &IndexId,
@@ -445,6 +446,23 @@ impl Engine {
         view: Option<&dyn query::snapshot::ProtectedCheckpointView>,
         winners: &[query::snapshot::RerankedHit],
         deadline: tokio::time::Instant,
+    ) -> Result<Arc<BTreeMap<String, crate::model::VersionedDocument>>> {
+        self.materialize_deferred_shard_winners_with_page_budget(
+            shard_id, snapshot, view, winners, deadline, None, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn materialize_deferred_shard_winners_with_page_budget(
+        &self,
+        shard_id: &IndexId,
+        snapshot: &Snapshot,
+        view: Option<&dyn query::snapshot::ProtectedCheckpointView>,
+        winners: &[query::snapshot::RerankedHit],
+        deadline: tokio::time::Instant,
+        page_budget: Option<&Arc<tokio::sync::Semaphore>>,
+        page_stats: Option<&query::snapshot::StageBPageStats>,
     ) -> Result<Arc<BTreeMap<String, crate::model::VersionedDocument>>> {
         check_query_deadline(deadline)?;
         let _ = shard_id;
@@ -454,13 +472,15 @@ impl Engine {
         let query_store = self.deadline_query_store(deadline);
         let records = tokio::time::timeout_at(
             deadline,
-            query::snapshot::materialize_reranked_hits(
+            query::snapshot::materialize_reranked_hits_with_page_budget(
                 winners,
                 view,
                 Some(&query_store),
                 &snapshot.schema,
                 snapshot.cursor,
                 &self.compact_workspace_budget,
+                page_budget,
+                page_stats,
             ),
         )
         .await
@@ -495,35 +515,38 @@ impl Engine {
         let mut search_finished = None;
         let result = tokio::time::timeout_at(
             deadline,
-            s3v_query::snapshot::with_materialized_read_cpu_wait(
-                self.materialized_read_cpu_wait,
-                async {
-                    let mut ctx = SnapshotSearchContext {
-                        timing: &mut timing,
-                        scoring: &mut scoring,
-                        search_finished: &mut search_finished,
-                        observe_metrics: true,
-                    };
-                    self.search_documents_on_snapshot_with_mode(
-                        SnapshotVectorSearch {
-                            id,
-                            snapshot,
-                            vector,
-                            top_k,
-                            filter,
-                            api_probes,
-                            deadline,
-                            allow_exact_fallback: true,
-                        },
-                        &query_store,
-                        &mut ctx,
-                        deferred,
-                    )
-                    .await
-                    .map(|result| {
-                        result.expect("allow_exact_fallback=true always returns a result")
-                    })
-                },
+            s3v_query::snapshot::with_cpu_queue_delay_ewma(
+                Arc::clone(&self.queue_delay_ewma),
+                s3v_query::snapshot::with_materialized_read_cpu_wait(
+                    self.materialized_read_cpu_wait,
+                    async {
+                        let mut ctx = SnapshotSearchContext {
+                            timing: &mut timing,
+                            scoring: &mut scoring,
+                            search_finished: &mut search_finished,
+                            observe_metrics: true,
+                        };
+                        self.search_documents_on_snapshot_with_mode(
+                            SnapshotVectorSearch {
+                                id,
+                                snapshot,
+                                vector,
+                                top_k,
+                                filter,
+                                api_probes,
+                                deadline,
+                                allow_exact_fallback: true,
+                            },
+                            &query_store,
+                            &mut ctx,
+                            deferred,
+                        )
+                        .await
+                        .map(|result| {
+                            result.expect("allow_exact_fallback=true always returns a result")
+                        })
+                    },
+                ),
             ),
         )
         .await;
@@ -656,35 +679,38 @@ impl Engine {
                 read_trace::selected(&snapshot);
                 self.metrics.observe_query_wal_batches(snapshot.wal.len());
                 selected_at = Some(Instant::now());
-                s3v_query::snapshot::with_materialized_read_cpu_wait(
-                    self.materialized_read_cpu_wait,
-                    async {
-                        let mut ctx = SnapshotSearchContext {
-                            timing: &mut timing,
-                            scoring: &mut scoring,
-                            search_finished: &mut search_finished,
-                            observe_metrics: true,
-                        };
-                        self.search_documents_on_snapshot_with_mode(
-                            SnapshotVectorSearch {
-                                id,
-                                snapshot,
-                                vector,
-                                top_k,
-                                filter,
-                                api_probes,
-                                deadline,
-                                allow_exact_fallback: true,
-                            },
-                            &query_store,
-                            &mut ctx,
-                            deferred,
-                        )
-                        .await
-                        .map(|result| {
-                            result.expect("allow_exact_fallback=true always returns a result")
-                        })
-                    },
+                s3v_query::snapshot::with_cpu_queue_delay_ewma(
+                    Arc::clone(&self.queue_delay_ewma),
+                    s3v_query::snapshot::with_materialized_read_cpu_wait(
+                        self.materialized_read_cpu_wait,
+                        async {
+                            let mut ctx = SnapshotSearchContext {
+                                timing: &mut timing,
+                                scoring: &mut scoring,
+                                search_finished: &mut search_finished,
+                                observe_metrics: true,
+                            };
+                            self.search_documents_on_snapshot_with_mode(
+                                SnapshotVectorSearch {
+                                    id,
+                                    snapshot,
+                                    vector,
+                                    top_k,
+                                    filter,
+                                    api_probes,
+                                    deadline,
+                                    allow_exact_fallback: true,
+                                },
+                                &query_store,
+                                &mut ctx,
+                                deferred,
+                            )
+                            .await
+                            .map(|result| {
+                                result.expect("allow_exact_fallback=true always returns a result")
+                            })
+                        },
+                    ),
                 )
                 .await
             })
@@ -842,10 +868,21 @@ impl Engine {
                 None
             };
             use CheckpointQueryRoute::{Ann, Packed};
-            let routes = match mode {
-                FilteredQueryRoute::Exact => [Some(Packed), None],
-                FilteredQueryRoute::Ann => [ann_cache.map(|_| Ann), None],
-                FilteredQueryRoute::Planner
+            let active_override = self
+                .filtered_plan_override
+                .or_else(s3v_query::snapshot::active_filtered_plan_override);
+            let routes = match (mode, active_override) {
+                (FilteredQueryRoute::Exact, _) => [Some(Packed), None],
+                (FilteredQueryRoute::Ann, _) => [ann_cache.map(|_| Ann), None],
+                (
+                    FilteredQueryRoute::Planner,
+                    Some(s3v_query::snapshot::FilteredPlanOverride::ForceExact),
+                ) => [Some(Packed), ann_cache.map(|_| Ann)],
+                (
+                    FilteredQueryRoute::Planner,
+                    Some(s3v_query::snapshot::FilteredPlanOverride::ForceAnn),
+                ) => [ann_cache.map(|_| Ann), packed.then_some(Packed)],
+                (FilteredQueryRoute::Planner, None)
                     if plan.as_ref().is_some_and(|plan| plan.prefer_packed()) =>
                 {
                     [Some(Packed), ann_cache.map(|_| Ann)]

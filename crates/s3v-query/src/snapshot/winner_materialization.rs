@@ -6,7 +6,7 @@
 //! ready documents, cached rerank pages, or targeted columnar range reads.
 
 use super::{
-    CachedRerankPage, CheckpointKey, ProtectedCheckpointView, Records,
+    CachedRerankPage, CheckpointKey, Error, ProtectedCheckpointView, Records,
     SharedCompactWorkspaceBudget, SnapshotReadRef, TrackedArc, WinnerMetadataRequest,
     WinnerMetadataRow, compact_workspace::CompactWorkspaceReservation,
 };
@@ -15,9 +15,24 @@ use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use s3v_format::EnvelopeRangeDescriptor;
 use s3v_proto::{Document, IndexSchema, ObjectRef, VersionedDocument};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+};
+use tokio::sync::Semaphore;
 
 const STAGE_B_CONCURRENT_PAGES: usize = 8;
+
+/// Shared per-request Stage B page-read counters across surviving shards.
+#[derive(Default)]
+pub struct StageBPageStats {
+    pub pages: AtomicU64,
+    pub waits: AtomicU64,
+    pub wait_ns: AtomicU64,
+}
 
 /// Authenticated columnar rerank page metadata retained between Stage A and Stage B.
 #[derive(Clone)]
@@ -312,6 +327,24 @@ pub async fn materialize_reranked_hits(
     cursor: u64,
     workspace: &SharedCompactWorkspaceBudget,
 ) -> Result<Arc<Records>> {
+    materialize_reranked_hits_with_page_budget(
+        winners, view, store, schema, cursor, workspace, None, None,
+    )
+    .await
+}
+
+/// Same as [`materialize_reranked_hits`], bounded by a shared per-request page semaphore.
+#[allow(clippy::too_many_arguments)]
+pub async fn materialize_reranked_hits_with_page_budget(
+    winners: &[RerankedHit],
+    view: Option<&dyn ProtectedCheckpointView>,
+    store: Option<SnapshotReadRef<'_>>,
+    schema: &IndexSchema,
+    cursor: u64,
+    workspace: &SharedCompactWorkspaceBudget,
+    page_budget: Option<&Arc<Semaphore>>,
+    page_stats: Option<&StageBPageStats>,
+) -> Result<Arc<Records>> {
     if winners.is_empty() {
         return Ok(Arc::clone(&super::compact_search::EMPTY_RECORDS));
     }
@@ -406,7 +439,13 @@ pub async fn materialize_reranked_hits(
         let mut futs = Vec::with_capacity(columnar_groups.len());
         for group in columnar_groups {
             futs.push(fetch_columnar_winner_group(
-                group, view, store, schema, workspace,
+                group,
+                view,
+                store,
+                schema,
+                workspace,
+                page_budget,
+                page_stats,
             ));
         }
         let fetched_groups: Vec<Vec<(String, VersionedDocument)>> = futures::stream::iter(futs)
@@ -432,6 +471,8 @@ async fn fetch_columnar_winner_group(
     store: SnapshotReadRef<'_>,
     schema: &IndexSchema,
     workspace: &SharedCompactWorkspaceBudget,
+    page_budget: Option<&Arc<Semaphore>>,
+    page_stats: Option<&StageBPageStats>,
 ) -> Result<Vec<(String, VersionedDocument)>> {
     let rows: Vec<WinnerMetadataRow<'_>> = group
         .items
@@ -450,9 +491,40 @@ async fn fetch_columnar_winner_group(
         colocated_rerank: group.page.colocated.as_ref(),
         rows: &rows,
     };
-    let meta_rows = view
-        .read_winner_metadata_with_workspace(store, request, workspace)
-        .await?;
+    let meta_rows = {
+        let _page_permit = if let Some(sem) = page_budget {
+            let permit = match sem.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    let wait_started = tokio::time::Instant::now();
+                    let permit = sem
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| Error::Capacity("Stage B page budget".into()))?;
+                    if let Some(stats) = page_stats {
+                        stats.waits.fetch_add(1, Relaxed);
+                        stats.wait_ns.fetch_add(
+                            u64::try_from(wait_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            Relaxed,
+                        );
+                    }
+                    permit
+                }
+            };
+            if let Some(stats) = page_stats {
+                stats.pages.fetch_add(1, Relaxed);
+            }
+            Some(permit)
+        } else {
+            if let Some(stats) = page_stats {
+                stats.pages.fetch_add(1, Relaxed);
+            }
+            None
+        };
+        view.read_winner_metadata_with_workspace(store, request, workspace)
+            .await?
+    };
     if meta_rows.len() != group.items.len() {
         return Err(corrupt("winner metadata response length mismatch"));
     }
@@ -546,7 +618,22 @@ mod tests {
 
     struct WinnerSpyView {
         calls: AtomicUsize,
+        inflight: AtomicUsize,
+        max_inflight: AtomicUsize,
         requested_rows: std::sync::Mutex<Vec<RequestedWinnerBatch>>,
+        release: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    impl WinnerSpyView {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                inflight: AtomicUsize::new(0),
+                max_inflight: AtomicUsize::new(0),
+                requested_rows: std::sync::Mutex::new(Vec::new()),
+                release: None,
+            }
+        }
     }
 
     #[async_trait::async_trait]
@@ -624,6 +711,12 @@ mod tests {
             request: WinnerMetadataRequest<'_>,
             _: &SharedCompactWorkspaceBudget,
         ) -> Result<Vec<ColumnarRowMetadata>> {
+            let active = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_inflight.fetch_max(active, Ordering::SeqCst);
+            if let Some(release) = &self.release {
+                release.notified().await;
+            }
+            self.inflight.fetch_sub(1, Ordering::SeqCst);
             self.calls.fetch_add(1, Ordering::SeqCst);
             let rows: Vec<(String, u64, u32)> = request
                 .rows
@@ -811,10 +904,7 @@ mod tests {
             ),
         ];
 
-        let spy = WinnerSpyView {
-            calls: AtomicUsize::new(0),
-            requested_rows: std::sync::Mutex::new(Vec::new()),
-        };
+        let spy = WinnerSpyView::new();
         let records =
             materialize_reranked_hits(&winners, Some(&spy), Some(&DummyStore), &schema, 25, &ws)
                 .await
@@ -892,10 +982,7 @@ mod tests {
             Arc::from([0.1_f32, 0.0]),
             None,
         )];
-        let spy = WinnerSpyView {
-            calls: AtomicUsize::new(0),
-            requested_rows: std::sync::Mutex::new(Vec::new()),
-        };
+        let spy = WinnerSpyView::new();
         let err = materialize_reranked_hits(
             &bad_winners,
             Some(&spy),
@@ -908,5 +995,136 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, crate::QueryError::Corrupt(_)));
         assert_eq!(spy.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn shared_stage_b_page_budget_bounds_concurrent_reads_with_identical_records() {
+        let schema = test_schema();
+        let ckpt_key = test_key(&schema, 100);
+        let ws = SharedCompactWorkspaceBudget::with_capacity(1024 * 1024, Arc::new(UnitObserver))
+            .unwrap();
+
+        let shard_tasks = 12usize;
+        let pages_per_shard = 3usize;
+        let mut per_shard_winners = Vec::with_capacity(shard_tasks);
+        for shard in 0..shard_tasks {
+            let mut winners = Vec::with_capacity(pages_per_shard);
+            for p in 0..pages_per_shard {
+                let page = Arc::new(AuthenticatedRerankPage::new(
+                    ckpt_key.clone(),
+                    ObjectRef {
+                        key: format!("rerank-s{shard}-p{p}"),
+                        sha256: "b".repeat(64),
+                        bytes: 512,
+                    },
+                    test_meta(0, 2),
+                    None,
+                    0,
+                    None,
+                    false,
+                ));
+                let seq = (shard * pages_per_shard + p + 1) as u64;
+                winners.push(RerankedHit::columnar(
+                    SearchHit {
+                        key: format!("doc-{shard}-{p}"),
+                        distance: seq as f64 * 0.01,
+                        sequence: seq,
+                    },
+                    page,
+                    VerifiedRerankRow::new(0, seq),
+                    Arc::from([0.1_f32, 0.0]),
+                    None,
+                ));
+            }
+            per_shard_winners.push(winners);
+        }
+
+        // Baseline without shared page budget: all 36 pages execute concurrently.
+        let baseline_spy = WinnerSpyView::new();
+        let mut baseline_records = Records::new();
+        for winners in &per_shard_winners {
+            let recs = materialize_reranked_hits(
+                winners,
+                Some(&baseline_spy),
+                Some(&DummyStore),
+                &schema,
+                100,
+                &ws,
+            )
+            .await
+            .unwrap();
+            baseline_records.extend(recs.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+
+        // Bounded shared budget: cap at 24 concurrent pages across all 12 tasks.
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gated_spy = Arc::new(WinnerSpyView {
+            calls: AtomicUsize::new(0),
+            inflight: AtomicUsize::new(0),
+            max_inflight: AtomicUsize::new(0),
+            requested_rows: std::sync::Mutex::new(Vec::new()),
+            release: Some(Arc::clone(&release)),
+        });
+        let budget = Arc::new(Semaphore::new(24));
+        let stats = Arc::new(StageBPageStats::default());
+        let mut futs = futures::stream::FuturesUnordered::new();
+        for winners in &per_shard_winners {
+            let spy = Arc::clone(&gated_spy);
+            let budget = Arc::clone(&budget);
+            let stats = Arc::clone(&stats);
+            let schema = &schema;
+            let ws = &ws;
+            futs.push(async move {
+                materialize_reranked_hits_with_page_budget(
+                    winners,
+                    Some(spy.as_ref()),
+                    Some(&DummyStore),
+                    schema,
+                    100,
+                    ws,
+                    Some(&budget),
+                    Some(&stats),
+                )
+                .await
+            });
+        }
+
+        // Poll tasks forward while holding the release gate until 24 pages enter flight.
+        let mut bounded_records = Records::new();
+        let mut released = false;
+        let driver = async {
+            while let Some(res) = futs.next().await {
+                let recs = res.unwrap();
+                bounded_records.extend(recs.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        };
+        let controller = async {
+            while gated_spy.inflight.load(Ordering::SeqCst) < 24 {
+                tokio::task::yield_now().await;
+            }
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+                assert!(
+                    gated_spy.max_inflight.load(Ordering::SeqCst) <= 24,
+                    "Stage B concurrency exceeded budget 24"
+                );
+            }
+            released = true;
+            loop {
+                if gated_spy.calls.load(Ordering::SeqCst) == shard_tasks * pages_per_shard {
+                    break;
+                }
+                release.notify_waiters();
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::join!(driver, controller);
+        assert!(released);
+
+        assert_eq!(gated_spy.max_inflight.load(Ordering::SeqCst), 24);
+        assert_eq!(stats.pages.load(Ordering::Relaxed), 36);
+        assert!(stats.waits.load(Ordering::Relaxed) >= 12);
+        assert_eq!(bounded_records, baseline_records);
+        assert_eq!(ws.reserved_bytes(), 0);
     }
 }

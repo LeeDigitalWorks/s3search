@@ -1926,21 +1926,28 @@ impl EnvelopeCodec {
             return Err(Error::Dependency("decryption deadline exceeded".into()));
         }
         let raw = match self.cpu.clone().try_acquire_owned() {
-            Ok(permit) => permit,
+            Ok(permit) => {
+                s3v_query::snapshot::record_active_cpu_queue_wait(Duration::ZERO);
+                permit
+            }
             Err(_) if deadline <= tokio::time::Instant::now() => {
                 return Err(Error::Capacity("decryption CPU tasks".into()));
             }
-            Err(_) => tokio::time::timeout_at(
-                deadline,
-                s3v_query::snapshot::checkpoint_cpu_trace::acquire(
-                    self.cpu.clone(),
-                    "decrypt",
-                    s3v_objstore::cpu_owner_label,
-                ),
-            )
-            .await
-            .map_err(|_| Error::Capacity("decryption CPU tasks".into()))?
-            .map_err(|_| Error::Dependency("decryption CPU queue closed".into()))?,
+            Err(_) => {
+                let wait_started = tokio::time::Instant::now();
+                let res = tokio::time::timeout_at(
+                    deadline,
+                    s3v_query::snapshot::checkpoint_cpu_trace::acquire(
+                        self.cpu.clone(),
+                        "decrypt",
+                        s3v_objstore::cpu_owner_label,
+                    ),
+                )
+                .await;
+                s3v_query::snapshot::record_active_cpu_queue_wait(wait_started.elapsed());
+                res.map_err(|_| Error::Capacity("decryption CPU tasks".into()))?
+                    .map_err(|_| Error::Dependency("decryption CPU queue closed".into()))?
+            }
         };
         Ok(s3v_query::snapshot::checkpoint_cpu_trace::Permit::track(
             raw,

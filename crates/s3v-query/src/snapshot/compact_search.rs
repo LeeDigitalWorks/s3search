@@ -138,7 +138,9 @@ struct GlobalRerankInner {
     pending_count: usize,
     left_count: usize,
     submitted_count: usize,
+    quorum_ready_at: Option<tokio::time::Instant>,
     quorum_deadline: Option<tokio::time::Instant>,
+    quorum_deadline_triggered: bool,
     quorum_watermark: Option<QuorumWatermark>,
     skip_pruning: bool,
     selection: Option<Vec<GlobalRerankSelection>>,
@@ -270,7 +272,9 @@ impl GlobalRerankCoordinator {
                 pending_count: expected_shards,
                 left_count: 0,
                 submitted_count: 0,
+                quorum_ready_at: None,
                 quorum_deadline: None,
+                quorum_deadline_triggered: false,
                 quorum_watermark: None,
                 skip_pruning: (expected_shards <= 1 && !has_cutoff) || global_budget == 0,
                 selection: None,
@@ -299,7 +303,11 @@ impl GlobalRerankCoordinator {
         }
         let quorum = Self::effective_quorum(inner.slots.len(), inner.left_count);
         if quorum > 0 && inner.submitted_count >= quorum {
-            inner.quorum_deadline = tokio::time::Instant::now().checked_add(self.quorum_grace);
+            let now = tokio::time::Instant::now();
+            if inner.quorum_ready_at.is_none() {
+                inner.quorum_ready_at = Some(now);
+            }
+            inner.quorum_deadline = now.checked_add(self.quorum_grace);
         }
     }
 
@@ -459,6 +467,7 @@ impl GlobalRerankCoordinator {
         }
         inner.selection = Some(selection);
         if is_quorum && let Some(encoding) = expected_encoding {
+            inner.quorum_deadline_triggered = true;
             inner.quorum_watermark = Some(QuorumWatermark {
                 encoding,
                 cutoff_distance,
@@ -566,6 +575,78 @@ impl GlobalRerankCoordinator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.proven_counts.get(slot).copied().unwrap_or(0)
+    }
+
+    /// Monotonic instant when this coordinator first reached quorum readiness, if any.
+    pub fn quorum_ready_at(&self) -> Option<tokio::time::Instant> {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.quorum_ready_at
+    }
+
+    /// Whether the quorum grace timer finalized a watermark ahead of slower wave members.
+    pub fn quorum_deadline_triggered(&self) -> bool {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.quorum_deadline_triggered
+    }
+
+    /// Wait until this coordinator either completes all slots or finalizes a quorum watermark.
+    /// Returns `true` when quorum watermark fired with pending stragglers still running.
+    pub async fn wait_quorum_or_done(&self) -> bool {
+        loop {
+            let (deadline, notified) = {
+                let inner = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if inner.pending_count == 0 {
+                    return false;
+                }
+                if inner.quorum_watermark.is_some() {
+                    return true;
+                }
+                (inner.quorum_deadline, self.notify.notified())
+            };
+            match deadline {
+                Some(until) => {
+                    tokio::select! {
+                        () = notified => {}
+                        () = tokio::time::sleep_until(until) => {
+                            let mut finalize_notify = false;
+                            {
+                                let mut inner = self
+                                    .inner
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if inner.pending_count > 0
+                                    && inner.selection.is_none()
+                                    && !inner.skip_pruning
+                                    && inner.quorum_deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
+                                {
+                                    Self::finalize_locked(
+                                        &mut inner,
+                                        self.global_budget,
+                                        self.cutoff.as_deref(),
+                                        self.preserve_cutoff_ties,
+                                        true,
+                                    );
+                                    finalize_notify = true;
+                                }
+                            }
+                            if finalize_notify {
+                                self.notify.notify_waiters();
+                            }
+                        }
+                    }
+                }
+                None => notified.await,
+            }
+        }
     }
 
     /// Submit one shard's candidate distances and filter certainty states and wait until all

@@ -108,8 +108,9 @@ pub use read_cache::{CacheScope, CheckpointKey, TrackedArc};
 #[cfg(test)]
 pub(in crate::snapshot) use read_cache::{READ_CACHE_STRIPES, cache_stripe_index};
 pub use route_plan::{
-    FilteredQueryPlan, QueryRouteChoiceReason, QueryRouteDecision, QueryRouteEstimate,
-    plan_filtered_query,
+    CostModelEstimate, FilteredPlanOverride, FilteredQueryPlan, QueryRouteChoiceReason,
+    QueryRouteDecision, QueryRouteEstimate, active_filtered_plan_override, plan_filtered_query,
+    with_filtered_plan_override,
 };
 pub use route_work::{QueryRouteActual, QueryRouteWork};
 pub use wal_batch_budget::{
@@ -121,14 +122,15 @@ pub(in crate::snapshot) use wal_replay::{
     read_cpu_permit,
 };
 pub use wal_replay::{
-    MaterializationTiming, ReplayWorkerTiming, WalRetentionTiming, checkpoint_tail,
+    MaterializationTiming, QueueDelayEwma, ReplayWorkerTiming, WalRetentionTiming, checkpoint_tail,
     materialize_checkpoint_input, materialize_original_snapshot, materialize_vector_keys,
     materialize_vector_page, materialize_vector_snapshot, materialized_read_cpu_permit,
-    with_materialized_read_cpu_wait,
+    record_active_cpu_queue_wait, with_cpu_queue_delay_ewma, with_materialized_read_cpu_wait,
 };
 pub use winner_materialization::{
-    AuthenticatedRerankPage, DeferredCentroidSearch, RerankedHit, SearchOutput, VerifiedRerankRow,
-    dedup_and_select_top_reranked_hits, materialize_reranked_hits,
+    AuthenticatedRerankPage, DeferredCentroidSearch, RerankedHit, SearchOutput, StageBPageStats,
+    VerifiedRerankRow, dedup_and_select_top_reranked_hits, materialize_reranked_hits,
+    materialize_reranked_hits_with_page_budget,
 };
 
 pub struct SnapshotRecords {

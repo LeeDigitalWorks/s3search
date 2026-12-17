@@ -1861,21 +1861,28 @@ async fn decode_candidate_batch_with_cpu_hook(
         None
     };
     let raw_permit = match budget.shared.clone().try_acquire_owned() {
-        Ok(permit) => permit,
+        Ok(permit) => {
+            s3v_query::snapshot::record_active_cpu_queue_wait(std::time::Duration::ZERO);
+            permit
+        }
         Err(_) if budget.wait.is_zero() => {
             return Err(QueryError::Capacity("CPU operations".into()));
         }
-        Err(_) => tokio::time::timeout(
-            budget.wait,
-            s3v_query::snapshot::checkpoint_cpu_trace::acquire(
-                budget.shared,
-                "candidate_decode",
-                s3v_objstore::cpu_owner_label,
-            ),
-        )
-        .await
-        .map_err(|_| QueryError::Capacity("CPU operations".into()))?
-        .map_err(|_| QueryError::Capacity("CPU operations".into()))?,
+        Err(_) => {
+            let wait_started = tokio::time::Instant::now();
+            let res = tokio::time::timeout(
+                budget.wait,
+                s3v_query::snapshot::checkpoint_cpu_trace::acquire(
+                    budget.shared,
+                    "candidate_decode",
+                    s3v_objstore::cpu_owner_label,
+                ),
+            )
+            .await;
+            s3v_query::snapshot::record_active_cpu_queue_wait(wait_started.elapsed());
+            res.map_err(|_| QueryError::Capacity("CPU operations".into()))?
+                .map_err(|_| QueryError::Capacity("CPU operations".into()))?
+        }
     };
     let permit = s3v_query::snapshot::checkpoint_cpu_trace::Permit::track(
         raw_permit,

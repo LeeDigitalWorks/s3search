@@ -6,7 +6,8 @@ use super::{
 pub(super) const READER_PIN_LOCK_WAIT: &str = "publication_lock_wait";
 pub(super) const READER_PIN_ROOT_UPDATE: &str = "root_update";
 use prometheus::{
-    HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts,
+    Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
+    Registry,
     core::{Collector, Desc},
     proto::MetricFamily,
 };
@@ -16,7 +17,7 @@ use s3v_objstore::{
     ImmutableIoBudget, ImmutableIoWaitOutcome,
 };
 use s3v_query::snapshot::{
-    SharedAnnQueryWorkspaceBudget, SharedDecodedValueBudget, SnapshotCacheStats,
+    QueryRouteDecision, SharedAnnQueryWorkspaceBudget, SharedDecodedValueBudget, SnapshotCacheStats,
 };
 use std::{
     sync::{Arc, RwLock},
@@ -815,5 +816,207 @@ impl ReaderPinObserver for Metrics {
                 .with_label_values(&[label, phase])
                 .observe(elapsed.as_secs_f64());
         }
+    }
+}
+
+pub(super) struct ShardedQueryTelemetry {
+    admission_wait: Histogram,
+    plan: Histogram,
+    wave_quorum_gap: Histogram,
+    slowest_shard: Histogram,
+    stage_b_merge: Histogram,
+    stage_b_page_wait: Histogram,
+    coordinated_wave: IntCounter,
+    uncoordinated_scatter: IntCounter,
+    quorum_watermark: IntCounter,
+    wave_overlap: IntCounter,
+    stage_b_page_waits: IntCounter,
+    stage_b_batches: IntCounter,
+    probed_shards: IntCounter,
+    stage_b_tasks: IntCounter,
+    stage_b_pages: IntCounter,
+    pruned_contexts: IntCounter,
+    wave_fanout: Histogram,
+    route_shadow: IntCounterVec,
+}
+
+impl ShardedQueryTelemetry {
+    pub(super) fn new(registry: &Registry) -> Self {
+        let stage_duration = HistogramVec::new(
+            HistogramOpts::new(
+                "s3search_sharded_stage_duration_seconds",
+                "Latency breakdown across sharded query coordination and Stage B merge phases.",
+            )
+            .buckets(vec![
+                0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
+                5.0, 10.0,
+            ]),
+            &["stage"],
+        )
+        .expect("static sharded stage duration descriptor");
+        registry
+            .register(Box::new(stage_duration.clone()))
+            .expect("unique metric");
+        let admission_wait = stage_duration.with_label_values(&["admission_wait"]);
+        let plan = stage_duration.with_label_values(&["plan"]);
+        let wave_quorum_gap = stage_duration.with_label_values(&["wave_quorum_gap"]);
+        let slowest_shard = stage_duration.with_label_values(&["slowest_shard"]);
+        let stage_b_merge = stage_duration.with_label_values(&["stage_b_merge"]);
+        let stage_b_page_wait = stage_duration.with_label_values(&["stage_b_page_wait"]);
+
+        let stage_events = IntCounterVec::new(
+            Opts::new(
+                "s3search_sharded_stage_events_total",
+                "Sharded query coordination and Stage B scheduling event counters.",
+            ),
+            &["stage"],
+        )
+        .expect("static sharded stage events descriptor");
+        registry
+            .register(Box::new(stage_events.clone()))
+            .expect("unique metric");
+        let coordinated_wave = stage_events.with_label_values(&["coordinated_wave"]);
+        let uncoordinated_scatter = stage_events.with_label_values(&["uncoordinated_scatter"]);
+        let quorum_watermark = stage_events.with_label_values(&["quorum_watermark"]);
+        let wave_overlap = stage_events.with_label_values(&["wave_overlap"]);
+        let stage_b_page_waits = stage_events.with_label_values(&["stage_b_page_wait"]);
+        let stage_b_batches = stage_events.with_label_values(&["stage_b_batch"]);
+
+        let fanout_shards = IntCounterVec::new(
+            Opts::new(
+                "s3search_sharded_fanout_shards_total",
+                "Shard and Stage B page work items processed or pruned across sharded queries.",
+            ),
+            &["kind"],
+        )
+        .expect("static sharded fanout shards descriptor");
+        registry
+            .register(Box::new(fanout_shards.clone()))
+            .expect("unique metric");
+        let probed_shards = fanout_shards.with_label_values(&["probed"]);
+        let stage_b_tasks = fanout_shards.with_label_values(&["stage_b_tasks"]);
+        let stage_b_pages = fanout_shards.with_label_values(&["stage_b_pages"]);
+        let pruned_contexts = fanout_shards.with_label_values(&["pruned_contexts"]);
+
+        let wave_fanout = Histogram::with_opts(
+            HistogramOpts::new(
+                "s3search_sharded_wave_fanout",
+                "Admitted shard wave widths dispatched per sharded probe step.",
+            )
+            .buckets(vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0]),
+        )
+        .expect("static sharded wave fanout descriptor");
+        registry
+            .register(Box::new(wave_fanout.clone()))
+            .expect("unique metric");
+
+        let route_shadow = IntCounterVec::new(
+            Opts::new(
+                "s3search_query_route_shadow_total",
+                "Shadow cost-model route proposals compared against actual planner route decisions.",
+            ),
+            &["actual", "proposed"],
+        )
+        .expect("static shadow query route descriptor");
+        for actual in QueryRouteDecision::LABELS {
+            for proposed in QueryRouteDecision::LABELS {
+                route_shadow.with_label_values(&[actual, proposed]);
+            }
+        }
+        registry
+            .register(Box::new(route_shadow.clone()))
+            .expect("unique metric");
+
+        Self {
+            admission_wait,
+            plan,
+            wave_quorum_gap,
+            slowest_shard,
+            stage_b_merge,
+            stage_b_page_wait,
+            coordinated_wave,
+            uncoordinated_scatter,
+            quorum_watermark,
+            wave_overlap,
+            stage_b_page_waits,
+            stage_b_batches,
+            probed_shards,
+            stage_b_tasks,
+            stage_b_pages,
+            pruned_contexts,
+            wave_fanout,
+            route_shadow,
+        }
+    }
+
+    pub(super) fn observe_admission_wait(&self, wait: Duration) {
+        self.admission_wait.observe(wait.as_secs_f64());
+    }
+
+    pub(super) fn observe_plan(&self, elapsed: Duration) {
+        self.plan.observe(elapsed.as_secs_f64());
+    }
+
+    pub(super) fn observe_wave(
+        &self,
+        coordinated: bool,
+        width: usize,
+        slowest_shard: Duration,
+        quorum_gap: Option<Duration>,
+        quorum_triggered: bool,
+    ) {
+        if coordinated {
+            self.coordinated_wave.inc();
+        } else {
+            self.uncoordinated_scatter.inc();
+        }
+        self.wave_fanout.observe(width as f64);
+        self.probed_shards.inc_by(width as u64);
+        self.slowest_shard.observe(slowest_shard.as_secs_f64());
+        if let Some(gap) = quorum_gap {
+            self.wave_quorum_gap.observe(gap.as_secs_f64());
+        }
+        if quorum_triggered {
+            self.quorum_watermark.inc();
+        }
+    }
+
+    pub(super) fn observe_wave_overlap(&self) {
+        self.wave_overlap.inc();
+    }
+
+    pub(super) fn observe_stage_b_merge(&self, elapsed: Duration, shard_tasks: usize) {
+        self.stage_b_batches.inc();
+        self.stage_b_merge.observe(elapsed.as_secs_f64());
+        self.stage_b_tasks.inc_by(shard_tasks as u64);
+    }
+
+    pub(super) fn observe_stage_b_page_wait(&self, waits: u64, total_wait: Duration) {
+        if waits == 0 {
+            return;
+        }
+        self.stage_b_page_waits.inc_by(waits);
+        let per_wait_secs = total_wait.as_secs_f64() / (waits as f64);
+        for _ in 0..waits.min(128) {
+            self.stage_b_page_wait.observe(per_wait_secs);
+        }
+    }
+
+    pub(super) fn observe_stage_b_pages(&self, pages: u64) {
+        if pages > 0 {
+            self.stage_b_pages.inc_by(pages);
+        }
+    }
+
+    pub(super) fn observe_pruned_contexts(&self, count: usize) {
+        if count > 0 {
+            self.pruned_contexts.inc_by(count as u64);
+        }
+    }
+
+    pub(super) fn observe_query_route_shadow(&self, actual: &str, proposed: &str) {
+        self.route_shadow
+            .with_label_values(&[actual, proposed])
+            .inc();
     }
 }

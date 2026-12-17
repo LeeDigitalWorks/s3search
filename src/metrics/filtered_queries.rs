@@ -1,10 +1,11 @@
+use super::collectors::ShardedQueryTelemetry;
 use crate::{Error, Result};
 use prometheus::{
     Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, Opts, Registry,
 };
 use s3v_query::snapshot::{
-    FilteredQueryPlan, QueryRouteActual, QueryRouteChoiceReason, QueryRouteDecision,
-    QueryRouteEstimate, QueryRouteWork,
+    CostModelEstimate, FilteredQueryPlan, QueryRouteActual, QueryRouteChoiceReason,
+    QueryRouteDecision, QueryRouteEstimate, QueryRouteWork,
 };
 use serde::Serialize;
 use std::sync::{Arc, RwLock};
@@ -70,6 +71,7 @@ pub struct FilteredQueryReport {
     pub ann_estimate: Option<QueryRouteEstimate>,
     pub decision: Option<QueryRouteDecision>,
     pub reason: Option<QueryRouteChoiceReason>,
+    pub shadow_cost: Option<CostModelEstimate>,
 }
 
 #[doc(hidden)]
@@ -178,7 +180,11 @@ impl FilteredQueryMetrics {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = observer;
     }
 
-    pub(super) fn start(&self, filtered: bool) -> Option<FilteredQueryObservation<'_>> {
+    pub(super) fn start<'a>(
+        &'a self,
+        filtered: bool,
+        sharded_telemetry: &'a ShardedQueryTelemetry,
+    ) -> Option<FilteredQueryObservation<'a>> {
         let observer = self
             .observer
             .read()
@@ -186,6 +192,7 @@ impl FilteredQueryMetrics {
             .clone();
         (filtered || observer.is_some()).then(|| FilteredQueryObservation {
             metrics: self,
+            sharded_telemetry,
             filtered,
             route: FilteredQueryRoute::Unselected,
             work: QueryRouteWork::default(),
@@ -194,6 +201,7 @@ impl FilteredQueryMetrics {
             ann_estimate: None,
             decision: None,
             reason: None,
+            shadow_cost: None,
             finished: false,
         })
     }
@@ -241,6 +249,7 @@ fn route_histogram(registry: &Registry, name: &str, help: &str, buckets: &[f64])
 
 pub(crate) struct FilteredQueryObservation<'a> {
     metrics: &'a FilteredQueryMetrics,
+    sharded_telemetry: &'a ShardedQueryTelemetry,
     filtered: bool,
     route: FilteredQueryRoute,
     work: QueryRouteWork,
@@ -249,6 +258,7 @@ pub(crate) struct FilteredQueryObservation<'a> {
     ann_estimate: Option<QueryRouteEstimate>,
     decision: Option<QueryRouteDecision>,
     reason: Option<QueryRouteChoiceReason>,
+    shadow_cost: Option<CostModelEstimate>,
     finished: bool,
 }
 
@@ -265,11 +275,15 @@ impl FilteredQueryObservation<'_> {
         let decision = plan.decision();
         let reason = plan.reason();
         self.metrics.observe_planner_decision(decision, reason);
+        let proposed = plan.shadow_decision().unwrap_or(decision);
+        self.sharded_telemetry
+            .observe_query_route_shadow(decision.as_str(), proposed.as_str());
         if self.observer.is_some() {
             self.packed_estimate = plan.packed;
             self.ann_estimate = plan.ann;
             self.decision = Some(decision);
             self.reason = Some(reason);
+            self.shadow_cost = plan.shadow_cost;
         }
     }
 
@@ -292,6 +306,7 @@ impl FilteredQueryObservation<'_> {
                 ann_estimate: self.ann_estimate,
                 decision: self.decision,
                 reason: self.reason,
+                shadow_cost: self.shadow_cost,
             });
         }
     }
@@ -450,6 +465,12 @@ mod tests {
         ));
         assert!(text.contains(
             r#"s3search_filtered_query_planner_decisions_total{decision="unfiltered_ann",reason="unfiltered"} 1"#
+        ));
+        assert!(text.contains(
+            r#"s3search_query_route_shadow_total{actual="fallback_safe",proposed="fallback_safe"} 1"#
+        ));
+        assert!(text.contains(
+            r#"s3search_query_route_shadow_total{actual="unfiltered_ann",proposed="unfiltered_ann"} 1"#
         ));
         assert!(!text.contains("secret-tenant-name"));
         assert!(!text.contains("secret-index-name"));

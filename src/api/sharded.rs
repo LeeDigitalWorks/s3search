@@ -20,7 +20,7 @@ use crate::{
     query::{Filter, SearchHit},
 };
 use futures::{FutureExt, StreamExt, TryStreamExt};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 fn lookup_shard_doc<'a>(
     maps: &'a [Arc<BTreeMap<String, VersionedDocument>>],
@@ -797,6 +797,7 @@ impl GlobalRerankPlan {
 }
 
 const STAGE_B_CONCURRENT_SHARDS: usize = 16;
+const STAGE_B_SHARED_PAGE_BUDGET: usize = 24;
 
 struct ShardDeferredContext {
     shard_id: IndexId,
@@ -953,9 +954,9 @@ fn prune_unreferenced_deferred_contexts_from(
     deferred_contexts: &mut [Option<ShardDeferredContext>],
     payloads: &[ShardHitPayload],
     start_slot: usize,
-) {
+) -> usize {
     if start_slot >= deferred_contexts.len() {
-        return;
+        return 0;
     }
     let mut keep = vec![false; deferred_contexts.len() - start_slot];
     for payload in payloads {
@@ -966,18 +967,20 @@ fn prune_unreferenced_deferred_contexts_from(
             *flag = true;
         }
     }
+    let mut pruned = 0usize;
     for (slot, retain) in deferred_contexts[start_slot..].iter_mut().zip(keep) {
-        if !retain {
-            *slot = None;
+        if !retain && slot.take().is_some() {
+            pruned += 1;
         }
     }
+    pruned
 }
 
 fn prune_unreferenced_deferred_contexts(
     deferred_contexts: &mut [Option<ShardDeferredContext>],
     payloads: &[ShardHitPayload],
-) {
-    prune_unreferenced_deferred_contexts_from(deferred_contexts, payloads, 0);
+) -> usize {
+    prune_unreferenced_deferred_contexts_from(deferred_contexts, payloads, 0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -992,7 +995,7 @@ fn fold_and_prune_wave(
     mut stage: Option<&mut VectorReadStage>,
     top_k: usize,
     base_deferred_len: usize,
-) {
+) -> usize {
     for (shard_id, outcome, local_stage, effective_hits) in wave_outcomes {
         if let (Some(dst), Some(src)) = (stage.as_deref_mut(), local_stage) {
             *dst = src;
@@ -1007,11 +1010,311 @@ fn fold_and_prune_wave(
     }
     let current = std::mem::take(merged_payloads);
     *merged_payloads = merge_sharded_hit_payloads(current, top_k);
-    prune_unreferenced_deferred_contexts_from(
+    prune_unreferenced_deferred_contexts_from(deferred_contexts, merged_payloads, base_deferred_len)
+}
+
+type WaveShardResult = (
+    IndexId,
+    EngineVectorOutcome,
+    Option<VectorReadStage>,
+    usize,
+    Duration,
+);
+
+struct InFlightShardState {
+    count: std::sync::atomic::AtomicUsize,
+    notify: tokio::sync::Notify,
+}
+
+impl InFlightShardState {
+    fn new() -> Self {
+        Self {
+            count: std::sync::atomic::AtomicUsize::new(0),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn load(&self) -> usize {
+        self.count.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn add(&self, n: usize) {
+        self.count.fetch_add(n, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+struct InFlightShardGuard(Arc<InFlightShardState>);
+
+impl Drop for InFlightShardGuard {
+    fn drop(&mut self) {
+        self.0
+            .count
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.0.notify.notify_waiters();
+    }
+}
+
+struct ActiveCoordinatedWave<'a> {
+    coordinator: Arc<s3v_query::snapshot::GlobalRerankCoordinator>,
+    fut: futures::future::BoxFuture<'a, Result<Vec<WaveShardResult>>>,
+}
+
+fn spawn_coordinated_wave<'a, T, F>(
+    chunk: Vec<T>,
+    plan: &GlobalRerankPlan,
+    filtered: bool,
+    in_flight: &Arc<InFlightShardState>,
+    run_shard: &F,
+) -> ActiveCoordinatedWave<'a>
+where
+    F: Fn(
+        usize,
+        T,
+        Arc<s3v_query::snapshot::GlobalRerankCoordinator>,
+    ) -> futures::future::BoxFuture<'a, Result<WaveShardResult>>,
+{
+    let coordinator = plan.coordinator(chunk.len(), filtered);
+    in_flight.add(chunk.len());
+    let fut = futures::future::try_join_all(chunk.into_iter().enumerate().map(|(slot, item)| {
+        let coord = Arc::clone(&coordinator);
+        let in_flight = Arc::clone(in_flight);
+        let shard_fut = run_shard(slot, item, coord);
+        async move {
+            let _guard = InFlightShardGuard(in_flight);
+            shard_fut.await
+        }
+        .boxed()
+    }))
+    .boxed();
+    ActiveCoordinatedWave { coordinator, fut }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_coordinated_wave(
+    engine: &Engine,
+    coordinator: &s3v_query::snapshot::GlobalRerankCoordinator,
+    chunk_res: Vec<WaveShardResult>,
+    payloads: &mut Vec<ShardHitPayload>,
+    deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
+    scanned: &mut u64,
+    effective_raw_hits: &mut usize,
+    stage: Option<&mut VectorReadStage>,
+    top_k: usize,
+    base_deferred_len: usize,
+) {
+    let wave_finished = tokio::time::Instant::now();
+    let slowest_shard = chunk_res
+        .iter()
+        .map(|(_, _, _, _, elapsed)| *elapsed)
+        .max()
+        .unwrap_or(Duration::ZERO);
+    let quorum_gap = coordinator
+        .quorum_ready_at()
+        .map(|ready| wave_finished.saturating_duration_since(ready));
+    engine.metrics().observe_sharded_wave(
+        true,
+        chunk_res.len(),
+        slowest_shard,
+        quorum_gap,
+        coordinator.quorum_deadline_triggered(),
+    );
+    let pruned = fold_and_prune_wave(
+        chunk_res
+            .into_iter()
+            .map(|(id, out, st, hits, _)| (id, out, st, hits)),
+        payloads,
         deferred_contexts,
-        merged_payloads,
+        scanned,
+        effective_raw_hits,
+        stage,
+        top_k,
         base_deferred_len,
     );
+    engine.metrics().observe_sharded_pruned_contexts(pruned);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_coordinated_waves<'a, T, F>(
+    engine: &Engine,
+    targets: Vec<T>,
+    plan: &GlobalRerankPlan,
+    filtered: bool,
+    enforces_per_shard_ops: bool,
+    payloads: &mut Vec<ShardHitPayload>,
+    deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
+    scanned: &mut u64,
+    effective_raw_hits: &mut usize,
+    mut stage: Option<&mut VectorReadStage>,
+    top_k: usize,
+    base_deferred_len: usize,
+    run_shard: F,
+) -> Result<()>
+where
+    F: Fn(
+        usize,
+        T,
+        Arc<s3v_query::snapshot::GlobalRerankCoordinator>,
+    ) -> futures::future::BoxFuture<'a, Result<WaveShardResult>>,
+{
+    let mut admission =
+        super::wave_policy::WaveAdmission::new(plan.chunk_width, filtered, enforces_per_shard_ops);
+    let overlap_enabled = engine.bounded_wave_overlap_enabled() && plan.chunk_width > 1;
+    let in_flight = Arc::new(InFlightShardState::new());
+    let mut iter = targets.into_iter();
+    let mut front: Option<ActiveCoordinatedWave<'a>> = None;
+    let mut back: Option<ActiveCoordinatedWave<'a>> = None;
+
+    loop {
+        if front.is_none() {
+            if let Some(b) = back.take() {
+                front = Some(b);
+            } else if iter.len() > 0 {
+                let width = admission.admitted_width(iter.len(), engine.wave_pressure());
+                let chunk: Vec<T> = iter.by_ref().take(width).collect();
+                front = Some(spawn_coordinated_wave(
+                    chunk, plan, filtered, &in_flight, &run_shard,
+                ));
+            } else {
+                break;
+            }
+        }
+
+        let mut active = front.take().expect("front wave initialized");
+        if back.is_none() && overlap_enabled && iter.len() > 0 {
+            let coord = Arc::clone(&active.coordinator);
+            let mut finished_chunk: Option<Vec<WaveShardResult>> = None;
+            let mut quorum_ready = false;
+            let max_stragglers = (plan.chunk_width / 4).max(1);
+            loop {
+                if !quorum_ready {
+                    tokio::select! {
+                        biased;
+                        res = &mut active.fut => {
+                            finished_chunk = Some(res?);
+                            break;
+                        }
+                        _ = coord.wait_quorum_or_done() => {
+                            quorum_ready = true;
+                        }
+                    }
+                } else {
+                    let notified = in_flight.notify.notified();
+                    let currently_active = in_flight.load();
+                    if currently_active > 0 && currently_active <= max_stragglers {
+                        let pressure = engine.wave_pressure();
+                        let ws_healthy = pressure.workspace_limit_bytes == 0
+                            || pressure.workspace_headroom_bytes.saturating_mul(2)
+                                >= pressure.workspace_limit_bytes;
+                        if ws_healthy {
+                            let budget_width = admission.admitted_width(
+                                iter.len().saturating_add(currently_active),
+                                pressure,
+                            );
+                            let overlap_width = budget_width
+                                .saturating_sub(currently_active)
+                                .min(iter.len());
+                            if overlap_width > 0 {
+                                let chunk: Vec<T> = iter.by_ref().take(overlap_width).collect();
+                                engine.metrics().observe_sharded_wave_overlap();
+                                back = Some(spawn_coordinated_wave(
+                                    chunk, plan, filtered, &in_flight, &run_shard,
+                                ));
+                            }
+                        }
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        res = &mut active.fut => {
+                            finished_chunk = Some(res?);
+                            break;
+                        }
+                        () = notified => {}
+                    }
+                }
+            }
+            if let Some(chunk_res) = finished_chunk {
+                finish_coordinated_wave(
+                    engine,
+                    &active.coordinator,
+                    chunk_res,
+                    payloads,
+                    deferred_contexts,
+                    scanned,
+                    effective_raw_hits,
+                    stage.as_deref_mut(),
+                    top_k,
+                    base_deferred_len,
+                );
+                continue;
+            }
+        }
+
+        if let Some(mut next_wave) = back.take() {
+            tokio::select! {
+                biased;
+                res = &mut active.fut => {
+                    let chunk_res = res?;
+                    finish_coordinated_wave(
+                        engine,
+                        &active.coordinator,
+                        chunk_res,
+                        payloads,
+                        deferred_contexts,
+                        scanned,
+                        effective_raw_hits,
+                        stage.as_deref_mut(),
+                        top_k,
+                        base_deferred_len,
+                    );
+                    front = Some(next_wave);
+                }
+                res = &mut next_wave.fut => {
+                    let back_res = res?;
+                    let front_res = active.fut.await?;
+                    finish_coordinated_wave(
+                        engine,
+                        &active.coordinator,
+                        front_res,
+                        payloads,
+                        deferred_contexts,
+                        scanned,
+                        effective_raw_hits,
+                        stage.as_deref_mut(),
+                        top_k,
+                        base_deferred_len,
+                    );
+                    finish_coordinated_wave(
+                        engine,
+                        &next_wave.coordinator,
+                        back_res,
+                        payloads,
+                        deferred_contexts,
+                        scanned,
+                        effective_raw_hits,
+                        stage.as_deref_mut(),
+                        top_k,
+                        base_deferred_len,
+                    );
+                }
+            }
+        } else {
+            let chunk_res = active.fut.await?;
+            finish_coordinated_wave(
+                engine,
+                &active.coordinator,
+                chunk_res,
+                payloads,
+                deferred_contexts,
+                scanned,
+                effective_raw_hits,
+                stage.as_deref_mut(),
+                top_k,
+                base_deferred_len,
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn materialize_merged_winners(
@@ -1021,8 +1324,12 @@ async fn materialize_merged_winners(
     need_docs: bool,
     deadline: tokio::time::Instant,
 ) -> Result<(Vec<SearchHit>, BTreeMap<String, VersionedDocument>)> {
+    let merge_started = std::time::Instant::now();
     if payloads.is_empty() {
         deferred_contexts.clear();
+        engine
+            .metrics()
+            .observe_sharded_stage_b_merge(merge_started.elapsed(), 0);
         return Ok((Vec::new(), BTreeMap::new()));
     }
     if !need_docs || s3v_query::snapshot::skip_matched_records() {
@@ -1031,6 +1338,9 @@ async fn materialize_merged_winners(
             .into_iter()
             .map(ShardHitPayload::into_search_hit)
             .collect();
+        engine
+            .metrics()
+            .observe_sharded_stage_b_merge(merge_started.elapsed(), 0);
         return Ok((hits, BTreeMap::new()));
     }
 
@@ -1056,6 +1366,9 @@ async fn materialize_merged_winners(
 
     if by_shard.is_empty() {
         deferred_contexts.clear();
+        engine
+            .metrics()
+            .observe_sharded_stage_b_merge(merge_started.elapsed(), 0);
         return Ok((hits, records));
     }
 
@@ -1067,22 +1380,31 @@ async fn materialize_merged_winners(
             .ok_or_else(|| Error::Corrupt("deferred shard context missing".into()))?;
         tasks.push((ctx, winners));
     }
+    let task_count = tasks.len();
     // Release any ProtectedViews for shards without surviving winners before Stage B reads.
     deferred_contexts.clear();
 
-    let mut stream = futures::stream::iter(tasks.into_iter().map(|(ctx, winners)| async move {
-        let materialized = engine
-            .materialize_deferred_shard_winners(
-                &ctx.shard_id,
-                &ctx.snapshot,
-                ctx.view.as_deref(),
-                &winners,
-                deadline,
-            )
-            .await?;
-        drop(winners);
-        drop(ctx);
-        Ok::<_, Error>(materialized)
+    let page_budget = Arc::new(tokio::sync::Semaphore::new(STAGE_B_SHARED_PAGE_BUDGET));
+    let page_stats = Arc::new(s3v_query::snapshot::StageBPageStats::default());
+    let mut stream = futures::stream::iter(tasks.into_iter().map(|(ctx, winners)| {
+        let page_budget = Arc::clone(&page_budget);
+        let page_stats = Arc::clone(&page_stats);
+        async move {
+            let materialized = engine
+                .materialize_deferred_shard_winners_with_page_budget(
+                    &ctx.shard_id,
+                    &ctx.snapshot,
+                    ctx.view.as_deref(),
+                    &winners,
+                    deadline,
+                    Some(&page_budget),
+                    Some(&page_stats),
+                )
+                .await?;
+            drop(winners);
+            drop(ctx);
+            Ok::<_, Error>(materialized)
+        }
     }))
     .buffer_unordered(STAGE_B_CONCURRENT_SHARDS);
 
@@ -1097,6 +1419,18 @@ async fn materialize_merged_winners(
         }
     }
 
+    let pages = page_stats.pages.load(std::sync::atomic::Ordering::Relaxed);
+    let waits = page_stats.waits.load(std::sync::atomic::Ordering::Relaxed);
+    let wait_ns = page_stats
+        .wait_ns
+        .load(std::sync::atomic::Ordering::Relaxed);
+    engine.metrics().observe_sharded_stage_b_pages(pages);
+    engine
+        .metrics()
+        .observe_sharded_stage_b_page_waits(waits, Duration::from_nanos(wait_ns));
+    engine
+        .metrics()
+        .observe_sharded_stage_b_merge(merge_started.elapsed(), task_count);
     Ok((hits, records))
 }
 
@@ -1125,63 +1459,63 @@ async fn probe_vector_shards(
         let filtered = filter.is_some();
         let plan = GlobalRerankPlan::new(engine, target_len, top_k, filtered);
         let per_shard_gather = plan.per_shard_gather;
-        let mut admission =
-            super::wave_policy::WaveAdmission::new(plan.chunk_width, filtered, true);
-        let mut iter = targets.into_iter();
-        while iter.len() > 0 {
-            let width = admission.admitted_width(iter.len(), engine.wave_pressure());
-            let chunk: Vec<IndexId> = iter.by_ref().take(width).collect();
-            let coordinator = plan.coordinator(chunk.len(), filtered);
-            let chunk_res = futures::future::try_join_all(chunk.into_iter().enumerate().map(
-                |(slot, shard_id)| {
-                    let coordinator = Arc::clone(&coordinator);
-                    async move {
-                        let mut local_stage = VectorReadStage::default();
-                        let query_fut = engine
-                            .query_vector_documents_deferred(
-                                principal,
-                                &shard_id,
-                                vector,
-                                top_k,
-                                filter,
-                                Some(deadline),
-                                &mut local_stage,
-                            )
-                            .boxed();
-                        let outcome = s3v_query::snapshot::with_compact_rerank_override(
-                            per_shard_gather,
-                            s3v_query::snapshot::with_global_rerank_shard(
-                                Arc::clone(&coordinator),
-                                slot,
-                                query_fut,
-                            ),
+        run_coordinated_waves(
+            engine,
+            targets,
+            &plan,
+            filtered,
+            true,
+            &mut payloads,
+            deferred_contexts,
+            &mut scanned,
+            &mut effective_raw_hits,
+            Some(stage),
+            top_k,
+            base_deferred_len,
+            |slot, shard_id, coordinator| {
+                async move {
+                    let shard_started = std::time::Instant::now();
+                    let mut local_stage = VectorReadStage::default();
+                    let query_fut = engine
+                        .query_vector_documents_deferred(
+                            principal,
+                            &shard_id,
+                            vector,
+                            top_k,
+                            filter,
+                            Some(deadline),
+                            &mut local_stage,
                         )
-                        .await?;
-                        let effective_hits = outcome_hit_len(&outcome)
-                            .max(coordinator.slot_proven_count(slot).min(top_k));
-                        Ok::<_, Error>((shard_id, outcome, Some(local_stage), effective_hits))
-                    }
-                    .boxed()
-                },
-            ))
-            .boxed()
-            .await?;
-            fold_and_prune_wave(
-                chunk_res,
-                &mut payloads,
-                deferred_contexts,
-                &mut scanned,
-                &mut effective_raw_hits,
-                Some(stage),
-                top_k,
-                base_deferred_len,
-            );
-        }
+                        .boxed();
+                    let outcome = s3v_query::snapshot::with_compact_rerank_override(
+                        per_shard_gather,
+                        s3v_query::snapshot::with_global_rerank_shard(
+                            Arc::clone(&coordinator),
+                            slot,
+                            query_fut,
+                        ),
+                    )
+                    .await?;
+                    let effective_hits = outcome_hit_len(&outcome)
+                        .max(coordinator.slot_proven_count(slot).min(top_k));
+                    Ok::<_, Error>((
+                        shard_id,
+                        outcome,
+                        Some(local_stage),
+                        effective_hits,
+                        shard_started.elapsed(),
+                    ))
+                }
+                .boxed()
+            },
+        )
+        .await?;
     } else {
         let per_shard_rerank =
             sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), targets.len(), top_k);
         let results = futures::stream::iter(targets.into_iter().map(|shard_id| {
             async move {
+                let shard_started = std::time::Instant::now();
                 let mut local_stage = VectorReadStage::default();
                 let query_fut = engine
                     .query_vector_documents_deferred(
@@ -1201,7 +1535,13 @@ async fn probe_vector_shards(
                     None => query_fut.await?,
                 };
                 let effective_hits = outcome_hit_len(&outcome);
-                Ok::<_, Error>((shard_id, outcome, Some(local_stage), effective_hits))
+                Ok::<_, Error>((
+                    shard_id,
+                    outcome,
+                    Some(local_stage),
+                    effective_hits,
+                    shard_started.elapsed(),
+                ))
             }
             .boxed()
         }))
@@ -1209,8 +1549,18 @@ async fn probe_vector_shards(
         .try_collect::<Vec<_>>()
         .boxed()
         .await?;
-        fold_and_prune_wave(
-            results,
+        let slowest_shard = results
+            .iter()
+            .map(|(_, _, _, _, elapsed)| *elapsed)
+            .max()
+            .unwrap_or(Duration::ZERO);
+        engine
+            .metrics()
+            .observe_sharded_wave(false, results.len(), slowest_shard, None, false);
+        let pruned = fold_and_prune_wave(
+            results
+                .into_iter()
+                .map(|(id, out, st, hits, _)| (id, out, st, hits)),
             &mut payloads,
             deferred_contexts,
             &mut scanned,
@@ -1219,6 +1569,7 @@ async fn probe_vector_shards(
             top_k,
             base_deferred_len,
         );
+        engine.metrics().observe_sharded_pruned_contexts(pruned);
     }
     Ok(VectorProbeOutcome {
         payloads,
@@ -1247,6 +1598,7 @@ pub(super) async fn query_vectors_sharded(
         return Ok((Vec::new(), BTreeMap::new(), 0));
     }
 
+    let plan_started = std::time::Instant::now();
     let (routed_indices, routed_tree) = if allowed_shards.is_none() {
         resolve_global_tree_routes_with_tree(api, record, vector, filter.is_some()).await?
     } else {
@@ -1256,6 +1608,9 @@ pub(super) async fn query_vectors_sharded(
         Some(routed) => routed.to_vec(),
         None => shard_target_indices(shards.len(), allowed_shards),
     };
+    engine
+        .metrics()
+        .observe_sharded_plan(plan_started.elapsed());
     if initial_indices.is_empty() {
         return Ok((Vec::new(), BTreeMap::new(), 0));
     }
@@ -1296,6 +1651,7 @@ pub(super) async fn query_vectors_sharded(
                     && let Some(routed) = routed_indices.as_deref()
                 {
                     let mut ignored_age = 0u64;
+                    let expand_plan_started = std::time::Instant::now();
                     let mut planner = FilteredExpansionPlanner::new(
                         api,
                         record,
@@ -1310,6 +1666,9 @@ pub(super) async fn query_vectors_sharded(
                         initial_raw_hits,
                     )
                     .await?;
+                    engine
+                        .metrics()
+                        .observe_sharded_plan(expand_plan_started.elapsed());
                     while let Some(batch_indices) = planner.next_batch(&merged_payloads, top_k) {
                         let batch_len = batch_indices.len();
                         let extra = probe_vector_shards(
@@ -1330,10 +1689,11 @@ pub(super) async fn query_vectors_sharded(
                         scanned = scanned.saturating_add(extra.scanned);
                         merged_payloads.extend(extra.payloads);
                         merged_payloads = merge_sharded_hit_payloads(merged_payloads, top_k);
-                        prune_unreferenced_deferred_contexts(
+                        let pruned = prune_unreferenced_deferred_contexts(
                             &mut deferred_contexts,
                             &merged_payloads,
                         );
+                        engine.metrics().observe_sharded_pruned_contexts(pruned);
                         planner.record_round(batch_len, batch_raw_hits);
                     }
                 }
@@ -1484,7 +1844,11 @@ pub(super) async fn select_sharded_query_snapshots_for(
     if targets.is_empty() {
         return Ok((BTreeMap::new(), 0));
     }
+    let admit_started = std::time::Instant::now();
     let _engine_permit = engine.admit_operation()?;
+    engine
+        .metrics()
+        .observe_sharded_admission_wait(admit_started.elapsed());
     let mut stream = futures::stream::iter(targets.into_iter().map(|(idx, shard_id)| async move {
         let (snapshot, age_ms) = engine
             .select_query_snapshot_admitted(principal, &shard_id, consistency)
@@ -1565,63 +1929,63 @@ async fn probe_vector_snapshots(
         let filtered = filter.is_some();
         let plan = GlobalRerankPlan::new(engine, target_len, top_k, filtered);
         let per_shard_gather = plan.per_shard_gather;
-        let mut admission =
-            super::wave_policy::WaveAdmission::new(plan.chunk_width, filtered, false);
-        let mut iter = targets.into_iter();
-        while iter.len() > 0 {
-            let width = admission.admitted_width(iter.len(), engine.wave_pressure());
-            let chunk: Vec<(IndexId, Snapshot)> = iter.by_ref().take(width).collect();
-            let coordinator = plan.coordinator(chunk.len(), filtered);
-            let chunk_res = futures::future::try_join_all(chunk.into_iter().enumerate().map(
-                |(slot, (shard_id, cut))| {
-                    let coordinator = Arc::clone(&coordinator);
-                    async move {
-                        let mut stage = VectorReadStage::default();
-                        let query_fut = engine
-                            .query_vector_documents_deferred_on_snapshot(
-                                &shard_id,
-                                cut,
-                                vector,
-                                top_k,
-                                filter,
-                                Some(deadline),
-                                &mut stage,
-                            )
-                            .boxed();
-                        let outcome = s3v_query::snapshot::with_compact_rerank_override(
-                            per_shard_gather,
-                            s3v_query::snapshot::with_global_rerank_shard(
-                                Arc::clone(&coordinator),
-                                slot,
-                                query_fut,
-                            ),
+        run_coordinated_waves(
+            engine,
+            targets,
+            &plan,
+            filtered,
+            false,
+            &mut payloads,
+            deferred_contexts,
+            &mut scanned_vectors,
+            &mut effective_raw_hits,
+            None,
+            top_k,
+            base_deferred_len,
+            |slot, (shard_id, cut), coordinator| {
+                async move {
+                    let shard_started = std::time::Instant::now();
+                    let mut stage = VectorReadStage::default();
+                    let query_fut = engine
+                        .query_vector_documents_deferred_on_snapshot(
+                            &shard_id,
+                            cut,
+                            vector,
+                            top_k,
+                            filter,
+                            Some(deadline),
+                            &mut stage,
                         )
-                        .await?;
-                        let effective_hits = outcome_hit_len(&outcome)
-                            .max(coordinator.slot_proven_count(slot).min(top_k));
-                        Ok::<_, Error>((shard_id, outcome, None, effective_hits))
-                    }
-                    .boxed()
-                },
-            ))
-            .boxed()
-            .await?;
-            fold_and_prune_wave(
-                chunk_res,
-                &mut payloads,
-                deferred_contexts,
-                &mut scanned_vectors,
-                &mut effective_raw_hits,
-                None,
-                top_k,
-                base_deferred_len,
-            );
-        }
+                        .boxed();
+                    let outcome = s3v_query::snapshot::with_compact_rerank_override(
+                        per_shard_gather,
+                        s3v_query::snapshot::with_global_rerank_shard(
+                            Arc::clone(&coordinator),
+                            slot,
+                            query_fut,
+                        ),
+                    )
+                    .await?;
+                    let effective_hits = outcome_hit_len(&outcome)
+                        .max(coordinator.slot_proven_count(slot).min(top_k));
+                    Ok::<_, Error>((
+                        shard_id,
+                        outcome,
+                        None,
+                        effective_hits,
+                        shard_started.elapsed(),
+                    ))
+                }
+                .boxed()
+            },
+        )
+        .await?;
     } else {
         let per_shard_rerank =
             sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), target_len, top_k);
         let results = futures::stream::iter(targets.into_iter().map(|(shard_id, cut)| {
             async move {
+                let shard_started = std::time::Instant::now();
                 let mut stage = VectorReadStage::default();
                 let query_fut = engine
                     .query_vector_documents_deferred_on_snapshot(
@@ -1641,7 +2005,13 @@ async fn probe_vector_snapshots(
                     None => query_fut.await?,
                 };
                 let effective_hits = outcome_hit_len(&outcome);
-                Ok::<_, Error>((shard_id, outcome, None, effective_hits))
+                Ok::<_, Error>((
+                    shard_id,
+                    outcome,
+                    None,
+                    effective_hits,
+                    shard_started.elapsed(),
+                ))
             }
             .boxed()
         }))
@@ -1649,8 +2019,18 @@ async fn probe_vector_snapshots(
         .try_collect::<Vec<_>>()
         .boxed()
         .await?;
-        fold_and_prune_wave(
-            results,
+        let slowest_shard = results
+            .iter()
+            .map(|(_, _, _, _, elapsed)| *elapsed)
+            .max()
+            .unwrap_or(Duration::ZERO);
+        engine
+            .metrics()
+            .observe_sharded_wave(false, results.len(), slowest_shard, None, false);
+        let pruned = fold_and_prune_wave(
+            results
+                .into_iter()
+                .map(|(id, out, st, hits, _)| (id, out, st, hits)),
             &mut payloads,
             deferred_contexts,
             &mut scanned_vectors,
@@ -1659,6 +2039,7 @@ async fn probe_vector_snapshots(
             top_k,
             base_deferred_len,
         );
+        engine.metrics().observe_sharded_pruned_contexts(pruned);
     }
     Ok(VectorProbeOutcome {
         payloads,
@@ -1801,7 +2182,11 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
                     let initial_probed = targets.len();
                     let mut deferred_contexts = Vec::new();
                     let initial = {
+                        let admit_started = std::time::Instant::now();
                         let _engine_permit = engine.admit_operation()?;
+                        engine
+                            .metrics()
+                            .observe_sharded_admission_wait(admit_started.elapsed());
                         probe_vector_snapshots(
                             engine,
                             targets,
@@ -1823,6 +2208,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
                     if request.filter.is_some()
                         && let Some(routed) = routed_indices.as_deref()
                     {
+                        let expand_plan_started = std::time::Instant::now();
                         let mut planner = FilteredExpansionPlanner::new(
                             api,
                             record,
@@ -1837,6 +2223,9 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
                             initial_raw_hits,
                         )
                         .await?;
+                        engine
+                            .metrics()
+                            .observe_sharded_plan(expand_plan_started.elapsed());
                         while let Some(batch_indices) =
                             planner.next_batch(&merged_payloads, request.top_k)
                         {
@@ -1856,7 +2245,11 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
                                 .map(|(idx, cut)| (shards[idx].clone(), cut))
                                 .collect();
                             let extra = {
+                                let admit_started = std::time::Instant::now();
                                 let _engine_permit = engine.admit_operation()?;
+                                engine
+                                    .metrics()
+                                    .observe_sharded_admission_wait(admit_started.elapsed());
                                 probe_vector_snapshots(
                                     engine,
                                     extra_targets,
@@ -2023,6 +2416,7 @@ pub(super) async fn execute_native_query_sharded(
                 record.schema.dimension,
                 vector,
             ));
+            let plan_started = std::time::Instant::now();
             let (routed_indices, routed_tree) = resolve_global_tree_routes_with_eligibility(
                 api,
                 record,
@@ -2032,6 +2426,9 @@ pub(super) async fn execute_native_query_sharded(
             )
             .await?;
             let initial_indices = shard_target_indices(shard_len, routed_indices.as_deref());
+            engine
+                .metrics()
+                .observe_sharded_plan(plan_started.elapsed());
             let targets: Vec<(IndexId, Snapshot)> = initial_indices
                 .into_iter()
                 .map(|idx| (shards[idx].clone(), snapshots[idx].clone()))
@@ -5706,6 +6103,8 @@ mod tests {
             stage_b_gate_key: Mutex<Option<String>>,
             stage_b_entered: Arc<Notify>,
             stage_b_release: Arc<Notify>,
+            stage_b_inflight: AtomicUsize,
+            stage_b_max_inflight: AtomicUsize,
         }
 
         impl CountingReadStore {
@@ -5721,6 +6120,8 @@ mod tests {
                     stage_b_gate_key: Mutex::new(None),
                     stage_b_entered: Arc::new(Notify::new()),
                     stage_b_release: Arc::new(Notify::new()),
+                    stage_b_inflight: AtomicUsize::new(0),
+                    stage_b_max_inflight: AtomicUsize::new(0),
                 }
             }
 
@@ -5845,7 +6246,13 @@ mod tests {
                         .lock()
                         .unwrap()
                         .push(reference.key.clone());
+                    let active = self.stage_b_inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.stage_b_max_inflight
+                        .fetch_max(active, Ordering::SeqCst);
                     self.maybe_gate_stage_b(&reference.key, ranges).await;
+                    let res = self.inner.get_plaintext_ranges(reference, ranges).await;
+                    self.stage_b_inflight.fetch_sub(1, Ordering::SeqCst);
+                    return res;
                 }
                 self.inner.get_plaintext_ranges(reference, ranges).await
             }
@@ -5865,7 +6272,16 @@ mod tests {
                         .lock()
                         .unwrap()
                         .push(target.reference.key.clone());
+                    let active = self.stage_b_inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.stage_b_max_inflight
+                        .fetch_max(active, Ordering::SeqCst);
                     self.maybe_gate_stage_b(&target.reference.key, ranges).await;
+                    let res = self
+                        .inner
+                        .get_plaintext_ranges_with_descriptor(target, ranges)
+                        .await;
+                    self.stage_b_inflight.fetch_sub(1, Ordering::SeqCst);
+                    return res;
                 }
                 self.inner
                     .get_plaintext_ranges_with_descriptor(target, ranges)
@@ -7891,6 +8307,62 @@ mod tests {
             }
             #[cfg(not(feature = "lexical-search"))]
             let _ = (query_vec, unresolved_filter);
+        }
+
+        #[tokio::test]
+        async fn sharded_stage_b_shared_page_budget_bounds_concurrent_page_reads() {
+            let shard_count = 16usize;
+            let top_k = 32usize;
+            let fixture =
+                setup_cold_encrypted_sharded_fixture("tenant-stage-b-page-budget", shard_count, 32)
+                    .await;
+            let codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let reader_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(codec),
+            )));
+            let limits = EngineLimits {
+                operations: 64,
+                cpu_tasks: 16,
+                background_operations: 4,
+            };
+            let (engine, api) =
+                build_cold_reader_api_with_store(&fixture, Arc::clone(&reader_blobs), limits, 32);
+            let mut query_vec = vec![0.0_f32; fixture.schema.dimension];
+            query_vec[0] = 1.0;
+
+            let body = dispatch_query_vectors(
+                &api,
+                &fixture.principal,
+                serde_json::json!({
+                    "vectorBucketName": "bucket",
+                    "indexName": "idx",
+                    "queryVector": { "float32": query_vec },
+                    "topK": top_k,
+                    "returnDistance": true,
+                    "returnMetadata": true
+                }),
+            )
+            .await;
+            let vectors = body["vectors"].as_array().unwrap();
+            assert_eq!(vectors.len(), top_k);
+            assert!(
+                reader_blobs.stage_b_max_inflight.load(Ordering::SeqCst)
+                    <= STAGE_B_SHARED_PAGE_BUDGET,
+                "Stage B inflight exceeded shared page budget"
+            );
+
+            let metrics_text =
+                String::from_utf8(engine.metrics().encode_for_test().unwrap()).unwrap();
+            assert!(metrics_text.contains(
+                "s3search_sharded_stage_duration_seconds_count{stage=\"stage_b_merge\"} 1"
+            ));
+            assert!(
+                metrics_text
+                    .contains("s3search_sharded_fanout_shards_total{kind=\"stage_b_pages\"}")
+            );
+            assert!(metrics_text.contains(
+                "s3search_sharded_stage_duration_seconds_count{stage=\"wave_quorum_gap\"}"
+            ));
         }
     }
 }

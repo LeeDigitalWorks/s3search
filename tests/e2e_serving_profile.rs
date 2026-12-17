@@ -56,7 +56,9 @@ use s3search::{
         CHUNK_BYTES, EnvelopeCodec, KeyContext, LocalKeyManager, PhysicalReadCostModel,
         PhysicalReadPolicy, PhysicalReadStrategy, SecretKey, VerifiedRangeTarget, inspect_envelope,
     },
-    engine::{Engine, EngineLimits, FilteredQueryRoute, Principal, ReadConsistency},
+    engine::{
+        Engine, EngineLimits, FilteredPlanOverride, FilteredQueryRoute, Principal, ReadConsistency,
+    },
     metadata::object::ObjectMetadata,
     metrics::{
         FilteredQueryReport, FilteredQueryRoute as ExecutedFilterRoute, Metrics, MetricsServer,
@@ -79,7 +81,7 @@ use std::{
     ops::Range,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -1830,8 +1832,129 @@ fn prometheus_cache_bytes_parser_rejects_fractional_overflow_and_missing() {
     );
 }
 
+struct DelayedShardStore {
+    inner: Arc<dyn ObjectStore>,
+    shard_token: String,
+    delay: Duration,
+    enabled: Arc<AtomicBool>,
+}
+
+impl DelayedShardStore {
+    async fn maybe_delay(&self, location: &Path) {
+        if self.enabled.load(Ordering::Relaxed)
+            && location.as_ref().contains(&self.shard_token)
+            && location.as_ref().contains("l1-rerank")
+        {
+            tokio::time::sleep(self.delay).await;
+        }
+    }
+}
+
+impl fmt::Display for DelayedShardStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DelayedShardStore({})", self.shard_token)
+    }
+}
+
+impl fmt::Debug for DelayedShardStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DelayedShardStore({})", self.shard_token)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for DelayedShardStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        if !options.head {
+            self.maybe_delay(location).await;
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        self.maybe_delay(location).await;
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        opts: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}
+
+struct ReplayClusterOptions {
+    engine_operations: usize,
+    bounded_wave_overlap: bool,
+    filtered_plan_override: Option<FilteredPlanOverride>,
+    delayed_shard: Option<(String, Duration, Arc<AtomicBool>)>,
+}
+
+impl Default for ReplayClusterOptions {
+    fn default() -> Self {
+        Self {
+            engine_operations: 1_024,
+            bounded_wave_overlap: true,
+            filtered_plan_override: None,
+            delayed_shard: None,
+        }
+    }
+}
+
 struct BenchCluster {
     server: NativeApiServer,
+    api: Arc<Api>,
     addr: SocketAddr,
     telemetry: Arc<SpacesTelemetry>,
     batch_telemetry: Arc<BatchTelemetry>,
@@ -1864,6 +1987,7 @@ impl BenchCluster {
             None,
             Arc::new(Metrics::default()),
             "e2e-profile-reader",
+            ReplayClusterOptions::default(),
         )
         .await
     }
@@ -1885,6 +2009,7 @@ impl BenchCluster {
             Some(filtered_query_route),
             metrics,
             "e2e-profile-reader",
+            ReplayClusterOptions::default(),
         )
         .await
     }
@@ -1907,6 +2032,30 @@ impl BenchCluster {
             Some(filtered_query_route),
             metrics,
             writer_owner,
+            ReplayClusterOptions::default(),
+        )
+        .await
+    }
+
+    async fn start_with_replay(
+        corpus: &BenchCorpus,
+        spaces_cfg: CalibratedSpacesConfig,
+        opts: &ServingOptions,
+        batch_boundary: usize,
+        filtered_query_route: Option<FilteredQueryRoute>,
+        metrics: Arc<Metrics>,
+        replay: ReplayClusterOptions,
+    ) -> Self {
+        Self::start_inner(
+            corpus,
+            spaces_cfg,
+            opts,
+            batch_boundary,
+            true,
+            filtered_query_route,
+            metrics,
+            "e2e-profile-reader",
+            replay,
         )
         .await
     }
@@ -1921,6 +2070,7 @@ impl BenchCluster {
         filtered_query_route: Option<FilteredQueryRoute>,
         metrics: Arc<Metrics>,
         writer_owner: &str,
+        replay: ReplayClusterOptions,
     ) -> Self {
         let (striped, telemetry) =
             CalibratedSpacesStore::build_striped_from_master(&corpus.master_store, spaces_cfg)
@@ -1933,12 +2083,23 @@ impl BenchCluster {
             .map(|(ord, id)| (id.index.clone(), ord))
             .collect();
         let batch_telemetry = Arc::new(BatchTelemetry::new());
-        let backend: Arc<dyn ObjectStore> = Arc::new(BatchCountingStore {
+        let counting_backend: Arc<dyn ObjectStore> = Arc::new(BatchCountingStore {
             inner: striped,
             shard_ordinals: Arc::new(shard_ordinals),
             batch_boundary,
             telemetry: Arc::clone(&batch_telemetry),
         });
+        let backend: Arc<dyn ObjectStore> =
+            if let Some((shard_token, delay, enabled)) = replay.delayed_shard {
+                Arc::new(DelayedShardStore {
+                    inner: counting_backend,
+                    shard_token,
+                    delay,
+                    enabled,
+                })
+            } else {
+                counting_backend
+            };
         let codec = if opts.dek_cache {
             make_test_codec(true)
         } else {
@@ -1976,7 +2137,7 @@ impl BenchCluster {
             metadata,
             blobs,
             EngineLimits {
-                operations: 1_024,
+                operations: replay.engine_operations.max(8),
                 cpu_tasks: opts.cpu_tasks,
                 background_operations: 8,
             },
@@ -1995,7 +2156,9 @@ impl BenchCluster {
         .with_protected_posting_cpu_wait(Duration::from_secs(5))
         .unwrap()
         .with_protected_ann_reads(opts.protected_ann_reads)
-        .with_global_approx_cutoff_enabled(global_approx_cutoff_enabled);
+        .with_global_approx_cutoff_enabled(global_approx_cutoff_enabled)
+        .with_bounded_wave_overlap(replay.bounded_wave_overlap)
+        .with_filtered_plan_override(replay.filtered_plan_override);
         if let Some(route) = filtered_query_route {
             engine = engine.with_filtered_query_route(route);
         }
@@ -2034,6 +2197,7 @@ impl BenchCluster {
         let addr = server.local_addr();
         Self {
             server,
+            api,
             addr,
             telemetry,
             batch_telemetry,
@@ -2093,6 +2257,22 @@ impl BenchCluster {
 
     async fn shutdown(self) {
         self.server.shutdown().await.unwrap();
+    }
+
+    async fn prometheus_text(&self) -> String {
+        let exporter =
+            MetricsServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&self.metrics))
+                .await
+                .unwrap();
+        let resp = build_http1_client(1)
+            .get(format!("http://{}/metrics", exporter.local_addr()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let text = resp.text().await.unwrap();
+        exporter.shutdown().await.unwrap();
+        text
     }
 }
 
@@ -5760,4 +5940,506 @@ async fn e2e_planner_wal_tail_and_clustered_vs_scattered_parity() {
         "\ne2e_planner_wal_tail_and_clustered_vs_scattered_parity completed in {:.2}s",
         t_total.elapsed().as_secs_f64()
     );
+}
+
+fn parse_prom_metric_value(text: &str, metric_and_labels: &str) -> f64 {
+    let prefix = format!("{metric_and_labels} ");
+    text.lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .unwrap_or(0.0)
+}
+
+async fn run_delayed_shard_query_pass(
+    client: &reqwest::Client,
+    cluster: &BenchCluster,
+    queries: &[QueryCase],
+    include_metadata: bool,
+    consistency: ReadConsistency,
+) -> (QueryLoadResult, Vec<Vec<String>>) {
+    let url = format!("http://{}/v1/namespaces/{NAMESPACE}/query", cluster.addr);
+    let auth = format!("Bearer {BEARER_TOKEN}");
+    cluster.telemetry.reset();
+    cluster.batch_telemetry.reset();
+    let start = Instant::now();
+    let mut latencies_us = Vec::with_capacity(queries.len());
+    let mut hit_lists = Vec::with_capacity(queries.len());
+    let mut ok_count = 0usize;
+    let mut recall_sum = 0.0_f64;
+
+    for q in queries {
+        let body = match consistency {
+            ReadConsistency::Strong => json!({
+                "mode": "vector",
+                "vector": q.vector,
+                "top_k": 10,
+                "consistency": "strong",
+                "include_metadata": include_metadata,
+                "include_vector": false
+            }),
+            ReadConsistency::Eventual { max_staleness_ms } => json!({
+                "mode": "vector",
+                "vector": q.vector,
+                "top_k": 10,
+                "consistency": "eventual",
+                "max_staleness_ms": max_staleness_ms,
+                "include_metadata": include_metadata,
+                "include_vector": false
+            }),
+        };
+        let t0 = Instant::now();
+        let resp = client
+            .post(&url)
+            .header("authorization", auth.as_str())
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&body).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let resp_bytes = resp.bytes().await.unwrap();
+        latencies_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+        let parsed: Value = serde_json::from_slice(&resp_bytes).unwrap();
+        let hits = extract_hit_keys(&resp_bytes);
+        if include_metadata {
+            let arr = parsed["hits"].as_array().unwrap();
+            assert!(!arr.is_empty());
+            assert!(arr.iter().all(|h| h["metadata"].is_object()));
+        }
+        let norm_hits: Vec<String> = hits
+            .iter()
+            .map(|k| normalize_doc_key(k).to_owned())
+            .collect();
+        recall_sum += recall_at_k(&norm_hits, &q.ground_truth_top10);
+        hit_lists.push(hits);
+        ok_count += 1;
+    }
+
+    let elapsed = start.elapsed();
+    let telemetry = cluster.telemetry.snapshot();
+    let _ = cluster.batch_telemetry.snapshot();
+    let result = QueryLoadResult {
+        protocol: HttpProtocol::Http1,
+        ok_count,
+        status_429_count: 0,
+        status_503_count: 0,
+        other_err_count: 0,
+        elapsed,
+        qps: ok_count as f64 / elapsed.as_secs_f64().max(1e-6),
+        latency: summarize_latencies_us(latencies_us),
+        mean_recall_at_10: recall_sum / ok_count.max(1) as f64,
+        telemetry,
+    };
+    (result, hit_lists)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn e2e_delayed_shard_wave_gap_replay() {
+    let _global_bench_lock = lock_global_cache_bench().await;
+    let _mask_guard = GlobalMaskConfigGuard::capture();
+    let eventual = ReadConsistency::Eventual {
+        max_staleness_ms: 30_000,
+    };
+
+    let cfg = BenchSeedConfig {
+        shard_count: 16,
+        dimension: 64,
+        total_vectors: 2_048,
+        l0_clusters: 1,
+        l1_per_l0: 1,
+        target_posting_bytes: 4_096,
+        samples_per_centroid: 16,
+        global_tree_groups: 16,
+        global_tree_multi_assign: 4,
+        shard_concurrency: 16,
+        encoding: BulkEncoding::ExRaBitQ4,
+        columnar_rerank: Some(VectorStoragePrecision::F16),
+        colocated_max_bytes: None,
+        seed: 2026_0961,
+    };
+    let corpus = seed_bench_corpus(&cfg, true, 8).await;
+
+    let opts = ServingOptions {
+        cache_bytes: 128 * 1024 * 1024,
+        cache_packed_pages: false,
+        global_tree_probes: cfg.shard_count,
+        centroid_probes: 1,
+        l0_probes: 1,
+        compact_rerank: Some(16),
+        protected_ann_reads: 64,
+        cpu_tasks: 16,
+        dek_cache: true,
+    };
+    let spaces_cfg = CalibratedSpacesConfig {
+        get_rtt: Duration::from_millis(12),
+        head_rtt: Duration::from_millis(2),
+        put_rtt: Duration::from_millis(12),
+        list_rtt: Duration::from_millis(12),
+        delete_rtt: Duration::from_millis(12),
+        bucket_count: 16,
+        max_concurrent_per_bucket: None,
+        max_rps_per_bucket: None,
+        rps_burst_per_bucket: None,
+    };
+
+    // Pick 8 corpus documents living on shard 0 ("s0__...") so the delayed shard holds the #1 best hit.
+    let shards = corpus.record.effective_shards();
+    let late_shard_id = &shards[0];
+    let late_shard_token = late_shard_id.index.clone();
+    let setup_cluster = BenchCluster::start(&corpus, spaces_cfg.clone(), &opts, 8).await;
+    let principal = Principal::local(TENANT.into()).unwrap();
+    let synthetic_gt_docs: Vec<(String, Vec<f32>)> = corpus
+        .synthetic_docs
+        .iter()
+        .map(|d| (d.key.clone(), d.vector.clone()))
+        .collect();
+    let mut best_queries: Vec<QueryCase> = Vec::with_capacity(8);
+    let mut best_expected_keys: Vec<String> = Vec::with_capacity(8);
+    for doc in &corpus.synthetic_docs {
+        if best_queries.len() == 8 {
+            break;
+        }
+        let probe_body = serde_json::to_vec(&json!({
+            "vectorBucketName": NAMESPACE,
+            "indexName": DEFAULT_INDEX_NAME,
+            "queryVector": { "float32": doc.vector },
+            "topK": 1,
+            "returnDistance": true,
+            "returnMetadata": false
+        }))
+        .unwrap();
+        let probe_resp = setup_cluster
+            .api
+            .dispatch(&principal, "QueryVectors", &probe_body)
+            .await;
+        assert_eq!(probe_resp.status, 200);
+        let raw_key = probe_resp.body["vectors"][0]["key"].as_str().unwrap();
+        if raw_key.starts_with("s0__") {
+            let norm_key = normalize_doc_key(raw_key).to_owned();
+            let gt = brute_force_top_k(&synthetic_gt_docs, &doc.vector, 10);
+            best_queries.push(QueryCase {
+                vector: doc.vector.clone(),
+                ground_truth_top10: gt,
+            });
+            best_expected_keys.push(norm_key);
+        }
+    }
+    assert_eq!(
+        best_queries.len(),
+        8,
+        "expected 8 documents routed to shard 0"
+    );
+    setup_cluster.shutdown().await;
+
+    let client = build_http1_client(1);
+    let delay = Duration::from_millis(65);
+    let modes = [
+        ("single_wave", 64usize, false),
+        ("multi_wave_no_overlap", 8usize, false),
+        ("multi_wave_bounded_overlap", 8usize, true),
+    ];
+
+    println!("\n=== Delayed-Shard Wave-Gap Replay (16 shards, delayed shard 0 holds best hit) ===");
+    println!(
+        "{:<28} | {:<9} | {:>9} | {:>9} | {:>9} | {:>12} | {:>7}",
+        "Variant", "Metadata", "p50", "p99", "recall@10", "quorum_gap", "overlap"
+    );
+    println!("{}", "-".repeat(100));
+
+    for include_metadata in [false, true] {
+        let mut baseline_top1: Vec<String> = Vec::new();
+        let mut no_overlap_p99 = 0.0_f64;
+        let mut overlap_p99 = 0.0_f64;
+
+        for &(label, op_limit, overlap_enabled) in &modes {
+            let delay_active = Arc::new(AtomicBool::new(false));
+            let metrics = Arc::new(Metrics::default());
+            let cluster = BenchCluster::start_with_replay(
+                &corpus,
+                spaces_cfg.clone(),
+                &opts,
+                8,
+                None,
+                Arc::clone(&metrics),
+                ReplayClusterOptions {
+                    engine_operations: op_limit,
+                    bounded_wave_overlap: overlap_enabled,
+                    filtered_plan_override: None,
+                    delayed_shard: Some((
+                        late_shard_token.clone(),
+                        delay,
+                        Arc::clone(&delay_active),
+                    )),
+                },
+            )
+            .await;
+
+            cluster
+                .warm_directory_and_tree(&best_queries[..1], eventual)
+                .await;
+            delay_active.store(true, Ordering::Relaxed);
+
+            let (res, hit_lists) = run_delayed_shard_query_pass(
+                &client,
+                &cluster,
+                &best_queries,
+                include_metadata,
+                eventual,
+            )
+            .await;
+
+            // Also verify coordinated `query_vector_documents_deferred` path (`QueryVectors`)
+            // preserves the delayed shard's #1 best hit with exact (distance, key) ordering.
+            let qv_body = serde_json::to_vec(&json!({
+                "vectorBucketName": NAMESPACE,
+                "indexName": DEFAULT_INDEX_NAME,
+                "queryVector": { "float32": best_queries[0].vector },
+                "topK": 10,
+                "returnDistance": true,
+                "returnMetadata": include_metadata
+            }))
+            .unwrap();
+            let qv_resp = cluster
+                .api
+                .dispatch(&principal, "QueryVectors", &qv_body)
+                .await;
+            assert_eq!(qv_resp.status, 200);
+            let qv_best_key = qv_resp.body["vectors"][0]["key"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(
+                normalize_doc_key(&qv_best_key),
+                best_expected_keys[0].as_str(),
+                "{label} QueryVectors must retain delayed shard's #1 best hit"
+            );
+
+            let prom = cluster.prometheus_text().await;
+            let gap_sum = parse_prom_metric_value(
+                &prom,
+                "s3search_sharded_stage_duration_seconds_sum{stage=\"wave_quorum_gap\"}",
+            );
+            let gap_cnt = parse_prom_metric_value(
+                &prom,
+                "s3search_sharded_stage_duration_seconds_count{stage=\"wave_quorum_gap\"}",
+            );
+            let overlap_cnt = parse_prom_metric_value(
+                &prom,
+                "s3search_sharded_stage_events_total{stage=\"wave_overlap\"}",
+            );
+            let mean_gap_ms = if gap_cnt > 0.0 {
+                (gap_sum / gap_cnt) * 1000.0
+            } else {
+                0.0
+            };
+
+            println!(
+                "{:<28} | {:<9} | {:>7.2}ms | {:>7.2}ms | {:>9.3} | {:>10.2}ms | {:>7.0}",
+                label,
+                include_metadata,
+                res.latency.p50_ms,
+                res.latency.p99_ms,
+                res.mean_recall_at_10,
+                mean_gap_ms,
+                overlap_cnt
+            );
+
+            assert!(
+                gap_cnt > 0.0,
+                "{label} must record wave_quorum_gap telemetry"
+            );
+            let top1_keys: Vec<String> = hit_lists
+                .iter()
+                .map(|hits| normalize_doc_key(&hits[0]).to_owned())
+                .collect();
+            for (idx, expected_key) in best_expected_keys.iter().enumerate() {
+                assert_eq!(
+                    &top1_keys[idx], expected_key,
+                    "{label} metadata={include_metadata} q{idx} lost delayed best hit"
+                );
+            }
+            if label == "single_wave" {
+                baseline_top1 = top1_keys;
+            } else {
+                assert_eq!(top1_keys, baseline_top1);
+            }
+            if label == "multi_wave_no_overlap" {
+                assert_eq!(overlap_cnt, 0.0);
+                no_overlap_p99 = res.latency.p99_ms;
+            }
+            if label == "multi_wave_bounded_overlap" {
+                assert!(
+                    overlap_cnt > 0.0,
+                    "bounded overlap must activate on delayed wave"
+                );
+                overlap_p99 = res.latency.p99_ms;
+            }
+            cluster.shutdown().await;
+        }
+        assert!(
+            overlap_p99 < no_overlap_p99,
+            "metadata={include_metadata}: expected bounded overlap p99 ({overlap_p99:.2}ms) < non-overlapped ({no_overlap_p99:.2}ms)"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn e2e_shadow_planner_override_replay() {
+    let _global_bench_lock = lock_global_cache_bench().await;
+    let _mask_guard = GlobalMaskConfigGuard::capture();
+    let eventual = ReadConsistency::Eventual {
+        max_staleness_ms: 30_000,
+    };
+
+    let cfg = BenchSeedConfig {
+        shard_count: 16,
+        dimension: 64,
+        total_vectors: 2_048,
+        l0_clusters: 2,
+        l1_per_l0: 2,
+        target_posting_bytes: 8_192,
+        samples_per_centroid: 16,
+        global_tree_groups: 16,
+        global_tree_multi_assign: 4,
+        shard_concurrency: 16,
+        encoding: BulkEncoding::ExRaBitQ4,
+        columnar_rerank: Some(VectorStoragePrecision::F16),
+        colocated_max_bytes: None,
+        seed: 2026_0962,
+    };
+    let corpus = seed_bench_corpus(&cfg, true, 8).await;
+
+    let opts = ServingOptions {
+        cache_bytes: 128 * 1024 * 1024,
+        cache_packed_pages: false,
+        global_tree_probes: cfg.shard_count,
+        centroid_probes: 4,
+        l0_probes: 2,
+        compact_rerank: Some(16),
+        protected_ann_reads: 64,
+        cpu_tasks: 16,
+        dek_cache: true,
+    };
+
+    let variants = [
+        ("planner_shadow", None),
+        ("override_exact", Some(FilteredPlanOverride::ForceExact)),
+        ("override_ann", Some(FilteredPlanOverride::ForceAnn)),
+    ];
+
+    println!("\n=== Shadow Cost-Model Planner & Plan Override Replay ===");
+    println!(
+        "{:<14} | {:<15} | {:>9} | {:>8} | {:>8} | {:>8} | {:>8}",
+        "Selectivity", "Variant", "recall@10", "p50", "GETs/q", "Reports", "ShadowN"
+    );
+    println!("{}", "-".repeat(86));
+
+    for fset in corpus
+        .filtered_sets
+        .iter()
+        .filter(|f| matches!(f.label, "10%" | "1% clustered" | "1% scattered" | "0.1%"))
+    {
+        let mut exact_recall = 0.0_f64;
+        let mut ann_recall = 0.0_f64;
+
+        for &(label, override_mode) in &variants {
+            let reports = Arc::new(Mutex::new(Vec::<FilteredQueryReport>::new()));
+            let captured = Arc::clone(&reports);
+            let metrics = Arc::new(Metrics::default());
+            metrics.set_filtered_query_observer(Some(Arc::new(move |report| {
+                captured.lock().unwrap().push(report);
+            })));
+            let cluster = BenchCluster::start_with_replay(
+                &corpus,
+                CalibratedSpacesConfig::spaces_realistic(16, None, None),
+                &opts,
+                cfg.shard_count,
+                Some(FilteredQueryRoute::Planner),
+                Arc::clone(&metrics),
+                ReplayClusterOptions {
+                    filtered_plan_override: override_mode,
+                    ..ReplayClusterOptions::default()
+                },
+            )
+            .await;
+            cluster
+                .warm_directory_and_tree(&fset.queries[..1], eventual)
+                .await;
+            reports.lock().unwrap().clear();
+
+            let n = fset.queries.len();
+            let (res, _) = run_http1_bench_queries(
+                &cluster,
+                &fset.queries,
+                Some(&fset.filter),
+                eventual,
+                1,
+                n,
+                true,
+            )
+            .await;
+            assert_eq!(res.ok_count, n);
+            let taken = std::mem::take(&mut *reports.lock().unwrap());
+            assert!(!taken.is_empty());
+
+            match override_mode {
+                Some(FilteredPlanOverride::ForceExact) => {
+                    assert!(
+                        taken
+                            .iter()
+                            .all(|r| r.route == ExecutedFilterRoute::PackedExact),
+                        "{} ForceExact must execute PackedExact",
+                        fset.label
+                    );
+                    exact_recall = res.mean_recall_at_10;
+                    assert!((exact_recall - 1.0).abs() < 1e-6);
+                }
+                Some(FilteredPlanOverride::ForceAnn) => {
+                    assert!(
+                        taken
+                            .iter()
+                            .all(|r| r.route == ExecutedFilterRoute::FixedAnn),
+                        "{} ForceAnn must execute FixedAnn",
+                        fset.label
+                    );
+                    ann_recall = res.mean_recall_at_10;
+                }
+                None => {
+                    assert!(taken.iter().all(|r| r.decision.is_some()));
+                }
+            }
+
+            let prom = cluster.prometheus_text().await;
+            let mut shadow_total = 0.0_f64;
+            for line in prom.lines() {
+                if line.starts_with("s3search_query_route_shadow_total{")
+                    && let Some((_, val)) = line.rsplit_once(' ')
+                {
+                    shadow_total += val.trim().parse::<f64>().unwrap_or(0.0);
+                }
+            }
+            assert!(
+                shadow_total >= taken.len() as f64,
+                "expected shadow total ({shadow_total}) >= reports ({})",
+                taken.len()
+            );
+
+            println!(
+                "{:<14} | {:<15} | {:>9.3} | {:>6.2}ms | {:>8.1} | {:>8} | {:>8.0}",
+                fset.label,
+                label,
+                res.mean_recall_at_10,
+                res.latency.p50_ms,
+                res.gets_per_query(),
+                taken.len(),
+                shadow_total
+            );
+            cluster.shutdown().await;
+        }
+        assert!(
+            ann_recall >= 0.90 && exact_recall >= ann_recall,
+            "{}: exact={exact_recall:.3} ann={ann_recall:.3}",
+            fset.label
+        );
+    }
 }

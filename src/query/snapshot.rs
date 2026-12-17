@@ -13,7 +13,7 @@ use crate::{
 use s3v_query::snapshot::{self, TextArchiveData};
 pub(crate) use s3v_query::snapshot::{
     DeferredCentroidSearch, ProtectedCheckpointView, ProtectedView, RerankedHit, SearchOutput,
-    skip_matched_records,
+    StageBPageStats, skip_matched_records,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -787,7 +787,8 @@ pub(crate) async fn search_centroid_snapshot_planned_deferred(
     .map_err(Error::from)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) async fn materialize_reranked_hits(
     winners: &[RerankedHit],
     view: Option<&dyn ProtectedCheckpointView>,
@@ -796,14 +797,33 @@ pub(crate) async fn materialize_reranked_hits(
     cursor: u64,
     workspace: &SharedCompactWorkspaceBudget,
 ) -> Result<Arc<Records>> {
+    materialize_reranked_hits_with_page_budget(
+        winners, view, blobs, schema, cursor, workspace, None, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn materialize_reranked_hits_with_page_budget(
+    winners: &[RerankedHit],
+    view: Option<&dyn ProtectedCheckpointView>,
+    blobs: Option<&dyn BlobStore>,
+    schema: &crate::model::IndexSchema,
+    cursor: u64,
+    workspace: &SharedCompactWorkspaceBudget,
+    page_budget: Option<&Arc<Semaphore>>,
+    page_stats: Option<&StageBPageStats>,
+) -> Result<Arc<Records>> {
     let store = blobs.map(RootQueryStore::new);
-    snapshot::materialize_reranked_hits(
+    snapshot::materialize_reranked_hits_with_page_budget(
         winners,
         view,
         store.as_ref().map(|s| s as snapshot::SnapshotReadRef<'_>),
         schema,
         cursor,
         workspace,
+        page_budget,
+        page_stats,
     )
     .await
     .map_err(Error::from)

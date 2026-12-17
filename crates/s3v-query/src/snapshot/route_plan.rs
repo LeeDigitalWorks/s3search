@@ -14,6 +14,91 @@ const PACKED_RESIDENT_SCORE_WORK_LIMIT: u64 = 4_194_304;
 const HIERARCHICAL_RESIDENT_PACKED_PAGE_LIMIT: usize = 4;
 const HIERARCHICAL_RESIDENT_PACKED_ROWS_LIMIT: u64 = 1024;
 
+const COST_COLD_GET_US: u64 = 25_000;
+const COST_COLD_BYTE_DIVISOR: u64 = 32;
+const COST_RESIDENT_PAGE_US: u64 = 80;
+const COST_RANGE_READ_US: u64 = 12_000;
+const COST_SCORE_WORK_DIVISOR: u64 = 4_000;
+
+/// Test/replay override forcing filtered query route selection while keeping shadow planning active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilteredPlanOverride {
+    ForceExact,
+    ForceAnn,
+}
+
+tokio::task_local! {
+    static FILTERED_PLAN_OVERRIDE: FilteredPlanOverride;
+}
+
+/// Scope a [`FilteredPlanOverride`] to `future` for replay/comparison tests.
+#[doc(hidden)]
+pub fn with_filtered_plan_override<F: std::future::Future>(
+    mode: FilteredPlanOverride,
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    FILTERED_PLAN_OVERRIDE.scope(mode, future)
+}
+
+#[doc(hidden)]
+pub fn active_filtered_plan_override() -> Option<FilteredPlanOverride> {
+    FILTERED_PLAN_OVERRIDE.try_with(|mode| *mode).ok()
+}
+
+/// Deterministic shadow cost comparison between packed exact scan and ANN execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct CostModelEstimate {
+    pub packed_cost_us: u64,
+    pub ann_cost_us: u64,
+    pub packed_range_read_cost_us: u64,
+    pub ann_range_read_cost_us: u64,
+    pub proposed: QueryRouteDecision,
+}
+
+impl CostModelEstimate {
+    fn estimate_route_cost_us(est: QueryRouteEstimate, range_read_cost_us: u64) -> u64 {
+        let cold_data_pages = est.cold_gets.min(est.pages);
+        let cold_bytes = if est.pages > 0 {
+            ((est.bytes as u128).saturating_mul(cold_data_pages as u128) / (est.pages as u128))
+                .saturating_add(est.object_bytes.saturating_sub(est.bytes) as u128)
+        } else {
+            est.object_bytes as u128
+        };
+        let cold_get_us = (est.cold_gets as u64).saturating_mul(COST_COLD_GET_US);
+        let cold_xfer_us = (cold_bytes as u64) / COST_COLD_BYTE_DIVISOR;
+        let resident_us = (est.resident_pages as u64).saturating_mul(COST_RESIDENT_PAGE_US);
+        let score_us = est.estimated_score_work / COST_SCORE_WORK_DIVISOR;
+        cold_get_us
+            .saturating_add(cold_xfer_us)
+            .saturating_add(resident_us)
+            .saturating_add(range_read_cost_us)
+            .saturating_add(score_us)
+    }
+
+    pub fn from_estimates(
+        packed: QueryRouteEstimate,
+        ann: QueryRouteEstimate,
+        ann_range_reads: usize,
+    ) -> Self {
+        let packed_range_read_cost_us = 0;
+        let ann_range_read_cost_us = (ann_range_reads as u64).saturating_mul(COST_RANGE_READ_US);
+        let packed_cost_us = Self::estimate_route_cost_us(packed, packed_range_read_cost_us);
+        let ann_cost_us = Self::estimate_route_cost_us(ann, ann_range_read_cost_us);
+        let proposed = if packed.pages == 0 || packed_cost_us <= ann_cost_us {
+            QueryRouteDecision::PackedExact
+        } else {
+            QueryRouteDecision::FilteredAnn
+        };
+        Self {
+            packed_cost_us,
+            ann_cost_us,
+            packed_range_read_cost_us,
+            ann_range_read_cost_us,
+            proposed,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueryRouteDecision {
@@ -87,6 +172,7 @@ pub struct FilteredQueryPlan<'query> {
     pub ann: Option<QueryRouteEstimate>,
     pub decision: QueryRouteDecision,
     pub reason: QueryRouteChoiceReason,
+    pub shadow_cost: Option<CostModelEstimate>,
     #[serde(skip)]
     view: Option<(CheckpointKey, ProtectedView)>,
     #[serde(skip)]
@@ -104,9 +190,16 @@ impl FilteredQueryPlan<'_> {
         self.reason
     }
 
+    pub fn shadow_decision(&self) -> Option<QueryRouteDecision> {
+        self.shadow_cost.map(|cost| cost.proposed)
+    }
+
     /// Prefer packed when the planner selected `PackedExact`, proved packed
     /// cheaper without ranking, or on fallback when `cheaper_packed` holds.
     pub fn prefer_packed(&self) -> bool {
+        if let Some(override_mode) = active_filtered_plan_override() {
+            return matches!(override_mode, FilteredPlanOverride::ForceExact);
+        }
         matches!(self.decision, QueryRouteDecision::PackedExact)
             || self.chosen_without_ranking
             || (matches!(self.decision, QueryRouteDecision::FallbackSafe)
@@ -393,6 +486,39 @@ fn cached_hierarchical_ann_estimate(
     ))
 }
 
+fn compute_shadow_cost(
+    plan: &FilteredQueryPlan<'_>,
+    directory: &dyn ProtectedCheckpointView,
+    top_k: usize,
+) -> Option<CostModelEstimate> {
+    if let (Some(packed), Some(ann)) = (plan.packed, plan.ann) {
+        let range_reads = if (directory.compact_encoding().is_some()
+            || directory.has_hierarchical_l0_centers())
+            && ann.pages > 0
+            && ann.cold_gets > 0
+        {
+            top_k
+                .min(usize::try_from(ann.eligible_rows_upper_bound).unwrap_or(usize::MAX))
+                .clamp(1, ann.pages.clamp(1, 16))
+        } else {
+            0
+        };
+        return Some(CostModelEstimate::from_estimates(packed, ann, range_reads));
+    }
+    if let Some(packed) = plan.packed
+        && packed.pages == 0
+    {
+        return Some(CostModelEstimate {
+            packed_cost_us: CostModelEstimate::estimate_route_cost_us(packed, 0),
+            ann_cost_us: CostModelEstimate::estimate_route_cost_us(packed, 0),
+            packed_range_read_cost_us: 0,
+            ann_range_read_cost_us: 0,
+            proposed: QueryRouteDecision::PackedExact,
+        });
+    }
+    None
+}
+
 /// Inspect only the already bounded, authenticated metadata associated with
 /// the caller's pinned cut. Keep the open directory for the selected reader.
 pub async fn plan_filtered_query<'query>(
@@ -409,6 +535,7 @@ pub async fn plan_filtered_query<'query>(
             ann: None,
             decision: QueryRouteDecision::UnfilteredAnn,
             reason: QueryRouteChoiceReason::Unfiltered,
+            shadow_cost: None,
             view: None,
             chosen_without_ranking: false,
             ranking: None,
@@ -419,6 +546,7 @@ pub async fn plan_filtered_query<'query>(
         ann: None,
         decision: QueryRouteDecision::FallbackSafe,
         reason: QueryRouteChoiceReason::MissingStatsFallback,
+        shadow_cost: None,
         view: None,
         chosen_without_ranking: false,
         ranking: None,
@@ -569,6 +697,7 @@ pub async fn plan_filtered_query<'query>(
         plan.decision = QueryRouteDecision::PackedExact;
         plan.reason = QueryRouteChoiceReason::PackedZeroPages;
         plan.chosen_without_ranking = true;
+        plan.shadow_cost = compute_shadow_cost(&plan, directory.as_ref(), request.top_k);
         plan.view = Some((key, directory));
         return Ok(plan);
     }
@@ -599,6 +728,7 @@ pub async fn plan_filtered_query<'query>(
                 plan.decision = decision;
                 plan.reason = reason;
                 plan.chosen_without_ranking = true;
+                plan.shadow_cost = compute_shadow_cost(&plan, directory.as_ref(), request.top_k);
                 plan.view = Some((key, directory));
                 return Ok(plan);
             }
@@ -612,6 +742,7 @@ pub async fn plan_filtered_query<'query>(
                 QueryRouteChoiceReason::PackedCheaperThanAnn
             };
             plan.chosen_without_ranking = true;
+            plan.shadow_cost = compute_shadow_cost(&plan, directory.as_ref(), request.top_k);
             plan.view = Some((key, directory));
             return Ok(plan);
         }
@@ -637,6 +768,7 @@ pub async fn plan_filtered_query<'query>(
                 QueryRouteChoiceReason::PackedCheaperThanAnn
             };
             plan.chosen_without_ranking = true;
+            plan.shadow_cost = compute_shadow_cost(&plan, directory.as_ref(), request.top_k);
             plan.view = Some((key, directory));
             return Ok(plan);
         }
@@ -708,6 +840,7 @@ pub async fn plan_filtered_query<'query>(
         plan.decision = QueryRouteDecision::FallbackSafe;
         plan.reason = QueryRouteChoiceReason::MissingStatsFallback;
     }
+    plan.shadow_cost = compute_shadow_cost(&plan, directory.as_ref(), request.top_k);
     plan.view = Some((key, directory.clone()));
     Ok(plan)
 }
@@ -837,6 +970,7 @@ mod tests {
                     ann,
                     decision: QueryRouteDecision::FallbackSafe,
                     reason: QueryRouteChoiceReason::MissingStatsFallback,
+                    shadow_cost: None,
                     view: None,
                     chosen_without_ranking: false,
                     ranking: None,
@@ -2811,5 +2945,90 @@ mod tests {
         assert_eq!(packed.estimated_score_work, 12 * 16);
         assert_eq!(plan.decision(), QueryRouteDecision::PackedExact);
         assert!(plan.prefer_packed());
+    }
+
+    #[test]
+    fn cost_model_estimate_weighs_cold_gets_resident_pages_range_reads_and_score_work() {
+        let mk = |pages: usize, resident: usize, cold_gets: usize, bytes: u64, score_work: u64| {
+            QueryRouteEstimate {
+                eligible_rows_upper_bound: score_work / 16,
+                pages,
+                bytes,
+                object_gets: pages,
+                object_bytes: bytes,
+                resident_pages: resident,
+                cold_gets,
+                estimated_score_work: score_work,
+            }
+        };
+
+        // 1. Resident small packed beats cold ANN.
+        let est_resident_packed = CostModelEstimate::from_estimates(
+            mk(4, 4, 0, 64_000, 160_000),
+            mk(4, 0, 4, 64_000, 160_000),
+            2,
+        );
+        assert_eq!(
+            est_resident_packed.proposed,
+            QueryRouteDecision::PackedExact
+        );
+        assert!(est_resident_packed.packed_cost_us < est_resident_packed.ann_cost_us);
+        assert_eq!(est_resident_packed.packed_range_read_cost_us, 0);
+        assert_eq!(
+            est_resident_packed.ann_range_read_cost_us,
+            2 * COST_RANGE_READ_US
+        );
+
+        // 2. Cold 32-page packed loses to cold 2-page ANN despite ANN range reads.
+        let est_cold_ann = CostModelEstimate::from_estimates(
+            mk(32, 0, 32, 512_000, 1_600_000),
+            mk(2, 0, 2, 32_000, 160_000),
+            2,
+        );
+        assert_eq!(est_cold_ann.proposed, QueryRouteDecision::FilteredAnn);
+        assert!(est_cold_ann.ann_cost_us < est_cold_ann.packed_cost_us);
+
+        // 3. Large resident packed with heavy score work loses to resident ANN.
+        let est_work_ann = CostModelEstimate::from_estimates(
+            mk(64, 64, 0, 1_024_000, 40_000_000),
+            mk(2, 2, 0, 32_000, 160_000),
+            0,
+        );
+        assert_eq!(est_work_ann.proposed, QueryRouteDecision::FilteredAnn);
+        assert!(est_work_ann.ann_cost_us < est_work_ann.packed_cost_us);
+    }
+
+    #[tokio::test]
+    async fn filtered_plan_override_forces_exact_or_ann_without_mutating_plan_decision() {
+        let est = QueryRouteEstimate {
+            eligible_rows_upper_bound: 100,
+            pages: 8,
+            bytes: 32_000,
+            object_gets: 8,
+            object_bytes: 32_000,
+            resident_pages: 0,
+            cold_gets: 8,
+            estimated_score_work: 1_600,
+        };
+        let plan = FilteredQueryPlan {
+            packed: Some(est),
+            ann: Some(est),
+            decision: QueryRouteDecision::FilteredAnn,
+            reason: QueryRouteChoiceReason::AnnResidentOrCheaper,
+            shadow_cost: None,
+            view: None,
+            chosen_without_ranking: false,
+            ranking: None,
+        };
+        assert!(!plan.prefer_packed());
+        with_filtered_plan_override(FilteredPlanOverride::ForceExact, async {
+            assert!(plan.prefer_packed());
+            assert_eq!(plan.decision(), QueryRouteDecision::FilteredAnn);
+        })
+        .await;
+        with_filtered_plan_override(FilteredPlanOverride::ForceAnn, async {
+            assert!(!plan.prefer_packed());
+        })
+        .await;
     }
 }

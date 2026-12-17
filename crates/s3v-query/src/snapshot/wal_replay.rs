@@ -122,6 +122,113 @@ tokio::task_local! {
     pub(super) static MATERIALIZED_READ_CPU_WAIT: Duration;
 }
 
+tokio::task_local! {
+    static CPU_QUEUE_DELAY_EWMA: Arc<QueueDelayEwma>;
+}
+
+const QUEUE_DELAY_HALF_LIFE_MS: u32 = 250;
+
+/// Lock-free atomic EWMA tracking monotonic permit queue delay across reader acquisitions.
+///
+/// Packs `(last_update_ms: u32, ewma_us: u32)` into a single `AtomicU64` so uncontended
+/// zero-wait acquisitions avoid extra atomic writes or clock calls once decayed to zero.
+pub struct QueueDelayEwma {
+    created_at: Instant,
+    packed: AtomicU64,
+}
+
+impl Default for QueueDelayEwma {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl QueueDelayEwma {
+    pub fn new() -> Self {
+        Self {
+            created_at: Instant::now(),
+            packed: AtomicU64::new(0),
+        }
+    }
+
+    pub fn record_wait(&self, wait: Duration) {
+        let wait_us = u32::try_from(wait.as_micros()).unwrap_or(u32::MAX);
+        if wait_us == 0 && (self.packed.load(Relaxed) & 0xffff_ffff) == 0 {
+            return;
+        }
+        let now_ms = u32::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u32::MAX);
+        self.record_wait_at_ms(now_ms, wait_us);
+    }
+
+    pub fn record_wait_at_ms(&self, now_ms: u32, wait_us: u32) {
+        let mut prev = self.packed.load(Relaxed);
+        for _ in 0..8 {
+            let prev_ewma = (prev & 0xffff_ffff) as u32;
+            if wait_us == 0 && prev_ewma == 0 {
+                return;
+            }
+            let prev_ms = (prev >> 32) as u32;
+            let decayed = Self::decay_ewma(prev_ewma, prev_ms, now_ms);
+            // Alpha = 1/8 smooths isolated jitter while responding promptly to sustained delay.
+            let next_ewma = ((u64::from(decayed) * 7 + u64::from(wait_us)) / 8) as u32;
+            let next = if next_ewma == 0 {
+                0
+            } else {
+                (u64::from(now_ms.max(prev_ms)) << 32) | u64::from(next_ewma)
+            };
+            match self
+                .packed
+                .compare_exchange_weak(prev, next, Relaxed, Relaxed)
+            {
+                Ok(_) => return,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    pub fn current(&self) -> Duration {
+        let packed = self.packed.load(Relaxed);
+        let prev_ewma = (packed & 0xffff_ffff) as u32;
+        if prev_ewma == 0 {
+            return Duration::ZERO;
+        }
+        let now_ms = u32::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u32::MAX);
+        self.current_at_ms(now_ms)
+    }
+
+    pub fn current_at_ms(&self, now_ms: u32) -> Duration {
+        let packed = self.packed.load(Relaxed);
+        let prev_ewma = (packed & 0xffff_ffff) as u32;
+        if prev_ewma == 0 {
+            return Duration::ZERO;
+        }
+        let prev_ms = (packed >> 32) as u32;
+        Duration::from_micros(u64::from(Self::decay_ewma(prev_ewma, prev_ms, now_ms)))
+    }
+
+    fn decay_ewma(prev_ewma: u32, prev_ms: u32, now_ms: u32) -> u32 {
+        let elapsed_ms = now_ms.saturating_sub(prev_ms);
+        if prev_ewma == 0 || elapsed_ms < QUEUE_DELAY_HALF_LIFE_MS {
+            return prev_ewma;
+        }
+        let shifts = elapsed_ms / QUEUE_DELAY_HALF_LIFE_MS;
+        if shifts >= 32 { 0 } else { prev_ewma >> shifts }
+    }
+}
+
+/// Scope a reader-wide queue-delay EWMA to CPU permit acquisitions within `future`.
+pub fn with_cpu_queue_delay_ewma<F: std::future::Future>(
+    ewma: Arc<QueueDelayEwma>,
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    CPU_QUEUE_DELAY_EWMA.scope(ewma, future)
+}
+
+/// Record a monotonic CPU permit wait into the active task-local queue-delay EWMA, if any.
+pub fn record_active_cpu_queue_wait(wait: Duration) {
+    let _ = CPU_QUEUE_DELAY_EWMA.try_with(|ewma| ewma.record_wait(wait));
+}
+
 /// Scope bounded CPU admission to the foreground vector read. All CPU work
 /// continues to use the caller's existing semaphore and request deadline.
 pub fn with_materialized_read_cpu_wait<F: std::future::Future>(
@@ -166,15 +273,19 @@ async fn raw_bounded_read_cpu_permit(
         return raw_read_cpu_permit(cpu, timing, stage);
     }
     if let Ok(permit) = cpu.clone().try_acquire_owned() {
+        record_active_cpu_queue_wait(Duration::ZERO);
         return Ok(permit);
     }
-    let started = (timing.is_some() || remaining.is_some()).then(tokio::time::Instant::now);
+    let track_queue_wait = CPU_QUEUE_DELAY_EWMA.try_with(|_| ()).is_ok();
+    let started = (timing.is_some() || remaining.is_some() || track_queue_wait)
+        .then(tokio::time::Instant::now);
     let permit = tokio::time::timeout(
         wait,
         checkpoint_cpu_trace::acquire(cpu.clone(), stage, checkpoint_cpu_trace::read_owner),
     )
     .await;
     let elapsed = started.map_or(Duration::ZERO, |t| t.elapsed());
+    record_active_cpu_queue_wait(elapsed);
     if let Some(remaining) = remaining {
         *remaining = remaining.saturating_sub(elapsed);
     }
@@ -227,12 +338,14 @@ fn raw_read_cpu_permit(
             Error::Capacity("CPU operations".into())
         });
     }
-    cpu.try_acquire_owned().map_err(|_| {
-        if let Some(timing) = timing {
-            timing.cpu_refusal = Some(stage);
-        }
-        Error::Capacity("CPU operations".into())
-    })
+    cpu.try_acquire_owned()
+        .inspect(|_| record_active_cpu_queue_wait(Duration::ZERO))
+        .map_err(|_| {
+            if let Some(timing) = timing {
+                timing.cpu_refusal = Some(stage);
+            }
+            Error::Capacity("CPU operations".into())
+        })
 }
 
 // Sum elapsed wall time for a sequential phase only when request profiling is enabled.

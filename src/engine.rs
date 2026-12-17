@@ -76,6 +76,11 @@ pub enum FilteredQueryRoute {
     Planner,
 }
 
+#[doc(hidden)]
+pub use s3v_query::snapshot::{
+    CostModelEstimate, FilteredPlanOverride, with_filtered_plan_override,
+};
+
 #[cfg(test)]
 mod ann_query_workspace_tests;
 #[cfg(test)]
@@ -235,6 +240,7 @@ pub struct Engine {
     per_tenant_cache_budget: Option<usize>,
     centroid_probes: usize,
     filtered_query_route: FilteredQueryRoute,
+    filtered_plan_override: Option<s3v_query::snapshot::FilteredPlanOverride>,
     scaled_centroid_probe_cap: usize,
     build_centroid_blocks: bool,
     scaled_flat_centroids: Option<FlatCutTrainingOptions>,
@@ -259,6 +265,8 @@ pub struct Engine {
     retirement_delete_batch: usize,
     retirement_delete_concurrency: usize,
     global_approx_cutoff_enabled: bool,
+    bounded_wave_overlap: bool,
+    queue_delay_ewma: Arc<s3v_query::snapshot::QueueDelayEwma>,
     pub(crate) cell_placement: Option<Arc<crate::cell_placement::CellPlacementFence>>,
 }
 impl Engine {
@@ -368,6 +376,7 @@ impl Engine {
             per_tenant_cache_budget: None,
             centroid_probes: 0,
             filtered_query_route: FilteredQueryRoute::default(),
+            filtered_plan_override: None,
             scaled_centroid_probe_cap: s3v_index::MAX_CLUSTERS,
             build_centroid_blocks: false,
             scaled_flat_centroids: None,
@@ -392,6 +401,8 @@ impl Engine {
             retirement_delete_batch: 16,
             retirement_delete_concurrency: 1,
             global_approx_cutoff_enabled: true,
+            bounded_wave_overlap: true,
+            queue_delay_ewma: Arc::new(s3v_query::snapshot::QueueDelayEwma::new()),
             cell_placement: None,
         })
     }
@@ -652,6 +663,16 @@ impl Engine {
 
     pub(crate) fn global_approx_cutoff_enabled(&self) -> bool {
         self.global_approx_cutoff_enabled
+    }
+
+    #[doc(hidden)]
+    pub fn with_bounded_wave_overlap(mut self, enabled: bool) -> Self {
+        self.bounded_wave_overlap = enabled;
+        self
+    }
+
+    pub(crate) fn bounded_wave_overlap_enabled(&self) -> bool {
+        self.bounded_wave_overlap
     }
 
     pub(crate) fn with_shared_ann_query_workspace_budget(mut self, bytes: usize) -> Result<Self> {
@@ -1106,12 +1127,22 @@ impl Engine {
         result
     }
     pub(super) fn admit(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
-        self.operations
+        let permit = self
+            .operations
             .try_acquire()
-            .map_err(|_| Error::Capacity("concurrent operations".into()))
+            .map_err(|_| Error::Capacity("concurrent operations".into()))?;
+        self.queue_delay_ewma.record_wait(Duration::ZERO);
+        Ok(permit)
     }
 
-    /// Lock-free snapshot of current semaphore and memory-budget headroom.
+    pub(crate) fn record_permit_wait(&self, wait: Duration) {
+        self.queue_delay_ewma.record_wait(wait);
+        if !wait.is_zero() {
+            self.metrics.observe_sharded_admission_wait(wait);
+        }
+    }
+
+    /// Lock-free snapshot of current semaphore, queue-delay EWMA, and memory-budget headroom.
     pub(crate) fn wave_pressure(&self) -> crate::api::wave_policy::WavePressure {
         let (pool_used_bytes, pool_limit_bytes) = self.snapshot_cache_pool_usage();
         let workspace_limit_bytes = self.compact_workspace_budget.capacity_bytes();
@@ -1126,6 +1157,7 @@ impl Engine {
             pool_limit_bytes,
             workspace_headroom_bytes,
             workspace_limit_bytes,
+            queue_delay: self.queue_delay_ewma.current(),
         }
     }
 }

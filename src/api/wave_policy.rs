@@ -2,7 +2,12 @@
 
 //! Adaptive shard probe wave admission policy.
 
+use std::time::Duration;
+
 pub(crate) const MAX_SHARD_WAVE_WIDTH: usize = 64;
+pub(crate) const QUEUE_DELAY_DEADBAND: Duration = Duration::from_millis(2);
+pub(crate) const QUEUE_DELAY_HYSTERESIS_CLEAR: Duration = Duration::from_millis(1);
+const HYSTERESIS_RECOVERY_STREAK: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WavePressure {
@@ -14,12 +19,16 @@ pub(crate) struct WavePressure {
     pub pool_limit_bytes: usize,
     pub workspace_headroom_bytes: usize,
     pub workspace_limit_bytes: usize,
+    pub queue_delay: Duration,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct WaveAdmission {
     configured_max: usize,
     previous_width: usize,
+    aimd_cap: usize,
+    in_aimd_backoff: bool,
+    healthy_streak: u8,
     filtered: bool,
     enforces_per_shard_ops: bool,
 }
@@ -31,6 +40,9 @@ impl WaveAdmission {
         Self {
             configured_max,
             previous_width: configured_max,
+            aimd_cap: configured_max,
+            in_aimd_backoff: false,
+            healthy_streak: 0,
             filtered,
             enforces_per_shard_ops,
         }
@@ -43,13 +55,52 @@ impl WaveAdmission {
             return 0;
         }
         let max_width = remaining.min(self.configured_max).max(1);
-        let target = self.pressure_target(max_width, pressure);
+        let permit_and_mem_target = self.pressure_target(max_width, pressure);
 
-        let chosen = if target <= self.previous_width {
-            // Drop immediately under pressure, or keep full width while uncontended.
+        let queue_congested = pressure.queue_delay > QUEUE_DELAY_DEADBAND;
+        let mem_congested = is_memory_pressured(pressure);
+        if queue_congested || mem_congested {
+            self.in_aimd_backoff = true;
+            self.healthy_streak = 0;
+            if queue_congested {
+                let halved = (self.aimd_cap / 2).max(1);
+                let delay_us = pressure.queue_delay.as_micros().max(1);
+                let deadband_us = QUEUE_DELAY_DEADBAND.as_micros();
+                let scaled = (((self.configured_max as u128).saturating_mul(deadband_us))
+                    / delay_us)
+                    .max(1) as usize;
+                self.aimd_cap = halved.min(scaled).max(1);
+            }
+            if mem_congested {
+                self.aimd_cap = self.aimd_cap.min(permit_and_mem_target).max(1);
+            }
+        } else if self.in_aimd_backoff {
+            let queue_recovered = pressure.queue_delay <= QUEUE_DELAY_HYSTERESIS_CLEAR;
+            let mem_recovered = is_memory_recovered(pressure);
+            if queue_recovered && mem_recovered {
+                self.healthy_streak = self.healthy_streak.saturating_add(1);
+                if self.healthy_streak >= HYSTERESIS_RECOVERY_STREAK {
+                    let step = (self.configured_max / 8).max(1);
+                    self.aimd_cap = self.aimd_cap.saturating_add(step).min(self.configured_max);
+                    if self.aimd_cap >= self.configured_max {
+                        self.in_aimd_backoff = false;
+                        self.healthy_streak = 0;
+                    }
+                }
+            } else {
+                // Hold steady inside the hysteresis band to prevent oscillation.
+                self.healthy_streak = 0;
+            }
+        } else {
+            self.aimd_cap = self.configured_max;
+        }
+
+        let target = permit_and_mem_target.min(self.aimd_cap).clamp(1, max_width);
+        let chosen = if target <= self.previous_width || self.in_aimd_backoff {
+            // Drop immediately under pressure, hold inside AIMD recovery, or keep full width while uncontended.
             target
         } else {
-            // Ramp back up conservatively after congestion to avoid re-saturating permits.
+            // Ramp back up conservatively after instantaneous permit contention.
             self.previous_width.saturating_mul(2).min(target)
         };
 
@@ -125,6 +176,40 @@ fn temper_by_memory_pressure(target: usize, pressure: WavePressure, filtered: bo
     capped
 }
 
+fn is_memory_pressured(pressure: WavePressure) -> bool {
+    let ws_pressured = pressure.workspace_limit_bytes > 0 && {
+        let limit = pressure.workspace_limit_bytes as u128;
+        let headroom = pressure
+            .workspace_headroom_bytes
+            .min(pressure.workspace_limit_bytes) as u128;
+        headroom.saturating_mul(4) < limit
+    };
+    let pool_pressured = pressure.pool_limit_bytes > 0 && {
+        let limit = pressure.pool_limit_bytes as u128;
+        let used = pressure.pool_used_bytes as u128;
+        used.saturating_mul(8) >= limit.saturating_mul(7)
+    };
+    ws_pressured || pool_pressured
+}
+
+fn is_memory_recovered(pressure: WavePressure) -> bool {
+    let ws_ok = pressure.workspace_limit_bytes == 0 || {
+        let limit = pressure.workspace_limit_bytes as u128;
+        let headroom = pressure
+            .workspace_headroom_bytes
+            .min(pressure.workspace_limit_bytes) as u128;
+        // 30% headroom required to recover after <25% trigger.
+        headroom.saturating_mul(10) >= limit.saturating_mul(3)
+    };
+    let pool_ok = pressure.pool_limit_bytes == 0 || {
+        let limit = pressure.pool_limit_bytes as u128;
+        let used = pressure.pool_used_bytes as u128;
+        // <= 82% pool usage required to recover after >=87.5% trigger.
+        used.saturating_mul(100) <= limit.saturating_mul(82)
+    };
+    ws_ok && pool_ok
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +231,7 @@ mod tests {
             pool_limit_bytes: 512 * 1024 * 1024,
             workspace_headroom_bytes: 512 * 1024 * 1024,
             workspace_limit_bytes: 512 * 1024 * 1024,
+            queue_delay: Duration::ZERO,
         }
     }
 
@@ -371,5 +457,154 @@ mod tests {
         let mut p_pool_full = pressure;
         p_pool_full.pool_used_bytes = p_pool_full.pool_limit_bytes;
         assert_eq!(mem_pool.admitted_width(96, p_pool_full), 1);
+    }
+
+    #[test]
+    fn queue_delay_deadband_does_not_throttle_warm_uncontended_waves() {
+        for filtered in [false, true] {
+            for delay in [
+                Duration::ZERO,
+                Duration::from_micros(500),
+                Duration::from_millis(1),
+                QUEUE_DELAY_DEADBAND,
+            ] {
+                let mut policy = WaveAdmission::new(64, filtered, false);
+                let mut pressure = uncontended_pressure(64, 64);
+                pressure.queue_delay = delay;
+                assert_eq!(
+                    policy.admitted_width(96, pressure),
+                    64,
+                    "deadband delay {delay:?} should never throttle (filtered={filtered})"
+                );
+                assert_eq!(policy.admitted_width(32, pressure), 32);
+            }
+        }
+    }
+
+    #[test]
+    fn queue_delay_aimd_backoff_hysteresis_and_gradual_recovery() {
+        let mut policy = WaveAdmission::new(64, false, false);
+        let mut pressure = uncontended_pressure(64, 64);
+
+        // Sustained delay above deadband triggers multiplicative AIMD decrease.
+        pressure.queue_delay = Duration::from_millis(6);
+        let w1 = policy.admitted_width(512, pressure);
+        assert!(w1 <= 32, "expected multiplicative backoff, got {w1}");
+        let w2 = policy.admitted_width(512, pressure);
+        assert!(
+            w2 <= (w1 / 2).max(1),
+            "continued congestion must keep backing off: w1={w1}, w2={w2}"
+        );
+
+        // Severe saturation drives wave width down to 1.
+        pressure.queue_delay = Duration::from_millis(200);
+        let mut min_w = w2;
+        for _ in 0..4 {
+            min_w = policy.admitted_width(512, pressure);
+        }
+        assert_eq!(min_w, 1);
+
+        // Inside hysteresis band (1ms < queue_delay <= 2ms): hold steady without oscillating.
+        pressure.queue_delay = Duration::from_millis(2);
+        let held_1 = policy.admitted_width(512, pressure);
+        let held_2 = policy.admitted_width(512, pressure);
+        assert_eq!([held_1, held_2], [1, 1]);
+
+        // Drops below recovery threshold (<= 1ms): requires streak before additive recovery begins.
+        pressure.queue_delay = Duration::from_micros(500);
+        let streak_1 = policy.admitted_width(512, pressure);
+        assert_eq!(streak_1, 1, "first healthy wave stays in hysteresis hold");
+        let rec_1 = policy.admitted_width(512, pressure);
+        let rec_2 = policy.admitted_width(512, pressure);
+        assert_eq!(rec_1, 9, "expected +8 additive recovery from 1 -> 9");
+        assert_eq!(rec_2, 17, "expected +8 additive recovery from 9 -> 17");
+
+        // Re-entering hysteresis band pauses additive recovery cleanly.
+        pressure.queue_delay = Duration::from_millis(2);
+        assert_eq!(policy.admitted_width(512, pressure), 17);
+
+        // Clear back below threshold and verify full recovery to configured_max=64.
+        pressure.queue_delay = Duration::ZERO;
+        assert_eq!(policy.admitted_width(512, pressure), 17); // streak 1
+        let mut last = 17;
+        for _ in 0..10 {
+            let next = policy.admitted_width(512, pressure);
+            assert!(next >= last && next <= 64);
+            last = next;
+        }
+        assert_eq!(last, 64);
+    }
+
+    #[test]
+    fn memory_pressure_recovery_uses_hysteresis_before_ramping_up() {
+        let mut policy = WaveAdmission::new(32, false, false);
+        let mut pressure = uncontended_pressure(32, 32);
+
+        // Trigger workspace pressure (< 25% headroom).
+        pressure.workspace_headroom_bytes = pressure.workspace_limit_bytes / 10;
+        let backed_off = policy.admitted_width(128, pressure);
+        assert!(
+            backed_off < 32,
+            "expected shrink under workspace pressure, got {backed_off}"
+        );
+
+        // 26% headroom is above trigger (25%) but below recovery threshold (30%): must hold.
+        pressure.workspace_headroom_bytes = (pressure.workspace_limit_bytes * 26) / 100;
+        assert_eq!(policy.admitted_width(128, pressure), backed_off);
+        assert_eq!(policy.admitted_width(128, pressure), backed_off);
+
+        // 35% headroom clears hysteresis after 2 healthy observations and steps up additively.
+        pressure.workspace_headroom_bytes = (pressure.workspace_limit_bytes * 35) / 100;
+        assert_eq!(policy.admitted_width(128, pressure), backed_off);
+        let recovered = policy.admitted_width(128, pressure);
+        assert_eq!(recovered, (backed_off + 4).min(32));
+    }
+
+    #[test]
+    fn queue_delay_ewma_smooths_outliers_decays_idle_and_tracks_engine_wait() {
+        use s3v_query::snapshot::QueueDelayEwma;
+
+        let ewma = QueueDelayEwma::new();
+        assert_eq!(ewma.current(), Duration::ZERO);
+
+        // Single 10ms outlier from zero stays inside 2ms deadband (10ms / 8 = 1.25ms).
+        ewma.record_wait_at_ms(10, 10_000);
+        assert_eq!(ewma.current_at_ms(10), Duration::from_micros(1_250));
+        assert!(ewma.current_at_ms(10) <= QUEUE_DELAY_DEADBAND);
+
+        // Sustained 10ms waits lift EWMA above deadband.
+        ewma.record_wait_at_ms(20, 10_000);
+        let sustained = ewma.current_at_ms(20);
+        assert!(
+            sustained > QUEUE_DELAY_DEADBAND,
+            "expected sustained > 2ms, got {sustained:?}"
+        );
+
+        // Idle time decay halves EWMA every 250ms and reaches zero when deeply idle.
+        let after_one_half_life = ewma.current_at_ms(270);
+        assert!(after_one_half_life < sustained);
+        assert_eq!(ewma.current_at_ms(10_000), Duration::ZERO);
+
+        // Engine exposes queue_delay through wave_pressure() and resets via zero-wait admits.
+        let engine = Engine::with_limits(
+            Arc::new(MemoryMetadata::default()),
+            Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new()))),
+            EngineLimits {
+                operations: 4,
+                cpu_tasks: 4,
+                background_operations: 1,
+            },
+        )
+        .expect("engine limits");
+        assert_eq!(engine.wave_pressure().queue_delay, Duration::ZERO);
+        for _ in 0..8 {
+            engine.record_permit_wait(Duration::from_millis(8));
+        }
+        assert!(engine.wave_pressure().queue_delay > QUEUE_DELAY_DEADBAND);
+
+        for _ in 0..64 {
+            let _permit = engine.admit_operation().expect("admit");
+        }
+        assert!(engine.wave_pressure().queue_delay <= QUEUE_DELAY_DEADBAND);
     }
 }

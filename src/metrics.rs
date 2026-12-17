@@ -29,8 +29,8 @@ use collectors::{
     AnnQueryWorkspaceCollector, ConditionalOperationCollector, DecodedValueCollector,
     ImmutableIoCollector, ProcessMemoryCollector, ProcessMemoryExtraCollector,
     READER_PIN_LOCK_WAIT, READER_PIN_ROOT_UPDATE, RegisteredImmutableIoCollector,
-    SnapshotCacheCollector, SnapshotCacheOverheadCollector, SnapshotCacheStatsReporter,
-    reader_pin_operation_label,
+    ShardedQueryTelemetry, SnapshotCacheCollector, SnapshotCacheOverheadCollector,
+    SnapshotCacheStatsReporter, reader_pin_operation_label,
 };
 use filtered_queries::{FilteredQueryMetrics, FilteredQueryObservation};
 pub use filtered_queries::{
@@ -90,6 +90,7 @@ impl std::ops::Deref for Metrics {
 pub struct MetricsInner {
     registry: Registry,
     filtered_queries: FilteredQueryMetrics,
+    sharded_telemetry: ShardedQueryTelemetry,
     completed: IntCounterVec,
     completed_handles: [[IntCounter; OperationOutcome::COUNT]; Operation::COUNT],
     duration_handles: [Histogram; Operation::COUNT],
@@ -199,6 +200,7 @@ impl Default for MetricsInner {
     fn default() -> Self {
         let registry = Registry::new();
         let filtered_queries = FilteredQueryMetrics::new(&registry);
+        let sharded_telemetry = ShardedQueryTelemetry::new(&registry);
         let checkpoint_loads = IntCounterVec::new(
             Opts::new(
                 "s3search_checkpoint_loads_total",
@@ -1242,6 +1244,7 @@ impl Default for MetricsInner {
         Self {
             registry,
             filtered_queries,
+            sharded_telemetry,
             completed,
             completed_handles,
             duration_handles,
@@ -1342,7 +1345,8 @@ impl Default for MetricsInner {
 
 impl Metrics {
     pub(crate) fn filtered_query(&self, filtered: bool) -> Option<FilteredQueryObservation<'_>> {
-        self.filtered_queries.start(filtered)
+        self.filtered_queries
+            .start(filtered, &self.inner.sharded_telemetry)
     }
 
     /// Capture per-query route details in a controlled benchmark.
@@ -2032,6 +2036,55 @@ impl Metrics {
         self.inner
             .search_phase_finalization
             .observe(finalization.as_secs_f64());
+    }
+
+    pub(crate) fn observe_sharded_admission_wait(&self, wait: Duration) {
+        self.inner.sharded_telemetry.observe_admission_wait(wait);
+    }
+
+    pub(crate) fn observe_sharded_plan(&self, elapsed: Duration) {
+        self.inner.sharded_telemetry.observe_plan(elapsed);
+    }
+
+    pub(crate) fn observe_sharded_wave(
+        &self,
+        coordinated: bool,
+        width: usize,
+        slowest_shard: Duration,
+        quorum_gap: Option<Duration>,
+        quorum_triggered: bool,
+    ) {
+        self.inner.sharded_telemetry.observe_wave(
+            coordinated,
+            width,
+            slowest_shard,
+            quorum_gap,
+            quorum_triggered,
+        );
+    }
+
+    pub(crate) fn observe_sharded_wave_overlap(&self) {
+        self.inner.sharded_telemetry.observe_wave_overlap();
+    }
+
+    pub(crate) fn observe_sharded_stage_b_merge(&self, elapsed: Duration, shard_tasks: usize) {
+        self.inner
+            .sharded_telemetry
+            .observe_stage_b_merge(elapsed, shard_tasks);
+    }
+
+    pub(crate) fn observe_sharded_stage_b_page_waits(&self, waits: u64, total_wait: Duration) {
+        self.inner
+            .sharded_telemetry
+            .observe_stage_b_page_wait(waits, total_wait);
+    }
+
+    pub(crate) fn observe_sharded_stage_b_pages(&self, pages: u64) {
+        self.inner.sharded_telemetry.observe_stage_b_pages(pages);
+    }
+
+    pub(crate) fn observe_sharded_pruned_contexts(&self, count: usize) {
+        self.inner.sharded_telemetry.observe_pruned_contexts(count);
     }
 
     fn observe(&self, operation: Operation, outcome: OperationOutcome, elapsed: f64) {

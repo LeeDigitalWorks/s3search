@@ -709,6 +709,15 @@ impl Engine {
         self
     }
 
+    #[doc(hidden)]
+    pub fn with_filtered_plan_override(
+        mut self,
+        mode: Option<s3v_query::snapshot::FilteredPlanOverride>,
+    ) -> Self {
+        self.filtered_plan_override = mode;
+        self
+    }
+
     /// Set the reader's ceiling when it opens a scaled flat manifest.
     pub fn with_scaled_centroid_probe_cap(mut self, cap: usize) -> Result<Self> {
         if !(s3v_index::MAX_CLUSTERS..=s3v_format::layout::MAX_SCALED_FLAT_CLUSTERS).contains(&cap)
@@ -1468,14 +1477,21 @@ impl Engine {
     pub(crate) async fn acquire_cpu_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
         let wait = self.materialized_read_cpu_wait;
         if wait.is_zero() {
-            self.cpu
+            let permit = self
+                .cpu
                 .clone()
                 .try_acquire_owned()
-                .map_err(|_| Error::Capacity("CPU operations".into()))
+                .map_err(|_| Error::Capacity("CPU operations".into()))?;
+            self.record_permit_wait(Duration::ZERO);
+            Ok(permit)
+        } else if let Ok(permit) = self.cpu.clone().try_acquire_owned() {
+            self.record_permit_wait(Duration::ZERO);
+            Ok(permit)
         } else {
-            tokio::time::timeout(wait, self.cpu.clone().acquire_owned())
-                .await
-                .map_err(|_| Error::Capacity("CPU operations".into()))?
+            let started = tokio::time::Instant::now();
+            let res = tokio::time::timeout(wait, self.cpu.clone().acquire_owned()).await;
+            self.record_permit_wait(started.elapsed());
+            res.map_err(|_| Error::Capacity("CPU operations".into()))?
                 .map_err(|_| Error::Capacity("CPU operations".into()))
         }
     }
