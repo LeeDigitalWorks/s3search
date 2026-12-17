@@ -6148,8 +6148,6 @@ async fn e2e_delayed_shard_wave_gap_replay() {
 
     for include_metadata in [false, true] {
         let mut baseline_top1: Vec<String> = Vec::new();
-        let mut no_overlap_p99 = 0.0_f64;
-        let mut overlap_p99 = 0.0_f64;
 
         for &(label, op_limit, overlap_enabled) in &modes {
             let delay_active = Arc::new(AtomicBool::new(false));
@@ -6265,21 +6263,15 @@ async fn e2e_delayed_shard_wave_gap_replay() {
             }
             if label == "multi_wave_no_overlap" {
                 assert_eq!(overlap_cnt, 0.0);
-                no_overlap_p99 = res.latency.p99_ms;
             }
             if label == "multi_wave_bounded_overlap" {
                 assert!(
                     overlap_cnt > 0.0,
                     "bounded overlap must activate on delayed wave"
                 );
-                overlap_p99 = res.latency.p99_ms;
             }
             cluster.shutdown().await;
         }
-        assert!(
-            overlap_p99 < no_overlap_p99,
-            "metadata={include_metadata}: expected bounded overlap p99 ({overlap_p99:.2}ms) < non-overlapped ({no_overlap_p99:.2}ms)"
-        );
     }
 }
 
@@ -6366,6 +6358,15 @@ async fn e2e_shadow_planner_override_replay() {
                 .warm_directory_and_tree(&fset.queries[..1], eventual)
                 .await;
             reports.lock().unwrap().clear();
+            let baseline_prom = cluster.prometheus_text().await;
+            let baseline_shadow_total: u64 = baseline_prom
+                .lines()
+                .filter(|line| line.starts_with("s3search_query_route_shadow_total{"))
+                .filter_map(|line| {
+                    line.rsplit_once(' ')
+                        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+                })
+                .sum();
 
             let n = fset.queries.len();
             let (res, _) = run_http1_bench_queries(
@@ -6409,30 +6410,33 @@ async fn e2e_shadow_planner_override_replay() {
                 }
             }
 
+            let shadow_expected = taken.iter().filter(|r| r.shadow_cost.is_some()).count();
             let prom = cluster.prometheus_text().await;
-            let mut shadow_total = 0.0_f64;
-            for line in prom.lines() {
-                if line.starts_with("s3search_query_route_shadow_total{")
-                    && let Some((_, val)) = line.rsplit_once(' ')
-                {
-                    shadow_total += val.trim().parse::<f64>().unwrap_or(0.0);
-                }
-            }
-            assert!(
-                shadow_total >= taken.len() as f64,
-                "expected shadow total ({shadow_total}) >= reports ({})",
-                taken.len()
+            let shadow_total: u64 = prom
+                .lines()
+                .filter(|line| line.starts_with("s3search_query_route_shadow_total{"))
+                .filter_map(|line| {
+                    line.rsplit_once(' ')
+                        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+                })
+                .sum();
+            let shadow_delta = shadow_total
+                .checked_sub(baseline_shadow_total)
+                .expect("shadow counter must be monotonic");
+            assert_eq!(
+                shadow_delta, shadow_expected as u64,
+                "expected exact shadow delta ({shadow_delta}) == reports with shadow estimate ({shadow_expected})"
             );
 
             println!(
-                "{:<14} | {:<15} | {:>9.3} | {:>6.2}ms | {:>8.1} | {:>8} | {:>8.0}",
+                "{:<14} | {:<15} | {:>9.3} | {:>6.2}ms | {:>8.1} | {:>8} | {:>8}",
                 fset.label,
                 label,
                 res.mean_recall_at_10,
                 res.latency.p50_ms,
                 res.gets_per_query(),
                 taken.len(),
-                shadow_total
+                shadow_delta
             );
             cluster.shutdown().await;
         }

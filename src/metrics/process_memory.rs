@@ -18,6 +18,9 @@ pub struct ProcessMemorySample {
     pub cgroup_current_known: bool,
     pub cgroup_limit_bytes: u64,
     pub cgroup_anon_bytes: u64,
+    pub cgroup_anon_known: bool,
+    pub cgroup_active_anon_bytes: u64,
+    pub cgroup_active_anon_known: bool,
     pub cgroup_file_bytes: u64,
     pub cgroup_inactive_file_bytes: u64,
     pub cgroup_file_dirty_bytes: u64,
@@ -39,6 +42,17 @@ impl ProcessMemorySample {
         if self.cgroup_limit_bytes > 0 && self.cgroup_current_known {
             self.cgroup_limit_bytes
                 .saturating_sub(self.cgroup_current_bytes)
+        } else {
+            0
+        }
+    }
+
+    /// Returns excess cgroup `active_anon` over accounted `anon` bytes (clamped to zero)
+    /// when both operands were parsed cleanly, indicating deferred-split THP memory bloat.
+    pub fn cgroup_anon_deferred_thp_gap_bytes(self) -> u64 {
+        if self.cgroup_anon_known && self.cgroup_active_anon_known {
+            self.cgroup_active_anon_bytes
+                .saturating_sub(self.cgroup_anon_bytes)
         } else {
             0
         }
@@ -105,6 +119,9 @@ pub(super) fn parse_cgroup_memory_current(text: &str) -> Option<u64> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct CgroupMemoryStatDetails {
     pub anon: u64,
+    pub anon_known: bool,
+    pub active_anon: u64,
+    pub active_anon_known: bool,
     pub file: u64,
     pub inactive_file: u64,
     pub file_dirty: u64,
@@ -118,6 +135,7 @@ pub(super) struct CgroupMemoryStatDetails {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn parse_cgroup_memory_stat_detailed(text: &str) -> CgroupMemoryStatDetails {
     let mut anon = None;
+    let mut active_anon = None;
     let mut file = None;
     let mut inactive_file = 0_u64;
     let mut file_dirty = 0_u64;
@@ -137,6 +155,7 @@ pub(super) fn parse_cgroup_memory_stat_detailed(text: &str) -> CgroupMemoryStatD
         };
         match key {
             "anon" => anon = Some(val),
+            "active_anon" => active_anon = Some(val),
             "file" => file = Some(val),
             "inactive_file" => inactive_file = val,
             "file_dirty" => file_dirty = val,
@@ -149,8 +168,12 @@ pub(super) fn parse_cgroup_memory_stat_detailed(text: &str) -> CgroupMemoryStatD
             _ => {}
         }
     }
+    let resolved_anon = anon.or(v1_rss);
     CgroupMemoryStatDetails {
-        anon: anon.or(v1_rss).unwrap_or(0),
+        anon: resolved_anon.unwrap_or(0),
+        anon_known: resolved_anon.is_some(),
+        active_anon: active_anon.unwrap_or(0),
+        active_anon_known: active_anon.is_some(),
         file: file.or(v1_cache).unwrap_or(0),
         inactive_file,
         file_dirty,
@@ -702,6 +725,9 @@ pub(super) fn sample_os_process_memory_from(
         cgroup_current_known,
         cgroup_limit_bytes,
         cgroup_anon_bytes: stat_details.anon,
+        cgroup_anon_known: stat_details.anon_known,
+        cgroup_active_anon_bytes: stat_details.active_anon,
+        cgroup_active_anon_known: stat_details.active_anon_known,
         cgroup_file_bytes: stat_details.file,
         cgroup_inactive_file_bytes: stat_details.inactive_file,
         cgroup_file_dirty_bytes: stat_details.file_dirty,
@@ -753,6 +779,7 @@ Threads:\t16
         let limit = parse_cgroup_memory_max("4294967296\n");
         let stat = "\
 anon 1610612736
+active_anon 1744830464
 file 536870912
 kernel 1048576
 inactive_file 268435456
@@ -768,6 +795,7 @@ slab_unreclaimable 2097152
         assert_eq!(current, 2_147_483_648);
         assert_eq!(limit, 4_294_967_296);
         assert_eq!(cg_anon, 1_610_612_736);
+        assert_eq!(detailed.active_anon, 1_744_830_464);
         assert_eq!(cg_file, 536_870_912);
         assert_eq!(cg_inactive_file, 268_435_456);
         assert_eq!(detailed.file_dirty, 12_582_912);
@@ -784,6 +812,9 @@ slab_unreclaimable 2097152
             cgroup_current_known: true,
             cgroup_limit_bytes: limit,
             cgroup_anon_bytes: cg_anon,
+            cgroup_anon_known: detailed.anon_known,
+            cgroup_active_anon_bytes: detailed.active_anon,
+            cgroup_active_anon_known: detailed.active_anon_known,
             cgroup_file_bytes: cg_file,
             cgroup_inactive_file_bytes: cg_inactive_file,
             cgroup_file_dirty_bytes: detailed.file_dirty,
@@ -794,6 +825,7 @@ slab_unreclaimable 2097152
         };
         assert_eq!(sample.cgroup_headroom_bytes(), 2_147_483_648);
         assert_eq!(sample.unaccounted_rss_bytes(500_000_000), rss - 500_000_000);
+        assert_eq!(sample.cgroup_anon_deferred_thp_gap_bytes(), 134_217_728);
     }
 
     #[test]

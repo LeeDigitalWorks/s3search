@@ -315,6 +315,7 @@ impl ProcessMemoryExtraCollector {
             "cgroup_slab_reclaimable",
             "cgroup_slab_unreclaimable",
             "rss_anon_minus_live_pool",
+            "cgroup_anon_deferred_thp_gap",
         ] {
             extra.with_label_values(&[kind]);
         }
@@ -383,6 +384,10 @@ impl Collector for ProcessMemoryExtraCollector {
                     sample.cgroup_slab_unreclaimable_bytes,
                 ),
                 ("rss_anon_minus_live_pool", anon_minus_live),
+                (
+                    "cgroup_anon_deferred_thp_gap",
+                    sample.cgroup_anon_deferred_thp_gap_bytes(),
+                ),
             ],
         );
         families.extend(fixed_label_counter_u64_samples(
@@ -837,7 +842,8 @@ pub(super) struct ShardedQueryTelemetry {
     stage_b_pages: IntCounter,
     pruned_contexts: IntCounter,
     wave_fanout: Histogram,
-    route_shadow: IntCounterVec,
+    route_shadow:
+        [[IntCounter; QueryRouteDecision::LABELS.len()]; QueryRouteDecision::LABELS.len()],
 }
 
 impl ShardedQueryTelemetry {
@@ -910,7 +916,7 @@ impl ShardedQueryTelemetry {
             .register(Box::new(wave_fanout.clone()))
             .expect("unique metric");
 
-        let route_shadow = IntCounterVec::new(
+        let route_shadow_vec = IntCounterVec::new(
             Opts::new(
                 "s3search_query_route_shadow_total",
                 "Shadow cost-model route proposals compared against actual planner route decisions.",
@@ -918,14 +924,17 @@ impl ShardedQueryTelemetry {
             &["actual", "proposed"],
         )
         .expect("static shadow query route descriptor");
-        for actual in QueryRouteDecision::LABELS {
-            for proposed in QueryRouteDecision::LABELS {
-                route_shadow.with_label_values(&[actual, proposed]);
-            }
-        }
         registry
-            .register(Box::new(route_shadow.clone()))
+            .register(Box::new(route_shadow_vec.clone()))
             .expect("unique metric");
+        let route_shadow = std::array::from_fn(|actual_idx| {
+            std::array::from_fn(|proposed_idx| {
+                route_shadow_vec.with_label_values(&[
+                    QueryRouteDecision::LABELS[actual_idx],
+                    QueryRouteDecision::LABELS[proposed_idx],
+                ])
+            })
+        });
 
         Self {
             admission_wait,
@@ -991,14 +1000,13 @@ impl ShardedQueryTelemetry {
         self.stage_b_tasks.inc_by(shard_tasks as u64);
     }
 
-    pub(super) fn observe_stage_b_page_wait(&self, waits: u64, total_wait: Duration) {
+    pub(super) fn observe_stage_b_page_wait(&self, waits: u64, wait_samples: &[Duration]) {
         if waits == 0 {
             return;
         }
         self.stage_b_page_waits.inc_by(waits);
-        let per_wait_secs = total_wait.as_secs_f64() / (waits as f64);
-        for _ in 0..waits.min(128) {
-            self.stage_b_page_wait.observe(per_wait_secs);
+        for &wait in wait_samples {
+            self.stage_b_page_wait.observe(wait.as_secs_f64());
         }
     }
 
@@ -1014,9 +1022,11 @@ impl ShardedQueryTelemetry {
         }
     }
 
-    pub(super) fn observe_query_route_shadow(&self, actual: &str, proposed: &str) {
-        self.route_shadow
-            .with_label_values(&[actual, proposed])
-            .inc();
+    pub(super) fn observe_query_route_shadow(
+        &self,
+        actual: QueryRouteDecision,
+        proposed: QueryRouteDecision,
+    ) {
+        self.route_shadow[actual as usize][proposed as usize].inc();
     }
 }

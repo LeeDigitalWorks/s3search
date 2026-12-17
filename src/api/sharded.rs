@@ -1101,8 +1101,8 @@ fn finish_coordinated_wave(
     stage: Option<&mut VectorReadStage>,
     top_k: usize,
     base_deferred_len: usize,
+    wave_finished: tokio::time::Instant,
 ) {
-    let wave_finished = tokio::time::Instant::now();
     let slowest_shard = chunk_res
         .iter()
         .map(|(_, _, _, _, elapsed)| *elapsed)
@@ -1245,6 +1245,7 @@ where
                     stage.as_deref_mut(),
                     top_k,
                     base_deferred_len,
+                    tokio::time::Instant::now(),
                 );
                 continue;
             }
@@ -1254,6 +1255,7 @@ where
             tokio::select! {
                 biased;
                 res = &mut active.fut => {
+                    let front_finished = tokio::time::Instant::now();
                     let chunk_res = res?;
                     finish_coordinated_wave(
                         engine,
@@ -1266,12 +1268,15 @@ where
                         stage.as_deref_mut(),
                         top_k,
                         base_deferred_len,
+                        front_finished,
                     );
                     front = Some(next_wave);
                 }
                 res = &mut next_wave.fut => {
+                    let back_finished = tokio::time::Instant::now();
                     let back_res = res?;
                     let front_res = active.fut.await?;
+                    let front_finished = tokio::time::Instant::now();
                     finish_coordinated_wave(
                         engine,
                         &active.coordinator,
@@ -1283,6 +1288,7 @@ where
                         stage.as_deref_mut(),
                         top_k,
                         base_deferred_len,
+                        front_finished,
                     );
                     finish_coordinated_wave(
                         engine,
@@ -1295,6 +1301,7 @@ where
                         stage.as_deref_mut(),
                         top_k,
                         base_deferred_len,
+                        back_finished,
                     );
                 }
             }
@@ -1311,6 +1318,7 @@ where
                 stage.as_deref_mut(),
                 top_k,
                 base_deferred_len,
+                tokio::time::Instant::now(),
             );
         }
     }
@@ -1421,13 +1429,13 @@ async fn materialize_merged_winners(
 
     let pages = page_stats.pages.load(std::sync::atomic::Ordering::Relaxed);
     let waits = page_stats.waits.load(std::sync::atomic::Ordering::Relaxed);
-    let wait_ns = page_stats
-        .wait_ns
-        .load(std::sync::atomic::Ordering::Relaxed);
     engine.metrics().observe_sharded_stage_b_pages(pages);
-    engine
-        .metrics()
-        .observe_sharded_stage_b_page_waits(waits, Duration::from_nanos(wait_ns));
+    if waits > 0 {
+        let wait_samples = page_stats.take_wait_samples();
+        engine
+            .metrics()
+            .observe_sharded_stage_b_page_waits(waits, &wait_samples);
+    }
     engine
         .metrics()
         .observe_sharded_stage_b_merge(merge_started.elapsed(), task_count);
@@ -6099,12 +6107,33 @@ mod tests {
             rerank_range_slices: AtomicUsize,
             rerank_range_bytes: AtomicUsize,
             rerank_range_keys: Mutex<Vec<String>>,
+            stage_a_range_calls: AtomicUsize,
+            stage_a_range_slices: AtomicUsize,
+            stage_b_range_calls: AtomicUsize,
+            stage_b_range_slices: AtomicUsize,
+            stage_b_shards: Mutex<std::collections::BTreeSet<String>>,
+            stage_b_fetched_slices: Mutex<Vec<Bytes>>,
             max_rerank_object_bytes: AtomicUsize,
             stage_b_gate_key: Mutex<Option<String>>,
             stage_b_entered: Arc<Notify>,
             stage_b_release: Arc<Notify>,
+            range_gate_shard: Mutex<Option<String>>,
+            range_gate_entered: Arc<Notify>,
+            range_gate_release: Arc<Notify>,
+            wave_watch_prefixes: Mutex<Vec<String>>,
+            wave_watch_hit: Arc<Notify>,
             stage_b_inflight: AtomicUsize,
             stage_b_max_inflight: AtomicUsize,
+        }
+
+        struct InflightCounterGuard<'a>(Option<&'a AtomicUsize>);
+
+        impl Drop for InflightCounterGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(counter) = self.0 {
+                    counter.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
         }
 
         impl CountingReadStore {
@@ -6116,10 +6145,21 @@ mod tests {
                     rerank_range_slices: AtomicUsize::new(0),
                     rerank_range_bytes: AtomicUsize::new(0),
                     rerank_range_keys: Mutex::new(Vec::new()),
+                    stage_a_range_calls: AtomicUsize::new(0),
+                    stage_a_range_slices: AtomicUsize::new(0),
+                    stage_b_range_calls: AtomicUsize::new(0),
+                    stage_b_range_slices: AtomicUsize::new(0),
+                    stage_b_shards: Mutex::new(std::collections::BTreeSet::new()),
+                    stage_b_fetched_slices: Mutex::new(Vec::new()),
                     max_rerank_object_bytes: AtomicUsize::new(0),
                     stage_b_gate_key: Mutex::new(None),
                     stage_b_entered: Arc::new(Notify::new()),
                     stage_b_release: Arc::new(Notify::new()),
+                    range_gate_shard: Mutex::new(None),
+                    range_gate_entered: Arc::new(Notify::new()),
+                    range_gate_release: Arc::new(Notify::new()),
+                    wave_watch_prefixes: Mutex::new(Vec::new()),
+                    wave_watch_hit: Arc::new(Notify::new()),
                     stage_b_inflight: AtomicUsize::new(0),
                     stage_b_max_inflight: AtomicUsize::new(0),
                 }
@@ -6131,6 +6171,12 @@ mod tests {
                 self.rerank_range_slices.store(0, Ordering::SeqCst);
                 self.rerank_range_bytes.store(0, Ordering::SeqCst);
                 self.rerank_range_keys.lock().unwrap().clear();
+                self.stage_a_range_calls.store(0, Ordering::SeqCst);
+                self.stage_a_range_slices.store(0, Ordering::SeqCst);
+                self.stage_b_range_calls.store(0, Ordering::SeqCst);
+                self.stage_b_range_slices.store(0, Ordering::SeqCst);
+                self.stage_b_shards.lock().unwrap().clear();
+                self.stage_b_fetched_slices.lock().unwrap().clear();
             }
 
             fn rerank_totals(&self) -> (usize, usize, usize, usize) {
@@ -6140,6 +6186,125 @@ mod tests {
                     self.rerank_range_slices.load(Ordering::SeqCst),
                     self.rerank_range_bytes.load(Ordering::SeqCst),
                 )
+            }
+
+            fn stage_a_totals(&self) -> (usize, usize) {
+                (
+                    self.stage_a_range_calls.load(Ordering::SeqCst),
+                    self.stage_a_range_slices.load(Ordering::SeqCst),
+                )
+            }
+
+            fn stage_b_totals(&self) -> (usize, usize) {
+                (
+                    self.stage_b_range_calls.load(Ordering::SeqCst),
+                    self.stage_b_range_slices.load(Ordering::SeqCst),
+                )
+            }
+
+            fn stage_b_shards(&self) -> std::collections::BTreeSet<String> {
+                self.stage_b_shards.lock().unwrap().clone()
+            }
+
+            fn stage_b_fetched_row_tags(
+                &self,
+                shard_count: usize,
+                total_docs: usize,
+            ) -> std::collections::BTreeSet<(usize, usize)> {
+                let slices = self.stage_b_fetched_slices.lock().unwrap();
+                let mut found = std::collections::BTreeSet::new();
+                for slice in slices.iter() {
+                    let bytes = slice.as_ref();
+                    for s in 0..shard_count {
+                        for row in 0..total_docs {
+                            let pat = format!("common-token shard-{s} row-{row}");
+                            let pbytes = pat.as_bytes();
+                            let mut pos = 0;
+                            while let Some(offset) =
+                                bytes[pos..].windows(pbytes.len()).position(|w| w == pbytes)
+                            {
+                                let after = pos + offset + pbytes.len();
+                                let next_is_digit =
+                                    bytes.get(after).is_some_and(|b| b.is_ascii_digit());
+                                if !next_is_digit {
+                                    found.insert((s, row));
+                                    break;
+                                }
+                                pos += offset + 1;
+                            }
+                        }
+                    }
+                }
+                found
+            }
+
+            async fn enter_rerank_range_call(
+                &self,
+                key: &str,
+                ranges: &[std::ops::Range<u64>],
+            ) -> (bool, bool, InflightCounterGuard<'_>) {
+                self.rerank_range_calls.fetch_add(1, Ordering::SeqCst);
+                self.rerank_range_slices
+                    .fetch_add(ranges.len(), Ordering::SeqCst);
+                let bytes: usize = ranges.iter().map(|r| (r.end - r.start) as usize).sum();
+                self.rerank_range_bytes.fetch_add(bytes, Ordering::SeqCst);
+                self.rerank_range_keys.lock().unwrap().push(key.to_owned());
+                let is_offset_probe =
+                    !ranges.is_empty() && ranges.iter().all(|r| r.end - r.start == 8);
+                // Stage B winner materialization begins on each winning shard with an 8-byte
+                // metadata offset-entry read, followed by the winning metadata blob read(s).
+                let is_stage_b = {
+                    let mut shards = self.stage_b_shards.lock().unwrap();
+                    if shards.contains(key) || is_offset_probe {
+                        shards.insert(key.to_owned());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let guard = if is_stage_b {
+                    self.stage_b_range_calls.fetch_add(1, Ordering::SeqCst);
+                    self.stage_b_range_slices
+                        .fetch_add(ranges.len(), Ordering::SeqCst);
+                    let active = self.stage_b_inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.stage_b_max_inflight
+                        .fetch_max(active, Ordering::SeqCst);
+                    InflightCounterGuard(Some(&self.stage_b_inflight))
+                } else {
+                    self.stage_a_range_calls.fetch_add(1, Ordering::SeqCst);
+                    self.stage_a_range_slices
+                        .fetch_add(ranges.len(), Ordering::SeqCst);
+                    InflightCounterGuard(None)
+                };
+                if !is_stage_b {
+                    let watch_hit = self
+                        .wave_watch_prefixes
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|prefix| key.contains(prefix));
+                    if watch_hit {
+                        self.wave_watch_hit.notify_waiters();
+                    }
+                    let gate_hit = {
+                        let mut gate = self.range_gate_shard.lock().unwrap();
+                        if gate.as_deref().is_some_and(|sub| key.contains(sub)) {
+                            *gate = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if gate_hit {
+                        let released = self.range_gate_release.notified();
+                        tokio::pin!(released);
+                        released.as_mut().enable();
+                        self.range_gate_entered.notify_one();
+                        released.await;
+                    }
+                }
+                self.maybe_gate_stage_b(key, ranges).await;
+                (is_stage_b, is_offset_probe, guard)
             }
 
             async fn maybe_gate_stage_b(&self, key: &str, ranges: &[std::ops::Range<u64>]) {
@@ -6237,21 +6402,18 @@ mod tests {
                 ranges: &[std::ops::Range<u64>],
             ) -> Result<Vec<Bytes>> {
                 if reference.key.contains("l1-rerank") {
-                    self.rerank_range_calls.fetch_add(1, Ordering::SeqCst);
-                    self.rerank_range_slices
-                        .fetch_add(ranges.len(), Ordering::SeqCst);
-                    let bytes: usize = ranges.iter().map(|r| (r.end - r.start) as usize).sum();
-                    self.rerank_range_bytes.fetch_add(bytes, Ordering::SeqCst);
-                    self.rerank_range_keys
-                        .lock()
-                        .unwrap()
-                        .push(reference.key.clone());
-                    let active = self.stage_b_inflight.fetch_add(1, Ordering::SeqCst) + 1;
-                    self.stage_b_max_inflight
-                        .fetch_max(active, Ordering::SeqCst);
-                    self.maybe_gate_stage_b(&reference.key, ranges).await;
+                    let (is_stage_b, is_offset_probe, _guard) =
+                        self.enter_rerank_range_call(&reference.key, ranges).await;
                     let res = self.inner.get_plaintext_ranges(reference, ranges).await;
-                    self.stage_b_inflight.fetch_sub(1, Ordering::SeqCst);
+                    if is_stage_b
+                        && !is_offset_probe
+                        && let Ok(slices) = &res
+                    {
+                        self.stage_b_fetched_slices
+                            .lock()
+                            .unwrap()
+                            .extend(slices.iter().cloned());
+                    }
                     return res;
                 }
                 self.inner.get_plaintext_ranges(reference, ranges).await
@@ -6263,24 +6425,22 @@ mod tests {
                 ranges: &[std::ops::Range<u64>],
             ) -> Result<Vec<Bytes>> {
                 if target.reference.key.contains("l1-rerank") {
-                    self.rerank_range_calls.fetch_add(1, Ordering::SeqCst);
-                    self.rerank_range_slices
-                        .fetch_add(ranges.len(), Ordering::SeqCst);
-                    let bytes: usize = ranges.iter().map(|r| (r.end - r.start) as usize).sum();
-                    self.rerank_range_bytes.fetch_add(bytes, Ordering::SeqCst);
-                    self.rerank_range_keys
-                        .lock()
-                        .unwrap()
-                        .push(target.reference.key.clone());
-                    let active = self.stage_b_inflight.fetch_add(1, Ordering::SeqCst) + 1;
-                    self.stage_b_max_inflight
-                        .fetch_max(active, Ordering::SeqCst);
-                    self.maybe_gate_stage_b(&target.reference.key, ranges).await;
+                    let (is_stage_b, is_offset_probe, _guard) = self
+                        .enter_rerank_range_call(&target.reference.key, ranges)
+                        .await;
                     let res = self
                         .inner
                         .get_plaintext_ranges_with_descriptor(target, ranges)
                         .await;
-                    self.stage_b_inflight.fetch_sub(1, Ordering::SeqCst);
+                    if is_stage_b
+                        && !is_offset_probe
+                        && let Ok(slices) = &res
+                    {
+                        self.stage_b_fetched_slices
+                            .lock()
+                            .unwrap()
+                            .extend(slices.iter().cloned());
+                    }
                     return res;
                 }
                 self.inner
@@ -6597,6 +6757,11 @@ mod tests {
             .await;
             let (_, skip_range_calls, skip_slices, _) = skip_blobs.rerank_totals();
             assert_eq!(
+                skip_blobs.stage_b_totals(),
+                (0, 0),
+                "cold skip query must perform zero Stage B metadata reads (skip_range_calls={skip_range_calls}, skip_slices={skip_slices})"
+            );
+            assert_eq!(
                 fixture.obj_store.rerank_get_calls.load(Ordering::SeqCst),
                 0,
                 "cold skip query must make zero S3SE header probe GETs"
@@ -6642,11 +6807,37 @@ mod tests {
             );
             let (meta_gets, meta_range_calls, meta_slices, _) = meta_blobs.rerank_totals();
             assert_eq!(meta_gets, 0);
-            let stage_b_extra_calls = meta_range_calls.saturating_sub(skip_range_calls);
-            let stage_b_extra_slices = meta_slices.saturating_sub(skip_slices);
+            let (meta_stage_a_calls, meta_stage_a_slices) = meta_blobs.stage_a_totals();
+            let (meta_stage_b_calls, meta_stage_b_slices) = meta_blobs.stage_b_totals();
             assert!(
-                stage_b_extra_calls <= top_k * 2 && stage_b_extra_slices <= top_k * 2,
-                "Stage B must materialize <= top_k ({top_k}) winner rows across all 4 shards (extra_calls={stage_b_extra_calls}, extra_slices={stage_b_extra_slices})"
+                meta_stage_b_calls > 0
+                    && meta_stage_b_calls <= top_k * 2
+                    && meta_stage_b_slices > 0
+                    && meta_stage_b_slices <= top_k * 2,
+                "Stage B must materialize <= top_k ({top_k}) winner rows across all 4 shards (stage_b_calls={meta_stage_b_calls}, stage_b_slices={meta_stage_b_slices}, stage_a_calls={meta_stage_a_calls}, stage_a_slices={meta_stage_a_slices}, total_calls={meta_range_calls}, total_slices={meta_slices})"
+            );
+            let meta_stage_b_shards = meta_blobs.stage_b_shards();
+            for s in 0..3 {
+                assert!(
+                    meta_stage_b_shards
+                        .iter()
+                        .any(|k| k.contains(&fixture.shards[s].index)),
+                    "Stage B missing winning shard {s}: {meta_stage_b_shards:?}"
+                );
+            }
+            assert!(
+                !meta_stage_b_shards
+                    .iter()
+                    .any(|k| k.contains(&fixture.shards[3].index)),
+                "Stage B must not touch non-winning shard 3: {meta_stage_b_shards:?}"
+            );
+            let expected_winner_rows =
+                std::collections::BTreeSet::from([(0usize, 0usize), (1, 0), (2, 0)]);
+            let fetched_meta_rows = meta_blobs
+                .stage_b_fetched_row_tags(fixture.shards.len(), s3v_index::MIN_RECORDS.max(256));
+            assert_eq!(
+                fetched_meta_rows, expected_winner_rows,
+                "Stage B must fetch metadata ONLY for exact winning rows"
             );
 
             let vectors = meta_res["vectors"].as_array().unwrap();
@@ -6659,7 +6850,52 @@ mod tests {
                 assert_eq!(actual["metadata"], exp_meta);
             }
 
-            // NativeApi::query path on cold encrypted reader also matches ground truth.
+            // NativeApi::query path on cold encrypted reader with include_metadata=false vs true.
+            let native_skip_codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+            let native_skip_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(native_skip_codec),
+            )));
+            let (_, native_skip_api) = build_cold_reader_api_with_store(
+                &fixture,
+                native_skip_blobs.clone(),
+                EngineLimits::default(),
+                24,
+            );
+            fixture.obj_store.reset();
+            let native_skip = NativeApi::new(native_skip_api);
+            let native_skip_resp = native_skip
+                .query(
+                    &fixture.principal,
+                    NativeQueryRequest {
+                        namespace: NamespaceRef {
+                            namespace: "bucket".into(),
+                            index: "idx".into(),
+                        },
+                        mode: NativeQueryMode::Vector,
+                        vector: Some(query_vec.clone()),
+                        text_query: None,
+                        top_k,
+                        filter: None,
+                        fusion: FusionStrategy::default(),
+                        include_metadata: false,
+                        include_vector: false,
+                        include_text: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(fixture.obj_store.rerank_get_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                native_skip_blobs.stage_b_totals(),
+                (0, 0),
+                "cold NativeApi include_metadata=false must perform zero Stage B reads"
+            );
+            assert_eq!(native_skip_resp.hits.len(), top_k);
+            for (hit, exp) in native_skip_resp.hits.iter().zip(expected.iter()) {
+                assert_eq!(hit.key, exp.key);
+                assert!(hit.metadata.is_none());
+            }
+
             let native_codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
             let native_blobs = Arc::new(CountingReadStore::new(Arc::new(
                 ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(native_codec),
@@ -6694,10 +6930,37 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(fixture.obj_store.rerank_get_calls.load(Ordering::SeqCst), 0);
-            let (_, native_range_calls, native_slices, _) = native_blobs.rerank_totals();
+            let (native_gets, native_range_calls, native_slices, _) = native_blobs.rerank_totals();
+            assert_eq!(native_gets, 0);
+            let (native_stage_a_calls, native_stage_a_slices) = native_blobs.stage_a_totals();
+            let (native_stage_b_calls, native_stage_b_slices) = native_blobs.stage_b_totals();
             assert!(
-                native_range_calls.saturating_sub(skip_range_calls) <= top_k * 2
-                    && native_slices.saturating_sub(skip_slices) <= top_k * 2
+                native_stage_b_calls > 0
+                    && native_stage_b_calls <= top_k * 2
+                    && native_stage_b_slices > 0
+                    && native_stage_b_slices <= top_k * 2,
+                "NativeApi Stage B must materialize <= top_k ({top_k}) winner rows across all 4 shards (stage_b_calls={native_stage_b_calls}, stage_b_slices={native_stage_b_slices}, stage_a_calls={native_stage_a_calls}, stage_a_slices={native_stage_a_slices}, total_calls={native_range_calls}, total_slices={native_slices})"
+            );
+            let native_stage_b_shards = native_blobs.stage_b_shards();
+            for s in 0..3 {
+                assert!(
+                    native_stage_b_shards
+                        .iter()
+                        .any(|k| k.contains(&fixture.shards[s].index)),
+                    "NativeApi Stage B missing winning shard {s}: {native_stage_b_shards:?}"
+                );
+            }
+            assert!(
+                !native_stage_b_shards
+                    .iter()
+                    .any(|k| k.contains(&fixture.shards[3].index)),
+                "NativeApi Stage B must not touch non-winning shard 3: {native_stage_b_shards:?}"
+            );
+            let fetched_native_rows = native_blobs
+                .stage_b_fetched_row_tags(fixture.shards.len(), s3v_index::MIN_RECORDS.max(256));
+            assert_eq!(
+                fetched_native_rows, expected_winner_rows,
+                "NativeApi Stage B must fetch metadata ONLY for exact winning rows"
             );
             assert_eq!(native_resp.hits.len(), top_k);
             for (hit, exp) in native_resp.hits.iter().zip(expected.iter()) {
@@ -8346,9 +8609,9 @@ mod tests {
             let vectors = body["vectors"].as_array().unwrap();
             assert_eq!(vectors.len(), top_k);
             assert!(
-                reader_blobs.stage_b_max_inflight.load(Ordering::SeqCst)
-                    <= STAGE_B_SHARED_PAGE_BUDGET,
-                "Stage B inflight exceeded shared page budget"
+                (1..=STAGE_B_SHARED_PAGE_BUDGET)
+                    .contains(&reader_blobs.stage_b_max_inflight.load(Ordering::SeqCst)),
+                "Stage B inflight out of expected [1, {STAGE_B_SHARED_PAGE_BUDGET}] range"
             );
 
             let metrics_text =
@@ -8356,13 +8619,150 @@ mod tests {
             assert!(metrics_text.contains(
                 "s3search_sharded_stage_duration_seconds_count{stage=\"stage_b_merge\"} 1"
             ));
-            assert!(
-                metrics_text
-                    .contains("s3search_sharded_fanout_shards_total{kind=\"stage_b_pages\"}")
-            );
+            let stage_b_pages_val: u64 = metrics_text
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix(
+                        "s3search_sharded_fanout_shards_total{kind=\"stage_b_pages\"} ",
+                    )
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                })
+                .expect("stage_b_pages counter exported");
+            assert!(stage_b_pages_val > 0, "expected positive stage_b_pages");
             assert!(metrics_text.contains(
                 "s3search_sharded_stage_duration_seconds_count{stage=\"wave_quorum_gap\"}"
             ));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn sharded_bounded_wave_overlap_dispatches_next_wave_while_straggler_gated() {
+            let shard_count = 8usize;
+            let top_k = 3usize;
+            let fixture =
+                setup_cold_encrypted_sharded_fixture("tenant-overlap-gate", shard_count, 24).await;
+            let mut query_vec = vec![0.0_f32; fixture.schema.dimension];
+            query_vec[0] = 0.01;
+
+            for overlap_enabled in [false, true] {
+                let codec = Arc::new(EnvelopeCodec::new(fixture.keys.clone()));
+                let reader_blobs = Arc::new(CountingReadStore::new(Arc::new(
+                    ObjectStoreBlob::new(fixture.obj_store.clone()).with_encryption(codec),
+                )));
+                let limits = EngineLimits {
+                    operations: 4,
+                    cpu_tasks: 8,
+                    background_operations: 2,
+                };
+                let hier_opts = s3v_index::HierarchicalTrainingOptions {
+                    target_posting_bytes: 256 * 1024,
+                    l0_clusters: 1,
+                    l1_per_l0: 1,
+                    samples_per_centroid: 16,
+                    colocated_max_bytes: None,
+                    seed: 7,
+                    ..Default::default()
+                };
+                let engine = Arc::new(
+                    Engine::with_limits(fixture.metadata.clone(), reader_blobs.clone(), limits)
+                        .unwrap()
+                        .with_vector_only_checkpoints(true)
+                        .with_checkpoint_cache_policy(64 * 1024 * 1024, false)
+                        .with_hierarchical_ivf(hier_opts)
+                        .unwrap()
+                        .with_centroid_probes(4)
+                        .with_rabitq_compact_candidates(Some(24), true)
+                        .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16))
+                        .with_bounded_wave_overlap(overlap_enabled),
+                );
+                let api = Arc::new(
+                    Api::new(
+                        engine.clone(),
+                        fixture.catalog.clone(),
+                        ApiConfig {
+                            region: "us-east-1".into(),
+                            account_id: "000000000000".into(),
+                            writer_owner: "overlap-test".into(),
+                        },
+                    )
+                    .unwrap(),
+                );
+
+                // Gate shard 0 in wave 0 and watch wave 1 shards (4..8).
+                *reader_blobs.range_gate_shard.lock().unwrap() =
+                    Some(fixture.shards[0].index.clone());
+                *reader_blobs.wave_watch_prefixes.lock().unwrap() = fixture.shards[4..]
+                    .iter()
+                    .map(|id| id.index.clone())
+                    .collect();
+
+                let gate_entered = reader_blobs.range_gate_entered.notified();
+                let wave1_hit = reader_blobs.wave_watch_hit.notified();
+                tokio::pin!(gate_entered);
+                tokio::pin!(wave1_hit);
+                gate_entered.as_mut().enable();
+                wave1_hit.as_mut().enable();
+
+                let api_clone = Arc::clone(&api);
+                let principal = fixture.principal.clone();
+                let qvec = query_vec.clone();
+                let query_task = tokio::spawn(async move {
+                    dispatch_query_vectors(
+                        &api_clone,
+                        &principal,
+                        serde_json::json!({
+                            "vectorBucketName": "bucket",
+                            "indexName": "idx",
+                            "queryVector": { "float32": qvec },
+                            "topK": top_k,
+                            "returnDistance": true,
+                            "returnMetadata": true
+                        }),
+                    )
+                    .await
+                });
+
+                tokio::time::timeout(std::time::Duration::from_secs(5), gate_entered)
+                    .await
+                    .expect("wave 0 gated shard must reach range read");
+
+                if overlap_enabled {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), wave1_hit)
+                        .await
+                        .expect("wave 1 must dispatch while wave 0 straggler is gated");
+                } else {
+                    assert!(
+                        tokio::time::timeout(std::time::Duration::from_millis(80), wave1_hit)
+                            .await
+                            .is_err(),
+                        "wave 1 must wait for wave 0 when bounded overlap is disabled"
+                    );
+                }
+
+                reader_blobs.range_gate_release.notify_waiters();
+                let body = tokio::time::timeout(std::time::Duration::from_secs(5), query_task)
+                    .await
+                    .expect("query finishes after releasing gate")
+                    .unwrap();
+                let vectors = body["vectors"].as_array().unwrap();
+                assert_eq!(vectors.len(), top_k);
+                assert_eq!(vectors[0]["key"].as_str().unwrap(), "s0-doc-0000");
+
+                let prom = String::from_utf8(engine.metrics().encode_for_test().unwrap()).unwrap();
+                let overlap_events: u64 = prom
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix(
+                            "s3search_sharded_stage_events_total{stage=\"wave_overlap\"} ",
+                        )
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                    })
+                    .unwrap_or(0);
+                if overlap_enabled {
+                    assert!(overlap_events > 0);
+                } else {
+                    assert_eq!(overlap_events, 0);
+                }
+            }
         }
     }
 }

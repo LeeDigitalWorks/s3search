@@ -46,6 +46,9 @@ pub(super) const MAX_DISK_CONCURRENCY: usize = 128;
 pub(super) const MIN_ENTRY_CHARGE: u64 = 4096;
 // Waiting on this optional lookup cannot consume the object-read deadline.
 // An owned blocking operation can finish after its caller falls back.
+#[cfg(debug_assertions)]
+const CACHE_READ_WAIT: Duration = Duration::from_millis(1_000);
+#[cfg(not(debug_assertions))]
 const CACHE_READ_WAIT: Duration = Duration::from_millis(100);
 const BUSY_SLOT_WAIT_MAX: Duration = Duration::from_millis(25);
 const DISK_RANGE_BUFFER_UNIT_BYTES: usize = 4096;

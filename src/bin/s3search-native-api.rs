@@ -2,6 +2,7 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
+    s3search::object_runtime::configure_process_memory_policy();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if let Some(outcome) = s3search::object_runtime::try_validate_config_args(&args) {
         match outcome {

@@ -21,10 +21,12 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
+    time::Duration,
 };
 use tokio::sync::Semaphore;
 
 const STAGE_B_CONCURRENT_PAGES: usize = 8;
+const MAX_STAGE_B_WAIT_SAMPLES: usize = 64;
 
 /// Shared per-request Stage B page-read counters across surviving shards.
 #[derive(Default)]
@@ -32,6 +34,24 @@ pub struct StageBPageStats {
     pub pages: AtomicU64,
     pub waits: AtomicU64,
     pub wait_ns: AtomicU64,
+    wait_samples: parking_lot::Mutex<Vec<Duration>>,
+}
+
+impl StageBPageStats {
+    pub fn record_wait(&self, wait: Duration) {
+        self.waits.fetch_add(1, Relaxed);
+        self.wait_ns
+            .fetch_add(u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX), Relaxed);
+        let mut samples = self.wait_samples.lock();
+        if samples.len() < MAX_STAGE_B_WAIT_SAMPLES {
+            samples.push(wait);
+        }
+    }
+
+    pub fn take_wait_samples(&self) -> Vec<Duration> {
+        let mut samples = self.wait_samples.lock();
+        std::mem::take(&mut *samples)
+    }
 }
 
 /// Authenticated columnar rerank page metadata retained between Stage A and Stage B.
@@ -503,11 +523,7 @@ async fn fetch_columnar_winner_group(
                         .await
                         .map_err(|_| Error::Capacity("Stage B page budget".into()))?;
                     if let Some(stats) = page_stats {
-                        stats.waits.fetch_add(1, Relaxed);
-                        stats.wait_ns.fetch_add(
-                            u64::try_from(wait_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                            Relaxed,
-                        );
+                        stats.record_wait(wait_started.elapsed());
                     }
                     permit
                 }

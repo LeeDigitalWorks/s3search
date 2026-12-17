@@ -1995,9 +1995,9 @@ fn ensure_staged_pack_dir_with_limit_if_with_all_hooks<
         // concurrent writers cannot exceed `max_total_bytes` under `cache_dir`.
         let mut reserved: Option<ReservedStagingDir> = None;
         let mut verify_existing_before_stage: Option<Option<VerifyPackTarget>> = None;
-        let reserve_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let reserve_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut cleanup_rounds = 0usize;
-        for _reserve_round in 0..64 {
+        for _reserve_round in 0..512 {
             let mut detached = DetachedDirs::new();
             let step = {
                 let guard = lock_lexical_cache();
@@ -2069,8 +2069,18 @@ fn ensure_staged_pack_dir_with_limit_if_with_all_hooks<
                 }
                 ReserveStep::CleanupAndRetry => {
                     cleanup_rounds += 1;
-                    if cleanup_rounds >= 8 {
+                    let now = std::time::Instant::now();
+                    if cleanup_rounds >= 64 || now >= reserve_deadline {
                         return StagePackOutcome::SkippedBudgetOrIo;
+                    }
+                    if cleanup_rounds >= 8 {
+                        std::thread::sleep(
+                            reserve_deadline
+                                .saturating_duration_since(now)
+                                .min(std::time::Duration::from_millis(1)),
+                        );
+                    } else {
+                        std::thread::yield_now();
                     }
                     continue;
                 }
@@ -2195,7 +2205,9 @@ fn ensure_staged_pack_dir_with_limit_if_with_all_hooks<
         // then run the final fence check and atomic rename under a brief lock.
         let mut reserved = Some(reserved_dir);
         let mut commit_step = CommitStep::BudgetFull;
-        for _budget_round in 0..8 {
+        let commit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut commit_cleanup_rounds = 0usize;
+        for _budget_round in 0..256 {
             let mut detached = DetachedDirs::new();
             let step = {
                 let guard = lock_lexical_cache();
@@ -2305,16 +2317,44 @@ fn ensure_staged_pack_dir_with_limit_if_with_all_hooks<
             };
             detached.cleanup();
             match step {
-                CommitStep::CleanupAndRetry => continue,
+                CommitStep::CleanupAndRetry => {
+                    commit_cleanup_rounds += 1;
+                    let now = std::time::Instant::now();
+                    if commit_cleanup_rounds >= 64 || now >= commit_deadline {
+                        commit_step = CommitStep::BudgetFull;
+                        break;
+                    }
+                    if commit_cleanup_rounds >= 8 {
+                        std::thread::sleep(
+                            commit_deadline
+                                .saturating_duration_since(now)
+                                .min(std::time::Duration::from_millis(1)),
+                        );
+                    } else {
+                        std::thread::yield_now();
+                    }
+                    continue;
+                }
                 CommitStep::WaitEvictingAndRetry(observed) => {
+                    if std::time::Instant::now() >= commit_deadline {
+                        commit_step = CommitStep::BudgetFull;
+                        break;
+                    }
                     wait_briefly_for_active_evicting_cleanups(cache_dir, observed);
                     continue;
                 }
                 CommitStep::WaitStagingAndRetry(observed_gen) => {
+                    let now = std::time::Instant::now();
+                    if now >= commit_deadline {
+                        commit_step = CommitStep::BudgetFull;
+                        break;
+                    }
                     wait_briefly_for_staging_reservations(
                         &root_key,
                         observed_gen,
-                        std::time::Duration::from_millis(25),
+                        commit_deadline
+                            .saturating_duration_since(now)
+                            .min(std::time::Duration::from_millis(25)),
                     );
                     continue;
                 }

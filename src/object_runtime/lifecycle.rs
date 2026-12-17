@@ -124,6 +124,35 @@ use super::hooks::{
     RuntimeHooks, resolve_encryption, run_api_with_hooks, run_native_api_with_hooks,
 };
 
+const DISABLE_THP_ENV: &str = "S3SEARCH_DISABLE_THP";
+
+fn should_disable_thp_from_env(raw: Option<&str>) -> bool {
+    let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return true;
+    };
+    !matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+/// Applies process-level memory policy before CLI handling or Tokio runtime startup.
+///
+/// On Linux, disables transparent huge pages (`PR_SET_THP_DISABLE`) by default to prevent
+/// deferred-split THP cgroup memory bloat unless `S3SEARCH_DISABLE_THP` is set to a false
+/// value (`0`, `false`, `no`, `off`). Unsupported kernels warn and continue.
+pub fn configure_process_memory_policy() {
+    let raw = std::env::var(DISABLE_THP_ENV).ok();
+    if should_disable_thp_from_env(raw.as_deref()) {
+        #[cfg(target_os = "linux")]
+        if let Err(err) = rustix::thread::disable_transparent_huge_pages(true) {
+            eprintln!(
+                "warning: failed to disable transparent huge pages (PR_SET_THP_DISABLE): {err}; continuing"
+            );
+        }
+    }
+}
+
 pub async fn run_api() -> Result<()> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     run_api_with_args(&args).await
@@ -2165,5 +2194,35 @@ mod tests {
             assert_eq!(obs_batches.load(Ordering::SeqCst), 1, "{name}");
             assert!(lease_exited.load(Ordering::SeqCst), "{name}");
         }
+    }
+
+    #[test]
+    fn configure_process_memory_policy_parses_disable_thp_env_and_is_idempotent() {
+        for (raw, expected) in [
+            (None, true),
+            (Some(""), true),
+            (Some("   "), true),
+            (Some("1"), true),
+            (Some("true"), true),
+            (Some("YES"), true),
+            (Some("on"), true),
+            (Some("0"), false),
+            (Some("false"), false),
+            (Some("FALSE"), false),
+            (Some("no"), false),
+            (Some("No"), false),
+            (Some("off"), false),
+            (Some(" OFF "), false),
+        ] {
+            assert_eq!(
+                should_disable_thp_from_env(raw),
+                expected,
+                "unexpected S3SEARCH_DISABLE_THP parse for {raw:?}"
+            );
+        }
+
+        // Calling policy configuration repeatedly must succeed idempotently.
+        configure_process_memory_policy();
+        configure_process_memory_policy();
     }
 }

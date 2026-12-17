@@ -2073,10 +2073,10 @@ impl Metrics {
             .observe_stage_b_merge(elapsed, shard_tasks);
     }
 
-    pub(crate) fn observe_sharded_stage_b_page_waits(&self, waits: u64, total_wait: Duration) {
+    pub(crate) fn observe_sharded_stage_b_page_waits(&self, waits: u64, wait_samples: &[Duration]) {
         self.inner
             .sharded_telemetry
-            .observe_stage_b_page_wait(waits, total_wait);
+            .observe_stage_b_page_wait(waits, wait_samples);
     }
 
     pub(crate) fn observe_sharded_stage_b_pages(&self, pages: u64) {

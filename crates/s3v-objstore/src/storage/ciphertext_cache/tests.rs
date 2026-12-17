@@ -339,9 +339,9 @@ async fn delayed_read_falls_back_without_releasing_the_worker_permit() {
     );
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = tokio::sync::mpsc::unbounded_channel();
-    Arc::get_mut(&mut cache)
-        .unwrap()
-        .gate_reads_for_test(entered_tx, release_rx);
+    let cache_mut = Arc::get_mut(&mut cache).unwrap();
+    cache_mut.set_read_wait_for_test(Duration::from_millis(100));
+    cache_mut.gate_reads_for_test(entered_tx, release_rx);
     let outcome = tokio::time::timeout(Duration::from_secs(2), cache.get(&reference))
         .await
         .expect("optional cache lookup must time out while disk is blocked");

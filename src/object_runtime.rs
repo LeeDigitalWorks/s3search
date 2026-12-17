@@ -59,8 +59,9 @@ pub use hooks::{RuntimeBuilder, RuntimeHooks, run_api_with_hooks, run_native_api
 #[allow(unused_imports)]
 use lifecycle::*;
 pub use lifecycle::{
-    run_api, run_api_with_args, run_ingest, run_ingest_with_args, run_native_api,
-    run_native_api_with_args, run_query, run_query_with_args, try_validate_config_args,
+    configure_process_memory_policy, run_api, run_api_with_args, run_ingest, run_ingest_with_args,
+    run_native_api, run_native_api_with_args, run_query, run_query_with_args,
+    try_validate_config_args,
 };
 pub use tenant_storage::{BucketOpenRequest, BucketStoreOpener, StaticCredentialsOpener};
 

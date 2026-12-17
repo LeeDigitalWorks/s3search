@@ -3976,9 +3976,9 @@ async fn disk_range_backend_validates_bounds_timeout_not_implemented_and_persist
         gated_cache.insert(&reference, encoded.clone()).await,
         ciphertext_cache::CacheWriteOutcome::Stored
     );
-    Arc::get_mut(&mut gated_cache)
-        .unwrap()
-        .gate_reads_for_test(entered_tx, release_rx);
+    let gated_mut = Arc::get_mut(&mut gated_cache).unwrap();
+    gated_mut.set_read_wait_for_test(Duration::from_millis(100));
+    gated_mut.gate_reads_for_test(entered_tx, release_rx);
     let ciphertext_cache::OpenRangeReadOutcome::Hit(gated_backend) =
         gated_cache.open_for_range_reads(&reference, false).await
     else {
@@ -4245,9 +4245,9 @@ async fn missing_file_between_lookup_and_open_uses_resident_id_fencing_and_timeo
         );
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = tokio::sync::mpsc::unbounded_channel();
-        Arc::get_mut(&mut timeout_cache)
-            .unwrap()
-            .gate_opens_for_test(entered_tx, release_rx);
+        let timeout_mut = Arc::get_mut(&mut timeout_cache).unwrap();
+        timeout_mut.set_read_wait_for_test(Duration::from_millis(100));
+        timeout_mut.gate_opens_for_test(entered_tx, release_rx);
 
         let timed_out = timeout_cache.open_for_range_reads(&reference, false).await;
         assert!(matches!(

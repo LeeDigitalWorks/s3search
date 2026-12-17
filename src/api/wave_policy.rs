@@ -585,6 +585,33 @@ mod tests {
         assert!(after_one_half_life < sustained);
         assert_eq!(ewma.current_at_ms(10_000), Duration::ZERO);
 
+        // Long uptimes spanning both the 32-bit (49.7 day) and 40-bit rollover boundaries keep decaying.
+        let ewma_49d = QueueDelayEwma::new();
+        let u32_boundary = u64::from(u32::MAX);
+        ewma_49d.record_wait_at_ms(u32_boundary - 10, 40_000);
+        let pre_49d = ewma_49d.current_at_ms(u32_boundary - 10);
+        assert_eq!(pre_49d, Duration::from_micros(5_000));
+        assert!(pre_49d > QUEUE_DELAY_DEADBAND);
+        assert_eq!(ewma_49d.current_at_ms(u32_boundary + 240), pre_49d / 2);
+        assert_eq!(
+            ewma_49d.current_at_ms(u32_boundary + 10_000),
+            Duration::ZERO
+        );
+
+        let ewma_roll = QueueDelayEwma::new();
+        let u40_rollover = (1_u64 << 40) - 10;
+        ewma_roll.record_wait_at_ms(u40_rollover, 40_000);
+        let pre_wrap = ewma_roll.current_at_ms(u40_rollover);
+        assert_eq!(pre_wrap, Duration::from_micros(5_000));
+        assert!(pre_wrap > QUEUE_DELAY_DEADBAND);
+        // Stale older timestamp does not rewind or spuriously decay current EWMA.
+        assert_eq!(ewma_roll.current_at_ms(u40_rollover - 5), pre_wrap);
+        assert_eq!(ewma_roll.current_at_ms((1_u64 << 40) + 240), pre_wrap / 2);
+        assert_eq!(
+            ewma_roll.current_at_ms((1_u64 << 40) + 10_000),
+            Duration::ZERO
+        );
+
         // Engine exposes queue_delay through wave_pressure() and resets via zero-wait admits.
         let engine = Engine::with_limits(
             Arc::new(MemoryMetadata::default()),

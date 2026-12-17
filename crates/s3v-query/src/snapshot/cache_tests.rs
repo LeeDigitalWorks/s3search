@@ -10010,7 +10010,8 @@ fn compact_rerank_full_load_admission_tracks_pool_pressure_and_evictions() {
     };
 
     // Exact ceiling check on non-divisible budgets (`limit - limit / 4`):
-    // - 1-byte empty pool (`threshold = 1 - 0 = 1`) must remain unpressured when empty (0 < 1).
+    // - 1-byte empty pool (`threshold = 1 - 0 = 1`) must remain unpressured when empty (0 < 1)
+    //   and promotes on Hit 2 (`compat` sparse read is 4_128 us, < 5_320 us on Hit 1).
     let tiny_empty = SnapshotCache::new_with_replay_cache(
         1,
         Arc::new(NoopFactory),
@@ -10021,9 +10022,10 @@ fn compact_rerank_full_load_admission_tracks_pool_pressure_and_evictions() {
     assert!(!tiny_empty.admit_compact_rerank_full_load(&tiny_key));
     assert!(tiny_empty.admit_compact_rerank_full_load(&tiny_key));
 
-    // - 7-byte pool (`threshold = 7 - 1 = 6`): 5 bytes (~71.4%) is still unpressured (2 hits);
-    //   6 bytes (~85.7%) activates pressured mode (4 hits). (`compact_candidates` budget = 7*3/4 = 5;
-    //   put 5 in `compact_candidates` + 1 in `checkpoints` = 6 bytes).
+    // - 7-byte pool (`threshold = 7 - 1 = 6`, `rerank_floor = 7 / 4 = 1`):
+    //   5 bytes (~71.4%) is unpressured (2nd hit promotes);
+    //   1 byte in `compact_rerank_pages` (>= rerank_floor) + 5 bytes in `compact_candidates`
+    //   = 6 bytes (~85.7%) activates pressured mode with displacement cost (3rd hit promotes).
     let pool_only_cache = SnapshotCache::new_with_replay_cache(
         7,
         Arc::new(NoopFactory),
@@ -10040,14 +10042,13 @@ fn compact_rerank_full_load_admission_tracks_pool_pressure_and_evictions() {
     assert!(!pool_only_cache.admit_compact_rerank_full_load(&odd_under));
     assert!(pool_only_cache.admit_compact_rerank_full_load(&odd_under));
 
-    pool_only_cache.checkpoints.remember(
-        (*make_page_key("t-fill", 2, "c1", &schema).checkpoint).clone(),
-        Records::new(),
+    pool_only_cache.compact_rerank_pages.remember(
+        make_page_key("t-fill", 2, "r1", &schema),
+        CachedRerankPage::from_records(Records::new()),
         1,
     );
     assert_eq!(pool_only_cache.resident_bytes(), 6);
     let odd_at = make_page_key("t-odd-a", 3, "p0", &schema);
-    assert!(!pool_only_cache.admit_compact_rerank_full_load(&odd_at));
     assert!(!pool_only_cache.admit_compact_rerank_full_load(&odd_at));
     assert!(!pool_only_cache.admit_compact_rerank_full_load(&odd_at));
     assert!(pool_only_cache.admit_compact_rerank_full_load(&odd_at));
@@ -10061,13 +10062,20 @@ fn compact_rerank_full_load_admission_tracks_pool_pressure_and_evictions() {
         false,
     );
 
-    // Unpressured pool (< 75% of 64 KiB): promotes on hit 2.
+    // Unpressured pool (< 75% of 64 KiB): promotes on Hit 2 with compat sparse work.
     let unpressured_key = make_page_key("t-unpressured", 1, "p0", &schema);
     assert!(!cache.admit_compact_rerank_full_load(&unpressured_key));
     assert!(cache.admit_compact_rerank_full_load(&unpressured_key));
 
-    // Pressure the pool to 48 KiB / 64 KiB (exactly 75%).
-    for i in 0..12usize {
+    // Pressure the pool to 48 KiB / 64 KiB (exactly 75%) with compact_rerank at rerank_floor (16 KiB).
+    for i in 0..4usize {
+        cache.compact_rerank_pages.remember(
+            make_page_key("t-fill", 50 + i, "rerank", &schema),
+            CachedRerankPage::from_records(Records::new()),
+            4096,
+        );
+    }
+    for i in 0..8usize {
         cache.compact_candidates.remember(
             make_page_key("t-fill", 100 + i, "cand", &schema),
             CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
@@ -10075,10 +10083,16 @@ fn compact_rerank_full_load_admission_tracks_pool_pressure_and_evictions() {
         );
     }
     assert_eq!(cache.resident_bytes(), 48 * 1024);
+    assert_eq!(
+        cache
+            .byte_pool
+            .policy()
+            .class_resident_bytes(crate::snapshot::cache_policy::CacheClass::CompactRerank),
+        16 * 1024
+    );
 
-    // Pressured pool (>= 75%): requires 4 hits to promote.
+    // Pressured pool (>= 75%) with rerank >= rerank_floor: requires 3 hits to promote.
     let pressured_a = make_page_key("t-alpha", 2, "p0", &schema);
-    assert!(!cache.admit_compact_rerank_full_load(&pressured_a));
     assert!(!cache.admit_compact_rerank_full_load(&pressured_a));
     assert!(!cache.admit_compact_rerank_full_load(&pressured_a));
     assert!(cache.admit_compact_rerank_full_load(&pressured_a));
@@ -10087,11 +10101,9 @@ fn compact_rerank_full_load_admission_tracks_pool_pressure_and_evictions() {
     let k_idx = make_page_key("t-evict", 3, "p0", &schema);
     let k_ten = make_page_key("t-evict-ten", 4, "p0", &schema);
     let k_batch = make_page_key("t-evict-batch", 5, "p0", &schema);
-    for _ in 0..3 {
-        assert!(!cache.admit_compact_rerank_full_load(&k_idx));
-        assert!(!cache.admit_compact_rerank_full_load(&k_ten));
-        assert!(!cache.admit_compact_rerank_full_load(&k_batch));
-    }
+    assert!(!cache.admit_compact_rerank_full_load(&k_idx));
+    assert!(!cache.admit_compact_rerank_full_load(&k_ten));
+    assert!(!cache.admit_compact_rerank_full_load(&k_batch));
     cache.evict_index(&k_idx.checkpoint.index);
     cache.evict_tenant("t-evict-ten");
     let batch_set: std::collections::HashSet<&IndexId> =
@@ -10101,19 +10113,15 @@ fn compact_rerank_full_load_admission_tracks_pool_pressure_and_evictions() {
     for k in [&k_idx, &k_ten, &k_batch] {
         assert!(
             !cache.admit_compact_rerank_full_load(k),
-            "hit 1 after evict"
+            "hit 1 after evict must not promote"
         );
         assert!(
             !cache.admit_compact_rerank_full_load(k),
-            "hit 2 after evict"
-        );
-        assert!(
-            !cache.admit_compact_rerank_full_load(k),
-            "hit 3 after evict"
+            "hit 2 after evict must not promote"
         );
         assert!(
             cache.admit_compact_rerank_full_load(k),
-            "hit 4 promotes after reset"
+            "hit 3 promotes after reset"
         );
     }
 }
@@ -13990,16 +13998,16 @@ mod adaptive_cache_policy_and_manifest_tests {
         ));
 
         // 3. Recording completed sparse reads accrues RTT + decrypt work and eventually promotes.
-        cache.record_compact_rerank_sparse_read(key_a.clone(), 64 * 1024, 32 * 1024, 2, 16 * 1024);
+        cache.record_compact_rerank_sparse_read(key_a.clone(), 64 * 1024, 32 * 1024, 1, 4 * 1024);
         assert!(!cache.admit_compact_rerank_full_load_cost(
             key_a.clone(),
             64 * 1024,
             32 * 1024,
-            1,
-            4 * 1024,
+            0,
+            0,
             false,
         ));
-        cache.record_compact_rerank_sparse_read(key_a.clone(), 64 * 1024, 32 * 1024, 2, 16 * 1024);
+        cache.record_compact_rerank_sparse_read(key_a.clone(), 64 * 1024, 32 * 1024, 1, 4 * 1024);
         assert!(cache.admit_compact_rerank_full_load_cost(
             key_a.clone(),
             64 * 1024,
@@ -14020,19 +14028,32 @@ mod adaptive_cache_policy_and_manifest_tests {
             false,
         ));
 
-        // 5. Epoch advance decays old accrued debt AND lifts the cooldown.
+        // 5. Smooth epoch advance (half-life = 4 epochs) preserves recent signal and decays old debt.
         let key_decay = make_page_key("t-decay", 2);
         cache.record_compact_rerank_sparse_read(
             key_decay.clone(),
             64 * 1024,
             32 * 1024,
-            3,
-            32 * 1024,
+            2,
+            8 * 1024,
         );
         for _ in 0..4 {
             cache.byte_pool.policy().force_recompute_epoch();
         }
-        // After 4 epochs (debt shifted right by 4 -> /16), small anticipated read does not promote.
+        // After 4 epochs (1 half-life: 8_128 >> 1 = 4_064), accrued alone does not promote,
+        // while another sparse read combines with the retained signal to promote.
+        assert!(!cache.admit_compact_rerank_full_load_cost(
+            key_decay.clone(),
+            64 * 1024,
+            32 * 1024,
+            0,
+            0,
+            false,
+        ));
+        for _ in 0..12 {
+            cache.byte_pool.policy().force_recompute_epoch();
+        }
+        // After 16 total epochs (4 half-lives: 8_128 >> 4 = 508), small anticipated read does not promote.
         assert!(!cache.admit_compact_rerank_full_load_cost(
             key_decay.clone(),
             64 * 1024,
@@ -14335,5 +14356,262 @@ mod adaptive_cache_policy_and_manifest_tests {
                 .class_resident_bytes(CacheClass::CompactRerank),
             0
         );
+    }
+
+    #[test]
+    fn admit_compact_rerank_full_load_cost_avoids_starvation_for_512k_rerank_page_under_pressure() {
+        use super::ElasticPoolBatch;
+
+        const ENCODED_512_KIB: u64 = 512 * 1024;
+        const DECODED_1024_KIB: usize = 1024 * 1024;
+        const POOL_BUDGET: usize = 8 * 1024 * 1024;
+        const MI_B: usize = 1024 * 1024;
+
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+        let make_page_key = |tenant: &str, idx_num: usize| CheckpointPageKey {
+            checkpoint: Arc::new(CheckpointKey::new(
+                IndexId {
+                    tenant: tenant.into(),
+                    index: format!("idx-{idx_num}"),
+                },
+                schema.clone(),
+                ManifestRef {
+                    format_version: FORMAT_VERSION,
+                    generation: 1,
+                    indexed_through: 10,
+                    object: ObjectRef {
+                        key: format!("checkpoints/{tenant}/{idx_num}/manifest"),
+                        sha256: format!("{idx_num:064x}"),
+                        bytes: 128,
+                    },
+                },
+            )),
+            object: ObjectRef {
+                key: format!("checkpoints/{tenant}/{idx_num}/rerank-0"),
+                sha256: format!("{idx_num:064x}"),
+                bytes: ENCODED_512_KIB,
+            },
+        };
+
+        // Case A & B: >=85% pool pressure (7 MiB / 8 MiB = 87.5%) with starved compact_rerank
+        // (rerank_resident_bytes = 0 < rerank_floor = 2 MiB).
+        let starved_cache = SnapshotCache::new_with_replay_cache(
+            POOL_BUDGET,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+            false,
+        );
+        for i in 0..5usize {
+            starved_cache.compact_candidates.remember(
+                make_page_key("t-fill", i),
+                CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+                MI_B,
+            );
+        }
+        for i in 5..7usize {
+            starved_cache.checkpoints.remember(
+                (*make_page_key("t-fill", i).checkpoint).clone(),
+                Records::new(),
+                MI_B,
+            );
+        }
+        assert_eq!(starved_cache.resident_bytes(), 7 * MI_B);
+        assert!(
+            starved_cache
+                .byte_pool
+                .policy()
+                .class_resident_bytes(CacheClass::CompactRerank)
+                < starved_cache.byte_pool.policy().rerank_floor()
+        );
+
+        // (a) 2-get query (8_256 us): 1st hit does NOT promote; promotes on 2nd hit (`7_560 us`).
+        let key_2hits = make_page_key("t-starved-2", 10);
+        assert!(!starved_cache.admit_compact_rerank_full_load_cost(
+            key_2hits.clone(),
+            ENCODED_512_KIB,
+            DECODED_1024_KIB,
+            2,
+            16 * 1024,
+            false,
+        ));
+        starved_cache.record_compact_rerank_sparse_read(
+            key_2hits.clone(),
+            ENCODED_512_KIB,
+            DECODED_1024_KIB,
+            2,
+            16 * 1024,
+        );
+        assert!(starved_cache.admit_compact_rerank_full_load_cost(
+            key_2hits,
+            ENCODED_512_KIB,
+            DECODED_1024_KIB,
+            2,
+            16 * 1024,
+            false,
+        ));
+
+        // Descriptor-assisted 1-get query (4_128 us): 1st hit stays false, promotes on 2nd hit.
+        let key_1get = make_page_key("t-starved-1get", 11);
+        assert!(!starved_cache.admit_compact_rerank_full_load_cost(
+            key_1get.clone(),
+            ENCODED_512_KIB,
+            DECODED_1024_KIB,
+            1,
+            8 * 1024,
+            false,
+        ));
+        starved_cache.record_compact_rerank_sparse_read(
+            key_1get.clone(),
+            ENCODED_512_KIB,
+            DECODED_1024_KIB,
+            1,
+            8 * 1024,
+        );
+        assert!(starved_cache.admit_compact_rerank_full_load_cost(
+            key_1get,
+            ENCODED_512_KIB,
+            DECODED_1024_KIB,
+            1,
+            8 * 1024,
+            false,
+        ));
+
+        // (d1) Single-hit scans never promote on their sole hit.
+        let key_scan_1get = make_page_key("t-scan-1get", 12);
+        assert!(!starved_cache.admit_compact_rerank_full_load_cost(
+            key_scan_1get,
+            ENCODED_512_KIB,
+            DECODED_1024_KIB,
+            1,
+            64 * 1024,
+            false,
+        ));
+        let key_scan_2gets = make_page_key("t-scan-2gets", 13);
+        assert!(!starved_cache.admit_compact_rerank_full_load_cost(
+            key_scan_2gets,
+            ENCODED_512_KIB,
+            DECODED_1024_KIB,
+            2,
+            16 * 1024,
+            false,
+        ));
+
+        // Case C: >=85% pool pressure (7 MiB / 8 MiB = 87.5%) with rerank_resident_bytes >= rerank_floor.
+        let steady_cache = SnapshotCache::new_with_replay_cache(
+            POOL_BUDGET,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+            false,
+        );
+        for i in 0..2usize {
+            steady_cache.compact_rerank_pages.remember(
+                make_page_key("t-fill-rerank", i),
+                CachedRerankPage::from_records(Records::new()),
+                MI_B,
+            );
+        }
+        for i in 0..5usize {
+            steady_cache.compact_candidates.remember(
+                make_page_key("t-fill-cand", i),
+                CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+                MI_B,
+            );
+        }
+        assert_eq!(steady_cache.resident_bytes(), 7 * MI_B);
+        assert!(
+            steady_cache
+                .byte_pool
+                .policy()
+                .class_resident_bytes(CacheClass::CompactRerank)
+                >= steady_cache.byte_pool.policy().rerank_floor()
+        );
+
+        // Pressured steady pool (required = 13_608 us): 2-get query (8_256 us) promotes on Hit 2;
+        // descriptor-assisted 1-get query (4_128 us) promotes on Hit 4 (never on Hit 1).
+        let key_steady_2gets = make_page_key("t-steady-2gets", 20);
+        assert!(!steady_cache.admit_compact_rerank_full_load_cost(
+            key_steady_2gets.clone(),
+            ENCODED_512_KIB,
+            DECODED_1024_KIB,
+            2,
+            16 * 1024,
+            false,
+        ));
+        steady_cache.record_compact_rerank_sparse_read(
+            key_steady_2gets.clone(),
+            ENCODED_512_KIB,
+            DECODED_1024_KIB,
+            2,
+            16 * 1024,
+        );
+        assert!(steady_cache.admit_compact_rerank_full_load_cost(
+            key_steady_2gets,
+            ENCODED_512_KIB,
+            DECODED_1024_KIB,
+            2,
+            16 * 1024,
+            false,
+        ));
+
+        let key_steady_1get = make_page_key("t-steady-1get", 21);
+        for hit in 1..=3 {
+            assert!(
+                !steady_cache.admit_compact_rerank_full_load_cost(
+                    key_steady_1get.clone(),
+                    ENCODED_512_KIB,
+                    DECODED_1024_KIB,
+                    1,
+                    8 * 1024,
+                    false,
+                ),
+                "steady 1-get 8 KiB page should not promote on hit {hit}"
+            );
+            steady_cache.record_compact_rerank_sparse_read(
+                key_steady_1get.clone(),
+                ENCODED_512_KIB,
+                DECODED_1024_KIB,
+                1,
+                8 * 1024,
+            );
+        }
+        assert!(steady_cache.admit_compact_rerank_full_load_cost(
+            key_steady_1get,
+            ENCODED_512_KIB,
+            DECODED_1024_KIB,
+            1,
+            8 * 1024,
+            false,
+        ));
+
+        // (d2) Pages exceeding compact_rerank per_tenant_budget remain rejected regardless of hits.
+        let mut capped_cache = SnapshotCache::new_with_replay_cache(
+            POOL_BUDGET,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+            false,
+        );
+        capped_cache.set_per_tenant_budget(MI_B); // compact_rerank per_tenant_budget = 512 KiB < 1024 KiB
+        let key_over_cap = make_page_key("t-over-cap", 30);
+        for _ in 0..5 {
+            capped_cache.record_compact_rerank_sparse_read(
+                key_over_cap.clone(),
+                ENCODED_512_KIB,
+                DECODED_1024_KIB,
+                4,
+                64 * 1024,
+            );
+        }
+        assert!(!capped_cache.admit_compact_rerank_full_load_cost(
+            key_over_cap,
+            ENCODED_512_KIB,
+            DECODED_1024_KIB,
+            4,
+            64 * 1024,
+            false,
+        ));
     }
 }

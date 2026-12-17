@@ -126,12 +126,17 @@ tokio::task_local! {
     static CPU_QUEUE_DELAY_EWMA: Arc<QueueDelayEwma>;
 }
 
-const QUEUE_DELAY_HALF_LIFE_MS: u32 = 250;
+const QUEUE_DELAY_HALF_LIFE_MS: u64 = 250;
+const EWMA_US_BITS: u32 = 24;
+const EWMA_US_MAX: u64 = (1_u64 << EWMA_US_BITS) - 1;
+const TS_MASK_U40: u64 = (1_u64 << (64 - EWMA_US_BITS)) - 1;
+const TS_HALF_RANGE_U40: u64 = 1_u64 << (63 - EWMA_US_BITS);
 
 /// Lock-free atomic EWMA tracking monotonic permit queue delay across reader acquisitions.
 ///
-/// Packs `(last_update_ms: u32, ewma_us: u32)` into a single `AtomicU64` so uncontended
-/// zero-wait acquisitions avoid extra atomic writes or clock calls once decayed to zero.
+/// Packs `(last_update_ms: u40, ewma_us: u24)` into a single `AtomicU64` with wrap-aware
+/// 40-bit elapsed-time arithmetic so uncontended zero-wait acquisitions avoid extra atomic
+/// writes or clock calls once decayed to zero and long uptimes past 49.7 days never stall decay.
 pub struct QueueDelayEwma {
     created_at: Instant,
     packed: AtomicU64,
@@ -153,28 +158,30 @@ impl QueueDelayEwma {
 
     pub fn record_wait(&self, wait: Duration) {
         let wait_us = u32::try_from(wait.as_micros()).unwrap_or(u32::MAX);
-        if wait_us == 0 && (self.packed.load(Relaxed) & 0xffff_ffff) == 0 {
+        if wait_us == 0 && (self.packed.load(Relaxed) & EWMA_US_MAX) == 0 {
             return;
         }
-        let now_ms = u32::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u32::MAX);
+        let now_ms = u64::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.record_wait_at_ms(now_ms, wait_us);
     }
 
-    pub fn record_wait_at_ms(&self, now_ms: u32, wait_us: u32) {
+    pub fn record_wait_at_ms(&self, now_ms: u64, wait_us: u32) {
+        let clamped_wait = u64::from(wait_us).min(EWMA_US_MAX);
+        let wrapped_now = now_ms & TS_MASK_U40;
         let mut prev = self.packed.load(Relaxed);
         for _ in 0..8 {
-            let prev_ewma = (prev & 0xffff_ffff) as u32;
-            if wait_us == 0 && prev_ewma == 0 {
+            let prev_ewma = prev & EWMA_US_MAX;
+            if clamped_wait == 0 && prev_ewma == 0 {
                 return;
             }
-            let prev_ms = (prev >> 32) as u32;
-            let decayed = Self::decay_ewma(prev_ewma, prev_ms, now_ms);
+            let prev_ms = (prev >> EWMA_US_BITS) & TS_MASK_U40;
+            let (decayed, next_ms) = Self::decay_ewma(prev_ewma, prev_ms, wrapped_now);
             // Alpha = 1/8 smooths isolated jitter while responding promptly to sustained delay.
-            let next_ewma = ((u64::from(decayed) * 7 + u64::from(wait_us)) / 8) as u32;
+            let next_ewma = ((decayed * 7 + clamped_wait) / 8).min(EWMA_US_MAX);
             let next = if next_ewma == 0 {
                 0
             } else {
-                (u64::from(now_ms.max(prev_ms)) << 32) | u64::from(next_ewma)
+                (next_ms << EWMA_US_BITS) | next_ewma
             };
             match self
                 .packed
@@ -188,31 +195,44 @@ impl QueueDelayEwma {
 
     pub fn current(&self) -> Duration {
         let packed = self.packed.load(Relaxed);
-        let prev_ewma = (packed & 0xffff_ffff) as u32;
+        let prev_ewma = packed & EWMA_US_MAX;
         if prev_ewma == 0 {
             return Duration::ZERO;
         }
-        let now_ms = u32::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u32::MAX);
+        let now_ms = u64::try_from(self.created_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.current_at_ms(now_ms)
     }
 
-    pub fn current_at_ms(&self, now_ms: u32) -> Duration {
+    pub fn current_at_ms(&self, now_ms: u64) -> Duration {
         let packed = self.packed.load(Relaxed);
-        let prev_ewma = (packed & 0xffff_ffff) as u32;
+        let prev_ewma = packed & EWMA_US_MAX;
         if prev_ewma == 0 {
             return Duration::ZERO;
         }
-        let prev_ms = (packed >> 32) as u32;
-        Duration::from_micros(u64::from(Self::decay_ewma(prev_ewma, prev_ms, now_ms)))
+        let prev_ms = (packed >> EWMA_US_BITS) & TS_MASK_U40;
+        let (decayed, _) = Self::decay_ewma(prev_ewma, prev_ms, now_ms & TS_MASK_U40);
+        Duration::from_micros(decayed)
     }
 
-    fn decay_ewma(prev_ewma: u32, prev_ms: u32, now_ms: u32) -> u32 {
-        let elapsed_ms = now_ms.saturating_sub(prev_ms);
-        if prev_ewma == 0 || elapsed_ms < QUEUE_DELAY_HALF_LIFE_MS {
-            return prev_ewma;
+    fn decay_ewma(prev_ewma: u64, prev_ms: u64, wrapped_now: u64) -> (u64, u64) {
+        if prev_ewma == 0 {
+            return (0, wrapped_now);
+        }
+        let elapsed_ms = wrapped_now.wrapping_sub(prev_ms) & TS_MASK_U40;
+        if elapsed_ms > TS_HALF_RANGE_U40 {
+            // Do not decay or move clock backwards on an out-of-order stale sample.
+            return (prev_ewma, prev_ms);
+        }
+        if elapsed_ms < QUEUE_DELAY_HALF_LIFE_MS {
+            return (prev_ewma, wrapped_now);
         }
         let shifts = elapsed_ms / QUEUE_DELAY_HALF_LIFE_MS;
-        if shifts >= 32 { 0 } else { prev_ewma >> shifts }
+        let decayed = if shifts >= u64::from(EWMA_US_BITS) {
+            0
+        } else {
+            prev_ewma >> shifts
+        };
+        (decayed, wrapped_now)
     }
 }
 

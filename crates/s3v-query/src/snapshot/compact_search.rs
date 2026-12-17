@@ -14343,31 +14343,29 @@ mod deferred_materialization_tests {
         assert_eq!(view.full_reads.load(Ordering::SeqCst), 0);
 
         // 3. Repeated completed selective reads accrue cost until promotion occurs.
-        //    For 64 KiB page (`required_benefit_us = 6280`), each completed 4-doc read
-        //    records `observed_gets = 2` (`>= 3000 us`), so 2 completed reads cross `6280 us`
-        //    and the 3rd query promotes to full `CachedRerankPage`.
-        for _ in 0..2 {
-            search_compact_pages_timed_with_truncation(
-                &DeferredDummyStore,
-                &cache,
-                cpu.clone(),
-                &ws,
-                &key,
-                view.as_ref(),
-                Encoding::Int8,
-                &[&cluster],
-                &[],
-                &[],
-                &[],
-                &[],
-                request,
-                Some(4),
-                Arc::clone(&overlay),
-                None,
-            )
-            .await
-            .unwrap();
-        }
+        //    For 64 KiB page (`full_load_cost_us = 4256`, `required_benefit_us = 5320`),
+        //    1 completed 4-doc read records `observed_gets = 2` (`>= 8000 us`) without promoting
+        //    on the first unseen hit, and the 2nd query promotes to full `CachedRerankPage`.
+        search_compact_pages_timed_with_truncation(
+            &DeferredDummyStore,
+            &cache,
+            cpu.clone(),
+            &ws,
+            &key,
+            view.as_ref(),
+            Encoding::Int8,
+            &[&cluster],
+            &[],
+            &[],
+            &[],
+            &[],
+            request,
+            Some(4),
+            Arc::clone(&overlay),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(view.full_reads.load(Ordering::SeqCst), 0);
         assert_eq!(cache.rerank_promotion_history.len(), 1);
 

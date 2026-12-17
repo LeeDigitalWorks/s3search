@@ -275,9 +275,10 @@ impl FilteredQueryObservation<'_> {
         let decision = plan.decision();
         let reason = plan.reason();
         self.metrics.observe_planner_decision(decision, reason);
-        let proposed = plan.shadow_decision().unwrap_or(decision);
-        self.sharded_telemetry
-            .observe_query_route_shadow(decision.as_str(), proposed.as_str());
+        if let Some(proposed) = plan.shadow_decision() {
+            self.sharded_telemetry
+                .observe_query_route_shadow(decision, proposed);
+        }
         if self.observer.is_some() {
             self.packed_estimate = plan.packed;
             self.ann_estimate = plan.ann;
@@ -466,11 +467,12 @@ mod tests {
         assert!(text.contains(
             r#"s3search_filtered_query_planner_decisions_total{decision="unfiltered_ann",reason="unfiltered"} 1"#
         ));
+        // Plans with no shadow cost estimate must not synthesize false route agreement.
         assert!(text.contains(
-            r#"s3search_query_route_shadow_total{actual="fallback_safe",proposed="fallback_safe"} 1"#
+            r#"s3search_query_route_shadow_total{actual="fallback_safe",proposed="fallback_safe"} 0"#
         ));
         assert!(text.contains(
-            r#"s3search_query_route_shadow_total{actual="unfiltered_ann",proposed="unfiltered_ann"} 1"#
+            r#"s3search_query_route_shadow_total{actual="unfiltered_ann",proposed="unfiltered_ann"} 0"#
         ));
         assert!(!text.contains("secret-tenant-name"));
         assert!(!text.contains("secret-index-name"));

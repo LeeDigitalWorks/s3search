@@ -409,18 +409,15 @@ impl RerankPromotionHistory {
 
     fn sparse_read_cost_us(sparse_get_count: u64, sparse_plaintext_bytes: u64) -> u64 {
         sparse_get_count
-            .saturating_mul(1_500)
+            .saturating_mul(4_000)
             .saturating_add(sparse_plaintext_bytes / 64)
             .max(1)
     }
 
     fn decayed_accrued(entry: &RerankPromotionEntry, current_epoch: u32) -> u64 {
         let elapsed = current_epoch.saturating_sub(entry.last_epoch);
-        if elapsed == 0 {
-            entry.accrued_sparse_cost_us
-        } else {
-            entry.accrued_sparse_cost_us >> elapsed.min(63)
-        }
+        let half_lives = elapsed / 4;
+        entry.accrued_sparse_cost_us >> half_lives.min(63)
     }
 
     pub(super) fn record_sparse_read(
@@ -478,6 +475,8 @@ impl RerankPromotionHistory {
         current_epoch: u32,
         pool_limit: usize,
         pool_used: usize,
+        rerank_resident_bytes: usize,
+        rerank_floor: usize,
         rerank_cache_budget: usize,
         per_tenant_budget: Option<usize>,
     ) -> bool {
@@ -498,16 +497,14 @@ impl RerankPromotionHistory {
         let full_load_cost_us = if is_colocated {
             (encoded_page_bytes / 128).max(200)
         } else {
-            4_000u64.saturating_add(encoded_page_bytes / 64)
+            4_000u64.saturating_add(encoded_page_bytes / 256)
         };
         let pressure_threshold = pool_limit.saturating_sub(pool_limit / 4);
         let is_pressured = pool_limit > 0 && pool_used >= pressure_threshold;
-        let displacement_cost_us = if is_pressured {
-            7_000u64
-                .max(full_load_cost_us)
-                .saturating_add((decoded_resident_bytes as u64) / 32)
-        } else {
+        let displacement_cost_us = if !is_pressured || rerank_resident_bytes < rerank_floor {
             0
+        } else {
+            full_load_cost_us
         };
         let hysteresis_margin_us = full_load_cost_us / 4;
         let required_benefit_us = full_load_cost_us
@@ -520,6 +517,9 @@ impl RerankPromotionHistory {
                 Self::sparse_read_cost_us(anticipated_sparse_gets, anticipated_sparse_bytes)
             };
 
+        let allow_first_hit_promotion = is_colocated
+            || (encoded_page_bytes > 0
+                && anticipated_sparse_bytes.saturating_mul(2) > encoded_page_bytes);
         let mut guard = self.entries.lock();
         if let Some(entry) = guard.get_mut(&key) {
             let decayed = Self::decayed_accrued(entry, current_epoch);
@@ -543,7 +543,7 @@ impl RerankPromotionHistory {
             } else {
                 false
             }
-        } else if anticipated_sparse_cost_us >= required_benefit_us {
+        } else if allow_first_hit_promotion && anticipated_sparse_cost_us >= required_benefit_us {
             guard.put(
                 key,
                 RerankPromotionEntry {
@@ -2518,7 +2518,10 @@ impl SnapshotCache {
         anticipated_sparse_bytes: u64,
         is_colocated: bool,
     ) -> bool {
-        let current_epoch = self.byte_pool.policy().epoch() as u32;
+        let policy = self.byte_pool.policy();
+        let current_epoch = policy.epoch() as u32;
+        let rerank_resident_bytes = policy.class_resident_bytes(CacheClass::CompactRerank);
+        let rerank_floor = policy.rerank_floor();
         self.rerank_promotion_history.admit_full_load_cost(
             key,
             encoded_page_bytes,
@@ -2529,6 +2532,8 @@ impl SnapshotCache {
             current_epoch,
             self.byte_pool.limit(),
             self.byte_pool.used_bytes(),
+            rerank_resident_bytes,
+            rerank_floor,
             self.compact_rerank_pages.budget,
             self.compact_rerank_pages.per_tenant_budget,
         )
@@ -2539,8 +2544,8 @@ impl SnapshotCache {
     #[cfg(test)]
     pub(crate) fn admit_compact_rerank_full_load(&self, key: &CheckpointPageKey) -> bool {
         const COMPAT_ENCODED_PAGE_BYTES: u64 = 64 * 1024;
-        const COMPAT_SPARSE_GETS: u64 = 2;
-        const COMPAT_SPARSE_BYTES: u64 = 32 * 1024;
+        const COMPAT_SPARSE_GETS: u64 = 1;
+        const COMPAT_SPARSE_BYTES: u64 = 8 * 1024;
         if self.admit_compact_rerank_full_load_cost(
             key.clone(),
             COMPAT_ENCODED_PAGE_BYTES,

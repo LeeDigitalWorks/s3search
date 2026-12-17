@@ -979,6 +979,10 @@ mod disk_cache_observation_tests {
         })));
         metrics.set_process_memory_sampler(Some(Arc::new(|| ProcessMemorySample {
             rss_anon_bytes: 1_000,
+            cgroup_anon_bytes: 1_000,
+            cgroup_anon_known: true,
+            cgroup_active_anon_bytes: 1_450,
+            cgroup_active_anon_known: true,
             cgroup_file_dirty_bytes: 111,
             cgroup_file_writeback_bytes: 222,
             cgroup_workingset_refault_file: 33,
@@ -1005,6 +1009,79 @@ mod disk_cache_observation_tests {
         assert!(text.contains(
             "s3search_process_memory_extra_bytes{kind=\"rss_anon_minus_live_pool\"} 700\n"
         ));
+        assert!(text.contains(
+            "s3search_process_memory_extra_bytes{kind=\"cgroup_anon_deferred_thp_gap\"} 450\n"
+        ));
         assert!(text.contains("s3search_process_memory_refaults_total{kind=\"file\"} 33\n"));
+    }
+
+    #[test]
+    fn cgroup_anon_deferred_thp_gap_metric_exports_and_clamps_underflow() {
+        let metrics = Metrics::default();
+
+        let unset = String::from_utf8(metrics.encode().unwrap()).unwrap();
+        assert!(unset.contains(
+            "s3search_process_memory_extra_bytes{kind=\"cgroup_anon_deferred_thp_gap\"} 0\n"
+        ));
+
+        metrics.set_process_memory_sampler(Some(Arc::new(|| ProcessMemorySample {
+            cgroup_anon_bytes: 2_000,
+            cgroup_anon_known: true,
+            cgroup_active_anon_bytes: 2_750,
+            cgroup_active_anon_known: true,
+            ..Default::default()
+        })));
+        let positive = String::from_utf8(metrics.encode().unwrap()).unwrap();
+        assert!(positive.contains(
+            "s3search_process_memory_extra_bytes{kind=\"cgroup_anon_deferred_thp_gap\"} 750\n"
+        ));
+
+        metrics.set_process_memory_sampler(Some(Arc::new(|| ProcessMemorySample {
+            cgroup_anon_bytes: 3_000,
+            cgroup_anon_known: true,
+            cgroup_active_anon_bytes: 2_500,
+            cgroup_active_anon_known: true,
+            ..Default::default()
+        })));
+        let clamped = String::from_utf8(metrics.encode().unwrap()).unwrap();
+        assert!(clamped.contains(
+            "s3search_process_memory_extra_bytes{kind=\"cgroup_anon_deferred_thp_gap\"} 0\n"
+        ));
+
+        // Missing or malformed/overflowing anon must NOT turn valid active_anon into a false THP gap.
+        for (stat_text, expected_known, expected_gap) in [
+            ("active_anon 1073741824\n", (false, true), 0),
+            ("anon bad\nactive_anon 1073741824\n", (false, true), 0),
+            (
+                "anon 99999999999999999999999\nactive_anon 1073741824\n",
+                (false, true),
+                0,
+            ),
+            ("anon 512\n", (true, false), 0),
+            (
+                "anon 0\nactive_anon 1073741824\n",
+                (true, true),
+                1_073_741_824,
+            ),
+        ] {
+            let parsed = super::process_memory::parse_cgroup_memory_stat_detailed(stat_text);
+            assert_eq!(
+                (parsed.anon_known, parsed.active_anon_known),
+                expected_known,
+                "case {stat_text:?}"
+            );
+            let sample = ProcessMemorySample {
+                cgroup_anon_bytes: parsed.anon,
+                cgroup_anon_known: parsed.anon_known,
+                cgroup_active_anon_bytes: parsed.active_anon,
+                cgroup_active_anon_known: parsed.active_anon_known,
+                ..Default::default()
+            };
+            assert_eq!(
+                sample.cgroup_anon_deferred_thp_gap_bytes(),
+                expected_gap,
+                "gap mismatch for {stat_text:?}"
+            );
+        }
     }
 }

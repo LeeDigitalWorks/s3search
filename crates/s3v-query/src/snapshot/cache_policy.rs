@@ -462,7 +462,6 @@ impl AdaptivePoolPolicy {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn class_resident_bytes(&self, class: CacheClass) -> usize {
         self.class_resident_bytes[class.index()].load(Acquire)
