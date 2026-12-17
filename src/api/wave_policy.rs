@@ -288,7 +288,7 @@ pub(crate) struct StragglerHedgePolicy {
     #[cfg(test)]
     release_notify: tokio::sync::Notify,
     #[cfg(test)]
-    allowed_test_shard: Option<String>,
+    allowed_test_shards: std::sync::Mutex<Option<Vec<String>>>,
 }
 
 impl Default for StragglerHedgePolicy {
@@ -308,21 +308,28 @@ impl StragglerHedgePolicy {
             #[cfg(test)]
             release_notify: tokio::sync::Notify::new(),
             #[cfg(test)]
-            allowed_test_shard: None,
+            allowed_test_shards: std::sync::Mutex::new(None),
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn with_test_allowed_shard(mut self, shard_index: impl Into<String>) -> Self {
-        self.allowed_test_shard = Some(shard_index.into());
+    pub(crate) fn with_test_allowed_shard(self, shard_index: impl Into<String>) -> Self {
+        *self.allowed_test_shards.lock().unwrap() = Some(vec![shard_index.into()]);
         self
     }
 
     #[cfg(test)]
+    pub(crate) fn set_test_allowed_shards(&self, shards: Option<Vec<String>>) {
+        *self.allowed_test_shards.lock().unwrap() = shards;
+    }
+
+    #[cfg(test)]
     pub(crate) fn allows_test_shard(&self, shard_index: &str) -> bool {
-        self.allowed_test_shard
+        self.allowed_test_shards
+            .lock()
+            .unwrap()
             .as_deref()
-            .is_none_or(|allowed| allowed == shard_index)
+            .is_none_or(|allowed| allowed.iter().any(|s| s == shard_index))
     }
 
     #[cfg(test)]

@@ -6435,6 +6435,7 @@ mod tests {
             range_gate_primary_only: AtomicBool,
             range_gate_remaining: AtomicUsize,
             range_gate_entered_count: AtomicUsize,
+            range_gate_release_epoch: AtomicUsize,
             range_gate_entered: Arc<Notify>,
             range_gate_release: Arc<Notify>,
             range_fail_shard: Mutex<Option<String>>,
@@ -6480,6 +6481,7 @@ mod tests {
                     range_gate_primary_only: AtomicBool::new(false),
                     range_gate_remaining: AtomicUsize::new(1),
                     range_gate_entered_count: AtomicUsize::new(0),
+                    range_gate_release_epoch: AtomicUsize::new(0),
                     range_gate_entered: Arc::new(Notify::new()),
                     range_gate_release: Arc::new(Notify::new()),
                     range_fail_shard: Mutex::new(None),
@@ -6505,6 +6507,19 @@ mod tests {
                 self.stage_b_range_slices.store(0, Ordering::SeqCst);
                 self.stage_b_shards.lock().unwrap().clear();
                 self.stage_b_fetched_slices.lock().unwrap().clear();
+            }
+
+            fn release_range_gate(&self) {
+                let _gate = self.range_gate_shard.lock().unwrap();
+                self.range_gate_release_epoch.fetch_add(1, Ordering::SeqCst);
+                self.range_gate_release.notify_waiters();
+            }
+
+            fn release_and_clear_range_gate(&self) {
+                let mut gate = self.range_gate_shard.lock().unwrap();
+                *gate = None;
+                self.range_gate_release_epoch.fetch_add(1, Ordering::SeqCst);
+                self.range_gate_release.notify_waiters();
             }
 
             fn rerank_totals(&self) -> (usize, usize, usize, usize) {
@@ -6615,7 +6630,7 @@ mod tests {
                         self.wave_watch_hit.notify_waiters();
                     }
                     let is_dup = is_hedge_duplicate_attempt();
-                    let gate_hit =
+                    let gate_wait_epoch =
                         if !self.range_gate_primary_only.load(Ordering::SeqCst) || !is_dup {
                             let mut gate = self.range_gate_shard.lock().unwrap();
                             if gate.as_deref().is_some_and(|sub| key.contains(sub)) {
@@ -6627,20 +6642,25 @@ mod tests {
                                 if rem == 0 {
                                     *gate = None;
                                 }
-                                true
+                                Some(self.range_gate_release_epoch.load(Ordering::SeqCst))
                             } else {
-                                false
+                                None
                             }
                         } else {
-                            false
+                            None
                         };
-                    if gate_hit {
-                        let released = self.range_gate_release.notified();
-                        tokio::pin!(released);
-                        released.as_mut().enable();
+                    if let Some(wait_epoch) = gate_wait_epoch {
                         self.range_gate_entered_count.fetch_add(1, Ordering::SeqCst);
                         self.range_gate_entered.notify_waiters();
-                        released.await;
+                        loop {
+                            let released = self.range_gate_release.notified();
+                            tokio::pin!(released);
+                            released.as_mut().enable();
+                            if self.range_gate_release_epoch.load(Ordering::SeqCst) != wait_epoch {
+                                break;
+                            }
+                            released.await;
+                        }
                     }
                     let fail_hit =
                         if !self.range_fail_duplicate_only.load(Ordering::SeqCst) || is_dup {
@@ -9162,7 +9182,7 @@ mod tests {
                     );
                 }
 
-                reader_blobs.range_gate_release.notify_waiters();
+                reader_blobs.release_and_clear_range_gate();
                 let body = tokio::time::timeout(std::time::Duration::from_secs(5), query_task)
                     .await
                     .expect("query finishes after releasing gate")
@@ -9311,7 +9331,7 @@ mod tests {
                 .await
                 .expect("work-stealing workers must pull tail shard 7 while shard 0 is gated");
 
-            reader_blobs.range_gate_release.notify_waiters();
+            reader_blobs.release_and_clear_range_gate();
             let stolen_body = tokio::time::timeout(std::time::Duration::from_secs(5), query_task)
                 .await
                 .expect("query completes after gate release")
@@ -9367,17 +9387,20 @@ mod tests {
                 seed: 7,
                 ..Default::default()
             };
-            let policy = Arc::new(StragglerHedgePolicy::new(StragglerHedgeConfig {
-                enabled: true,
-                min_hedge_delay: Duration::from_millis(20),
-                max_hedge_delay: Duration::from_millis(40),
-                ewma_multiplier_bps: 20_000,
-                ewma_half_life_ms: 2_000,
-                max_hedges_per_request: 1,
-                max_global_inflight_hedges: 4,
-                max_queue_delay: Duration::from_millis(5),
-                min_headroom_pct: 50,
-            }));
+            let policy = Arc::new(
+                StragglerHedgePolicy::new(StragglerHedgeConfig {
+                    enabled: true,
+                    min_hedge_delay: Duration::from_millis(20),
+                    max_hedge_delay: Duration::from_millis(40),
+                    ewma_multiplier_bps: 20_000,
+                    ewma_half_life_ms: 2_000,
+                    max_hedges_per_request: 1,
+                    max_global_inflight_hedges: 4,
+                    max_queue_delay: Duration::from_millis(5),
+                    min_headroom_pct: 50,
+                })
+                .with_test_allowed_shard(fixture.shards[0].index.clone()),
+            );
             let build_engine = |with_policy: bool| {
                 let mut eng =
                     Engine::with_limits(fixture.metadata.clone(), reader_blobs.clone(), limits)
@@ -9491,6 +9514,9 @@ mod tests {
                 .admit_estimated(fixture.principal.tenant(), None, BudgetClass::Query, 2)
                 .unwrap();
 
+            reader_blobs
+                .range_gate_primary_only
+                .store(true, Ordering::SeqCst);
             *reader_blobs.range_gate_shard.lock().unwrap() = Some(fixture.shards[0].index.clone());
 
             let mut hedged_deferred = Vec::new();
@@ -9517,7 +9543,7 @@ mod tests {
             .unwrap();
 
             // Release any waiter and check metrics, results, accounting, and clean loser cancellation.
-            reader_blobs.range_gate_release.notify_waiters();
+            reader_blobs.release_and_clear_range_gate();
             assert_eq!(hedged.payloads.len(), baseline.payloads.len());
             for (h, b) in hedged.payloads.iter().zip(baseline.payloads.iter()) {
                 assert_eq!(h.search_hit().key, b.search_hit().key);
@@ -9572,17 +9598,20 @@ mod tests {
                 seed: 7,
                 ..Default::default()
             };
-            let policy = Arc::new(StragglerHedgePolicy::new(StragglerHedgeConfig {
-                enabled: true,
-                min_hedge_delay: Duration::from_millis(5),
-                max_hedge_delay: Duration::from_millis(10),
-                ewma_multiplier_bps: 20_000,
-                ewma_half_life_ms: 2_000,
-                max_hedges_per_request: 2,
-                max_global_inflight_hedges: 4,
-                max_queue_delay: Duration::from_millis(5),
-                min_headroom_pct: 50,
-            }));
+            let policy = Arc::new(
+                StragglerHedgePolicy::new(StragglerHedgeConfig {
+                    enabled: true,
+                    min_hedge_delay: Duration::from_millis(5),
+                    max_hedge_delay: Duration::from_millis(10),
+                    ewma_multiplier_bps: 20_000,
+                    ewma_half_life_ms: 2_000,
+                    max_hedges_per_request: 2,
+                    max_global_inflight_hedges: 4,
+                    max_queue_delay: Duration::from_millis(5),
+                    min_headroom_pct: 50,
+                })
+                .with_test_allowed_shard(fixture.shards[0].index.clone()),
+            );
             let engine = Arc::new(
                 Engine::with_limits(fixture.metadata.clone(), reader_blobs.clone(), limits)
                     .unwrap()
@@ -9617,6 +9646,9 @@ mod tests {
 
             // 1. Pressure suppression: hold 5/8 operation permits (< 50% headroom).
             let held_ops: Vec<_> = (0..5).map(|_| engine.admit_operation().unwrap()).collect();
+            reader_blobs
+                .range_gate_primary_only
+                .store(true, Ordering::SeqCst);
             *reader_blobs.range_gate_shard.lock().unwrap() = Some(fixture.shards[0].index.clone());
             let gate_entered = reader_blobs.range_gate_entered.notified();
             tokio::pin!(gate_entered);
@@ -9643,12 +9675,24 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), gate_entered)
                 .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            let pressure_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let prom_mid =
+                    String::from_utf8(engine.metrics().encode_for_test().unwrap()).unwrap();
+                if stage_event_count(&prom_mid, "hedge_suppressed_pressure") >= 1 {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < pressure_deadline,
+                    "timed out waiting for hedge_suppressed_pressure >= 1: {prom_mid}"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             assert!(
                 !task_pressure.is_finished(),
                 "under pressure, hedge must not launch to bypass gate"
             );
-            reader_blobs.range_gate_release.notify_waiters();
+            reader_blobs.release_and_clear_range_gate();
             let res_pressure = task_pressure.await.unwrap().unwrap();
             assert_eq!(res_pressure.payloads.len(), top_k);
             drop(held_ops);
@@ -9707,7 +9751,7 @@ mod tests {
                 !task_strong.is_finished(),
                 "Strong read must never hedge past gate"
             );
-            reader_blobs.range_gate_release.notify_waiters();
+            reader_blobs.release_and_clear_range_gate();
             let res_strong = task_strong.await.unwrap().unwrap();
             assert_eq!(res_strong.payloads.len(), top_k);
 
@@ -9969,7 +10013,7 @@ mod tests {
                 "peak workspace {peak_reserved} exceeded budget {workspace_limit}"
             );
 
-            reader_blobs.range_gate_release.notify_waiters();
+            reader_blobs.release_and_clear_range_gate();
             let (probe_res, deferred) = tokio::time::timeout(Duration::from_secs(5), probe_task)
                 .await
                 .expect("probe completes after gate release")
@@ -10377,17 +10421,20 @@ mod tests {
                 cpu_tasks: 6,
                 background_operations: 2,
             };
-            let policy = Arc::new(StragglerHedgePolicy::new(StragglerHedgeConfig {
-                enabled: true,
-                min_hedge_delay: Duration::from_millis(10),
-                max_hedge_delay: Duration::from_millis(20),
-                ewma_multiplier_bps: 20_000,
-                ewma_half_life_ms: 2_000,
-                max_hedges_per_request: 1,
-                max_global_inflight_hedges: 4,
-                max_queue_delay: Duration::from_millis(5),
-                min_headroom_pct: 50,
-            }));
+            let policy = Arc::new(
+                StragglerHedgePolicy::new(StragglerHedgeConfig {
+                    enabled: true,
+                    min_hedge_delay: Duration::from_millis(10),
+                    max_hedge_delay: Duration::from_millis(20),
+                    ewma_multiplier_bps: 20_000,
+                    ewma_half_life_ms: 2_000,
+                    max_hedges_per_request: 1,
+                    max_global_inflight_hedges: 4,
+                    max_queue_delay: Duration::from_millis(5),
+                    min_headroom_pct: 50,
+                })
+                .with_test_allowed_shard(shards[0].index.clone()),
+            );
             let build_engine = |with_policy: bool| {
                 let mut eng = Engine::with_limits(metadata.clone(), reader_blobs.clone(), limits)
                     .unwrap()
@@ -10472,7 +10519,7 @@ mod tests {
                 );
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            reader_blobs.range_gate_release.notify_waiters();
+            reader_blobs.release_and_clear_range_gate();
 
             let hedged = tokio::time::timeout(Duration::from_secs(5), hedged_task)
                 .await
@@ -10610,6 +10657,10 @@ mod tests {
                 max_queue_delay: Duration::from_millis(5),
                 min_headroom_pct: 50,
             }));
+            policy.set_test_allowed_shards(Some(vec![
+                shards[0].index.clone(),
+                shards[2].index.clone(),
+            ]));
             let engine = Arc::new(
                 Engine::with_limits(
                     metadata,
@@ -10715,7 +10766,7 @@ mod tests {
             }
             reader_blobs.range_gate_remaining.store(1, Ordering::SeqCst);
             *reader_blobs.range_gate_shard.lock().unwrap() = Some(shards[2].index.clone());
-            reader_blobs.range_gate_release.notify_waiters();
+            reader_blobs.release_range_gate();
 
             // Wait for expansion wave to gate shard 2; confirm budget=1 prevents a 2nd hedge.
             let gate2_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -10736,8 +10787,21 @@ mod tests {
                     .await
                     .unwrap();
             }
-            tokio::time::sleep(Duration::from_millis(35)).await;
-            reader_blobs.range_gate_release.notify_waiters();
+            let m8_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let prom_mid =
+                    String::from_utf8(engine.metrics().encode_for_test().unwrap()).unwrap();
+                if stage_event_count(&prom_mid, "hedge_budget_exhausted") >= 1 {
+                    assert_eq!(stage_event_count(&prom_mid, "hedge_launched"), 1);
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < m8_deadline,
+                    "timed out waiting for expansion-wave hedge_budget_exhausted >= 1: {prom_mid}"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            reader_blobs.release_and_clear_range_gate();
 
             let (resp, _, probed) = tokio::time::timeout(Duration::from_secs(5), query_task)
                 .await
@@ -10752,6 +10816,10 @@ mod tests {
                 stage_event_count(&prom_final, "hedge_launched"),
                 1,
                 "max_hedges_per_request=1 must bound total hedges across initial + expansion probes"
+            );
+            assert!(
+                stage_event_count(&prom_final, "hedge_budget_exhausted") >= 1,
+                "expected expansion-wave hedge_budget_exhausted >= 1: {prom_final}"
             );
         }
 
@@ -10905,7 +10973,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), policy.wait_global_inflight_zero())
                 .await
                 .expect("select loop must process duplicate failure and release hedge slot");
-            reader_blobs.range_gate_release.notify_waiters();
+            reader_blobs.release_and_clear_range_gate();
 
             let res = tokio::time::timeout(Duration::from_secs(5), query_task)
                 .await
@@ -11009,6 +11077,13 @@ mod tests {
                     .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16))
                     .with_straggler_hedge_config(hedge_cfg),
             );
+            hedged_engine
+                .straggler_hedge_policy()
+                .unwrap()
+                .set_test_allowed_shards(Some(vec![fixture.shards[0].index.clone()]));
+            reader_blobs
+                .range_gate_primary_only
+                .store(true, Ordering::SeqCst);
 
             let proc_id = uuid::Uuid::new_v4().to_string();
             let admission = Arc::new(
@@ -11114,7 +11189,7 @@ mod tests {
                 .await
                 .expect("native HTTP query with hedged straggler must complete before gate opens")
                 .unwrap();
-            reader_blobs.range_gate_release.notify_waiters();
+            reader_blobs.release_and_clear_range_gate();
 
             assert_eq!(resp.status(), 200);
             let resp_bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
@@ -11429,6 +11504,13 @@ mod tests {
                     .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16))
                     .with_straggler_hedge_config(hedge_cfg),
             );
+            hedged_engine
+                .straggler_hedge_policy()
+                .unwrap()
+                .set_test_allowed_shards(Some(vec![fixture.shards[0].index.clone()]));
+            reader_blobs
+                .range_gate_primary_only
+                .store(true, Ordering::SeqCst);
 
             let proc_id = uuid::Uuid::new_v4().to_string();
             let admission = Arc::new(
@@ -11570,7 +11652,7 @@ mod tests {
                 !batch_task.is_finished(),
                 "batch must wait on remaining gated items once batch-wide hedge budget=1 is spent"
             );
-            reader_blobs.range_gate_release.notify_waiters();
+            reader_blobs.release_and_clear_range_gate();
 
             let resp = tokio::time::timeout(Duration::from_secs(5), batch_task)
                 .await
@@ -11729,6 +11811,14 @@ mod tests {
             // Gate `old_shards[0]` Stage A primary (`range_gate_shard`) so it spends the single
             // batch hedge (`hedge_launched == 1, hedge_won == 1`), while holding `old_shards[1]`
             // at its Stage B 8-byte offset read (`stage_b_gate_key`).
+            reader_blobs
+                .range_gate_primary_only
+                .store(true, Ordering::SeqCst);
+            reader_api
+                .engine
+                .straggler_hedge_policy()
+                .unwrap()
+                .set_test_allowed_shards(Some(vec![old_shards[0].index.clone()]));
             *reader_blobs.range_gate_shard.lock().unwrap() = Some(old_shards[0].index.clone());
             reader_blobs.range_gate_remaining.store(1, Ordering::SeqCst);
             *reader_blobs.stage_b_gate_key.lock().unwrap() = Some(old_shards[1].index.clone());
@@ -11860,11 +11950,16 @@ mod tests {
 
             // Now arm `old_shards[1]` to fail with NotFound on its subsequent Stage B metadata read
             // (triggering `refresh_read_index`), and arm `new_shards[0]` slow gate for Attempt 2.
+            reader_blobs.release_and_clear_range_gate();
+            reader_api
+                .engine
+                .straggler_hedge_policy()
+                .unwrap()
+                .set_test_allowed_shards(Some(vec![new_shards[0].index.clone()]));
             *reader_blobs.range_not_found_shard.lock().unwrap() = Some(old_shards[1].index.clone());
             *reader_blobs.range_gate_shard.lock().unwrap() = Some(new_shards[0].index.clone());
-            reader_blobs.range_gate_remaining.store(2, Ordering::SeqCst);
+            reader_blobs.range_gate_remaining.store(1, Ordering::SeqCst);
             reader_blobs.stage_b_release.notify_waiters();
-            reader_blobs.range_gate_release.notify_waiters();
 
             let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             loop {
@@ -11872,7 +11967,7 @@ mod tests {
                     String::from_utf8(reader_api.metrics().encode_for_test().unwrap()).unwrap();
                 if stage_event_count(&prom_retry, "hedge_budget_exhausted") >= 1 {
                     assert_eq!(stage_event_count(&prom_retry, "hedge_launched"), 1);
-                    reader_blobs.range_gate_release.notify_waiters();
+                    reader_blobs.release_and_clear_range_gate();
                     break;
                 }
                 assert!(
