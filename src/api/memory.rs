@@ -388,6 +388,7 @@ impl MemoryApi {
                             text_fields: request.text_fields,
                             consistency,
                             facets: Vec::new(),
+                            explain: false,
                         },
                     ))
                     .await?;

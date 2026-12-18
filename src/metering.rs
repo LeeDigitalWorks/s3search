@@ -83,6 +83,14 @@ pub struct UsageEvent {
     pub lexical_docs_scored: u64,
     pub consistency: &'static str,
     pub storage_logical_bytes: Option<u64>,
+    #[serde(default)]
+    pub physical_gets: u64,
+    #[serde(default)]
+    pub storage_bytes_read: u64,
+    #[serde(default)]
+    pub cache_hits: u64,
+    #[serde(default)]
+    pub reranked_rows: u64,
 }
 
 /// Computes a deterministic SHA-256 hex `event_id` scoped to `(request_id, operation, chunk_or_item)`.
@@ -697,6 +705,10 @@ impl UsageMeter {
             lexical_docs_scored: 0,
             consistency: CONSISTENCY_STRONG,
             storage_logical_bytes: Some(usage.logical_bytes),
+            physical_gets: 0,
+            storage_bytes_read: 0,
+            cache_hits: 0,
+            reranked_rows: 0,
         });
     }
 
@@ -1080,6 +1092,10 @@ mod tests {
             lexical_docs_scored: 0,
             consistency: CONSISTENCY_STRONG,
             storage_logical_bytes: None,
+            physical_gets: 0,
+            storage_bytes_read: 0,
+            cache_hits: 0,
+            reranked_rows: 0,
         }
     }
 

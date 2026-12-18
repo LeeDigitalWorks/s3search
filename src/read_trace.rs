@@ -57,22 +57,21 @@ struct ReadFamilies {
 }
 
 impl ReadFamilies {
-    fn get_mut(&mut self, family: &'static str) -> &mut FamilyReads {
+    fn get_mut(&mut self, family: s3v_query::snapshot::IoFamily) -> &mut FamilyReads {
+        use s3v_query::snapshot::IoFamily;
         match family {
-            "wal" => &mut self.wal,
-            "posting" | "candidate_bundle" | "rerank" => &mut self.posting,
-            "manifest" | "centers" | "records" | "text" => &mut self.checkpoint,
-            _ => &mut self.other,
+            IoFamily::Wal => &mut self.wal,
+            IoFamily::Posting => &mut self.posting,
+            IoFamily::Checkpoint => &mut self.checkpoint,
+            IoFamily::Other => &mut self.other,
         }
     }
 }
 
 #[derive(Default, Serialize)]
 struct FamilyReads {
-    attempts: u64,
-    successes: u64,
-    stored_bytes: u64,
-    returned_bytes: u64,
+    #[serde(flatten)]
+    io: s3v_query::snapshot::IoFamilyCounters,
     summed_us: u128,
     busy_us: u128,
     #[serde(skip)]
@@ -83,7 +82,7 @@ struct FamilyReads {
 
 impl FamilyReads {
     fn begin(&mut self, now: Instant) {
-        self.attempts += 1;
+        self.io.begin();
         self.active += 1;
         self.busy_since.get_or_insert(now);
     }
@@ -94,17 +93,14 @@ impl FamilyReads {
         if self.active == 0 {
             self.busy_us += (now - self.busy_since.take().unwrap()).as_micros();
         }
-        if let Some((stored, returned)) = bytes {
-            self.successes += 1;
-            self.stored_bytes += stored;
-            self.returned_bytes += returned;
-        }
+        self.io.finish(bytes);
     }
 }
 
 pub(crate) struct ObjectRead {
-    family: &'static str,
-    start: Instant,
+    family: s3v_query::snapshot::IoFamily,
+    start: Option<Instant>,
+    explain_active: bool,
     bytes: Option<(u64, u64)>,
 }
 impl ObjectRead {
@@ -114,34 +110,52 @@ impl ObjectRead {
 }
 impl Drop for ObjectRead {
     fn drop(&mut self) {
+        if self.explain_active {
+            s3v_query::snapshot::explain::record_io_result(self.family, self.bytes);
+        }
+        if let Some(start) = self.start {
+            let now = Instant::now();
+            let _ = TRACE.try_with(|scope| {
+                scope
+                    .trace
+                    .borrow_mut()
+                    .read_families
+                    .get_mut(self.family)
+                    .finish(start, now, self.bytes);
+            });
+        }
+    }
+}
+pub(crate) fn start_object_read(key: &str) -> Option<ObjectRead> {
+    let trace_active = active();
+    let explain_active = s3v_query::snapshot::explain::is_active();
+    if !trace_active && !explain_active {
+        return None;
+    }
+    let family = s3v_query::snapshot::IoFamily::from_label(object_family(key));
+    if explain_active {
+        s3v_query::snapshot::explain::record_io_attempt(family);
+    }
+    let start = if trace_active {
+        let now = Instant::now();
         let _ = TRACE.try_with(|scope| {
             scope
                 .trace
                 .borrow_mut()
                 .read_families
-                .get_mut(self.family)
-                .finish(self.start, Instant::now(), self.bytes);
-        });
-    }
-}
-pub(crate) fn start_object_read(key: &str) -> Option<ObjectRead> {
-    TRACE
-        .try_with(|scope| {
-            let family = object_family(key);
-            let start = Instant::now();
-            scope
-                .trace
-                .borrow_mut()
-                .read_families
                 .get_mut(family)
-                .begin(start);
-            ObjectRead {
-                family,
-                start,
-                bytes: None,
-            }
-        })
-        .ok()
+                .begin(now);
+        });
+        Some(now)
+    } else {
+        None
+    };
+    Some(ObjectRead {
+        family,
+        start,
+        explain_active,
+        bytes: None,
+    })
 }
 
 #[derive(Serialize)]
@@ -216,7 +230,7 @@ pub(crate) async fn request(
                 assert_eq!(operation, "QueryVectors");
                 assert!(trace.events.contains(&"ann"));
                 assert!(!trace.events.iter().any(|e| matches!(*e, "packed_exact" | "materialized_exact")));
-                assert!(trace.read_families.posting.successes > 0, "expected verified posting reads");
+                assert!(trace.read_families.posting.io.successes > 0, "expected verified posting reads");
             }
             eprintln!(
                 "{}",
@@ -583,17 +597,26 @@ mod tests {
         let second = first + Duration::from_micros(10);
         let third = second + Duration::from_micros(10);
         let fourth = third + Duration::from_micros(10);
-        families.get_mut("posting").begin(first);
-        families.get_mut("rerank").begin(second);
         families
-            .get_mut("posting")
+            .get_mut(s3v_query::snapshot::IoFamily::from_label("posting"))
+            .begin(first);
+        families
+            .get_mut(s3v_query::snapshot::IoFamily::from_label("rerank"))
+            .begin(second);
+        families
+            .get_mut(s3v_query::snapshot::IoFamily::from_label("posting"))
             .finish(first, third, Some((23, 40)));
-        families.get_mut("rerank").finish(second, fourth, None);
+        families
+            .get_mut(s3v_query::snapshot::IoFamily::from_label("rerank"))
+            .finish(second, fourth, None);
         let posting = families.posting;
-        assert_eq!((posting.attempts, posting.successes), (2, 1));
+        assert_eq!((posting.io.attempts, posting.io.successes), (2, 1));
         assert_eq!((posting.summed_us, posting.busy_us), (40, 30));
-        assert_eq!((posting.stored_bytes, posting.returned_bytes), (23, 40));
-        assert_eq!(families.checkpoint.attempts, 0);
+        assert_eq!(
+            (posting.io.stored_bytes, posting.io.returned_bytes),
+            (23, 40)
+        );
+        assert_eq!(families.checkpoint.io.attempts, 0);
     }
 
     #[tokio::test]

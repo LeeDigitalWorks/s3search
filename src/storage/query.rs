@@ -16,11 +16,12 @@ tokio::task_local! {
     pub(crate) static VECTOR_QUERY_REQUEST_DEADLINE: Instant;
 }
 
-/// Explicit captured read deadline + storage [`s3v_objstore::IoContext`] propagated across spawns.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Explicit captured read deadline + storage [`s3v_objstore::IoContext`] + optional `EXPLAIN` collector propagated across spawns.
+#[derive(Clone, Default)]
 pub(crate) struct ReadContext {
     pub(crate) deadline: Option<Instant>,
     pub(crate) io: s3v_objstore::IoContext,
+    pub(crate) explain: Option<std::sync::Arc<s3v_query::snapshot::QueryExplainCollector>>,
 }
 
 impl ReadContext {
@@ -28,17 +29,28 @@ impl ReadContext {
         Self {
             deadline: VECTOR_QUERY_REQUEST_DEADLINE.try_with(|d| *d).ok(),
             io: s3v_objstore::IoContext::capture(),
+            explain: s3v_query::snapshot::explain::capture(),
         }
     }
 
     pub(crate) async fn scope<T>(self, future: impl Future<Output = T> + Send) -> T {
-        match self.deadline {
-            Some(deadline) => {
+        match (self.deadline, self.explain) {
+            (Some(deadline), Some(explain)) => {
+                s3v_query::snapshot::explain::scope(
+                    explain,
+                    VECTOR_QUERY_REQUEST_DEADLINE.scope(deadline, self.io.scope(future)),
+                )
+                .await
+            }
+            (Some(deadline), None) => {
                 VECTOR_QUERY_REQUEST_DEADLINE
                     .scope(deadline, self.io.scope(future))
                     .await
             }
-            None => self.io.scope(future).await,
+            (None, Some(explain)) => {
+                s3v_query::snapshot::explain::scope(explain, self.io.scope(future)).await
+            }
+            (None, None) => self.io.scope(future).await,
         }
     }
 }
@@ -119,18 +131,48 @@ impl BlobStore for DeadlineQueryStore<'_> {
         ranges: &[std::ops::Range<u64>],
     ) -> Result<Vec<Bytes>> {
         check_query_deadline(self.deadline)?;
-        let slices = timeout_at(
+        let explain_family = s3v_query::snapshot::explain::is_active().then(|| {
+            let family = s3v_query::snapshot::IoFamily::from_label(
+                crate::read_trace::object_family(&target.reference.key),
+            );
+            s3v_query::snapshot::explain::record_io_attempt(family);
+            family
+        });
+        let result = timeout_at(
             self.deadline,
             self.store
                 .get_plaintext_ranges_with_descriptor(target, ranges),
         )
         .await
-        .map_err(|_| query_deadline_error())?
-        .inspect_err(|error| {
-            if matches!(error, Error::Capacity(reason) if reason == "storage pending operation limit") {
-                crate::read_trace::pending_get(&target.reference.key);
+        .map_err(|_| query_deadline_error());
+        let slices = match result {
+            Ok(Ok(slices)) => slices,
+            Ok(Err(error)) => {
+                if let Some(family) = explain_family {
+                    s3v_query::snapshot::explain::record_io_result(family, None);
+                }
+                if matches!(&error, Error::Capacity(reason) if reason == "storage pending operation limit")
+                {
+                    crate::read_trace::pending_get(&target.reference.key);
+                }
+                return Err(error);
             }
-        })?;
+            Err(error) => {
+                if let Some(family) = explain_family {
+                    s3v_query::snapshot::explain::record_io_result(family, None);
+                }
+                return Err(error);
+            }
+        };
+        if let Some(family) = explain_family {
+            let returned = slices
+                .iter()
+                .fold(0u64, |acc, s| acc.saturating_add(s.len() as u64));
+            let requested = ranges.iter().fold(0u64, |acc, r| {
+                acc.saturating_add(r.end.saturating_sub(r.start))
+            });
+            s3v_query::snapshot::explain::record_io_result(family, Some((requested, returned)));
+        }
         check_query_deadline(self.deadline)?;
         Ok(slices)
     }

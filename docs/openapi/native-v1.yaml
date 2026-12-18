@@ -1316,6 +1316,10 @@ components:
         include_text:
           type: boolean
           default: false
+        explain:
+          type: boolean
+          default: false
+          description: Opt-in tenant-scoped query execution plan, planner estimates, and observed I/O/cache/timing telemetry. Not supported on batch queries.
     QueryBatchRequest:
       type: object
       additionalProperties: false
@@ -1411,6 +1415,312 @@ components:
             maxItems: 256
             items:
               $ref: "#/components/schemas/FacetBucket"
+        explain:
+          $ref: "#/components/schemas/QueryExplain"
+    QueryRouteEstimate:
+      type: object
+      additionalProperties: false
+      required:
+        - eligible_rows_upper_bound
+        - pages
+        - bytes
+        - object_gets
+        - object_bytes
+        - resident_pages
+        - cold_gets
+        - estimated_score_work
+      properties:
+        eligible_rows_upper_bound:
+          type: integer
+          minimum: 0
+        pages:
+          type: integer
+          minimum: 0
+        bytes:
+          type: integer
+          minimum: 0
+        object_gets:
+          type: integer
+          minimum: 0
+        object_bytes:
+          type: integer
+          minimum: 0
+        resident_pages:
+          type: integer
+          minimum: 0
+        cold_gets:
+          type: integer
+          minimum: 0
+        estimated_score_work:
+          type: integer
+          minimum: 0
+    CostModelEstimate:
+      type: object
+      additionalProperties: false
+      required:
+        - packed_cost_us
+        - ann_cost_us
+        - packed_range_read_cost_us
+        - ann_range_read_cost_us
+        - proposed
+      properties:
+        packed_cost_us:
+          type: integer
+          minimum: 0
+        ann_cost_us:
+          type: integer
+          minimum: 0
+        packed_range_read_cost_us:
+          type: integer
+          minimum: 0
+        ann_range_read_cost_us:
+          type: integer
+          minimum: 0
+        proposed:
+          type: string
+          enum: [packed_exact, filtered_ann, unfiltered_ann, fallback_safe]
+    ExplainShardPlan:
+      type: object
+      additionalProperties: false
+      required: [shard_index, decision, reason, routed_round]
+      properties:
+        shard_index:
+          type: integer
+          minimum: 0
+        decision:
+          type: string
+          enum: [packed_exact, filtered_ann, unfiltered_ann, fallback_safe]
+        reason:
+          type: string
+          enum:
+            - unfiltered
+            - packed_zero_pages
+            - packed_resident_exact
+            - packed_cheaper_than_ann
+            - ann_resident_or_cheaper
+            - missing_stats_fallback
+        routed_round:
+          type: integer
+          minimum: 0
+    ExplainPlan:
+      type: object
+      additionalProperties: false
+      required:
+        - decision
+        - reason
+        - global_tree_used
+        - expansion_rounds
+        - stage_b_materialized
+        - shard_decisions
+      properties:
+        decision:
+          type: string
+          enum: [packed_exact, filtered_ann, unfiltered_ann, fallback_safe]
+        reason:
+          type: string
+          enum:
+            - unfiltered
+            - packed_zero_pages
+            - packed_resident_exact
+            - packed_cheaper_than_ann
+            - ann_resident_or_cheaper
+            - missing_stats_fallback
+        global_tree_used:
+          type: boolean
+        expansion_rounds:
+          type: integer
+          minimum: 0
+        stage_b_materialized:
+          type: boolean
+        shard_decisions:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExplainShardPlan"
+    ExplainEstimates:
+      type: object
+      additionalProperties: false
+      required: [packed, ann, shadow_cost]
+      properties:
+        packed:
+          oneOf:
+            - $ref: "#/components/schemas/QueryRouteEstimate"
+            - type: "null"
+        ann:
+          oneOf:
+            - $ref: "#/components/schemas/QueryRouteEstimate"
+            - type: "null"
+        shadow_cost:
+          oneOf:
+            - $ref: "#/components/schemas/CostModelEstimate"
+            - type: "null"
+    ExplainCacheHits:
+      type: object
+      additionalProperties: false
+      required:
+        - wal
+        - centroid_pages
+        - compact_candidates
+        - compact_rerank_pages
+        - replay_cache
+      properties:
+        wal:
+          type: integer
+          minimum: 0
+        centroid_pages:
+          type: integer
+          minimum: 0
+        compact_candidates:
+          type: integer
+          minimum: 0
+        compact_rerank_pages:
+          type: integer
+          minimum: 0
+        replay_cache:
+          type: integer
+          minimum: 0
+    ExplainIoFamily:
+      type: object
+      additionalProperties: false
+      required: [attempts, successes, stored_bytes, returned_bytes]
+      properties:
+        attempts:
+          type: integer
+          minimum: 0
+        successes:
+          type: integer
+          minimum: 0
+        stored_bytes:
+          type: integer
+          minimum: 0
+        returned_bytes:
+          type: integer
+          minimum: 0
+    ExplainIoFamilyBreakdown:
+      type: object
+      additionalProperties: false
+      required: [wal, posting, checkpoint, other]
+      properties:
+        wal:
+          $ref: "#/components/schemas/ExplainIoFamily"
+        posting:
+          $ref: "#/components/schemas/ExplainIoFamily"
+        checkpoint:
+          $ref: "#/components/schemas/ExplainIoFamily"
+        other:
+          $ref: "#/components/schemas/ExplainIoFamily"
+    ExplainIoCounters:
+      type: object
+      additionalProperties: false
+      required:
+        - physical_gets
+        - failed_gets
+        - stored_bytes_read
+        - returned_bytes
+        - by_family
+      properties:
+        physical_gets:
+          type: integer
+          minimum: 0
+        failed_gets:
+          type: integer
+          minimum: 0
+        stored_bytes_read:
+          type: integer
+          minimum: 0
+        returned_bytes:
+          type: integer
+          minimum: 0
+        by_family:
+          $ref: "#/components/schemas/ExplainIoFamilyBreakdown"
+    ExplainTimingsUs:
+      type: object
+      additionalProperties: false
+      required:
+        - total
+        - admit_wait
+        - routing_plan
+        - snapshot_select
+        - shard_probe
+        - wave_quorum_gap_max
+        - stage_b_merge
+        - facet_compute
+      properties:
+        total:
+          type: integer
+          minimum: 0
+        admit_wait:
+          type: integer
+          minimum: 0
+        routing_plan:
+          type: integer
+          minimum: 0
+        snapshot_select:
+          type: integer
+          minimum: 0
+        shard_probe:
+          type: integer
+          minimum: 0
+        wave_quorum_gap_max:
+          type: integer
+          minimum: 0
+        stage_b_merge:
+          type: integer
+          minimum: 0
+        facet_compute:
+          type: integer
+          minimum: 0
+    ExplainObserved:
+      type: object
+      additionalProperties: false
+      required:
+        - eligible_shards
+        - probed_shards
+        - pruned_empty_shards
+        - scored_rows
+        - reranked_rows
+        - stage_b_pages
+        - cache_hits
+        - io
+        - timings_us
+      properties:
+        eligible_shards:
+          type: integer
+          minimum: 0
+        probed_shards:
+          type: integer
+          minimum: 0
+        pruned_empty_shards:
+          type: integer
+          minimum: 0
+        scored_rows:
+          type: integer
+          minimum: 0
+        reranked_rows:
+          type: integer
+          minimum: 0
+        stage_b_pages:
+          type: integer
+          minimum: 0
+        cache_hits:
+          $ref: "#/components/schemas/ExplainCacheHits"
+        io:
+          $ref: "#/components/schemas/ExplainIoCounters"
+        timings_us:
+          $ref: "#/components/schemas/ExplainTimingsUs"
+    QueryExplain:
+      type: object
+      additionalProperties: false
+      required: [schema_version, plan, estimates, observed]
+      properties:
+        schema_version:
+          type: integer
+          const: 1
+        plan:
+          $ref: "#/components/schemas/ExplainPlan"
+        estimates:
+          $ref: "#/components/schemas/ExplainEstimates"
+        observed:
+          $ref: "#/components/schemas/ExplainObserved"
     QueryBatchResponse:
       type: object
       additionalProperties: false

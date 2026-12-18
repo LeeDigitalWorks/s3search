@@ -3646,6 +3646,7 @@ async fn load_or_fetch_candidate_batch(
             object: &reference,
         })
     {
+        super::explain::record_compact_candidate_cache_hit();
         return Ok((batch_idx, cached));
     }
     let page_key = CheckpointPageKey {
@@ -3658,6 +3659,7 @@ async fn load_or_fetch_candidate_batch(
             .compact_candidate_loads
             .get_or_init(page_key.clone(), || {}, async {
                 if cache_candidates && let Some(cached) = cache.compact_candidates.get(&page_key) {
+                    super::explain::record_compact_candidate_cache_hit();
                     return Ok(cached);
                 }
                 let _hydration = cache
@@ -4174,6 +4176,7 @@ async fn search_compact_pages_core(
                         object: reference,
                     };
                     if let Some(cached) = cache.compact_candidates.get_ref(&page_key) {
+                        super::explain::record_compact_candidate_cache_hit();
                         scratch.batch_items.push((batch_idx, cached));
                         continue;
                     }
@@ -4648,6 +4651,7 @@ async fn search_compact_pages_core(
     candidates.sort_unstable_by_key(|c| (c.cluster, c.ordinal));
 
     let selected_count = candidates.len();
+    super::explain::record_reranked_rows(selected_count as u64);
     let use_rerank_cache = cache.cache_packed_pages && cache.compact_rerank_pages.budget > 0;
     let mut cached_hits: Vec<CachedRerankHit> = if use_rerank_cache {
         Vec::with_capacity(selected_count)
@@ -4691,6 +4695,7 @@ async fn search_compact_pages_core(
                 object: rerank_object,
             };
             if let Some(cached) = cache.compact_rerank_pages.get_ref(&rerank_key) {
+                super::explain::record_compact_rerank_cache_hit();
                 for candidate in group {
                     let Some(row) = cached.lookup_row(
                         candidate.key.as_str(),
@@ -4917,6 +4922,7 @@ async fn search_compact_pages_core(
                             .compact_rerank_loads
                             .get_or_init(rerank_key.clone(), || {}, async {
                                 if let Some(cached) = cache.compact_rerank_pages.get(&rerank_key) {
+                                    super::explain::record_compact_rerank_cache_hit();
                                     return Ok(cached);
                                 }
                                 let mut page = if let Some(reference) = local {

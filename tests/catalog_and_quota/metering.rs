@@ -95,6 +95,10 @@ fn synthetic_event(request_id: &str, op: &'static str, chunk: usize, bytes: u64)
         lexical_docs_scored: 0,
         consistency: CONSISTENCY_STRONG,
         storage_logical_bytes: None,
+        physical_gets: 0,
+        storage_bytes_read: 0,
+        cache_hits: 0,
+        reranked_rows: 0,
     }
 }
 
@@ -558,6 +562,7 @@ async fn s3vectors_and_native_api_emit_accurate_metered_events_without_double_bi
                     max_staleness_ms: 5_000,
                 },
                 facets: Vec::new(),
+                explain: false,
             },
         )
         .await

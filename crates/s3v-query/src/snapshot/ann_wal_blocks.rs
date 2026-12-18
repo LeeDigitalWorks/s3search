@@ -165,6 +165,7 @@ impl SnapshotCache {
                 if let Some(t) = &mut trace {
                     t.role("borrower");
                 }
+                super::explain::record_wal_cache_hit(shared.len() as u64);
                 if let Some(t) = timing.as_deref_mut() {
                     t.ann_shared_wal_batches += shared.len();
                     t.wal_cache_hits += shared.len() as u64;

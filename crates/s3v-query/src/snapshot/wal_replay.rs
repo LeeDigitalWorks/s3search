@@ -1087,8 +1087,11 @@ pub(super) async fn load_wal_refs(
                         t.summary.wal_batch_bytes += bytes as u64;
                         t.summary.object_reads += received.unwrap() - started.unwrap();
                     } else {
+                        super::explain::record_wal_cache_hit(1);
                         t.summary.wal_cache_hits += 1;
                     }
+                } else if fetched_bytes.is_none() {
+                    super::explain::record_wal_cache_hit(1);
                 }
                 batches.push(batch);
                 continue;
@@ -1115,6 +1118,7 @@ pub(super) async fn load_wal_refs(
                 if let Some(timing) = timing.as_mut() {
                     timing.summary.wal_cache_hits += 1;
                 }
+                super::explain::record_wal_cache_hit(1);
                 batches.push(batch);
                 continue;
             }
@@ -1176,9 +1180,12 @@ pub(super) async fn load_wal_refs(
                 .clone(),
             None => decode()?,
         };
-        if !initialized && let Some(t) = timing.as_mut() {
-            t.summary.wal_cache_hits += 1;
-            t.summary.wal_retention.coalesced_decodes += 1;
+        if !initialized {
+            super::explain::record_wal_cache_hit(1);
+            if let Some(t) = timing.as_mut() {
+                t.summary.wal_cache_hits += 1;
+                t.summary.wal_retention.coalesced_decodes += 1;
+            }
         }
         batches.push(batch);
     }

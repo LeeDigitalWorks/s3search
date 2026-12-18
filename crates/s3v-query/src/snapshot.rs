@@ -29,6 +29,7 @@ mod compact_search;
 mod compact_workspace;
 mod decoded_centroid_page;
 mod decoded_value_budget;
+pub mod explain;
 mod flights;
 mod hierarchical_search;
 mod packed_search;
@@ -82,6 +83,11 @@ pub use decoded_centroid_page::{
     MAX_DECODED_CENTROID_PAGE_BYTES, SharedDecodedCentroidPageBudget,
 };
 pub use decoded_value_budget::{MAX_DECODED_VALUE_BYTES, SharedDecodedValueBudget};
+pub use explain::{
+    EXPLAIN_SCHEMA_VERSION, ExplainCacheHits, ExplainEstimates, ExplainIoCounters,
+    ExplainIoFamilyBreakdown, ExplainObserved, ExplainPlan, ExplainShardPlan, ExplainTimingsUs,
+    IoFamily, IoFamilyCounters, QueryExplain, QueryExplainCollector,
+};
 pub(in crate::snapshot) use flights::{
     CoalescedLoads, LiveWalEntry, VerifiedWalFlight, WalFlightParticipant, WalLoads,
 };

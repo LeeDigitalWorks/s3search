@@ -1247,6 +1247,7 @@ fn wave11_borrowed_cache_and_cluster_selection_microbench() {
                     max_staleness_ms: 30_000,
                 },
                 facets: Vec::new(),
+                explain: false,
             };
             let mut minimal_hits = 0usize;
             let t_minimal = Instant::now();
@@ -1574,6 +1575,7 @@ fn wave12_control_plane_and_swr_microbench() {
                     max_staleness_ms: 30_000,
                 },
                 facets: Vec::new(),
+                explain: false,
             };
             let _ = native
                 .query_with_options(&principal, req.clone(), opts.clone())
@@ -1943,6 +1945,7 @@ fn wave13_rabitq_point_read_and_slot_microbench() {
                 text_fields: None,
                 consistency: ReadConsistency::Strong,
                 facets: Vec::new(),
+                explain: false,
             };
             let _ = native
                 .query_with_options(&principal, req.clone(), opts.clone())

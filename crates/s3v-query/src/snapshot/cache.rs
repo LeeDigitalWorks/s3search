@@ -3682,6 +3682,7 @@ impl SnapshotCache {
             object: reference,
         });
         if page.is_some() {
+            super::explain::record_centroid_page_cache_hit();
             self.metrics.observe_centroid_page_lookup(true);
         }
         page
@@ -3706,6 +3707,7 @@ impl SnapshotCache {
             self.centroid_page_loads
                 .get_or_init(cache_key.clone(), || {}, async {
                     if let Some(page) = self.centroid_pages.get(&cache_key) {
+                        super::explain::record_centroid_page_cache_hit();
                         self.metrics.observe_centroid_page_lookup(true);
                         return Ok(page);
                     }
@@ -3719,6 +3721,7 @@ impl SnapshotCache {
                         .await
                         .expect("cache owns semaphore");
                     if let Some(page) = self.centroid_pages.get(&cache_key) {
+                        super::explain::record_centroid_page_cache_hit();
                         self.metrics.observe_centroid_page_lookup(true);
                         return Ok(page);
                     }
@@ -3962,6 +3965,7 @@ impl SnapshotCache {
         key: &CheckpointKey,
     ) -> Result<TrackedArc<replay_cache::ReplayOverlay>> {
         if let Some(overlay) = self.delta_overlays.get(key) {
+            super::explain::record_replay_cache_hit();
             return Ok(overlay);
         }
         let cache_enabled = self.delta_overlays.budget > 0;
@@ -3970,6 +3974,7 @@ impl SnapshotCache {
             self.delta_overlay_loads
                 .get_or_init(key.clone(), || {}, async {
                     if cache_enabled && let Some(overlay) = self.delta_overlays.get(key) {
+                        super::explain::record_replay_cache_hit();
                         return Ok(overlay);
                     }
                     let _hydration = self

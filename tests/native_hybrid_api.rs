@@ -5153,3 +5153,273 @@ async fn test_store_tracked_get_calls_excludes_head_requests() {
         "non-HEAD GET requests must increment tracked_get_calls"
     );
 }
+
+#[tokio::test]
+async fn native_http_explain_contracts_isolation_and_redaction() {
+    let token_a = "s3s_live_explain-a_synthetic-secret-alpha-0001";
+    let token_b = "s3s_live_explain-b_synthetic-secret-beta-0002";
+    let (api, base_verifier) = setup_api("explain-tenant-a").await;
+    let verifier = Arc::new(
+        Arc::try_unwrap(base_verifier)
+            .ok()
+            .unwrap()
+            .with_bearer_credentials(vec![
+                BearerCredential::new(
+                    "explain-a".into(),
+                    token_a.into(),
+                    "explain-tenant-a".into(),
+                ),
+                BearerCredential::new(
+                    "explain-b".into(),
+                    token_b.into(),
+                    "explain-tenant-b".into(),
+                ),
+            ])
+            .unwrap(),
+    );
+    let server = NativeApiServer::bind("127.0.0.1:0".parse().unwrap(), true, api.clone(), verifier)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let client = reqwest::Client::new();
+
+    for (token, ns, docs) in [
+        (
+            token_a,
+            "explain-ns-a",
+            json!({
+                "documents": [
+                    { "key": "a1", "vector": [1.0, 0.0], "metadata": { "tag": "alpha" } },
+                    { "key": "a2", "vector": [0.9, 0.1], "metadata": { "tag": "alpha" } },
+                    { "key": "a3", "vector": [0.0, 1.0], "metadata": { "tag": "beta" } }
+                ]
+            }),
+        ),
+        (
+            token_b,
+            "explain-ns-b",
+            json!({
+                "documents": [
+                    { "key": "b1", "vector": [0.0, 1.0], "metadata": { "tag": "gamma" } },
+                    { "key": "b2", "vector": [0.1, 0.9], "metadata": { "tag": "gamma" } }
+                ]
+            }),
+        ),
+    ] {
+        let create_body = serde_json::to_vec(&json!({
+            "vector": { "dimension": 2, "metric": "cosine" }
+        }))
+        .unwrap();
+        let (status, err, _) = send_bearer(
+            &client,
+            addr,
+            token,
+            "PUT",
+            &format!("/v1/namespaces/{ns}"),
+            Some(&create_body),
+        )
+        .await;
+        assert_eq!(status, 201, "create {ns}: {err:?}");
+
+        let upsert_body = serde_json::to_vec(&docs).unwrap();
+        let (status, err, _) = send_bearer(
+            &client,
+            addr,
+            token,
+            "POST",
+            &format!("/v1/namespaces/{ns}/documents"),
+            Some(&upsert_body),
+        )
+        .await;
+        assert_eq!(status, 200, "upsert {ns}: {err:?}");
+    }
+
+    // 1. Default / explain=false omits "explain" from wire JSON.
+    let no_explain_body = serde_json::to_vec(&json!({
+        "vector": [1.0, 0.0],
+        "top_k": 2,
+        "explain": false
+    }))
+    .unwrap();
+    let (status, err, json) = send_bearer(
+        &client,
+        addr,
+        token_a,
+        "POST",
+        "/v1/namespaces/explain-ns-a/query",
+        Some(&no_explain_body),
+    )
+    .await;
+    assert_eq!(status, 200, "explain=false: {err:?}");
+    assert!(
+        json.get("explain").is_none(),
+        "explain=false must omit explain key: {json}"
+    );
+
+    // 2. Unknown field with explain=true is rejected with 400.
+    let unknown_body = serde_json::to_vec(&json!({
+        "vector": [1.0, 0.0],
+        "top_k": 2,
+        "explain": true,
+        "bogus_field": true
+    }))
+    .unwrap();
+    let (status, _, _) = send_bearer(
+        &client,
+        addr,
+        token_a,
+        "POST",
+        "/v1/namespaces/explain-ns-a/query",
+        Some(&unknown_body),
+    )
+    .await;
+    assert_eq!(status, 400, "unknown field must return 400");
+
+    // 3. Batch query with explain=true is rejected with 400.
+    let batch_body = serde_json::to_vec(&json!({
+        "queries": [
+            { "vector": [1.0, 0.0], "top_k": 2, "explain": true }
+        ]
+    }))
+    .unwrap();
+    let (status, _, batch_json) = send_bearer(
+        &client,
+        addr,
+        token_a,
+        "POST",
+        "/v1/namespaces/explain-ns-a/queries",
+        Some(&batch_body),
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "batch explain=true must return 400: {batch_json}"
+    );
+
+    // 4. Cold vs warm explain=true queries keep estimates and observed strictly separated.
+    let explain_body = serde_json::to_vec(&json!({
+        "vector": [1.0, 0.0],
+        "top_k": 2,
+        "consistency": "eventual",
+        "max_staleness_ms": 5000,
+        "explain": true
+    }))
+    .unwrap();
+    let (status1, err1, resp1) = send_bearer(
+        &client,
+        addr,
+        token_a,
+        "POST",
+        "/v1/namespaces/explain-ns-a/query",
+        Some(&explain_body),
+    )
+    .await;
+    assert_eq!(status1, 200, "cold explain query: {err1:?}");
+    let exp1 = resp1.get("explain").expect("explain present on cold query");
+    assert_eq!(exp1["schema_version"], 1);
+    assert!(exp1.get("plan").is_some());
+    assert!(exp1.get("estimates").is_some());
+    assert!(exp1.get("observed").is_some());
+    assert_eq!(exp1["observed"]["eligible_shards"], 1);
+    assert_eq!(exp1["observed"]["probed_shards"], 1);
+    assert!(exp1["observed"]["scored_rows"].as_u64().unwrap() >= 2);
+    let cold_gets = exp1["observed"]["io"]["physical_gets"].as_u64().unwrap();
+
+    let (status2, err2, resp2) = send_bearer(
+        &client,
+        addr,
+        token_a,
+        "POST",
+        "/v1/namespaces/explain-ns-a/query",
+        Some(&explain_body),
+    )
+    .await;
+    assert_eq!(status2, 200, "warm explain query: {err2:?}");
+    let exp2 = resp2.get("explain").expect("explain present on warm query");
+    let warm_gets = exp2["observed"]["io"]["physical_gets"].as_u64().unwrap();
+    assert!(
+        warm_gets <= cold_gets,
+        "warm physical_gets ({warm_gets}) should not exceed cold ({cold_gets})"
+    );
+
+    // 5. Binary S3QB\x01 frame carries explain=true through meta_json.
+    let bin_meta = br#"{"mode":"vector","top_k":2,"explain":true}"#;
+    let bin_body =
+        s3search::api::native_http::encode_binary_query_body(bin_meta, &[1.0_f32, 0.0_f32])
+            .expect("encode binary query");
+    let bin_resp = client
+        .post(format!("http://{addr}/v1/namespaces/explain-ns-a/query"))
+        .bearer_auth(token_a)
+        .header("content-type", "application/vnd.s3search.query+bin")
+        .body(bin_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bin_resp.status(), 200);
+    let bin_bytes = bin_resp.bytes().await.unwrap();
+    let bin_json: Value = serde_json::from_slice(&bin_bytes).unwrap();
+    assert_eq!(bin_json["explain"]["schema_version"], 1);
+    assert!(
+        bin_json["explain"]["observed"]["scored_rows"]
+            .as_u64()
+            .unwrap()
+            >= 2
+    );
+
+    // 6. Concurrent multi-tenant isolation & strict redaction check.
+    let body_a = serde_json::to_vec(&json!({
+        "vector": [1.0, 0.0],
+        "top_k": 2,
+        "explain": true
+    }))
+    .unwrap();
+    let body_b = serde_json::to_vec(&json!({
+        "vector": [0.0, 1.0],
+        "top_k": 2,
+        "explain": true
+    }))
+    .unwrap();
+    let (res_a, res_b) = tokio::join!(
+        send_bearer(
+            &client,
+            addr,
+            token_a,
+            "POST",
+            "/v1/namespaces/explain-ns-a/query",
+            Some(&body_a),
+        ),
+        send_bearer(
+            &client,
+            addr,
+            token_b,
+            "POST",
+            "/v1/namespaces/explain-ns-b/query",
+            Some(&body_b),
+        ),
+    );
+    assert_eq!(res_a.0, 200);
+    assert_eq!(res_b.0, 200);
+    let serialized_a = serde_json::to_string(&res_a.2["explain"]).unwrap();
+    let serialized_b = serde_json::to_string(&res_b.2["explain"]).unwrap();
+    for (label, text, other_tenant) in [
+        ("tenant-a", serialized_a.as_str(), "explain-tenant-b"),
+        ("tenant-b", serialized_b.as_str(), "explain-tenant-a"),
+    ] {
+        for forbidden in [
+            "native-http-test",
+            "v1/tenants/",
+            "checkpoints/",
+            "wal/slots/",
+            "synthetic-secret",
+            "arn:aws:kms",
+            other_tenant,
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "{label} explain leaked forbidden substring {forbidden:?}: {text}"
+            );
+        }
+    }
+
+    server.shutdown().await.unwrap();
+}

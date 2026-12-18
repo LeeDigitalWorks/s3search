@@ -971,6 +971,7 @@ impl Engine {
                 owner: Some(s3v_objstore::IoOwner::IndexingVisit),
                 ..Default::default()
             },
+            explain: None,
         }
     }
 

@@ -2651,6 +2651,7 @@ async fn bench_real_cohere_wiki_v2_alignment() {
             max_staleness_ms: 5_000,
         },
         facets: Vec::new(),
+        explain: false,
     };
     for q in &warm_queries {
         let resp = native
@@ -2826,6 +2827,7 @@ async fn bench_real_cohere_wiki_v2_alignment() {
             max_staleness_ms: 5_000,
         },
         facets: Vec::new(),
+        explain: false,
     };
     let unboosted_opts = NativeQueryOptions {
         text_fields: None,
@@ -2833,6 +2835,7 @@ async fn bench_real_cohere_wiki_v2_alignment() {
             max_staleness_ms: 5_000,
         },
         facets: Vec::new(),
+        explain: false,
     };
     let hybrid_queries: Vec<_> = dataset.queries.iter().take(16).collect();
     let _ = native

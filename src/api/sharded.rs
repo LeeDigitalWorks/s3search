@@ -1078,6 +1078,11 @@ impl ShardFilterEligibility {
     }
 
     #[inline]
+    pub(super) fn skipped_count(&self) -> usize {
+        self.shard_count.saturating_sub(self.eligible_count)
+    }
+
+    #[inline]
     pub(super) fn skipped_max_age_ms(&self) -> u64 {
         self.skipped_max_age_ms
     }
@@ -1919,6 +1924,11 @@ where
                     .coordinator
                     .quorum_ready_at()
                     .map(|ready| wave_finished.saturating_duration_since(ready));
+                if let Some(gap) = quorum_gap {
+                    s3v_query::snapshot::explain::record_wave_quorum_gap_us(
+                        s3v_query::snapshot::explain::saturating_u64_us(gap.as_micros()),
+                    );
+                }
                 engine.metrics().observe_sharded_wave(
                     true,
                     tracker.total_shards,
@@ -2036,6 +2046,8 @@ async fn materialize_merged_winners(
 
     let pages = page_stats.pages.load(std::sync::atomic::Ordering::Relaxed);
     let waits = page_stats.waits.load(std::sync::atomic::Ordering::Relaxed);
+    s3v_query::snapshot::explain::record_stage_b_pages(pages);
+    s3v_query::snapshot::explain::record_stage_b_materialized();
     engine.metrics().observe_sharded_stage_b_pages(pages);
     if waits > 0 {
         let wait_samples = page_stats.take_wait_samples();
@@ -2043,9 +2055,13 @@ async fn materialize_merged_winners(
             .metrics()
             .observe_sharded_stage_b_page_waits(waits, &wait_samples);
     }
+    let merge_elapsed = merge_started.elapsed();
+    s3v_query::snapshot::explain::record_stage_b_merge_us(
+        s3v_query::snapshot::explain::saturating_u64_us(merge_elapsed.as_micros()),
+    );
     engine
         .metrics()
-        .observe_sharded_stage_b_merge(merge_started.elapsed(), task_count);
+        .observe_sharded_stage_b_merge(merge_elapsed, task_count);
     Ok((hits, records))
 }
 
@@ -2930,6 +2946,9 @@ async fn probe_vector_snapshots_with_owner(
     if target_len == 0 {
         return Ok(VectorProbeOutcome::default());
     }
+    let explain_probe_started = s3v_query::snapshot::explain::start_timer();
+    let explain_round = s3v_query::snapshot::explain::current_expansion_round();
+    s3v_query::snapshot::explain::add_probed_shards(target_len);
     let hedge_policy = active_hedge_policy(engine, consistency);
     let fanout = shard_cpu_fanout(engine);
     let base_deferred_len = deferred_contexts.len();
@@ -2960,21 +2979,25 @@ async fn probe_vector_snapshots_with_owner(
             base_deferred_len,
             |slot, (shard_id, cut), coordinator| {
                 let owner = owner_map.and_then(|m| m.ownership_for_shard(&shard_id));
-                s3v_query::snapshot::with_shard_key_ownership(
-                    owner,
-                    run_snapshot_shard_with_optional_hedge(
-                        engine,
-                        shard_id,
-                        cut,
-                        vector,
-                        top_k,
-                        filter,
-                        deadline,
-                        Some(per_shard_gather),
-                        Some((slot, coordinator)),
-                        Some((plan_ref, filtered)),
-                        hedge_ref,
-                        budget_ref,
+                s3v_query::snapshot::explain::scope_shard(
+                    base_deferred_len.saturating_add(slot),
+                    explain_round,
+                    s3v_query::snapshot::with_shard_key_ownership(
+                        owner,
+                        run_snapshot_shard_with_optional_hedge(
+                            engine,
+                            shard_id,
+                            cut,
+                            vector,
+                            top_k,
+                            filter,
+                            deadline,
+                            Some(per_shard_gather),
+                            Some((slot, coordinator)),
+                            Some((plan_ref, filtered)),
+                            hedge_ref,
+                            budget_ref,
+                        ),
                     ),
                 )
                 .boxed()
@@ -2986,23 +3009,27 @@ async fn probe_vector_snapshots_with_owner(
             sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), target_len, top_k);
         let hedge_ref = hedge_policy;
         let budget_ref = request_hedge_budget;
-        let results = run_work_stealing_fanout(engine, targets, fanout, |_, (shard_id, cut)| {
+        let results = run_work_stealing_fanout(engine, targets, fanout, |slot, (shard_id, cut)| {
             let owner = owner_map.and_then(|m| m.ownership_for_shard(&shard_id));
-            s3v_query::snapshot::with_shard_key_ownership(
-                owner,
-                run_snapshot_shard_with_optional_hedge(
-                    engine,
-                    shard_id,
-                    cut,
-                    vector,
-                    top_k,
-                    filter,
-                    deadline,
-                    per_shard_rerank,
-                    None,
-                    None,
-                    hedge_ref,
-                    budget_ref,
+            s3v_query::snapshot::explain::scope_shard(
+                base_deferred_len.saturating_add(slot),
+                explain_round,
+                s3v_query::snapshot::with_shard_key_ownership(
+                    owner,
+                    run_snapshot_shard_with_optional_hedge(
+                        engine,
+                        shard_id,
+                        cut,
+                        vector,
+                        top_k,
+                        filter,
+                        deadline,
+                        per_shard_rerank,
+                        None,
+                        None,
+                        hedge_ref,
+                        budget_ref,
+                    ),
                 ),
             )
             .boxed()
@@ -3030,6 +3057,11 @@ async fn probe_vector_snapshots_with_owner(
             base_deferred_len,
         );
         engine.metrics().observe_sharded_pruned_contexts(pruned);
+    }
+    if let Some(started) = explain_probe_started {
+        s3v_query::snapshot::explain::record_shard_probe_us(
+            s3v_query::snapshot::explain::saturating_u64_us(started.elapsed().as_micros()),
+        );
     }
     Ok(VectorProbeOutcome {
         payloads,
@@ -3094,6 +3126,7 @@ fn build_native_vector_outcome(
             queried_bytes: (vector_len as u64)
                 .saturating_mul(4)
                 .saturating_add(returned_bytes),
+            ..QueryMeterStats::default()
         },
     ))
 }
@@ -3166,6 +3199,12 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
             .as_ref()
             .map_or(0, ShardFilterEligibility::skipped_max_age_ms),
     );
+    if let Some(elig) = eligibility.as_ref() {
+        s3v_query::snapshot::explain::record_eligible_shards(elig.eligible_count());
+        s3v_query::snapshot::explain::record_pruned_empty_shards(elig.skipped_count());
+    } else {
+        s3v_query::snapshot::explain::record_eligible_shards(record.effective_shards().len());
+    }
     if eligibility
         .as_ref()
         .is_some_and(ShardFilterEligibility::is_empty)
@@ -3179,11 +3218,13 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
                 snapshot_age_ms,
                 hits: Vec::new(),
                 facets: BTreeMap::new(),
+                explain: None,
             },
             QueryMeterStats {
                 scanned_vectors: 0,
                 lexical_docs_scored: 0,
                 queried_bytes: (vector.len() as u64).saturating_mul(4),
+                ..QueryMeterStats::default()
             },
             Vec::new(),
         ));
@@ -3212,9 +3253,15 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
                     let initial = {
                         let admit_started = std::time::Instant::now();
                         let _engine_permit = engine.admit_operation()?;
+                        let admit_elapsed = admit_started.elapsed();
+                        s3v_query::snapshot::explain::record_admit_wait_us(
+                            s3v_query::snapshot::explain::saturating_u64_us(
+                                admit_elapsed.as_micros(),
+                            ),
+                        );
                         engine
                             .metrics()
-                            .observe_sharded_admission_wait(admit_started.elapsed());
+                            .observe_sharded_admission_wait(admit_elapsed);
                         probe_vector_snapshots_with_owner(
                             engine,
                             targets,
@@ -3260,6 +3307,8 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
                         while let Some(batch_indices) =
                             planner.next_batch(&merged_payloads, request.top_k)
                         {
+                            s3v_query::snapshot::explain::record_expansion_round();
+                            let select_started = s3v_query::snapshot::explain::start_timer();
                             let (extra_snapshots, extra_age) = select_sharded_query_snapshots_for(
                                 engine,
                                 principal,
@@ -3268,6 +3317,13 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
                                 Some(&batch_indices),
                             )
                             .await?;
+                            if let Some(started) = select_started {
+                                s3v_query::snapshot::explain::record_snapshot_select_us(
+                                    s3v_query::snapshot::explain::saturating_u64_us(
+                                        started.elapsed().as_micros(),
+                                    ),
+                                );
+                            }
                             snapshot_age_ms = snapshot_age_ms.max(extra_age);
                             probed_indices.extend(extra_snapshots.keys().copied());
                             let batch_probed = extra_snapshots.len();
@@ -3278,9 +3334,15 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
                             let extra = {
                                 let admit_started = std::time::Instant::now();
                                 let _engine_permit = engine.admit_operation()?;
+                                let admit_elapsed = admit_started.elapsed();
+                                s3v_query::snapshot::explain::record_admit_wait_us(
+                                    s3v_query::snapshot::explain::saturating_u64_us(
+                                        admit_elapsed.as_micros(),
+                                    ),
+                                );
                                 engine
                                     .metrics()
-                                    .observe_sharded_admission_wait(admit_started.elapsed());
+                                    .observe_sharded_admission_wait(admit_elapsed);
                                 probe_vector_snapshots_with_owner(
                                     engine,
                                     extra_targets,
@@ -3342,9 +3404,16 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
         &request,
         need_docs,
     )?;
+    let facets_started = s3v_query::snapshot::explain::start_timer();
     let facets = compute_facets(&facet_fields, max_facet_buckets_per_field, &hits, |key| {
         lookup_shard_doc(&shard_maps, key)
     })?;
+    if let Some(started) = facets_started {
+        s3v_query::snapshot::explain::record_facet_compute_us(
+            s3v_query::snapshot::explain::saturating_u64_us(started.elapsed().as_micros()),
+        );
+    }
+    s3v_query::snapshot::explain::record_scored_rows(scanned_vectors);
 
     Ok((
         NativeQueryResponse {
@@ -3354,6 +3423,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
             snapshot_age_ms,
             hits,
             facets,
+            explain: None,
         },
         stats,
         probed_indices,
@@ -3451,6 +3521,12 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                 snapshots,
                 request.filter.as_ref(),
             );
+            if let Some(elig) = eligibility.as_ref() {
+                s3v_query::snapshot::explain::record_eligible_shards(elig.eligible_count());
+                s3v_query::snapshot::explain::record_pruned_empty_shards(elig.skipped_count());
+            } else {
+                s3v_query::snapshot::explain::record_eligible_shards(shard_len);
+            }
             if eligibility
                 .as_ref()
                 .is_some_and(ShardFilterEligibility::is_empty)
@@ -3471,6 +3547,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                         snapshot_age_ms,
                         hits,
                         facets: BTreeMap::new(),
+                        explain: None,
                     },
                     stats,
                 ));
@@ -3491,9 +3568,14 @@ pub(super) async fn execute_native_query_sharded_with_budget(
             )
             .await?;
             let initial_indices = shard_target_indices(shard_len, routed_indices.as_deref());
-            engine
-                .metrics()
-                .observe_sharded_plan(plan_started.elapsed());
+            let plan_elapsed = plan_started.elapsed();
+            s3v_query::snapshot::explain::record_routing_plan_us(
+                s3v_query::snapshot::explain::saturating_u64_us(plan_elapsed.as_micros()),
+            );
+            if routed_indices.is_some() {
+                s3v_query::snapshot::explain::record_global_tree_used();
+            }
+            engine.metrics().observe_sharded_plan(plan_elapsed);
             let targets: Vec<(IndexId, Snapshot)> = initial_indices
                 .into_iter()
                 .map(|idx| (shards[idx].clone(), snapshots[idx].clone()))
@@ -3551,6 +3633,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                 while let Some(batch_indices) =
                                     planner.next_batch(&merged_payloads, request.top_k)
                                 {
+                                    s3v_query::snapshot::explain::record_expansion_round();
                                     let batch_probed = batch_indices.len();
                                     let extra_targets: Vec<(IndexId, Snapshot)> = batch_indices
                                         .iter()
@@ -3726,6 +3809,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                         scanned_vectors: 0,
                         lexical_docs_scored,
                         queried_bytes: (text_query.len() as u64).saturating_add(doc_bytes),
+                        ..QueryMeterStats::default()
                     },
                 )
             }
@@ -4099,15 +4183,23 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                             .saturating_mul(4)
                             .saturating_add(text_query.len() as u64)
                             .saturating_add(doc_bytes),
+                        ..QueryMeterStats::default()
                     },
                 )
             }
         }
     };
 
+    let facets_started = s3v_query::snapshot::explain::start_timer();
     let facets = compute_facets(&facet_fields, max_facet_buckets_per_field, &hits, |key| {
         lookup_shard_doc(&shard_maps, key)
     })?;
+    if let Some(started) = facets_started {
+        s3v_query::snapshot::explain::record_facet_compute_us(
+            s3v_query::snapshot::explain::saturating_u64_us(started.elapsed().as_micros()),
+        );
+    }
+    s3v_query::snapshot::explain::record_scored_rows(stats.scanned_vectors);
 
     Ok((
         NativeQueryResponse {
@@ -4117,6 +4209,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
             snapshot_age_ms,
             hits,
             facets,
+            explain: None,
         },
         stats,
     ))
@@ -9250,6 +9343,7 @@ mod tests {
                         text_fields: None,
                         consistency: ReadConsistency::Strong,
                         facets: vec!["tag".into()],
+                        explain: false,
                     },
                 )
                 .await
@@ -9323,6 +9417,7 @@ mod tests {
                         text_fields: None,
                         consistency: ReadConsistency::Strong,
                         facets: vec!["tag".into()],
+                        explain: false,
                     },
                 )
                 .await
@@ -9437,6 +9532,7 @@ mod tests {
                         text_fields: None,
                         consistency: ReadConsistency::Strong,
                         facets: vec!["tag".into()],
+                        explain: false,
                     },
                 )
                 .await

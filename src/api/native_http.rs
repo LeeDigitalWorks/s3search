@@ -1035,6 +1035,8 @@ struct QueryBody {
     include_text: bool,
     #[serde(default)]
     facets: Vec<String>,
+    #[serde(default)]
+    explain: bool,
 }
 
 #[derive(Deserialize)]
@@ -1124,6 +1126,8 @@ struct WireQueryBody {
     hits: Vec<WireQueryHit>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     facets: BTreeMap<String, Vec<FacetBucket>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    explain: Option<Box<s3v_query::snapshot::QueryExplain>>,
 }
 
 #[derive(Serialize)]
@@ -1385,6 +1389,7 @@ struct BuiltQueryItem {
     request: NativeQueryRequest,
     text_fields: Option<BTreeMap<String, f64>>,
     facets: Vec<String>,
+    explain: bool,
 }
 
 fn build_query_item(
@@ -1438,6 +1443,7 @@ fn build_query_item(
         },
         text_fields: parsed.text_fields,
         facets: parsed.facets,
+        explain: parsed.explain,
     })
 }
 
@@ -1465,6 +1471,7 @@ fn wire_query_body(resp: NativeQueryResponse) -> WireQueryBody {
         snapshot_age_ms: resp.snapshot_age_ms,
         hits,
         facets: resp.facets,
+        explain: resp.explain,
     }
 }
 
@@ -2930,6 +2937,11 @@ fn estimate_query_body_unclamped(body: &WireQueryBody) -> usize {
                     .saturating_add(buckets_bytes)
             });
     }
+    if let Some(explain) = &body.explain {
+        bytes = bytes
+            .saturating_add(1024)
+            .saturating_add(explain.plan.shard_decisions.len().saturating_mul(96));
+    }
     bytes
 }
 
@@ -3320,6 +3332,7 @@ async fn execute_route(
                         text_fields: built.text_fields,
                         consistency,
                         facets: built.facets,
+                        explain: built.explain,
                     },
                 )
                 .await
@@ -3360,6 +3373,12 @@ async fn execute_route(
                 if item.consistency.is_some() || item.max_staleness_ms.is_some() {
                     return route_error_response(
                         route_invalid("Batch item must inherit top-level consistency"),
+                        request_id,
+                    );
+                }
+                if item.explain {
+                    return route_error_response(
+                        route_invalid("explain is not supported on batch queries"),
                         request_id,
                     );
                 }
@@ -4028,6 +4047,7 @@ mod tests {
                 })
                 .collect(),
             facets,
+            explain: None,
         };
         let query_hint = estimate_query_body_bytes(&query_body);
         let query_bytes = serialize_json_with_capacity(&query_body, query_hint).unwrap();
@@ -4349,7 +4369,25 @@ mod tests {
         assert_eq!(decoded.top_k, 7);
         assert!(decoded.include_metadata);
         assert_eq!(decoded.facets, vec!["env"]);
+        assert!(!decoded.explain);
         assert_eq!(decoded.vector.as_deref(), Some(vec_in.as_slice()));
+
+        let explain_meta = br#"{"mode":"vector","top_k":4,"explain":true}"#;
+        let explain_encoded =
+            encode_binary_query_body(explain_meta, &vec_in).expect("encode explain binary query");
+        let explain_decoded = parse_binary_query_body(&explain_encoded)
+            .ok()
+            .expect("decode explain binary query");
+        assert!(explain_decoded.explain);
+        assert_eq!(explain_decoded.vector.as_deref(), Some(vec_in.as_slice()));
+
+        let unknown_meta = br#"{"mode":"vector","top_k":4,"explain":true,"unexpected_field":1}"#;
+        let unknown_encoded =
+            encode_binary_query_body(unknown_meta, &vec_in).expect("encode unknown field");
+        assert!(
+            parse_binary_query_body(&unknown_encoded).is_err(),
+            "unknown fields must be rejected even when explain=true"
+        );
 
         let lexical_meta = br#"{"mode":"lexical","text_query":"hello","top_k":3}"#;
         let lexical_encoded =

@@ -1,0 +1,697 @@
+//! Opt-in, strictly tenant-scoped per-query `EXPLAIN` accumulator.
+//!
+//! When `options.explain == false`, no task-local collector is installed and
+//! every recording helper returns after a single `task_local::try_with` check
+//! with zero heap allocation, zero locking, and zero `Instant::now()` calls.
+use super::{CostModelEstimate, QueryRouteChoiceReason, QueryRouteDecision, QueryRouteEstimate};
+use serde::{Deserialize, Serialize};
+use std::{
+    future::Future,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
+    },
+    time::Instant,
+};
+
+pub const EXPLAIN_SCHEMA_VERSION: u32 = 1;
+
+tokio::task_local! {
+    static ACTIVE_EXPLAIN: Arc<QueryExplainCollector>;
+    static ACTIVE_SHARD_CTX: ExplainShardContext;
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ExplainShardContext {
+    shard_index: usize,
+    routed_round: usize,
+}
+
+/// Coarse object storage read family (never stores object keys, buckets, or tenant IDs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoFamily {
+    Wal,
+    Posting,
+    Checkpoint,
+    Other,
+}
+
+impl IoFamily {
+    pub fn from_label(family: &str) -> Self {
+        match family {
+            "wal" => Self::Wal,
+            "posting" | "candidate_bundle" | "rerank" => Self::Posting,
+            "manifest" | "centers" | "records" | "text" => Self::Checkpoint,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Shared non-atomic I/O counters reused by both `read_trace` and `query_explain`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IoFamilyCounters {
+    pub attempts: u64,
+    pub successes: u64,
+    pub stored_bytes: u64,
+    pub returned_bytes: u64,
+}
+
+impl IoFamilyCounters {
+    pub fn begin(&mut self) {
+        self.attempts = self.attempts.saturating_add(1);
+    }
+
+    pub fn finish(&mut self, bytes: Option<(u64, u64)>) {
+        if let Some((stored, returned)) = bytes {
+            self.successes = self.successes.saturating_add(1);
+            self.stored_bytes = self.stored_bytes.saturating_add(stored);
+            self.returned_bytes = self.returned_bytes.saturating_add(returned);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryExplain {
+    pub schema_version: u32,
+    pub plan: ExplainPlan,
+    pub estimates: ExplainEstimates,
+    pub observed: ExplainObserved,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplainPlan {
+    pub decision: String,
+    pub reason: String,
+    pub global_tree_used: bool,
+    pub expansion_rounds: usize,
+    pub stage_b_materialized: bool,
+    pub shard_decisions: Vec<ExplainShardPlan>,
+}
+
+/// Ordinal-only per-shard routing record (never carries internal `IndexId` or object keys).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplainShardPlan {
+    pub shard_index: usize,
+    pub decision: String,
+    pub reason: String,
+    pub routed_round: usize,
+}
+
+/// Planner predictions strictly separated from measured request execution counters.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplainEstimates {
+    pub packed: Option<QueryRouteEstimate>,
+    pub ann: Option<QueryRouteEstimate>,
+    pub shadow_cost: Option<CostModelEstimate>,
+}
+
+/// Measured counters observed strictly during this single authorized request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplainObserved {
+    pub eligible_shards: usize,
+    pub probed_shards: usize,
+    pub pruned_empty_shards: usize,
+    pub scored_rows: u64,
+    pub reranked_rows: u64,
+    pub stage_b_pages: u64,
+    pub cache_hits: ExplainCacheHits,
+    pub io: ExplainIoCounters,
+    pub timings_us: ExplainTimingsUs,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplainCacheHits {
+    pub wal: u64,
+    pub centroid_pages: u64,
+    pub compact_candidates: u64,
+    pub compact_rerank_pages: u64,
+    pub replay_cache: u64,
+}
+
+impl ExplainCacheHits {
+    pub fn total(&self) -> u64 {
+        self.wal
+            .saturating_add(self.centroid_pages)
+            .saturating_add(self.compact_candidates)
+            .saturating_add(self.compact_rerank_pages)
+            .saturating_add(self.replay_cache)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplainIoCounters {
+    pub physical_gets: u64,
+    pub failed_gets: u64,
+    pub stored_bytes_read: u64,
+    pub returned_bytes: u64,
+    pub by_family: ExplainIoFamilyBreakdown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplainIoFamilyBreakdown {
+    pub wal: IoFamilyCounters,
+    pub posting: IoFamilyCounters,
+    pub checkpoint: IoFamilyCounters,
+    pub other: IoFamilyCounters,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplainTimingsUs {
+    pub total: u64,
+    pub admit_wait: u64,
+    pub routing_plan: u64,
+    pub snapshot_select: u64,
+    pub shard_probe: u64,
+    pub wave_quorum_gap_max: u64,
+    pub stage_b_merge: u64,
+    pub facet_compute: u64,
+}
+
+#[derive(Default)]
+struct AtomicFamilyCounters {
+    attempts: AtomicU64,
+    successes: AtomicU64,
+    stored_bytes: AtomicU64,
+    returned_bytes: AtomicU64,
+}
+
+impl AtomicFamilyCounters {
+    fn begin(&self) {
+        self.attempts.fetch_add(1, Relaxed);
+    }
+
+    fn finish(&self, bytes: Option<(u64, u64)>) {
+        if let Some((stored, returned)) = bytes {
+            self.successes.fetch_add(1, Relaxed);
+            self.stored_bytes.fetch_add(stored, Relaxed);
+            self.returned_bytes.fetch_add(returned, Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> IoFamilyCounters {
+        IoFamilyCounters {
+            attempts: self.attempts.load(Relaxed),
+            successes: self.successes.load(Relaxed),
+            stored_bytes: self.stored_bytes.load(Relaxed),
+            returned_bytes: self.returned_bytes.load(Relaxed),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ExplainMeta {
+    decision: Option<&'static str>,
+    reason: Option<&'static str>,
+    estimates: ExplainEstimates,
+    shard_decisions: Vec<ExplainShardPlan>,
+}
+
+/// Request-scoped accumulator installed only when `options.explain == true`.
+pub struct QueryExplainCollector {
+    started: Instant,
+    meta: Mutex<ExplainMeta>,
+    global_tree_used: AtomicBool,
+    expansion_rounds: AtomicUsize,
+    stage_b_materialized: AtomicBool,
+    eligible_shards: AtomicUsize,
+    probed_shards: AtomicUsize,
+    pruned_empty_shards: AtomicUsize,
+    scored_rows: AtomicU64,
+    reranked_rows: AtomicU64,
+    stage_b_pages: AtomicU64,
+    hit_wal: AtomicU64,
+    hit_centroid_pages: AtomicU64,
+    hit_compact_candidates: AtomicU64,
+    hit_compact_rerank_pages: AtomicU64,
+    hit_replay_cache: AtomicU64,
+    io_wal: AtomicFamilyCounters,
+    io_posting: AtomicFamilyCounters,
+    io_checkpoint: AtomicFamilyCounters,
+    io_other: AtomicFamilyCounters,
+    time_admit_wait_us: AtomicU64,
+    time_routing_plan_us: AtomicU64,
+    time_snapshot_select_us: AtomicU64,
+    time_shard_probe_us: AtomicU64,
+    time_wave_quorum_gap_max_us: AtomicU64,
+    time_stage_b_merge_us: AtomicU64,
+    time_facet_compute_us: AtomicU64,
+}
+
+impl Default for QueryExplainCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl QueryExplainCollector {
+    pub fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            meta: Mutex::new(ExplainMeta::default()),
+            global_tree_used: AtomicBool::new(false),
+            expansion_rounds: AtomicUsize::new(0),
+            stage_b_materialized: AtomicBool::new(false),
+            eligible_shards: AtomicUsize::new(0),
+            probed_shards: AtomicUsize::new(0),
+            pruned_empty_shards: AtomicUsize::new(0),
+            scored_rows: AtomicU64::new(0),
+            reranked_rows: AtomicU64::new(0),
+            stage_b_pages: AtomicU64::new(0),
+            hit_wal: AtomicU64::new(0),
+            hit_centroid_pages: AtomicU64::new(0),
+            hit_compact_candidates: AtomicU64::new(0),
+            hit_compact_rerank_pages: AtomicU64::new(0),
+            hit_replay_cache: AtomicU64::new(0),
+            io_wal: AtomicFamilyCounters::default(),
+            io_posting: AtomicFamilyCounters::default(),
+            io_checkpoint: AtomicFamilyCounters::default(),
+            io_other: AtomicFamilyCounters::default(),
+            time_admit_wait_us: AtomicU64::new(0),
+            time_routing_plan_us: AtomicU64::new(0),
+            time_snapshot_select_us: AtomicU64::new(0),
+            time_shard_probe_us: AtomicU64::new(0),
+            time_wave_quorum_gap_max_us: AtomicU64::new(0),
+            time_stage_b_merge_us: AtomicU64::new(0),
+            time_facet_compute_us: AtomicU64::new(0),
+        }
+    }
+
+    fn family(&self, family: IoFamily) -> &AtomicFamilyCounters {
+        match family {
+            IoFamily::Wal => &self.io_wal,
+            IoFamily::Posting => &self.io_posting,
+            IoFamily::Checkpoint => &self.io_checkpoint,
+            IoFamily::Other => &self.io_other,
+        }
+    }
+
+    pub fn record_io_attempt(&self, family: IoFamily) {
+        self.family(family).begin();
+    }
+
+    pub fn record_io_result(&self, family: IoFamily, bytes: Option<(u64, u64)>) {
+        self.family(family).finish(bytes);
+    }
+
+    pub fn finish(&self) -> QueryExplain {
+        let total_us = saturating_u64_us(self.started.elapsed().as_micros());
+        let wal = self.io_wal.snapshot();
+        let posting = self.io_posting.snapshot();
+        let checkpoint = self.io_checkpoint.snapshot();
+        let other = self.io_other.snapshot();
+        let physical_gets = wal
+            .attempts
+            .saturating_add(posting.attempts)
+            .saturating_add(checkpoint.attempts)
+            .saturating_add(other.attempts);
+        let successes = wal
+            .successes
+            .saturating_add(posting.successes)
+            .saturating_add(checkpoint.successes)
+            .saturating_add(other.successes);
+        let stored_bytes_read = wal
+            .stored_bytes
+            .saturating_add(posting.stored_bytes)
+            .saturating_add(checkpoint.stored_bytes)
+            .saturating_add(other.stored_bytes);
+        let returned_bytes = wal
+            .returned_bytes
+            .saturating_add(posting.returned_bytes)
+            .saturating_add(checkpoint.returned_bytes)
+            .saturating_add(other.returned_bytes);
+
+        let mut meta = self.meta.lock().expect("explain meta lock");
+        let mut shard_decisions = std::mem::take(&mut meta.shard_decisions);
+        shard_decisions.sort_by_key(|entry| (entry.routed_round, entry.shard_index));
+        let decision = meta
+            .decision
+            .unwrap_or_else(|| QueryRouteDecision::FallbackSafe.as_str())
+            .to_owned();
+        let reason = meta
+            .reason
+            .unwrap_or_else(|| QueryRouteChoiceReason::MissingStatsFallback.as_str())
+            .to_owned();
+        let estimates = meta.estimates.clone();
+        drop(meta);
+
+        QueryExplain {
+            schema_version: EXPLAIN_SCHEMA_VERSION,
+            plan: ExplainPlan {
+                decision,
+                reason,
+                global_tree_used: self.global_tree_used.load(Relaxed),
+                expansion_rounds: self.expansion_rounds.load(Relaxed),
+                stage_b_materialized: self.stage_b_materialized.load(Relaxed),
+                shard_decisions,
+            },
+            estimates,
+            observed: ExplainObserved {
+                eligible_shards: self.eligible_shards.load(Relaxed),
+                probed_shards: self.probed_shards.load(Relaxed),
+                pruned_empty_shards: self.pruned_empty_shards.load(Relaxed),
+                scored_rows: self.scored_rows.load(Relaxed),
+                reranked_rows: self.reranked_rows.load(Relaxed),
+                stage_b_pages: self.stage_b_pages.load(Relaxed),
+                cache_hits: ExplainCacheHits {
+                    wal: self.hit_wal.load(Relaxed),
+                    centroid_pages: self.hit_centroid_pages.load(Relaxed),
+                    compact_candidates: self.hit_compact_candidates.load(Relaxed),
+                    compact_rerank_pages: self.hit_compact_rerank_pages.load(Relaxed),
+                    replay_cache: self.hit_replay_cache.load(Relaxed),
+                },
+                io: ExplainIoCounters {
+                    physical_gets,
+                    failed_gets: physical_gets.saturating_sub(successes),
+                    stored_bytes_read,
+                    returned_bytes,
+                    by_family: ExplainIoFamilyBreakdown {
+                        wal,
+                        posting,
+                        checkpoint,
+                        other,
+                    },
+                },
+                timings_us: ExplainTimingsUs {
+                    total: total_us,
+                    admit_wait: self.time_admit_wait_us.load(Relaxed),
+                    routing_plan: self.time_routing_plan_us.load(Relaxed),
+                    snapshot_select: self.time_snapshot_select_us.load(Relaxed),
+                    shard_probe: self.time_shard_probe_us.load(Relaxed),
+                    wave_quorum_gap_max: self.time_wave_quorum_gap_max_us.load(Relaxed),
+                    stage_b_merge: self.time_stage_b_merge_us.load(Relaxed),
+                    facet_compute: self.time_facet_compute_us.load(Relaxed),
+                },
+            },
+        }
+    }
+}
+
+#[inline]
+pub fn saturating_u64_us(micros: u128) -> u64 {
+    u64::try_from(micros).unwrap_or(u64::MAX)
+}
+
+#[inline]
+pub fn is_active() -> bool {
+    ACTIVE_EXPLAIN.try_with(|_| ()).is_ok()
+}
+
+#[inline]
+pub fn capture() -> Option<Arc<QueryExplainCollector>> {
+    ACTIVE_EXPLAIN.try_with(Arc::clone).ok()
+}
+
+pub async fn scope<F: Future>(collector: Arc<QueryExplainCollector>, fut: F) -> F::Output {
+    ACTIVE_EXPLAIN.scope(collector, fut).await
+}
+
+pub async fn scope_shard<F: Future>(shard_index: usize, routed_round: usize, fut: F) -> F::Output {
+    if !is_active() {
+        return fut.await;
+    }
+    ACTIVE_SHARD_CTX
+        .scope(
+            ExplainShardContext {
+                shard_index,
+                routed_round,
+            },
+            fut,
+        )
+        .await
+}
+
+#[inline]
+pub fn start_timer() -> Option<Instant> {
+    is_active().then(Instant::now)
+}
+
+#[inline]
+pub fn record_io_attempt(family: IoFamily) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.record_io_attempt(family));
+}
+
+#[inline]
+pub fn record_io_result(family: IoFamily, bytes: Option<(u64, u64)>) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.record_io_result(family, bytes));
+}
+
+pub fn record_plan_and_estimates(
+    decision: QueryRouteDecision,
+    reason: QueryRouteChoiceReason,
+    estimates: ExplainEstimates,
+) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| {
+        let mut meta = c.meta.lock().expect("explain meta lock");
+        let decision_str = decision.as_str();
+        let reason_str = reason.as_str();
+        if let Ok(ctx) = ACTIVE_SHARD_CTX.try_with(|ctx| *ctx) {
+            meta.shard_decisions.push(ExplainShardPlan {
+                shard_index: ctx.shard_index,
+                decision: decision_str.to_owned(),
+                reason: reason_str.to_owned(),
+                routed_round: ctx.routed_round,
+            });
+            if meta.decision.is_none() {
+                meta.decision = Some(decision_str);
+                meta.reason = Some(reason_str);
+            }
+            if meta.estimates.packed.is_none() && estimates.packed.is_some() {
+                meta.estimates.packed = estimates.packed;
+            }
+            if meta.estimates.ann.is_none() && estimates.ann.is_some() {
+                meta.estimates.ann = estimates.ann;
+            }
+            if meta.estimates.shadow_cost.is_none() && estimates.shadow_cost.is_some() {
+                meta.estimates.shadow_cost = estimates.shadow_cost;
+            }
+        } else {
+            meta.decision = Some(decision_str);
+            meta.reason = Some(reason_str);
+            meta.estimates = estimates;
+        }
+    });
+}
+
+pub fn record_route_default(decision: QueryRouteDecision, reason: QueryRouteChoiceReason) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| {
+        let mut meta = c.meta.lock().expect("explain meta lock");
+        if meta.decision.is_none() {
+            meta.decision = Some(decision.as_str());
+            meta.reason = Some(reason.as_str());
+        }
+    });
+}
+
+#[inline]
+pub fn record_global_tree_used() {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.global_tree_used.store(true, Relaxed));
+}
+
+#[inline]
+pub fn record_expansion_round() {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.expansion_rounds.fetch_add(1, Relaxed));
+}
+
+#[inline]
+pub fn current_expansion_round() -> usize {
+    ACTIVE_EXPLAIN
+        .try_with(|c| c.expansion_rounds.load(Relaxed))
+        .unwrap_or(0)
+}
+
+#[inline]
+pub fn record_stage_b_materialized() {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.stage_b_materialized.store(true, Relaxed));
+}
+
+#[inline]
+pub fn record_eligible_shards(n: usize) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.eligible_shards.store(n, Relaxed));
+}
+
+#[inline]
+pub fn record_probed_shards(n: usize) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.probed_shards.store(n, Relaxed));
+}
+
+#[inline]
+pub fn add_probed_shards(n: usize) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.probed_shards.fetch_add(n, Relaxed));
+}
+
+#[inline]
+pub fn record_pruned_empty_shards(n: usize) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.pruned_empty_shards.store(n, Relaxed));
+}
+
+#[inline]
+pub fn record_scored_rows(n: u64) {
+    if n > 0 {
+        let _ = ACTIVE_EXPLAIN.try_with(|c| c.scored_rows.fetch_add(n, Relaxed));
+    }
+}
+
+#[inline]
+pub fn record_reranked_rows(n: u64) {
+    if n > 0 {
+        let _ = ACTIVE_EXPLAIN.try_with(|c| c.reranked_rows.fetch_add(n, Relaxed));
+    }
+}
+
+#[inline]
+pub fn record_stage_b_pages(n: u64) {
+    if n > 0 {
+        let _ = ACTIVE_EXPLAIN.try_with(|c| c.stage_b_pages.fetch_add(n, Relaxed));
+    }
+}
+
+#[inline]
+pub fn record_wal_cache_hit(n: u64) {
+    if n > 0 {
+        let _ = ACTIVE_EXPLAIN.try_with(|c| c.hit_wal.fetch_add(n, Relaxed));
+    }
+}
+
+#[inline]
+pub fn record_centroid_page_cache_hit() {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.hit_centroid_pages.fetch_add(1, Relaxed));
+}
+
+#[inline]
+pub fn record_compact_candidate_cache_hit() {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.hit_compact_candidates.fetch_add(1, Relaxed));
+}
+
+#[inline]
+pub fn record_compact_rerank_cache_hit() {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.hit_compact_rerank_pages.fetch_add(1, Relaxed));
+}
+
+#[inline]
+pub fn record_replay_cache_hit() {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.hit_replay_cache.fetch_add(1, Relaxed));
+}
+
+#[inline]
+pub fn record_admit_wait_us(us: u64) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.time_admit_wait_us.fetch_add(us, Relaxed));
+}
+
+#[inline]
+pub fn record_routing_plan_us(us: u64) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.time_routing_plan_us.fetch_add(us, Relaxed));
+}
+
+#[inline]
+pub fn record_snapshot_select_us(us: u64) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.time_snapshot_select_us.fetch_add(us, Relaxed));
+}
+
+#[inline]
+pub fn record_shard_probe_us(us: u64) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.time_shard_probe_us.fetch_add(us, Relaxed));
+}
+
+#[inline]
+pub fn record_wave_quorum_gap_us(us: u64) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.time_wave_quorum_gap_max_us.fetch_max(us, Relaxed));
+}
+
+#[inline]
+pub fn record_stage_b_merge_us(us: u64) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.time_stage_b_merge_us.fetch_add(us, Relaxed));
+}
+
+#[inline]
+pub fn record_facet_compute_us(us: u64) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.time_facet_compute_us.fetch_add(us, Relaxed));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_explain_has_no_active_collector_or_timer() {
+        assert!(!is_active());
+        assert!(capture().is_none());
+        assert!(start_timer().is_none());
+        // All recording calls are safe no-ops when disabled.
+        record_io_attempt(IoFamily::Wal);
+        record_io_result(IoFamily::Wal, Some((100, 100)));
+        record_wal_cache_hit(1);
+        record_scored_rows(5);
+        record_reranked_rows(2);
+    }
+
+    #[tokio::test]
+    async fn collector_separates_estimates_from_observed_and_isolates_concurrent_scopes() {
+        let a = Arc::new(QueryExplainCollector::new());
+        let b = Arc::new(QueryExplainCollector::new());
+        let (ea, eb) = tokio::join!(
+            scope(Arc::clone(&a), async {
+                record_io_attempt(IoFamily::Posting);
+                record_io_result(IoFamily::Posting, Some((200, 400)));
+                record_io_attempt(IoFamily::Wal);
+                record_io_result(IoFamily::Wal, None);
+                record_scored_rows(120);
+                record_reranked_rows(12);
+                record_wave_quorum_gap_us(50);
+                record_wave_quorum_gap_us(125);
+                scope_shard(2, 0, async {
+                    record_plan_and_estimates(
+                        QueryRouteDecision::FilteredAnn,
+                        QueryRouteChoiceReason::AnnResidentOrCheaper,
+                        ExplainEstimates {
+                            packed: None,
+                            ann: Some(QueryRouteEstimate {
+                                eligible_rows_upper_bound: 500,
+                                pages: 4,
+                                bytes: 1024,
+                                object_gets: 5,
+                                object_bytes: 1280,
+                                resident_pages: 1,
+                                cold_gets: 4,
+                                estimated_score_work: 64_000,
+                            }),
+                            shadow_cost: None,
+                        },
+                    );
+                })
+                .await;
+                a.finish()
+            }),
+            scope(Arc::clone(&b), async {
+                record_wal_cache_hit(3);
+                record_compact_candidate_cache_hit();
+                record_compact_rerank_cache_hit();
+                record_centroid_page_cache_hit();
+                record_replay_cache_hit();
+                b.finish()
+            }),
+        );
+
+        assert_eq!(ea.schema_version, EXPLAIN_SCHEMA_VERSION);
+        assert_eq!(ea.plan.decision, "filtered_ann");
+        assert_eq!(ea.plan.shard_decisions.len(), 1);
+        assert_eq!(ea.plan.shard_decisions[0].shard_index, 2);
+        assert_eq!(ea.estimates.ann.unwrap().cold_gets, 4);
+        assert_eq!(ea.observed.io.physical_gets, 2);
+        assert_eq!(ea.observed.io.failed_gets, 1);
+        assert_eq!(ea.observed.io.stored_bytes_read, 200);
+        assert_eq!(ea.observed.io.returned_bytes, 400);
+        assert_eq!(ea.observed.cache_hits.total(), 0);
+        assert_eq!(ea.observed.scored_rows, 120);
+        assert_eq!(ea.observed.reranked_rows, 12);
+        assert_eq!(ea.observed.timings_us.wave_quorum_gap_max, 125);
+
+        assert_eq!(eb.observed.io.physical_gets, 0);
+        assert_eq!(eb.observed.cache_hits.wal, 3);
+        assert_eq!(eb.observed.cache_hits.compact_candidates, 1);
+        assert_eq!(eb.observed.cache_hits.compact_rerank_pages, 1);
+        assert_eq!(eb.observed.cache_hits.centroid_pages, 1);
+        assert_eq!(eb.observed.cache_hits.replay_cache, 1);
+        assert_eq!(eb.observed.cache_hits.total(), 7);
+        assert!(eb.estimates.ann.is_none());
+    }
+}

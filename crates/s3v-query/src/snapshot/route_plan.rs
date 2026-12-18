@@ -6,7 +6,7 @@ use crate::{CentroidQuery, Result};
 use s3v_filter::Filter;
 use s3v_index::{centroid_blocks::Cluster, coordinates, squared_distance};
 use s3v_proto::{IndexId, MAX_BATCH_BYTES, Snapshot};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const PACKED_SMALL_ELIGIBLE_ROWS_THRESHOLD: u64 = 256;
 const PACKED_SMALL_SCORE_WORK_LIMIT: u64 = 1_048_576;
@@ -46,7 +46,7 @@ pub fn active_filtered_plan_override() -> Option<FilteredPlanOverride> {
 }
 
 /// Deterministic shadow cost comparison between packed exact scan and ANN execution.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CostModelEstimate {
     pub packed_cost_us: u64,
     pub ann_cost_us: u64,
@@ -99,7 +99,7 @@ impl CostModelEstimate {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueryRouteDecision {
     PackedExact,
@@ -121,7 +121,7 @@ impl QueryRouteDecision {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueryRouteChoiceReason {
     Unfiltered,
@@ -147,7 +147,7 @@ impl QueryRouteChoiceReason {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryRouteEstimate {
     /// Upper bound on eligible rows in the estimated pages and the live WAL tail.
     /// Page summaries cannot give the actual number of rows matching a filter.
@@ -192,6 +192,25 @@ impl FilteredQueryPlan<'_> {
 
     pub fn shadow_decision(&self) -> Option<QueryRouteDecision> {
         self.shadow_cost.map(|cost| cost.proposed)
+    }
+
+    /// Return the wire-safe planner decision, reason, and estimates without internal view/ranking state.
+    pub fn to_explain_snapshot(
+        &self,
+    ) -> (
+        QueryRouteDecision,
+        QueryRouteChoiceReason,
+        super::explain::ExplainEstimates,
+    ) {
+        (
+            self.decision,
+            self.reason,
+            super::explain::ExplainEstimates {
+                packed: self.packed,
+                ann: self.ann,
+                shadow_cost: self.shadow_cost,
+            },
+        )
     }
 
     /// Prefer packed when the planner selected `PackedExact`, proved packed
@@ -530,7 +549,7 @@ pub async fn plan_filtered_query<'query>(
 ) -> Result<FilteredQueryPlan<'query>> {
     crate::validate_snapshot_membership(snapshot)?;
     let Some(filter) = request.filter else {
-        return Ok(FilteredQueryPlan {
+        let plan = FilteredQueryPlan {
             packed: None,
             ann: None,
             decision: QueryRouteDecision::UnfilteredAnn,
@@ -539,7 +558,10 @@ pub async fn plan_filtered_query<'query>(
             view: None,
             chosen_without_ranking: false,
             ranking: None,
-        });
+        };
+        let (decision, reason, estimates) = plan.to_explain_snapshot();
+        super::explain::record_plan_and_estimates(decision, reason, estimates);
+        return Ok(plan);
     };
     let mut plan = FilteredQueryPlan {
         packed: None,
@@ -552,6 +574,8 @@ pub async fn plan_filtered_query<'query>(
         ranking: None,
     };
     let Some(manifest) = &snapshot.manifest else {
+        let (decision, reason, estimates) = plan.to_explain_snapshot();
+        super::explain::record_plan_and_estimates(decision, reason, estimates);
         return Ok(plan);
     };
     let key = CheckpointKey::new(id.clone(), snapshot.schema.clone(), manifest.clone());
@@ -842,6 +866,8 @@ pub async fn plan_filtered_query<'query>(
     }
     plan.shadow_cost = compute_shadow_cost(&plan, directory.as_ref(), request.top_k);
     plan.view = Some((key, directory.clone()));
+    let (decision, reason, estimates) = plan.to_explain_snapshot();
+    super::explain::record_plan_and_estimates(decision, reason, estimates);
     Ok(plan)
 }
 

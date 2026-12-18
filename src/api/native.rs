@@ -203,6 +203,7 @@ pub struct NativeQueryOptions {
     pub text_fields: Option<BTreeMap<String, f64>>,
     pub consistency: ReadConsistency,
     pub facets: Vec<String>,
+    pub explain: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -240,6 +241,7 @@ pub struct NativeQueryResponse {
     pub snapshot_age_ms: u64,
     pub hits: Vec<NativeQueryHit>,
     pub facets: BTreeMap<String, Vec<FacetBucket>>,
+    pub explain: Option<Box<s3v_query::snapshot::QueryExplain>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -293,6 +295,10 @@ pub(super) struct QueryMeterStats {
     pub(super) scanned_vectors: u64,
     pub(super) lexical_docs_scored: u64,
     pub(super) queried_bytes: u64,
+    pub(super) physical_gets: u64,
+    pub(super) storage_bytes_read: u64,
+    pub(super) cache_hits: u64,
+    pub(super) reranked_rows: u64,
 }
 
 fn consistency_label(consistency: ReadConsistency) -> &'static str {
@@ -730,6 +736,10 @@ impl NativeApi {
                 lexical_docs_scored: 0,
                 consistency: CONSISTENCY_STRONG,
                 storage_logical_bytes: None,
+                physical_gets: 0,
+                storage_bytes_read: 0,
+                cache_hits: 0,
+                reranked_rows: 0,
             });
             return Ok(());
         }
@@ -769,6 +779,10 @@ impl NativeApi {
                 lexical_docs_scored: 0,
                 consistency: CONSISTENCY_STRONG,
                 storage_logical_bytes: None,
+                physical_gets: 0,
+                storage_bytes_read: 0,
+                cache_hits: 0,
+                reranked_rows: 0,
             });
             return Ok(());
         }
@@ -809,6 +823,10 @@ impl NativeApi {
                 lexical_docs_scored: 0,
                 consistency: CONSISTENCY_STRONG,
                 storage_logical_bytes: None,
+                physical_gets: 0,
+                storage_bytes_read: 0,
+                cache_hits: 0,
+                reranked_rows: 0,
             });
         }
         Ok(())
@@ -877,6 +895,10 @@ impl NativeApi {
                 lexical_docs_scored: 0,
                 consistency: CONSISTENCY_STRONG,
                 storage_logical_bytes: None,
+                physical_gets: 0,
+                storage_bytes_read: 0,
+                cache_hits: 0,
+                reranked_rows: 0,
             });
             return Ok(());
         }
@@ -918,6 +940,10 @@ impl NativeApi {
                 lexical_docs_scored: 0,
                 consistency: CONSISTENCY_STRONG,
                 storage_logical_bytes: None,
+                physical_gets: 0,
+                storage_bytes_read: 0,
+                cache_hits: 0,
+                reranked_rows: 0,
             });
             return Ok(());
         }
@@ -962,6 +988,10 @@ impl NativeApi {
                 lexical_docs_scored: 0,
                 consistency: CONSISTENCY_STRONG,
                 storage_logical_bytes: None,
+                physical_gets: 0,
+                storage_bytes_read: 0,
+                cache_hits: 0,
+                reranked_rows: 0,
             });
         }
         Ok(())
@@ -1032,6 +1062,10 @@ impl NativeApi {
             lexical_docs_scored: 0,
             consistency: CONSISTENCY_STRONG,
             storage_logical_bytes: None,
+            physical_gets: 0,
+            storage_bytes_read: 0,
+            cache_hits: 0,
+            reranked_rows: 0,
         });
         Ok(request
             .keys
@@ -1180,7 +1214,7 @@ impl NativeApi {
             super::sharded::new_request_hedge_budget(&self.engine, consistency);
         let (response, meter_stats) = if from_cache {
             match self
-                .execute_query_with_options_attempt(
+                .execute_query_with_optional_explain(
                     principal,
                     &record,
                     request.clone(),
@@ -1205,7 +1239,7 @@ impl NativeApi {
                         request.filter.as_ref(),
                         &options.facets,
                     )?;
-                    self.execute_query_with_options_attempt(
+                    self.execute_query_with_optional_explain(
                         principal,
                         &record,
                         request,
@@ -1218,7 +1252,7 @@ impl NativeApi {
                 Err(error) => return Err(error),
             }
         } else {
-            self.execute_query_with_options_attempt(
+            self.execute_query_with_optional_explain(
                 principal,
                 &record,
                 request,
@@ -1248,6 +1282,10 @@ impl NativeApi {
             lexical_docs_scored: meter_stats.lexical_docs_scored,
             consistency: consistency_label(consistency),
             storage_logical_bytes: None,
+            physical_gets: meter_stats.physical_gets,
+            storage_bytes_read: meter_stats.storage_bytes_read,
+            cache_hits: meter_stats.cache_hits,
+            reranked_rows: meter_stats.reranked_rows,
         });
         Ok(response)
     }
@@ -1374,6 +1412,10 @@ impl NativeApi {
                 lexical_docs_scored: stats.lexical_docs_scored,
                 consistency: consistency_label(consistency),
                 storage_logical_bytes: None,
+                physical_gets: 0,
+                storage_bytes_read: 0,
+                cache_hits: 0,
+                reranked_rows: 0,
             });
             results.push(response);
         }
@@ -1462,12 +1504,21 @@ impl NativeApi {
                             .and_then(|d| d.document.text.clone()),
                     });
                 }
+                let facets_started = s3v_query::snapshot::explain::start_timer();
                 let facets = compute_facets(
                     &facet_fields,
                     self.limits.max_facet_buckets_per_field,
                     &hits,
                     |key| records.get(key),
                 )?;
+                if let Some(started) = facets_started {
+                    s3v_query::snapshot::explain::record_facet_compute_us(
+                        s3v_query::snapshot::explain::saturating_u64_us(
+                            started.elapsed().as_micros(),
+                        ),
+                    );
+                }
+                s3v_query::snapshot::explain::record_scored_rows(scanned_vectors);
                 (
                     hits,
                     facets,
@@ -1477,6 +1528,7 @@ impl NativeApi {
                         queried_bytes: (vector.len() as u64)
                             .saturating_mul(4)
                             .saturating_add(returned_bytes),
+                        ..QueryMeterStats::default()
                     },
                 )
             }
@@ -1537,12 +1589,20 @@ impl NativeApi {
                             }
                         })
                         .collect();
+                    let facets_started = s3v_query::snapshot::explain::start_timer();
                     let facets = compute_facets(
                         &facet_fields,
                         self.limits.max_facet_buckets_per_field,
                         &hits,
                         |key| hydrated.get(key),
                     )?;
+                    if let Some(started) = facets_started {
+                        s3v_query::snapshot::explain::record_facet_compute_us(
+                            s3v_query::snapshot::explain::saturating_u64_us(
+                                started.elapsed().as_micros(),
+                            ),
+                        );
+                    }
                     (
                         hits,
                         facets,
@@ -1550,6 +1610,7 @@ impl NativeApi {
                             scanned_vectors: 0,
                             lexical_docs_scored,
                             queried_bytes: (text_query.len() as u64).saturating_add(doc_bytes),
+                            ..QueryMeterStats::default()
                         },
                     )
                 }
@@ -1627,12 +1688,21 @@ impl NativeApi {
                             }
                         })
                         .collect();
+                    let facets_started = s3v_query::snapshot::explain::start_timer();
                     let facets = compute_facets(
                         &facet_fields,
                         self.limits.max_facet_buckets_per_field,
                         &hits,
                         |key| hydrated.get(key),
                     )?;
+                    if let Some(started) = facets_started {
+                        s3v_query::snapshot::explain::record_facet_compute_us(
+                            s3v_query::snapshot::explain::saturating_u64_us(
+                                started.elapsed().as_micros(),
+                            ),
+                        );
+                    }
+                    s3v_query::snapshot::explain::record_scored_rows(scanned_vectors);
                     (
                         hits,
                         facets,
@@ -1643,6 +1713,7 @@ impl NativeApi {
                                 .saturating_mul(4)
                                 .saturating_add(text_query.len() as u64)
                                 .saturating_add(doc_bytes),
+                            ..QueryMeterStats::default()
                         },
                     )
                 }
@@ -1656,6 +1727,7 @@ impl NativeApi {
                 snapshot_age_ms,
                 hits,
                 facets,
+                explain: None,
             },
             stats,
         ))
@@ -1728,6 +1800,51 @@ impl NativeApi {
         }
     }
 
+    async fn execute_query_with_optional_explain(
+        &self,
+        principal: &Principal,
+        record: &IndexRecord,
+        request: NativeQueryRequest,
+        options: NativeQueryOptions,
+        verify_catalog: bool,
+        request_hedge_budget: &std::sync::atomic::AtomicUsize,
+    ) -> Result<(NativeQueryResponse, QueryMeterStats)> {
+        if !options.explain {
+            return self
+                .execute_query_with_options_attempt(
+                    principal,
+                    record,
+                    request,
+                    options,
+                    verify_catalog,
+                    request_hedge_budget,
+                )
+                .boxed()
+                .await;
+        }
+        let collector = Arc::new(s3v_query::snapshot::QueryExplainCollector::new());
+        let (mut response, mut meter_stats) = s3v_query::snapshot::explain::scope(
+            Arc::clone(&collector),
+            self.execute_query_with_options_attempt(
+                principal,
+                record,
+                request,
+                options,
+                verify_catalog,
+                request_hedge_budget,
+            ),
+        )
+        .boxed()
+        .await?;
+        let explain = collector.finish();
+        meter_stats.physical_gets = explain.observed.io.physical_gets;
+        meter_stats.storage_bytes_read = explain.observed.io.stored_bytes_read;
+        meter_stats.cache_hits = explain.observed.cache_hits.total();
+        meter_stats.reranked_rows = explain.observed.reranked_rows;
+        response.explain = Some(Box::new(explain));
+        Ok((response, meter_stats))
+    }
+
     async fn execute_query_with_options_attempt(
         &self,
         principal: &Principal,
@@ -1784,6 +1901,14 @@ impl NativeApi {
                             }
                             return Err(Error::Fenced);
                         }
+                        if let Some(elig) = eligibility.as_ref() {
+                            s3v_query::snapshot::explain::record_eligible_shards(
+                                elig.eligible_count(),
+                            );
+                            s3v_query::snapshot::explain::record_pruned_empty_shards(
+                                elig.skipped_count(),
+                            );
+                        }
                         return Ok((
                             NativeQueryResponse {
                                 mode: request.mode,
@@ -1795,6 +1920,7 @@ impl NativeApi {
                                 ),
                                 hits: Vec::new(),
                                 facets: BTreeMap::new(),
+                                explain: None,
                             },
                             QueryMeterStats {
                                 scanned_vectors: accumulated_stats.scanned_vectors,
@@ -1802,9 +1928,11 @@ impl NativeApi {
                                 queried_bytes: accumulated_stats
                                     .queried_bytes
                                     .saturating_add((vector.len() as u64).saturating_mul(4)),
+                                ..QueryMeterStats::default()
                             },
                         ));
                     }
+                    let plan_started = s3v_query::snapshot::explain::start_timer();
                     let (routed_indices, routed_tree) =
                         super::sharded::resolve_global_tree_routes_with_eligibility(
                             &self.api,
@@ -1814,6 +1942,17 @@ impl NativeApi {
                             eligibility.as_ref(),
                         )
                         .await?;
+                    if let Some(started) = plan_started {
+                        s3v_query::snapshot::explain::record_routing_plan_us(
+                            s3v_query::snapshot::explain::saturating_u64_us(
+                                started.elapsed().as_micros(),
+                            ),
+                        );
+                    }
+                    if routed_indices.is_some() {
+                        s3v_query::snapshot::explain::record_global_tree_used();
+                    }
+                    let select_started = s3v_query::snapshot::explain::start_timer();
                     let select_fut = super::sharded::select_sharded_query_snapshots_for(
                         &self.engine,
                         principal,
@@ -1848,6 +1987,13 @@ impl NativeApi {
                     } else {
                         select_fut.await?
                     };
+                    if let Some(started) = select_started {
+                        s3v_query::snapshot::explain::record_snapshot_select_us(
+                            s3v_query::snapshot::explain::saturating_u64_us(
+                                started.elapsed().as_micros(),
+                            ),
+                        );
+                    }
                     let initial_selected_count = selected_snapshots.len();
                     let need_post_expand_revalidate = options.consistency
                         == ReadConsistency::Strong
@@ -1979,6 +2125,7 @@ impl NativeApi {
             return Err(Error::Fenced);
         }
 
+        let select_started = s3v_query::snapshot::explain::start_timer();
         let select_fut =
             self.engine
                 .select_query_snapshot(principal, &record.id, options.consistency);
@@ -1991,8 +2138,21 @@ impl NativeApi {
         } else {
             select_fut.await?
         };
+        if let Some(started) = select_started {
+            s3v_query::snapshot::explain::record_snapshot_select_us(
+                s3v_query::snapshot::explain::saturating_u64_us(started.elapsed().as_micros()),
+            );
+        }
+        s3v_query::snapshot::explain::record_eligible_shards(1);
+        s3v_query::snapshot::explain::record_probed_shards(1);
+        let admit_started = s3v_query::snapshot::explain::start_timer();
         let _engine_permit = self.engine.admit_operation()?;
-        self.execute_query_on_snapshot(
+        if let Some(started) = admit_started {
+            s3v_query::snapshot::explain::record_admit_wait_us(
+                s3v_query::snapshot::explain::saturating_u64_us(started.elapsed().as_micros()),
+            );
+        }
+        let query_fut = self.execute_query_on_snapshot(
             record,
             snapshot,
             options.consistency,
@@ -2000,8 +2160,14 @@ impl NativeApi {
             request,
             options.text_fields,
             options.facets,
-        )
-        .await
+        );
+        if s3v_query::snapshot::explain::is_active() {
+            s3v_query::snapshot::explain::scope_shard(0, 0, query_fut)
+                .boxed()
+                .await
+        } else {
+            query_fut.await
+        }
     }
 
     async fn execute_query_batch_attempt(
