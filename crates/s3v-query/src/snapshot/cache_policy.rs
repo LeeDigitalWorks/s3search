@@ -659,6 +659,7 @@ impl AdaptivePoolPolicy {
 
         let mut delta_ghost_work = [0u64; CLASS_COUNT];
         let mut delta_hit_work = [0u64; CLASS_COUNT];
+        let mut delta_misses = [0u64; CLASS_COUNT];
         let mut delta_rejections = [0u64; CLASS_COUNT];
         let mut sample_benefit = [0u128; CLASS_COUNT];
 
@@ -666,11 +667,13 @@ impl AdaptivePoolPolicy {
             let cur = totals[idx];
             let prev = state.prev_totals[idx];
             let d_hit_work = cur.hit_work_us.saturating_sub(prev.hit_work_us);
+            let d_misses = cur.misses.saturating_sub(prev.misses);
             let d_ghost_work = cur.ghost_hit_work_us.saturating_sub(prev.ghost_hit_work_us);
             let d_ghost_bytes = cur.ghost_hit_bytes.saturating_sub(prev.ghost_hit_bytes);
             let d_rejects = cur.rejections.saturating_sub(prev.rejections);
 
             delta_hit_work[idx] = d_hit_work;
+            delta_misses[idx] = d_misses;
             delta_ghost_work[idx] = d_ghost_work;
             delta_rejections[idx] = d_rejects;
 
@@ -740,6 +743,8 @@ impl AdaptivePoolPolicy {
 
         if let Some((winner, winner_score)) = best_winner {
             let winner_idx = winner.index();
+            let winner_has_unmet_demand =
+                delta_ghost_work[winner_idx] > 0 || delta_rejections[winner_idx] > 0;
             let winner_in_cooldown = state.last_loss_epoch[winner_idx]
                 .is_some_and(|e| next_epoch.saturating_sub(e) <= REVERSAL_COOLDOWN_EPOCHS);
 
@@ -755,6 +760,15 @@ impl AdaptivePoolPolicy {
                 if state.last_gain_epoch[idx]
                     .is_some_and(|e| next_epoch.saturating_sub(e) <= REVERSAL_COOLDOWN_EPOCHS)
                 {
+                    continue;
+                }
+                // A resident-hit-only winner with zero unmet demand may reclaim slack from idle
+                // classes, but must not starve an actively accessed peer class.
+                let donor_active = delta_hit_work[idx] > 0
+                    || delta_ghost_work[idx] > 0
+                    || delta_misses[idx] > 0
+                    || delta_rejections[idx] > 0;
+                if !winner_has_unmet_demand && donor_active {
                     continue;
                 }
                 // Probationary filter/L1 classes must not steal from active rerank/candidate caches
@@ -1185,5 +1199,73 @@ mod tests {
             policy.record_miss(CacheClass::CompactRerank, 0, 10_000 + i as u64, 1);
         }
         assert_eq!(policy.epoch(), 2);
+    }
+
+    #[test]
+    fn resident_hit_only_class_reclaims_idle_slack_without_stealing_from_active_rerank() {
+        let limit = 100 * 1024 * 1024usize;
+        let dir_bytes = Arc::new(AtomicUsize::new(8 * 1024 * 1024));
+        let policy = AdaptivePoolPolicy::with_epoch_observations(limit, dir_bytes, 4_096);
+        let initial = policy.snapshot();
+        let initial_cand = initial.targets[CacheClass::CompactCandidates.index()];
+        let initial_rerank = initial.targets[CacheClass::CompactRerank.index()];
+
+        policy.add_resident_bytes(CacheClass::CompactCandidates, initial_cand);
+        policy.add_resident_bytes(CacheClass::CompactRerank, initial_rerank);
+
+        // Phase A: CompactCandidates has heavy resident hits with zero misses/ghosts/rejections,
+        // while CompactRerank stays active at a lower per-byte hit rate. CompactCandidates may
+        // reclaim idle classes' slack, but must not steal from active CompactRerank.
+        for _ in 0..12 {
+            for shard in 0..256 {
+                policy.record_hit(CacheClass::CompactCandidates, shard, 64 * 1024);
+            }
+            for shard in 0..16 {
+                policy.record_hit(CacheClass::CompactRerank, shard, 256 * 1024);
+            }
+            policy.force_recompute_epoch();
+
+            let snap = policy.snapshot();
+            assert!(
+                snap.targets[CacheClass::CompactRerank.index()] >= initial_rerank,
+                "resident-hit-only CompactCandidates must not drain active CompactRerank below {initial_rerank} (got {})",
+                snap.targets[CacheClass::CompactRerank.index()]
+            );
+            assert!(
+                snap.rerank_floor >= initial_rerank,
+                "rerank_floor must remain >= {initial_rerank} while CompactRerank is active (got {})",
+                snap.rerank_floor
+            );
+            assert_eq!(snap.targets.iter().sum::<usize>(), limit);
+        }
+        let after_phase_a = policy.snapshot();
+        assert!(
+            after_phase_a.targets[CacheClass::CompactCandidates.index()] > initial_cand,
+            "CompactCandidates should still reclaim idle-class slack (> {initial_cand}, got {})",
+            after_phase_a.targets[CacheClass::CompactCandidates.index()]
+        );
+
+        // Phase B: Once CompactCandidates experiences genuine unmet demand (ghost re-hits), it may
+        // rebalance from a lightly-hit CompactRerank down toward min_floor (limit / 8).
+        for epoch in 0..8usize {
+            for i in 0..64usize {
+                let fp = (epoch * 1_000 + i + 1) as u64;
+                policy.record_eviction(CacheClass::CompactCandidates, fp, 7, 16 * 1024);
+                policy.record_miss(CacheClass::CompactCandidates, i, fp, 7);
+            }
+            policy.record_hit(CacheClass::CompactRerank, 0, 64 * 1024);
+            policy.force_recompute_epoch();
+        }
+        let after_phase_b = policy.snapshot();
+        assert!(
+            after_phase_b.targets[CacheClass::CompactRerank.index()] < initial_rerank,
+            "genuine ghost demand should still be allowed to shrink lightly-used CompactRerank (< {initial_rerank}, got {})",
+            after_phase_b.targets[CacheClass::CompactRerank.index()]
+        );
+        assert!(
+            after_phase_b.targets[CacheClass::CompactRerank.index()] >= limit / 8,
+            "CompactRerank target must remain bounded >= limit / 8"
+        );
+        assert_eq!(after_phase_b.targets.iter().sum::<usize>(), limit);
     }
 }

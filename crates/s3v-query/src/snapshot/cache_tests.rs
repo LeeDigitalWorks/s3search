@@ -14707,4 +14707,190 @@ mod adaptive_cache_policy_and_manifest_tests {
         drop(pinned_handles);
         assert_eq!(cache.non_evictable_pool_usage(), (0, expected_limit));
     }
+
+    #[test]
+    fn rerank_promotion_pressure_rejection_feeds_adaptive_policy_ghost_demand() {
+        use super::ElasticPoolBatch;
+
+        const KI_B: usize = 1024;
+        const MI_B: usize = 1024 * KI_B;
+        const POOL_BUDGET: usize = 8 * MI_B;
+        const ENCODED_512_KIB: u64 = 512 * KI_B as u64;
+        const DECODED_1024_KIB: usize = 1024 * KI_B;
+
+        let cache = SnapshotCache::new_with_replay_cache(
+            POOL_BUDGET,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+            false,
+        );
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+        let make_page = |tenant: &str, idx_num: usize| {
+            let ckpt = CheckpointKey::new(
+                IndexId {
+                    tenant: tenant.into(),
+                    index: format!("idx-{idx_num}"),
+                },
+                schema.clone(),
+                ManifestRef {
+                    format_version: FORMAT_VERSION,
+                    generation: 1,
+                    indexed_through: 10,
+                    object: ObjectRef {
+                        key: format!("checkpoints/{tenant}/{idx_num}/manifest"),
+                        sha256: format!("{idx_num:064x}"),
+                        bytes: 128,
+                    },
+                },
+            );
+            CheckpointPageKey {
+                checkpoint: Arc::new(ckpt),
+                object: ObjectRef {
+                    key: format!("checkpoints/{tenant}/{idx_num}/rerank-0"),
+                    sha256: format!("{idx_num:064x}"),
+                    bytes: ENCODED_512_KIB,
+                },
+            }
+        };
+
+        // Fill >= 75% of the pool (6 MiB candidates + 2 MiB rerank = rerank_floor).
+        for i in 0..6usize {
+            let _ = cache.compact_candidates.remember(
+                make_page("t-cand", i),
+                CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+                MI_B,
+            );
+        }
+        for i in 0..2usize {
+            let _ = cache.compact_rerank_pages.remember(
+                make_page("t-rerank-warm", i),
+                crate::snapshot::CachedRerankPage::from_records(Records::new()),
+                MI_B,
+            );
+        }
+        let policy = cache.byte_pool.policy();
+        let initial_floor = policy.rerank_floor();
+        let initial_rerank_target =
+            policy.snapshot().targets[super::cache_policy::CacheClass::CompactRerank.index()];
+        assert_eq!(initial_floor, POOL_BUDGET / 4);
+
+        // 1. One-hit cold scans across two consecutive epochs (below base_required_us) must NOT
+        //    feed ghost demand or raise rerank_floor / target.
+        for epoch_idx in 0..2usize {
+            for page_i in 0..16usize {
+                let cold_key = make_page("t-cold", 10 + epoch_idx * 16 + page_i);
+                assert!(!cache.admit_compact_rerank_full_load_cost(
+                    cold_key.clone(),
+                    ENCODED_512_KIB,
+                    DECODED_1024_KIB,
+                    1,
+                    8 * KI_B as u64,
+                    false,
+                ));
+                assert!(cache.compact_rerank_pages.get_ref(&cold_key).is_none());
+            }
+            policy.force_recompute_epoch();
+        }
+        assert_eq!(policy.rerank_floor(), initial_floor);
+        assert_eq!(
+            policy.snapshot().targets[super::cache_policy::CacheClass::CompactRerank.index()],
+            initial_rerank_target
+        );
+
+        // 2. Pages passing base_required_us (7,560 us) but rejected only by pressure displacement
+        //    (required_benefit_us = 13,608 us) MUST record ghost demand and raise rerank_floor
+        //    after two consecutive winning epochs.
+        for epoch_idx in 0..2usize {
+            for page_i in 0..16usize {
+                let key = make_page("t-hot-rerank", 100 + epoch_idx * 16 + page_i);
+                // Two completed 1-GET/8KiB reads = 8,256 us (>= 7,560 base, < 13,608 pressure gate).
+                for _ in 0..2 {
+                    cache.record_compact_rerank_sparse_read(
+                        key.clone(),
+                        ENCODED_512_KIB,
+                        DECODED_1024_KIB,
+                        1,
+                        8 * KI_B as u64,
+                    );
+                }
+                assert!(
+                    !cache.admit_compact_rerank_full_load_cost(
+                        key.clone(),
+                        ENCODED_512_KIB,
+                        DECODED_1024_KIB,
+                        0,
+                        0,
+                        false,
+                    ),
+                    "expected pressure gate to reject promotion while still feeding ghost demand"
+                );
+                assert!(cache.compact_rerank_pages.get_ref(&key).is_none());
+            }
+            policy.force_recompute_epoch();
+        }
+        let raised_floor = policy.rerank_floor();
+        assert!(
+            raised_floor > initial_floor,
+            "expected pressure-rejected hot rerank pages to raise rerank_floor above {initial_floor} (got {raised_floor})"
+        );
+
+        // 3. Structural per_tenant_budget rejections must NOT pollute ghost history or raise floor.
+        let mut capped_cache = SnapshotCache::new_with_replay_cache(
+            POOL_BUDGET,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+            false,
+        );
+        for i in 0..6usize {
+            let _ = capped_cache.compact_candidates.remember(
+                make_page("t-cand-cap", i),
+                CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+                MI_B,
+            );
+        }
+        for i in 0..2usize {
+            let _ = capped_cache.compact_rerank_pages.remember(
+                make_page("t-rerank-cap", i),
+                crate::snapshot::CachedRerankPage::from_records(Records::new()),
+                MI_B,
+            );
+        }
+        capped_cache.set_per_tenant_budget(MI_B); // compact_rerank per_tenant_budget = 512 KiB < 1 MiB
+        let capped_policy = capped_cache.byte_pool.policy();
+        let capped_initial_floor = capped_policy.rerank_floor();
+        for epoch_idx in 0..2usize {
+            for page_i in 0..8usize {
+                let over_key = make_page("t-over-cap", 500 + epoch_idx * 8 + page_i);
+                for _ in 0..5 {
+                    capped_cache.record_compact_rerank_sparse_read(
+                        over_key.clone(),
+                        ENCODED_512_KIB,
+                        DECODED_1024_KIB,
+                        4,
+                        64 * KI_B as u64,
+                    );
+                }
+                assert!(!capped_cache.admit_compact_rerank_full_load_cost(
+                    over_key.clone(),
+                    ENCODED_512_KIB,
+                    DECODED_1024_KIB,
+                    4,
+                    64 * KI_B as u64,
+                    false,
+                ));
+                assert!(
+                    capped_cache
+                        .compact_rerank_pages
+                        .get_ref(&over_key)
+                        .is_none()
+                );
+            }
+            capped_policy.force_recompute_epoch();
+        }
+        assert_eq!(capped_policy.rerank_floor(), capped_initial_floor);
+    }
 }

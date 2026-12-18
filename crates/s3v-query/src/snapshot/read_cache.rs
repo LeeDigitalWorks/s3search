@@ -4833,6 +4833,15 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         }
     }
 
+    pub(super) fn record_external_policy_rejection(&self, key: &K, charge: usize) {
+        if charge == 0 {
+            return;
+        }
+        let hash = cache_key_hash(key);
+        let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
+        self.record_policy_rejection(idx, hash, key.tenant(), charge);
+    }
+
     pub(super) fn get_charged_ref<Q: KeyEquivalent<K> + ?Sized>(
         &self,
         key: &Q,

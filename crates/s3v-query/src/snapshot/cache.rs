@@ -393,6 +393,13 @@ struct RerankPromotionEntry {
     estimated_resident_bytes: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RerankAdmissionDecision {
+    Admitted,
+    DeferredNotHotEnough,
+    RejectedByPoolPressure,
+}
+
 pub(super) struct RerankPromotionHistory {
     entries: parking_lot::Mutex<lru::LruCache<CheckpointPageKey, RerankPromotionEntry>>,
 }
@@ -466,7 +473,7 @@ impl RerankPromotionHistory {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn admit_full_load_cost(
         &self,
-        key: CheckpointPageKey,
+        key: &CheckpointPageKey,
         encoded_page_bytes: u64,
         decoded_resident_bytes: usize,
         anticipated_sparse_gets: u64,
@@ -479,18 +486,18 @@ impl RerankPromotionHistory {
         rerank_floor: usize,
         rerank_cache_budget: usize,
         per_tenant_budget: Option<usize>,
-    ) -> bool {
+    ) -> RerankAdmissionDecision {
         if let Some(cap) = per_tenant_budget
             && (cap == 0 || (decoded_resident_bytes > 0 && decoded_resident_bytes > cap))
         {
-            return false;
+            return RerankAdmissionDecision::DeferredNotHotEnough;
         }
         if decoded_resident_bytes > 0 {
             if pool_limit > 0 && decoded_resident_bytes > pool_limit {
-                return false;
+                return RerankAdmissionDecision::DeferredNotHotEnough;
             }
             if rerank_cache_budget > 0 && decoded_resident_bytes > rerank_cache_budget {
-                return false;
+                return RerankAdmissionDecision::DeferredNotHotEnough;
             }
         }
 
@@ -507,9 +514,8 @@ impl RerankPromotionHistory {
             full_load_cost_us
         };
         let hysteresis_margin_us = full_load_cost_us / 4;
-        let required_benefit_us = full_load_cost_us
-            .saturating_add(displacement_cost_us)
-            .saturating_add(hysteresis_margin_us);
+        let base_required_us = full_load_cost_us.saturating_add(hysteresis_margin_us);
+        let required_benefit_us = base_required_us.saturating_add(displacement_cost_us);
         let anticipated_sparse_cost_us =
             if anticipated_sparse_gets == 0 && anticipated_sparse_bytes == 0 {
                 0
@@ -521,7 +527,7 @@ impl RerankPromotionHistory {
             || (encoded_page_bytes > 0
                 && anticipated_sparse_bytes.saturating_mul(2) > encoded_page_bytes);
         let mut guard = self.entries.lock();
-        if let Some(entry) = guard.get_mut(&key) {
+        if let Some(entry) = guard.get_mut(key) {
             let decayed = Self::decayed_accrued(entry, current_epoch);
             let total_benefit_us = decayed.saturating_add(anticipated_sparse_cost_us);
             if let Some(attempt_epoch) = entry.last_full_attempt_epoch
@@ -529,7 +535,7 @@ impl RerankPromotionHistory {
                 && (entry.sparse_reads < 4
                     || total_benefit_us < required_benefit_us.saturating_mul(2))
             {
-                return false;
+                return RerankAdmissionDecision::DeferredNotHotEnough;
             }
             if total_benefit_us >= required_benefit_us {
                 entry.accrued_sparse_cost_us = 0;
@@ -539,24 +545,32 @@ impl RerankPromotionHistory {
                 if decoded_resident_bytes > 0 {
                     entry.estimated_resident_bytes = decoded_resident_bytes;
                 }
-                true
+                RerankAdmissionDecision::Admitted
+            } else if displacement_cost_us > 0 && total_benefit_us >= base_required_us {
+                RerankAdmissionDecision::RejectedByPoolPressure
             } else {
-                false
+                RerankAdmissionDecision::DeferredNotHotEnough
             }
-        } else if allow_first_hit_promotion && anticipated_sparse_cost_us >= required_benefit_us {
-            guard.put(
-                key,
-                RerankPromotionEntry {
-                    accrued_sparse_cost_us: 0,
-                    sparse_reads: 0,
-                    last_epoch: current_epoch,
-                    last_full_attempt_epoch: Some(current_epoch),
-                    estimated_resident_bytes: decoded_resident_bytes,
-                },
-            );
-            true
+        } else if allow_first_hit_promotion {
+            if anticipated_sparse_cost_us >= required_benefit_us {
+                guard.put(
+                    key.clone(),
+                    RerankPromotionEntry {
+                        accrued_sparse_cost_us: 0,
+                        sparse_reads: 0,
+                        last_epoch: current_epoch,
+                        last_full_attempt_epoch: Some(current_epoch),
+                        estimated_resident_bytes: decoded_resident_bytes,
+                    },
+                );
+                RerankAdmissionDecision::Admitted
+            } else if displacement_cost_us > 0 && anticipated_sparse_cost_us >= base_required_us {
+                RerankAdmissionDecision::RejectedByPoolPressure
+            } else {
+                RerankAdmissionDecision::DeferredNotHotEnough
+            }
         } else {
-            false
+            RerankAdmissionDecision::DeferredNotHotEnough
         }
     }
 
@@ -2558,8 +2572,8 @@ impl SnapshotCache {
         let current_epoch = policy.epoch() as u32;
         let rerank_resident_bytes = policy.class_resident_bytes(CacheClass::CompactRerank);
         let rerank_floor = policy.rerank_floor();
-        self.rerank_promotion_history.admit_full_load_cost(
-            key,
+        match self.rerank_promotion_history.admit_full_load_cost(
+            &key,
             encoded_page_bytes,
             decoded_resident_bytes,
             anticipated_sparse_gets,
@@ -2572,7 +2586,17 @@ impl SnapshotCache {
             rerank_floor,
             self.compact_rerank_pages.budget,
             self.compact_rerank_pages.per_tenant_budget,
-        )
+        ) {
+            RerankAdmissionDecision::Admitted => true,
+            RerankAdmissionDecision::DeferredNotHotEnough => false,
+            RerankAdmissionDecision::RejectedByPoolPressure => {
+                let charge = decoded_resident_bytes
+                    .max(usize::try_from(encoded_page_bytes).unwrap_or(usize::MAX));
+                self.compact_rerank_pages
+                    .record_external_policy_rejection(&key, charge);
+                false
+            }
+        }
     }
 
     /// Pressure-aware admission compatibility shim for selective-range-capable rerank pages,
