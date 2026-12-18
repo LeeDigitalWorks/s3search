@@ -11,7 +11,7 @@ bytes = "=1.12.1"
 object_store = { version = "=0.14.2", default-features = false }
 s3v-filter = { path = "../s3v-filter" }
 s3v-proto = { path = "../s3v-proto" }
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }
 sha2 = "=0.11.3"
 uuid = { version = "=1.28.0", default-features = false }

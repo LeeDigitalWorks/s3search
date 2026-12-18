@@ -12,7 +12,7 @@ futures = "0.3"
 lru = "=0.19.2"
 object_store = { version = "=0.14.2", features = ["aws"] }
 parking_lot = "0.12"
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }
 s3v-filter = { path = "../s3v-filter" }
 s3v-format = { path = "../s3v-format" }
