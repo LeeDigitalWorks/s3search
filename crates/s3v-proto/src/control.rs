@@ -28,9 +28,12 @@ pub const SLOT_RECOVERY_HISTORY_ENTRIES: u64 = 4096;
 pub const SLOT_RECOVERY_CAPTURE_BYTES: u64 = 8 * 1024 * 1024;
 pub const SLOT_RECOVERY_HISTORY_BYTES: u64 = 128 * 1024 * 1024;
 pub const SLOT_INVENTORY_PAGE_SIZE: usize = 64;
-pub const SLOT_INVENTORY_MAX_RESOURCES: usize = 256;
-pub const SLOT_INVENTORY_MAX_ROWS: u64 = 65_536;
-pub const SLOT_INVENTORY_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Bounded slot-inventory resource cap supporting up to 1,024 shards per logical index.
+pub const SLOT_INVENTORY_MAX_RESOURCES: usize = 1_024;
+/// Bounded slot-inventory row cap (256 rows per resource at full shard capacity).
+pub const SLOT_INVENTORY_MAX_ROWS: u64 = 262_144;
+/// Bounded slot-inventory byte cap (64 KiB per resource at full shard capacity).
+pub const SLOT_INVENTORY_MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub const SLOT_INVENTORY_TTL_MS: u64 = 30_000;
 /// Absolute grace after the latest retained reader lease, retirement, or ticket
 /// creation. It covers the 300s lease ceiling, a 30s request tail, 30s clock

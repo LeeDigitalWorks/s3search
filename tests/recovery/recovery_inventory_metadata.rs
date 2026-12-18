@@ -90,15 +90,16 @@ async fn memory_inventory_includes_closed_and_native_identities() {
 }
 #[tokio::test]
 async fn memory_complete_inventory_rejects_resource_overflow_without_mutation() {
+    use s3search::recovery::inventory::MAX_INVENTORY_RESOURCES;
     let m = MemoryMetadata::new();
-    for n in 0..256 {
-        m.create_index(&id("limit", &format!("i{n:03}")), &schema())
+    for n in 0..MAX_INVENTORY_RESOURCES {
+        m.create_index(&id("limit", &format!("i{n:04}")), &schema())
             .await
             .unwrap();
     }
     assert_eq!(
         m.inventory_metadata("limit").await.unwrap().resources.len(),
-        256
+        MAX_INVENTORY_RESOURCES
     );
     m.create_index(&id("limit", "overflow"), &schema())
         .await

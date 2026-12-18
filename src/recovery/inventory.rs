@@ -10,10 +10,20 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_INVENTORY_TENANTS: usize = 64;
-pub const MAX_INVENTORY_RESOURCES: usize = 256;
-pub const MAX_INVENTORY_UPLOADS: usize = 4096;
-pub const MAX_INVENTORY_ROWS: usize = 65536;
-pub const MAX_INVENTORY_BYTES: usize = 16 * 1024 * 1024;
+/// Bounded recovery inventory resource cap supporting up to 1,024 shards.
+pub const MAX_INVENTORY_RESOURCES: usize = 1_024;
+/// Bounded recovery inventory upload cap (16 uploads per resource at full shard capacity).
+pub const MAX_INVENTORY_UPLOADS: usize = 16_384;
+/// Bounded recovery inventory row cap (256 rows per resource at full shard capacity).
+pub const MAX_INVENTORY_ROWS: usize = 262_144;
+/// Bounded recovery inventory byte cap (64 KiB per resource at full shard capacity).
+pub const MAX_INVENTORY_BYTES: usize = 64 * 1024 * 1024;
+
+const _: () = {
+    assert!(MAX_INVENTORY_RESOURCES == s3v_proto::SLOT_INVENTORY_MAX_RESOURCES);
+    assert!(MAX_INVENTORY_ROWS as u64 == s3v_proto::SLOT_INVENTORY_MAX_ROWS);
+    assert!(MAX_INVENTORY_BYTES as u64 == s3v_proto::SLOT_INVENTORY_MAX_BYTES);
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

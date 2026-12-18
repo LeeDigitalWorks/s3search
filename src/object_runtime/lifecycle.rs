@@ -255,13 +255,13 @@ pub(super) enum CliCommand {
 fn runtime_usage(role: RuntimeRole, protocol: RuntimeProtocol) -> &'static str {
     match (role, protocol) {
         (RuntimeRole::Api, RuntimeProtocol::S3Vectors) => {
-            "usage: s3search-api [--config <path> ...] [validate-config --config <path> ...|maintain-assigned|writer-route-status|recovery-plan|recovery-capture|recovery-verify]"
+            "usage: s3search-api [--config <path> ...] [validate-config --config <path> ...|maintain-assigned|writer-route-status|recovery-plan|recovery-capture|recovery-verify|recovery-release|recovery-release-point]"
         }
         (RuntimeRole::Api, RuntimeProtocol::NativeHttp) => {
-            "usage: s3search-native-api [--config <path> ...] [validate-config --config <path> ...|maintain-assigned|writer-route-status|recovery-plan|recovery-capture|recovery-verify]"
+            "usage: s3search-native-api [--config <path> ...] [validate-config --config <path> ...|maintain-assigned|writer-route-status|recovery-plan|recovery-capture|recovery-verify|recovery-release|recovery-release-point]"
         }
         (RuntimeRole::Ingest, _) => {
-            "usage: s3search-ingest [--config <path> ...] [maintain-assigned|writer-route-status|recovery-plan|recovery-capture|recovery-verify]"
+            "usage: s3search-ingest [--config <path> ...] [maintain-assigned|writer-route-status|recovery-plan|recovery-capture|recovery-verify|recovery-release|recovery-release-point]"
         }
         (RuntimeRole::Query, _) => "usage: s3search-query [--config <path> ...]",
     }
@@ -2224,5 +2224,36 @@ mod tests {
         // Calling policy configuration repeatedly must succeed idempotently.
         configure_process_memory_policy();
         configure_process_memory_policy();
+    }
+
+    #[test]
+    fn runtime_usage_lists_all_recovery_subcommands_for_non_query_roles() {
+        let required = [
+            "recovery-plan",
+            "recovery-capture",
+            "recovery-verify",
+            "recovery-release",
+            "recovery-release-point",
+        ];
+        for (label, role, protocol) in [
+            ("api-s3v", RuntimeRole::Api, RuntimeProtocol::S3Vectors),
+            ("api-native", RuntimeRole::Api, RuntimeProtocol::NativeHttp),
+            ("ingest", RuntimeRole::Ingest, RuntimeProtocol::S3Vectors),
+        ] {
+            let usage = runtime_usage(role, protocol);
+            for cmd in required {
+                assert!(
+                    usage.contains(cmd),
+                    "expected {cmd} in usage for {label}: {usage}"
+                );
+            }
+        }
+        let query_usage = runtime_usage(RuntimeRole::Query, RuntimeProtocol::S3Vectors);
+        for cmd in required {
+            assert!(
+                !query_usage.contains(cmd),
+                "query role must not advertise {cmd}: {query_usage}"
+            );
+        }
     }
 }

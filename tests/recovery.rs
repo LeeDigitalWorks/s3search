@@ -9,6 +9,8 @@ mod support {
 
 #[path = "recovery/recovery_delete_races.rs"]
 mod recovery_delete_races;
+#[path = "recovery/recovery_fault_injection.rs"]
+mod recovery_fault_injection;
 #[path = "recovery/recovery_holds.rs"]
 mod recovery_holds;
 #[path = "recovery/recovery_inventory_capture.rs"]
@@ -21,3 +23,5 @@ mod recovery_inventory_metadata;
 mod recovery_inventory_native;
 #[path = "recovery/recovery_policy_inventory.rs"]
 mod recovery_policy_inventory;
+#[path = "recovery/recovery_sharded_scale.rs"]
+mod recovery_sharded_scale;

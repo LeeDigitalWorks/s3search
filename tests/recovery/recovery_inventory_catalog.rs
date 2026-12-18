@@ -110,9 +110,11 @@ async fn memory_includes_complete_retirement_receipts_and_safe_name_reuse() {
 }
 #[tokio::test]
 async fn memory_resource_bound_never_returns_partial_inventory() {
+    use s3search::recovery::inventory::MAX_INVENTORY_RESOURCES;
     let catalog = MemoryCatalog::new(Arc::new(MemoryMetadata::new()));
     catalog.create_bucket("synthetic", "bucket").await.unwrap();
-    for i in 0..255 {
+    let just_below = MAX_INVENTORY_RESOURCES - 1;
+    for i in 0..just_below {
         catalog
             .create_index("synthetic", "bucket", &format!("index-{i}"), &schema())
             .await
@@ -125,7 +127,7 @@ async fn memory_resource_bound_never_returns_partial_inventory() {
             .unwrap()
             .resources
             .len(),
-        255
+        just_below
     );
     catalog
         .create_index("synthetic", "bucket", "at-limit", &schema())
@@ -138,10 +140,14 @@ async fn memory_resource_bound_never_returns_partial_inventory() {
             .unwrap()
             .resources
             .len(),
-        256
+        MAX_INVENTORY_RESOURCES
     );
     catalog
-        .create_index("synthetic", "bucket", "over-limit", &schema())
+        .create_bucket("synthetic", "bucket-overflow")
+        .await
+        .unwrap();
+    catalog
+        .create_index("synthetic", "bucket-overflow", "over-limit", &schema())
         .await
         .unwrap();
     assert!(matches!(
