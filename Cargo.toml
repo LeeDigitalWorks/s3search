@@ -35,7 +35,7 @@ aes-gcm = { version = "=0.11.1", features = ["zeroize"] }
 aws-lc-rs = { version = "=1.18.1", default-features = false, features = ["alloc", "aws-lc-sys"] }
 getrandom = "=0.4.4"
 zeroize = "=1.9.1"
-zstd = "=0.13.3"
+zstd = "=0.14.5"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 hmac = "=0.13.0"
 hkdf = "=0.13.0"
