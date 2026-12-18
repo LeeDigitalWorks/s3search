@@ -681,6 +681,153 @@ impl ColumnarRerankIndexCacheInner {
     }
 }
 
+/// Fixed hydration stage labels exported on `s3search_hydration_failures_total{stage,reason}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum HydrationStage {
+    Checkpoint = 0,
+    Manifest = 1,
+    PackedPage = 2,
+    CentroidDir = 3,
+    CentroidPage = 4,
+    CompactCandidate = 5,
+    CompactRerank = 6,
+    HierarchicalL1 = 7,
+    PostingFilter = 8,
+    DeltaOverlay = 9,
+}
+
+impl HydrationStage {
+    pub const COUNT: usize = 10;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Checkpoint,
+        Self::Manifest,
+        Self::PackedPage,
+        Self::CentroidDir,
+        Self::CentroidPage,
+        Self::CompactCandidate,
+        Self::CompactRerank,
+        Self::HierarchicalL1,
+        Self::PostingFilter,
+        Self::DeltaOverlay,
+    ];
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Checkpoint => "checkpoint",
+            Self::Manifest => "manifest",
+            Self::PackedPage => "packed_page",
+            Self::CentroidDir => "centroid_dir",
+            Self::CentroidPage => "centroid_page",
+            Self::CompactCandidate => "compact_candidate",
+            Self::CompactRerank => "compact_rerank",
+            Self::HierarchicalL1 => "hierarchical_l1",
+            Self::PostingFilter => "posting_filter",
+            Self::DeltaOverlay => "delta_overlay",
+        }
+    }
+}
+
+/// Fixed failure reason labels exported on `s3search_hydration_failures_total{stage,reason}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum HydrationFailureReason {
+    Capacity = 0,
+    Dependency = 1,
+    S3Throttle = 2,
+    BackendError = 3,
+    WorkerError = 4,
+    Corrupt = 5,
+}
+
+impl HydrationFailureReason {
+    pub const COUNT: usize = 6;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Capacity,
+        Self::Dependency,
+        Self::S3Throttle,
+        Self::BackendError,
+        Self::WorkerError,
+        Self::Corrupt,
+    ];
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Capacity => "capacity",
+            Self::Dependency => "dependency",
+            Self::S3Throttle => "s3_throttle",
+            Self::BackendError => "backend_error",
+            Self::WorkerError => "worker_error",
+            Self::Corrupt => "corrupt",
+        }
+    }
+}
+
+/// Snapshot of hydration failure counts indexed by [`HydrationStage`] and [`HydrationFailureReason`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HydrationStageFailures {
+    pub counts: [[u64; HydrationFailureReason::COUNT]; HydrationStage::COUNT],
+}
+
+impl HydrationStageFailures {
+    #[inline]
+    pub fn get(&self, stage: HydrationStage, reason: HydrationFailureReason) -> u64 {
+        self.counts[stage as usize][reason as usize]
+    }
+
+    #[inline]
+    pub fn reason_total(&self, reason: HydrationFailureReason) -> u64 {
+        let r = reason as usize;
+        self.counts
+            .iter()
+            .fold(0u64, |acc, row| acc.saturating_add(row[r]))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct HydrationFailureCounters {
+    counts: [[AtomicU64; HydrationFailureReason::COUNT]; HydrationStage::COUNT],
+}
+
+impl HydrationFailureCounters {
+    #[inline]
+    fn record(&self, stage: HydrationStage, reason: HydrationFailureReason) {
+        self.counts[stage as usize][reason as usize].fetch_add(1, Relaxed);
+    }
+
+    fn snapshot(&self) -> HydrationStageFailures {
+        let mut counts = [[0u64; HydrationFailureReason::COUNT]; HydrationStage::COUNT];
+        for (s, row) in counts.iter_mut().enumerate() {
+            for (r, cell) in row.iter_mut().enumerate() {
+                *cell = self.counts[s][r].load(Acquire);
+            }
+        }
+        HydrationStageFailures { counts }
+    }
+}
+
+fn is_worker_failure_message(msg: &str) -> bool {
+    msg.contains("worker")
+        || matches!(
+            msg,
+            "centroid scoring failed"
+                | "centroid overlay scoring failed"
+                | "compact candidate scoring failed"
+        )
+}
+
+fn is_throttle_error_text(err: &(dyn std::error::Error + 'static)) -> bool {
+    let text = err.to_string().to_ascii_lowercase();
+    text.contains("slowdown")
+        || text.contains("slow down")
+        || text.contains("503")
+        || text.contains("429")
+        || text.contains("too many requests")
+        || text.contains("throttl")
+}
+
 /// Aggregate pool-accounted byte counters for one [`SnapshotCache`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SnapshotCacheStats {
@@ -693,12 +840,18 @@ pub struct SnapshotCacheStats {
     pub scratch_retained_bytes: usize,
     pub hydration_capacity_failures: u64,
     pub hydration_dependency_failures: u64,
+    pub hydration_s3_throttle_failures: u64,
+    pub hydration_backend_failures: u64,
+    pub hydration_worker_failures: u64,
+    pub hydration_corrupt_failures: u64,
     pub hydration_flight_timeouts: u64,
+    pub hydration_failures_by_stage: HydrationStageFailures,
     pub compact_candidates_bytes: usize,
     pub compact_rerank_bytes: usize,
     pub centroid_directories_bytes: usize,
     pub packed_manifests_bytes: usize,
     pub hierarchical_l1_bytes: usize,
+    pub posting_filters_bytes: usize,
     pub filtered_pages_bytes: usize,
     pub columnar_rerank_bytes: usize,
     pub delta_overlays_bytes: usize,
@@ -1458,8 +1611,7 @@ impl SnapshotCache {
         let columnar_rerank = self.columnar_rerank_indexes.bytes_handle();
         let delta_overlays = self.delta_overlays.total_bytes_handle();
         let scratch_retained_bytes = Arc::clone(&self.compact_wave_scratch_bytes);
-        let hydration_capacity_failures = Arc::clone(&self.hydration_capacity_failures);
-        let hydration_dependency_failures = Arc::clone(&self.hydration_dependency_failures);
+        let hydration_failures = Arc::clone(&self.hydration_failures);
         let other_handles: Vec<Arc<AtomicUsize>> = [
             Some(self.checkpoints.total_bytes_handle()),
             Some(self.packed_pages.total_bytes_handle()),
@@ -1467,7 +1619,6 @@ impl SnapshotCache {
             Some(self.wal.total_bytes_handle()),
             Some(self.centroids.total_bytes_handle()),
             Some(self.centroid_pages.total_bytes_handle()),
-            Some(Arc::clone(&posting_filters)),
             self.replayed.as_ref().map(|c| c.total_bytes_handle()),
             self.wal_key_summaries
                 .as_ref()
@@ -1615,6 +1766,7 @@ impl SnapshotCache {
             let hydration_flight_timeouts = flight_timeout_handles
                 .iter()
                 .fold(0u64, |acc, handle| acc.saturating_add(handle.load(Acquire)));
+            let hydration_failures_by_stage = hydration_failures.snapshot();
             SnapshotCacheStats {
                 budget_bytes,
                 total_bytes: pool.used_bytes(),
@@ -1623,9 +1775,20 @@ impl SnapshotCache {
                 key_bytes,
                 table_bytes,
                 scratch_retained_bytes: scratch_retained_bytes.load(Acquire),
-                hydration_capacity_failures: hydration_capacity_failures.load(Acquire),
-                hydration_dependency_failures: hydration_dependency_failures.load(Acquire),
+                hydration_capacity_failures: hydration_failures_by_stage
+                    .reason_total(HydrationFailureReason::Capacity),
+                hydration_dependency_failures: hydration_failures_by_stage
+                    .reason_total(HydrationFailureReason::Dependency),
+                hydration_s3_throttle_failures: hydration_failures_by_stage
+                    .reason_total(HydrationFailureReason::S3Throttle),
+                hydration_backend_failures: hydration_failures_by_stage
+                    .reason_total(HydrationFailureReason::BackendError),
+                hydration_worker_failures: hydration_failures_by_stage
+                    .reason_total(HydrationFailureReason::WorkerError),
+                hydration_corrupt_failures: hydration_failures_by_stage
+                    .reason_total(HydrationFailureReason::Corrupt),
                 hydration_flight_timeouts,
+                hydration_failures_by_stage,
                 compact_candidates_bytes: compact_candidates.load(Acquire),
                 compact_rerank_bytes: compact_rerank.load(Acquire).saturating_add(derived),
                 centroid_directories_bytes: centroid_directories.load(Acquire),
@@ -1633,6 +1796,7 @@ impl SnapshotCache {
                     .load(Acquire)
                     .saturating_add(packed_record_manifests.load(Acquire)),
                 hierarchical_l1_bytes: hierarchical_l1.load(Acquire),
+                posting_filters_bytes: posting_filters.load(Acquire),
                 filtered_pages_bytes: filtered_pages.load(Acquire),
                 columnar_rerank_bytes: columnar,
                 delta_overlays_bytes: delta_overlays.load(Acquire),
@@ -2080,8 +2244,8 @@ impl SnapshotCache {
             centroid_read_window: 4,
             cold_hydration: ColdHydrationBudget::new(budget, initial_centroid_reads),
             backend_capacity_classifier: None,
-            hydration_capacity_failures: Arc::new(AtomicU64::new(0)),
-            hydration_dependency_failures: Arc::new(AtomicU64::new(0)),
+            backend_failure_classifier: None,
+            hydration_failures: Arc::new(HydrationFailureCounters::default()),
             candidate_decode: Arc::new(Semaphore::new(4)),
             candidate_decode_limit: 4,
             #[cfg(test)]
@@ -2634,19 +2798,45 @@ impl SnapshotCache {
         self.backend_capacity_classifier = Some(classifier);
     }
 
+    pub fn set_backend_failure_classifier(
+        &mut self,
+        classifier: fn(&(dyn std::error::Error + Send + Sync + 'static)) -> HydrationFailureReason,
+    ) {
+        self.backend_failure_classifier = Some(classifier);
+    }
+
     pub(super) fn intern_checkpoint_key(&self, key: &CheckpointKey) -> Arc<CheckpointKey> {
         self.checkpoint_key_interner.intern(key)
     }
 
+    #[inline]
+    pub(super) fn observe_posting_filter_lookup(
+        &self,
+        source: &'static str,
+        outcome: &'static str,
+    ) {
+        self.metrics.observe_posting_filter_lookup(source, outcome);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn observe_hydration_result<T>(&self, result: Result<T>) -> Result<T> {
+        self.observe_hydration_result_at(HydrationStage::Checkpoint, result)
+    }
+
+    pub(super) fn observe_hydration_result_at<T>(
+        &self,
+        stage: HydrationStage,
+        result: Result<T>,
+    ) -> Result<T> {
         if let Err(err) = &result {
-            match err {
-                Error::Capacity(_) => {
-                    self.hydration_capacity_failures.fetch_add(1, Relaxed);
-                }
-                Error::Dependency(_) => {
-                    self.hydration_dependency_failures.fetch_add(1, Relaxed);
-                }
+            let reason = match err {
+                Error::Capacity(_) => Some(HydrationFailureReason::Capacity),
+                Error::Corrupt(_) => Some(HydrationFailureReason::Corrupt),
+                Error::Dependency(msg) => Some(if is_worker_failure_message(msg) {
+                    HydrationFailureReason::WorkerError
+                } else {
+                    HydrationFailureReason::Dependency
+                }),
                 Error::Backend(src) => {
                     if matches!(
                         src.downcast_ref::<s3v_format::layout::LayoutError>(),
@@ -2655,12 +2845,24 @@ impl SnapshotCache {
                         .backend_capacity_classifier
                         .is_some_and(|is_capacity| is_capacity(src.as_ref()))
                     {
-                        self.hydration_capacity_failures.fetch_add(1, Relaxed);
+                        Some(HydrationFailureReason::Capacity)
+                    } else if let Some(classify) = self.backend_failure_classifier {
+                        Some(classify(src.as_ref()))
+                    } else if matches!(
+                        src.downcast_ref::<s3v_format::layout::LayoutError>(),
+                        Some(s3v_format::layout::LayoutError::Corrupt(_))
+                    ) {
+                        Some(HydrationFailureReason::Corrupt)
+                    } else if is_throttle_error_text(src.as_ref()) {
+                        Some(HydrationFailureReason::S3Throttle)
                     } else {
-                        self.hydration_dependency_failures.fetch_add(1, Relaxed);
+                        Some(HydrationFailureReason::BackendError)
                     }
                 }
-                _ => {}
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                self.hydration_failures.record(stage, reason);
             }
         }
         result
@@ -2919,9 +3121,13 @@ impl SnapshotCache {
             return Ok(records);
         }
         if !self.share_checkpoint_loads {
-            return self.observe_hydration_result(self.fetch_checkpoint(store, key).await);
+            return self.observe_hydration_result_at(
+                HydrationStage::Checkpoint,
+                self.fetch_checkpoint(store, key).await,
+            );
         }
-        self.observe_hydration_result(
+        self.observe_hydration_result_at(
+            HydrationStage::Checkpoint,
             self.checkpoint_loads
                 .get_or_init(
                     key.clone(),
@@ -2987,7 +3193,8 @@ impl SnapshotCache {
         }
         if !self.share_checkpoint_loads {
             return self
-                .observe_hydration_result(
+                .observe_hydration_result_at(
+                    HydrationStage::Manifest,
                     async {
                         let hydration = self
                             .cold_hydration
@@ -3059,7 +3266,8 @@ impl SnapshotCache {
                 }
             }
         };
-        self.observe_hydration_result(
+        self.observe_hydration_result_at(
+            HydrationStage::Manifest,
             self.packed_manifest_loads
                 .get_or_init(
                     (key.clone(), kind),
@@ -3147,7 +3355,8 @@ impl SnapshotCache {
                 .await,
             );
         }
-        let manifest = self.observe_hydration_result(
+        let manifest = self.observe_hydration_result_at(
+            HydrationStage::Manifest,
             self.packed_manifest_loads
                 .get_or_init(
                     (key.clone(), PackedViewKind::Canonical),
@@ -3307,7 +3516,8 @@ impl SnapshotCache {
         }
         if !self.cache_packed_pages && !self.share_checkpoint_loads {
             return self
-                .observe_hydration_result(
+                .observe_hydration_result_at(
+                    HydrationStage::PackedPage,
                     async {
                         let _hydration = self
                             .cold_hydration
@@ -3324,7 +3534,8 @@ impl SnapshotCache {
             checkpoint: self.intern_checkpoint_key(key),
             object: page.object.into_owned(),
         };
-        self.observe_hydration_result(
+        self.observe_hydration_result_at(
+            HydrationStage::PackedPage,
             self.packed_page_loads
                 .get_or_init(
                     page_key.clone(),
@@ -3425,7 +3636,8 @@ impl SnapshotCache {
                 .centroid_directories
                 .remember(key.clone(), directory, charge));
         }
-        self.observe_hydration_result(
+        self.observe_hydration_result_at(
+            HydrationStage::CentroidDir,
             self.centroid_directory_loads
                 .get_or_init(key.clone(), || {}, async {
                     if let Some(directory) = self.centroid_directories.get(key) {
@@ -3489,7 +3701,8 @@ impl SnapshotCache {
             checkpoint: self.intern_checkpoint_key(key),
             object: reference,
         };
-        self.observe_hydration_result(
+        self.observe_hydration_result_at(
+            HydrationStage::CentroidPage,
             self.centroid_page_loads
                 .get_or_init(cache_key.clone(), || {}, async {
                     if let Some(page) = self.centroid_pages.get(&cache_key) {
@@ -3561,35 +3774,50 @@ impl SnapshotCache {
         timing: Option<&mut super::MaterializationTiming>,
     ) -> Result<Option<TrackedArc<Arc<s3v_format::PostingFilterIndex>>>> {
         let Some(filter_ref) = partition.posting_filters.as_ref() else {
+            self.observe_posting_filter_lookup("cache", "absent");
             return Ok(None);
         };
         if let Some(cached) = self.cached_hierarchical_posting_filters(key, partition.l0) {
+            self.observe_posting_filter_lookup("cache", "hit");
             return Ok(Some(cached));
         }
         let cache_enabled = self.posting_filters.budget > 0;
         let encoded_bytes = usize::try_from(filter_ref.object.bytes).unwrap_or(usize::MAX);
         let _timer = super::PhaseTimer::start(timing.map(|t| &mut t.checkpoint_load));
         if !self.share_checkpoint_loads {
-            return self.observe_hydration_result(
+            self.observe_posting_filter_lookup("cache", "miss");
+            return self.observe_hydration_result_at(
+                HydrationStage::PostingFilter,
                 async {
                     let hydration = self.cold_hydration.acquire_metadata(encoded_bytes).await?;
                     let (_sem, budgeted) =
                         self.cold_hydration
                             .wrap_store(hydration, store, &filter_ref.object, true);
-                    let Some(index) = view.load_posting_filters(&budgeted, partition).await? else {
-                        return Ok(None);
+                    let loaded = match view.load_posting_filters(&budgeted, partition).await {
+                        Ok(Some(index)) => {
+                            self.observe_posting_filter_lookup("storage", "hit");
+                            index
+                        }
+                        Ok(None) => {
+                            self.observe_posting_filter_lookup("storage", "absent");
+                            return Ok(None);
+                        }
+                        Err(err) => {
+                            self.observe_posting_filter_lookup("storage", "error");
+                            return Err(err);
+                        }
                     };
                     if cache_enabled {
                         let cache_key = HierarchicalPartitionKey {
                             checkpoint: self.intern_checkpoint_key(key),
                             l0: partition.l0,
                         };
-                        let charge = posting_filter_index_charge(&index);
+                        let charge = posting_filter_index_charge(&loaded);
                         Ok(Some(
-                            self.posting_filters.remember(cache_key, index, charge),
+                            self.posting_filters.remember(cache_key, loaded, charge),
                         ))
                     } else {
-                        Ok(Some(TrackedArc::untracked(index)))
+                        Ok(Some(TrackedArc::untracked(loaded)))
                     }
                 }
                 .await,
@@ -3599,26 +3827,40 @@ impl SnapshotCache {
             checkpoint: self.intern_checkpoint_key(key),
             l0: partition.l0,
         };
-        self.observe_hydration_result(
+        self.observe_hydration_result_at(
+            HydrationStage::PostingFilter,
             self.posting_filter_loads
                 .get_or_init(cache_key.clone(), || {}, async {
                     if cache_enabled && let Some(cached) = self.posting_filters.get(&cache_key) {
+                        self.observe_posting_filter_lookup("cache", "hit");
                         return Ok(Some(cached));
                     }
+                    self.observe_posting_filter_lookup("cache", "miss");
                     let hydration = self.cold_hydration.acquire_metadata(encoded_bytes).await?;
                     let (_sem, budgeted) =
                         self.cold_hydration
                             .wrap_store(hydration, store, &filter_ref.object, true);
-                    let Some(index) = view.load_posting_filters(&budgeted, partition).await? else {
-                        return Ok(None);
+                    let loaded = match view.load_posting_filters(&budgeted, partition).await {
+                        Ok(Some(index)) => {
+                            self.observe_posting_filter_lookup("storage", "hit");
+                            index
+                        }
+                        Ok(None) => {
+                            self.observe_posting_filter_lookup("storage", "absent");
+                            return Ok(None);
+                        }
+                        Err(err) => {
+                            self.observe_posting_filter_lookup("storage", "error");
+                            return Err(err);
+                        }
                     };
                     if cache_enabled {
-                        let charge = posting_filter_index_charge(&index);
+                        let charge = posting_filter_index_charge(&loaded);
                         Ok(Some(
-                            self.posting_filters.remember(cache_key, index, charge),
+                            self.posting_filters.remember(cache_key, loaded, charge),
                         ))
                     } else {
-                        Ok(Some(TrackedArc::untracked(index)))
+                        Ok(Some(TrackedArc::untracked(loaded)))
                     }
                 })
                 .await,
@@ -3640,7 +3882,8 @@ impl SnapshotCache {
             l0,
         };
         let cache_enabled = self.hierarchical_l1_partitions.budget > 0;
-        self.observe_hydration_result(
+        self.observe_hydration_result_at(
+            HydrationStage::HierarchicalL1,
             self.hierarchical_l1_partition_loads
                 .get_or_init(cache_key.clone(), || {}, async {
                     if cache_enabled
@@ -3687,7 +3930,8 @@ impl SnapshotCache {
         if self.cache_packed_pages && self.delta_overlays.budget > 0 {
             return self.delta_overlay(store, view, key).await;
         }
-        let _hydration = self.observe_hydration_result(
+        let _hydration = self.observe_hydration_result_at(
+            HydrationStage::DeltaOverlay,
             self.cold_hydration
                 .acquire_leader(view.delta_overlay_encoded_bytes())
                 .await,
@@ -3697,8 +3941,10 @@ impl SnapshotCache {
             .acquire()
             .await
             .expect("cache owns semaphore");
-        let (delta_deleted, delta_records) =
-            self.observe_hydration_result(view.load_delta_overlay_for_keys(store, keys).await)?;
+        let (delta_deleted, delta_records) = self.observe_hydration_result_at(
+            HydrationStage::DeltaOverlay,
+            view.load_delta_overlay_for_keys(store, keys).await,
+        )?;
         let mut changed = delta_deleted;
         for doc_key in delta_records.keys() {
             changed.insert(doc_key.clone());
@@ -3719,7 +3965,8 @@ impl SnapshotCache {
             return Ok(overlay);
         }
         let cache_enabled = self.delta_overlays.budget > 0;
-        self.observe_hydration_result(
+        self.observe_hydration_result_at(
+            HydrationStage::DeltaOverlay,
             self.delta_overlay_loads
                 .get_or_init(key.clone(), || {}, async {
                     if cache_enabled && let Some(overlay) = self.delta_overlays.get(key) {

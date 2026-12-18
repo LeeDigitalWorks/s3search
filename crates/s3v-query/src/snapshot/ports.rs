@@ -941,6 +941,7 @@ pub trait SnapshotObserver: Send + Sync {
     fn observe_centroid_page_read(&self, encoded_bytes: usize);
     fn observe_compact_page_read(&self, kind: &'static str);
     fn observe_filtered_page_lookup(&self, cache_hit: bool);
+    fn observe_posting_filter_lookup(&self, _source: &'static str, _outcome: &'static str) {}
     fn observe_centroid_query_route(&self, route: &'static str);
     fn observe_decoded_centroid_page(&self, _outcome: &'static str) {}
     fn set_decoded_centroid_page_gauge(&self, _kind: &'static str, _value: usize) {}

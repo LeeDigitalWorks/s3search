@@ -118,12 +118,19 @@ impl WaveAdmission {
 
     fn pressure_target(&self, max_width: usize, pressure: WavePressure) -> usize {
         let cpu_ceiling = if self.filtered {
-            if pressure.cpu_tasks > 0 {
+            let headroom_cap = if pressure.cpu_tasks > 0 {
                 pressure.cpu_headroom.min(pressure.cpu_tasks)
             } else {
                 pressure.cpu_headroom
-            }
-            .max(1)
+            };
+            // Preserve a bounded CPU floor on unpressured shared-snapshot reads while keeping
+            // strict per-shard op mode and memory-pressured paths clamped to available headroom.
+            let floor = if !self.enforces_per_shard_ops && !is_memory_pressured(pressure) {
+                (self.configured_max / 4).max(1)
+            } else {
+                1
+            };
+            headroom_cap.max(floor)
         } else if pressure.cpu_tasks > 0 {
             let free = pressure.cpu_headroom.min(pressure.cpu_tasks);
             let scaled = self.configured_max.saturating_mul(free) / pressure.cpu_tasks;
@@ -1278,5 +1285,28 @@ mod tests {
         let mut high_pinned = warm_pressure;
         high_pinned.pool_used_bytes = (warm_pressure.pool_limit_bytes * 7) / 8;
         assert!(unfiltered_waves.admitted_width(16, high_pinned) < 16);
+    }
+
+    #[test]
+    fn filtered_wave_cpu_floor_applies_only_when_unpressured_and_shared() {
+        let mut pressure = uncontended_pressure(16, 16);
+        pressure.cpu_headroom = 1;
+
+        // Shared-snapshot reader (enforces_per_shard_ops = false) without memory pressure
+        // grants filtered queries the same configured_max / 4 CPU floor as unfiltered queries.
+        let mut shared_filtered = WaveAdmission::new(16, true, false);
+        let mut shared_unfiltered = WaveAdmission::new(16, false, false);
+        assert_eq!(shared_filtered.admitted_width(32, pressure), 4);
+        assert_eq!(shared_unfiltered.admitted_width(32, pressure), 4);
+
+        // Once memory pressure engages (workspace headroom < 25%), filtered drops to 1.
+        let mut pressured = pressure;
+        pressured.workspace_headroom_bytes = pressured.workspace_limit_bytes / 4 - 1;
+        let mut pressured_filtered = WaveAdmission::new(16, true, false);
+        assert_eq!(pressured_filtered.admitted_width(32, pressured), 1);
+
+        // Strict per-shard operation mode still clamps filtered to cpu_headroom.max(1).
+        let mut strict_filtered = WaveAdmission::new(16, true, true);
+        assert_eq!(strict_filtered.admitted_width(32, pressure), 1);
     }
 }

@@ -11684,7 +11684,8 @@ async fn coalesced_loads_preserve_wrapped_backend_errors_and_classifier_telemetr
 
     let stats = cache.stats();
     assert_eq!(stats.hydration_capacity_failures, 2);
-    assert_eq!(stats.hydration_dependency_failures, 1);
+    assert_eq!(stats.hydration_s3_throttle_failures, 1);
+    assert_eq!(stats.hydration_dependency_failures, 0);
 
     // Unused test helper type check.
     let _schema = IndexSchema {
@@ -13514,11 +13515,124 @@ mod posting_filter_cache_tests {
         assert_eq!(slices[0].len(), 8);
         assert_eq!(seen.lock().as_ref(), Some(&descriptor));
     }
+
+    #[tokio::test]
+    async fn posting_filters_stats_are_isolated_from_other_and_emit_lookup_outcomes() {
+        #[derive(Default)]
+        struct RecordingObserver(parking_lot::Mutex<Vec<(&'static str, &'static str)>>);
+        impl SnapshotObserver for RecordingObserver {
+            fn observe_checkpoint_load(&self, _: &'static str) {}
+            fn observe_centroid_page_lookup(&self, _: bool) {}
+            fn observe_centroid_page_read(&self, _: usize) {}
+            fn observe_compact_page_read(&self, _: &'static str) {}
+            fn observe_filtered_page_lookup(&self, _: bool) {}
+            fn observe_posting_filter_lookup(&self, source: &'static str, outcome: &'static str) {
+                self.0.lock().push((source, outcome));
+            }
+            fn observe_centroid_query_route(&self, _: &'static str) {}
+        }
+
+        let (pf0, ref0) = build_sample_posting_filter_index(0, 64);
+        let ckpt = pf_ckpt_key("tenant-pf", "idx-pf");
+        let part_none = HierarchicalL1Partition::new(0, Vec::new(), None, false);
+        let part0 = HierarchicalL1Partition::new(0, Vec::new(), None, false)
+            .with_posting_filters(Some(ref0));
+        let observer = Arc::new(RecordingObserver::default());
+        let cache = SnapshotCache::new(256 * 1024, Arc::new(PfCacheEmptyFactory), observer.clone());
+        let blobs = EmptySnapshotRead;
+        let loads = Arc::new(AtomicUsize::new(0));
+
+        // 1. Missing manifest ref -> (cache, absent).
+        let view_ok = PfCacheView {
+            behavior: PfLoadBehavior::Index(Arc::clone(&pf0)),
+            loads: Arc::clone(&loads),
+            gate: None,
+            entered: None,
+        };
+        assert!(
+            cache
+                .hierarchical_posting_filters(&blobs, &ckpt, &view_ok, &part_none, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Storage returns None -> (cache, miss), (storage, absent).
+        let view_none = PfCacheView {
+            behavior: PfLoadBehavior::None,
+            loads: Arc::clone(&loads),
+            gate: None,
+            entered: None,
+        };
+        assert!(
+            cache
+                .hierarchical_posting_filters(&blobs, &ckpt, &view_none, &part0, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. Storage returns Corrupt -> (cache, miss), (storage, error) + corrupt stage count.
+        let view_corrupt = PfCacheView {
+            behavior: PfLoadBehavior::Corrupt,
+            loads: Arc::clone(&loads),
+            gate: None,
+            entered: None,
+        };
+        assert!(matches!(
+            cache
+                .hierarchical_posting_filters(&blobs, &ckpt, &view_corrupt, &part0, None)
+                .await,
+            Err(Error::Corrupt(_))
+        ));
+
+        // 4. Cold load hit -> (cache, miss), (storage, hit), then warm hit -> (cache, hit).
+        let _pinned = cache
+            .hierarchical_posting_filters(&blobs, &ckpt, &view_ok, &part0, None)
+            .await
+            .unwrap()
+            .expect("posting filter index");
+        let _pinned2 = cache
+            .hierarchical_posting_filters(&blobs, &ckpt, &view_ok, &part0, None)
+            .await
+            .unwrap()
+            .expect("cached posting filter index");
+
+        let stats = cache.stats();
+        assert!(
+            stats.posting_filters_bytes > 0,
+            "posting_filters must be tracked in posting_filters_bytes"
+        );
+        assert_eq!(
+            stats.other_bytes, 0,
+            "posting_filters bytes must not be folded into other_bytes"
+        );
+        assert_eq!(
+            stats.hydration_failures_by_stage.get(
+                HydrationStage::PostingFilter,
+                HydrationFailureReason::Corrupt
+            ),
+            1
+        );
+        assert_eq!(
+            *observer.0.lock(),
+            vec![
+                ("cache", "absent"),
+                ("cache", "miss"),
+                ("storage", "absent"),
+                ("cache", "miss"),
+                ("storage", "error"),
+                ("cache", "miss"),
+                ("storage", "hit"),
+                ("cache", "hit"),
+            ]
+        );
+    }
 }
 
 mod adaptive_cache_policy_and_manifest_tests {
     use super::super::*;
-    use super::NoopFactory;
+    use super::{CustomBackendOtherError, ElasticPoolBatch, NoopFactory};
     use crate::snapshot::cache_policy::CacheClass;
     use s3v_proto::{Metric, model::FORMAT_VERSION};
     use std::collections::{BTreeMap, BTreeSet};
@@ -14892,5 +15006,136 @@ mod adaptive_cache_policy_and_manifest_tests {
             capped_policy.force_recompute_epoch();
         }
         assert_eq!(capped_policy.rerank_floor(), capped_initial_floor);
+    }
+
+    #[test]
+    fn observe_hydration_result_at_splits_all_failure_reasons_by_stage() {
+        let cache = SnapshotCache::new(64 * 1024, Arc::new(NoopFactory), Arc::new(UnitObserver));
+        let cases: Vec<(HydrationStage, Error, HydrationFailureReason)> = vec![
+            (
+                HydrationStage::Checkpoint,
+                Error::Capacity("busy".into()),
+                HydrationFailureReason::Capacity,
+            ),
+            (
+                HydrationStage::Manifest,
+                Error::Dependency("remote timeout".into()),
+                HydrationFailureReason::Dependency,
+            ),
+            (
+                HydrationStage::CompactCandidate,
+                Error::Dependency("compact candidate scoring failed".into()),
+                HydrationFailureReason::WorkerError,
+            ),
+            (
+                HydrationStage::CompactRerank,
+                Error::backend(CustomBackendOtherError("503 SlowDown")),
+                HydrationFailureReason::S3Throttle,
+            ),
+            (
+                HydrationStage::PackedPage,
+                Error::backend(CustomBackendOtherError("unexpected eof")),
+                HydrationFailureReason::BackendError,
+            ),
+            (
+                HydrationStage::HierarchicalL1,
+                Error::Corrupt("bad checksum".into()),
+                HydrationFailureReason::Corrupt,
+            ),
+        ];
+        for (stage, err, _) in cases {
+            let res: Result<()> = Err(err);
+            assert!(cache.observe_hydration_result_at(stage, res).is_err());
+        }
+        let stats = cache.stats();
+        assert_eq!(stats.hydration_capacity_failures, 1);
+        assert_eq!(stats.hydration_dependency_failures, 1);
+        assert_eq!(stats.hydration_worker_failures, 1);
+        assert_eq!(stats.hydration_s3_throttle_failures, 1);
+        assert_eq!(stats.hydration_backend_failures, 1);
+        assert_eq!(stats.hydration_corrupt_failures, 1);
+        assert_eq!(
+            stats.hydration_failures_by_stage.get(
+                HydrationStage::CompactCandidate,
+                HydrationFailureReason::WorkerError
+            ),
+            1
+        );
+        assert_eq!(
+            stats.hydration_failures_by_stage.get(
+                HydrationStage::CompactRerank,
+                HydrationFailureReason::S3Throttle
+            ),
+            1
+        );
+        assert_eq!(
+            stats.hydration_failures_by_stage.get(
+                HydrationStage::PackedPage,
+                HydrationFailureReason::BackendError
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn compact_candidates_cache_enforces_adaptive_candidates_ceiling_while_rerank_active() {
+        let budget = 64 * 1024usize;
+        let cache = SnapshotCache::new(budget, Arc::new(NoopFactory), Arc::new(UnitObserver));
+        assert_eq!(cache.compact_candidates.budget, budget * 3 / 4);
+        let policy = cache.byte_pool.policy();
+
+        // Trigger active rerank + 512-shard ghost-hit candidate churn to tighten ceiling <= budget/2.
+        for shard in 0..512usize {
+            let fp = (shard + 1) as u64;
+            policy.record_eviction(CacheClass::CompactCandidates, fp, 1, 4 * 1024);
+            policy.record_miss(CacheClass::CompactCandidates, shard, fp, 1);
+        }
+        policy.record_hit(CacheClass::CompactRerank, 0, 4 * 1024);
+        policy.force_recompute_epoch();
+        assert!(policy.candidates_ceiling() <= budget / 2);
+        assert!(policy.rerank_floor() >= budget / 4);
+
+        let ckpt = Arc::new(CheckpointKey::new(
+            IndexId {
+                tenant: "tenant-cap".into(),
+                index: "idx-cap".into(),
+            },
+            IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 4,
+                metric: Metric::Cosine,
+            },
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 1,
+                object: ObjectRef {
+                    key: "checkpoints/1/manifest".into(),
+                    sha256: "a".repeat(64),
+                    bytes: 128,
+                },
+            },
+        ));
+        for i in 0..12u64 {
+            let key = CheckpointPageKey {
+                checkpoint: Arc::clone(&ckpt),
+                object: ObjectRef {
+                    key: format!("cand/{i}"),
+                    sha256: format!("{i:064x}"),
+                    bytes: 4096,
+                },
+            };
+            let _ = cache.compact_candidates.remember(
+                key,
+                CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+                4 * 1024,
+            );
+        }
+        assert!(
+            cache.compact_candidates.bytes() <= budget / 2,
+            "compact_candidates resident bytes ({}) must stay <= budget/2 ({})",
+            cache.compact_candidates.bytes(),
+            budget / 2
+        );
     }
 }

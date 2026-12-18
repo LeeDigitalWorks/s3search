@@ -3652,7 +3652,8 @@ async fn load_or_fetch_candidate_batch(
         checkpoint: cache.intern_checkpoint_key(key),
         object: reference.clone(),
     };
-    let cached = cache.observe_hydration_result(
+    let cached = cache.observe_hydration_result_at(
+        super::HydrationStage::CompactCandidate,
         cache
             .compact_candidate_loads
             .get_or_init(page_key.clone(), || {}, async {
@@ -4910,7 +4911,8 @@ async fn search_compact_pages_core(
                         checkpoint: cache.intern_checkpoint_key(key),
                         object: rerank_object.into_owned(),
                     };
-                    let cached = cache.observe_hydration_result(
+                    let cached = cache.observe_hydration_result_at(
+                        super::HydrationStage::CompactRerank,
                         cache
                             .compact_rerank_loads
                             .get_or_init(rerank_key.clone(), || {}, async {

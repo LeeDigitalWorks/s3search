@@ -51,8 +51,9 @@ pub use ann_query_workspace_budget::{
 };
 pub use cache::{
     CachedColumnarRerankIndex, CentroidPrewarmOutcome, ColumnarRerankIndexCache,
-    FleetTierDuplication, ResidentCacheEntry, SnapshotCacheStats, SnapshotPrewarmer,
-    compute_fleet_duplicate_aggregate, compute_fleet_duplicate_stats,
+    FleetTierDuplication, HydrationFailureReason, HydrationStage, HydrationStageFailures,
+    ResidentCacheEntry, SnapshotCacheStats, SnapshotPrewarmer, compute_fleet_duplicate_aggregate,
+    compute_fleet_duplicate_stats,
 };
 pub(in crate::snapshot) use cache::{
     centroid_page_scratch_charge, json_value_charge, record_charge,
@@ -203,8 +204,10 @@ pub struct SnapshotCache {
     cold_hydration: cache::ColdHydrationBudget,
     backend_capacity_classifier:
         Option<fn(&(dyn std::error::Error + Send + Sync + 'static)) -> bool>,
-    hydration_capacity_failures: Arc<std::sync::atomic::AtomicU64>,
-    hydration_dependency_failures: Arc<std::sync::atomic::AtomicU64>,
+    backend_failure_classifier: Option<
+        fn(&(dyn std::error::Error + Send + Sync + 'static)) -> cache::HydrationFailureReason,
+    >,
+    hydration_failures: Arc<cache::HydrationFailureCounters>,
     candidate_decode: Arc<Semaphore>,
     candidate_decode_limit: usize,
     centroid_scoring_cpu_wait: Duration,

@@ -879,7 +879,20 @@ mod disk_cache_observation_tests {
         assert!(initial.contains("s3search_snapshot_cache_bytes{cache=\"budget\"} 0\n"));
         assert!(initial.contains("s3search_snapshot_cache_bytes{cache=\"total\"} 0\n"));
 
-        metrics.set_snapshot_cache_reporter(Some(Arc::new(|| {
+        let mut by_stage = s3v_query::snapshot::HydrationStageFailures::default();
+        by_stage.counts[s3v_query::snapshot::HydrationStage::Checkpoint as usize]
+            [s3v_query::snapshot::HydrationFailureReason::Capacity as usize] = 7;
+        by_stage.counts[s3v_query::snapshot::HydrationStage::Manifest as usize]
+            [s3v_query::snapshot::HydrationFailureReason::Dependency as usize] = 3;
+        by_stage.counts[s3v_query::snapshot::HydrationStage::CompactRerank as usize]
+            [s3v_query::snapshot::HydrationFailureReason::S3Throttle as usize] = 5;
+        by_stage.counts[s3v_query::snapshot::HydrationStage::CompactCandidate as usize]
+            [s3v_query::snapshot::HydrationFailureReason::WorkerError as usize] = 4;
+        by_stage.counts[s3v_query::snapshot::HydrationStage::PostingFilter as usize]
+            [s3v_query::snapshot::HydrationFailureReason::BackendError as usize] = 6;
+        by_stage.counts[s3v_query::snapshot::HydrationStage::HierarchicalL1 as usize]
+            [s3v_query::snapshot::HydrationFailureReason::Corrupt as usize] = 1;
+        metrics.set_snapshot_cache_reporter(Some(Arc::new(move || {
             s3v_query::snapshot::SnapshotCacheStats {
                 budget_bytes: 6_442_450_944,
                 total_bytes: 1_234_567,
@@ -888,6 +901,7 @@ mod disk_cache_observation_tests {
                 centroid_directories_bytes: 300,
                 packed_manifests_bytes: 400,
                 hierarchical_l1_bytes: 500,
+                posting_filters_bytes: 550,
                 filtered_pages_bytes: 600,
                 columnar_rerank_bytes: 700,
                 delta_overlays_bytes: 800,
@@ -899,7 +913,12 @@ mod disk_cache_observation_tests {
                 scratch_retained_bytes: 34_567,
                 hydration_capacity_failures: 7,
                 hydration_dependency_failures: 3,
+                hydration_s3_throttle_failures: 5,
+                hydration_backend_failures: 6,
+                hydration_worker_failures: 4,
+                hydration_corrupt_failures: 1,
                 hydration_flight_timeouts: 2,
+                hydration_failures_by_stage: by_stage,
             }
         })));
         let live = String::from_utf8(metrics.encode().unwrap()).unwrap();
@@ -911,6 +930,7 @@ mod disk_cache_observation_tests {
             ("centroid_directories", 300),
             ("packed_manifests", 400),
             ("hierarchical_l1", 500),
+            ("posting_filters", 550),
             ("filtered_pages", 600),
             ("columnar_rerank", 700),
             ("delta_overlays", 800),
@@ -937,24 +957,82 @@ mod disk_cache_observation_tests {
                 "missing snapshot cache overhead gauge for kind={kind}: {live}"
             );
         }
-        for (reason, value) in [
-            ("capacity", 7_u64),
-            ("dependency", 3),
-            ("flight_timeout", 2),
+        for (stage, reason, value) in [
+            ("checkpoint", "capacity", 7_u64),
+            ("manifest", "dependency", 3),
+            ("compact_rerank", "s3_throttle", 5),
+            ("compact_candidate", "worker_error", 4),
+            ("posting_filter", "backend_error", 6),
+            ("hierarchical_l1", "corrupt", 1),
+            ("flight", "flight_timeout", 2),
         ] {
             assert!(
                 live.contains(&format!(
-                    "s3search_hydration_failures_total{{reason=\"{reason}\"}} {value}\n"
+                    "s3search_hydration_failures_total{{reason=\"{reason}\",stage=\"{stage}\"}} {value}\n"
+                )) || live.contains(&format!(
+                    "s3search_hydration_failures_total{{stage=\"{stage}\",reason=\"{reason}\"}} {value}\n"
                 )),
-                "missing hydration failure counter for reason={reason}: {live}"
+                "missing hydration failure counter for stage={stage} reason={reason}: {live}"
             );
         }
 
         metrics.set_snapshot_cache_reporter(None);
         let cleared = String::from_utf8(metrics.encode().unwrap()).unwrap();
         assert!(cleared.contains("s3search_snapshot_cache_bytes{cache=\"total\"} 0\n"));
+        assert!(cleared.contains("s3search_snapshot_cache_bytes{cache=\"posting_filters\"} 0\n"));
         assert!(cleared.contains("s3search_snapshot_cache_overhead_bytes{kind=\"live\"} 0\n"));
-        assert!(cleared.contains("s3search_hydration_failures_total{reason=\"capacity\"} 0\n"));
+        assert!(
+            cleared.contains(
+                "s3search_hydration_failures_total{reason=\"capacity\",stage=\"checkpoint\"} 0\n"
+            ) || cleared.contains(
+                "s3search_hydration_failures_total{stage=\"checkpoint\",reason=\"capacity\"} 0\n"
+            )
+        );
+    }
+
+    #[test]
+    fn posting_filter_lookup_metrics_export_bounded_source_outcome_pairs() {
+        let metrics = Metrics::default();
+        for (source, outcome) in [
+            ("cache", "hit"),
+            ("cache", "miss"),
+            ("cache", "absent"),
+            ("storage", "hit"),
+            ("storage", "absent"),
+            ("storage", "error"),
+        ] {
+            metrics.observe_posting_filter_lookup(source, outcome);
+        }
+        // Unknown labels must not create unbounded series.
+        metrics.observe_posting_filter_lookup("unknown", "hit");
+        metrics.observe_posting_filter_lookup("cache", "unknown");
+        let text = String::from_utf8(metrics.encode().unwrap()).unwrap();
+        for (source, outcome, expected) in [
+            ("cache", "hit", 1),
+            ("cache", "miss", 1),
+            ("cache", "absent", 1),
+            ("cache", "error", 0),
+            ("storage", "hit", 1),
+            ("storage", "miss", 0),
+            ("storage", "absent", 1),
+            ("storage", "error", 1),
+        ] {
+            assert!(
+                text.contains(&format!(
+                    "s3search_posting_filter_lookups_total{{outcome=\"{outcome}\",source=\"{source}\"}} {expected}\n"
+                )) || text.contains(&format!(
+                    "s3search_posting_filter_lookups_total{{source=\"{source}\",outcome=\"{outcome}\"}} {expected}\n"
+                )),
+                "missing posting filter lookup counter for source={source} outcome={outcome}: {text}"
+            );
+        }
+        assert!(
+            !text
+                .lines()
+                .filter(|line| line.starts_with("s3search_posting_filter_lookups_total"))
+                .any(|line| line.contains("unknown")),
+            "unknown labels must not appear in posting_filter_lookups_total"
+        );
     }
 
     #[test]

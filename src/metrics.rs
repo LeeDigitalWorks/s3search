@@ -164,6 +164,7 @@ pub struct MetricsInner {
     compact_page_read_rerank: IntCounter,
     filtered_page_lookup_cache: IntCounter,
     filtered_page_lookup_storage: IntCounter,
+    posting_filter_lookup_handles: [[IntCounter; 4]; 2],
     api_completed_handles: [IntCounter; ApiOutcome::ALL.len()],
     api_duration: Histogram,
     api_inflight: IntGauge,
@@ -907,6 +908,22 @@ impl Default for MetricsInner {
         registry
             .register(Box::new(filtered_page_lookups.clone()))
             .expect("unique static metric name");
+        let posting_filter_lookups = IntCounterVec::new(
+            Opts::new(
+                "s3search_posting_filter_lookups_total",
+                "Posting filter index lookups grouped by cache/storage source and outcome.",
+            ),
+            &["source", "outcome"],
+        )
+        .expect("static metric descriptor");
+        let posting_filter_lookup_handles: [[IntCounter; 4]; 2] =
+            ["cache", "storage"].map(|source| {
+                ["hit", "miss", "absent", "error"]
+                    .map(|outcome| posting_filter_lookups.with_label_values(&[source, outcome]))
+            });
+        registry
+            .register(Box::new(posting_filter_lookups.clone()))
+            .expect("unique static metric name");
         for state in ["queued", "running"] {
             job_backlog.with_label_values(&[state]);
         }
@@ -1319,6 +1336,7 @@ impl Default for MetricsInner {
             compact_page_read_rerank,
             filtered_page_lookup_cache,
             filtered_page_lookup_storage,
+            posting_filter_lookup_handles,
             api_completed_handles,
             api_duration,
             api_inflight,
@@ -1918,6 +1936,26 @@ impl Metrics {
             &self.inner.filtered_page_lookup_storage
         }
         .inc();
+    }
+
+    pub(crate) fn observe_posting_filter_lookup(
+        &self,
+        source: &'static str,
+        outcome: &'static str,
+    ) {
+        let s = match source {
+            "cache" => 0,
+            "storage" => 1,
+            _ => return,
+        };
+        let o = match outcome {
+            "hit" => 0,
+            "miss" => 1,
+            "absent" => 2,
+            "error" => 3,
+            _ => return,
+        };
+        self.inner.posting_filter_lookup_handles[s][o].inc();
     }
     /// Record counts from one validated lifecycle inspection. Repeated views
     /// contribute repeated samples, including a complete empty view as zero.

@@ -144,6 +144,71 @@ fn is_root_capacity_error(err: &(dyn std::error::Error + Send + Sync + 'static))
         )
 }
 
+fn is_throttle_object_store_error(category: &str, err: &object_store::Error) -> bool {
+    if category == "throttled" {
+        return true;
+    }
+    let text = err.to_string().to_ascii_lowercase();
+    text.contains("slowdown")
+        || text.contains("slow down")
+        || text.contains("503")
+        || text.contains("429")
+        || text.contains("too many requests")
+        || text.contains("throttl")
+}
+
+fn classify_root_backend_failure(
+    err: &(dyn std::error::Error + Send + Sync + 'static),
+) -> snapshot::HydrationFailureReason {
+    use snapshot::HydrationFailureReason;
+    if is_root_capacity_error(err) {
+        return HydrationFailureReason::Capacity;
+    }
+    if matches!(err.downcast_ref::<Error>(), Some(Error::Corrupt(_)))
+        || matches!(
+            err.downcast_ref::<s3v_objstore::Error>(),
+            Some(s3v_objstore::Error::Corrupt(_))
+        )
+        || matches!(
+            err.downcast_ref::<s3v_commit::CommitError>(),
+            Some(s3v_commit::CommitError::Corrupt(_))
+        )
+        || matches!(
+            err.downcast_ref::<s3v_format::layout::LayoutError>(),
+            Some(s3v_format::layout::LayoutError::Corrupt(_))
+        )
+    {
+        return HydrationFailureReason::Corrupt;
+    }
+    if let Some(root_err) = err.downcast_ref::<Error>() {
+        return match root_err {
+            Error::ObjectStorage { category, source } => {
+                if is_throttle_object_store_error(category, source) {
+                    HydrationFailureReason::S3Throttle
+                } else {
+                    HydrationFailureReason::BackendError
+                }
+            }
+            Error::Dependency(_) | Error::LeaseExpired => HydrationFailureReason::Dependency,
+            _ => HydrationFailureReason::BackendError,
+        };
+    }
+    if let Some(obj_err) = err.downcast_ref::<s3v_objstore::Error>() {
+        return match obj_err {
+            s3v_objstore::Error::ObjectStorage { category, source } => {
+                if is_throttle_object_store_error(category, source) {
+                    HydrationFailureReason::S3Throttle
+                } else {
+                    HydrationFailureReason::BackendError
+                }
+            }
+            s3v_objstore::Error::Dependency(_) => HydrationFailureReason::Dependency,
+            _ => HydrationFailureReason::BackendError,
+        };
+    }
+    HydrationFailureReason::BackendError
+}
+
 impl SnapshotCache {
     #[cfg(test)]
     pub(crate) fn new(budget: usize, metrics: Arc<crate::metrics::Metrics>) -> Self {
@@ -162,6 +227,7 @@ impl SnapshotCache {
             reuse_replay,
         );
         inner.set_backend_capacity_classifier(is_root_capacity_error);
+        inner.set_backend_failure_classifier(classify_root_backend_failure);
         Self { inner }
     }
 
@@ -224,6 +290,7 @@ impl SnapshotCache {
             Arc::new(super::metrics::QueryMetrics(metrics)),
         );
         inner.set_backend_capacity_classifier(is_root_capacity_error);
+        inner.set_backend_failure_classifier(classify_root_backend_failure);
         Self { inner }
     }
 
@@ -1088,27 +1155,27 @@ mod backend_error_tests {
             },
         );
 
-        for (mode, expected_cap_count, expected_dep_count) in [
-            (BackendFailureMode::RootCapacity, 4u64, 0u64),
-            (BackendFailureMode::ObjstoreCapacity, 4, 0),
-            (BackendFailureMode::CommitCapacity, 4, 0),
-            (BackendFailureMode::LayoutCapacity, 4, 0),
-            (BackendFailureMode::RootNotFound, 0, 4),
-            (BackendFailureMode::RootDependency, 0, 4),
-            (BackendFailureMode::RootObjectStorage, 0, 4),
-            (BackendFailureMode::ObjstoreObjectStorage, 0, 4),
-            (BackendFailureMode::RootObjectStorageInvalidPath, 0, 4),
-            (BackendFailureMode::RootObjectStorageBadSegment, 0, 4),
+        for (mode, expected_cap_count, expected_dep_count, expected_backend_count) in [
+            (BackendFailureMode::RootCapacity, 4u64, 0u64, 0u64),
+            (BackendFailureMode::ObjstoreCapacity, 4, 0, 0),
+            (BackendFailureMode::CommitCapacity, 4, 0, 0),
+            (BackendFailureMode::LayoutCapacity, 4, 0, 0),
+            (BackendFailureMode::RootNotFound, 0, 0, 4),
+            (BackendFailureMode::RootDependency, 0, 4, 0),
+            (BackendFailureMode::RootObjectStorage, 0, 0, 4),
+            (BackendFailureMode::ObjstoreObjectStorage, 0, 0, 4),
+            (BackendFailureMode::RootObjectStorageInvalidPath, 0, 0, 4),
+            (BackendFailureMode::RootObjectStorageBadSegment, 0, 0, 4),
             #[cfg(feature = "lexical-search")]
-            (BackendFailureMode::RootTextIndex, 0, 4),
+            (BackendFailureMode::RootTextIndex, 0, 0, 4),
             #[cfg(feature = "lexical-search")]
-            (BackendFailureMode::RootTextIndexSchema, 0, 4),
+            (BackendFailureMode::RootTextIndexSchema, 0, 0, 4),
             #[cfg(feature = "lexical-search")]
-            (BackendFailureMode::RootTextIndexIo, 0, 4),
+            (BackendFailureMode::RootTextIndexIo, 0, 0, 4),
             #[cfg(feature = "lexical-search")]
-            (BackendFailureMode::RootTextIndexAggregation, 0, 4),
+            (BackendFailureMode::RootTextIndexAggregation, 0, 0, 4),
             #[cfg(feature = "lexical-search")]
-            (BackendFailureMode::RootTextIndexDeserialize, 0, 4),
+            (BackendFailureMode::RootTextIndexDeserialize, 0, 0, 4),
         ] {
             let entered = Arc::new(Notify::new());
             let release = Arc::new(Notify::new());
@@ -1127,6 +1194,7 @@ mod backend_error_tests {
             );
             inner.share_checkpoint_loads(true);
             inner.set_backend_capacity_classifier(is_root_capacity_error);
+            inner.set_backend_failure_classifier(classify_root_backend_failure);
 
             let mut leader = Box::pin(inner.load(&UnusedRead, key.clone()));
             assert!(futures::poll!(&mut leader).is_pending());
@@ -1286,6 +1354,7 @@ mod backend_error_tests {
             let stats = inner.stats();
             assert_eq!(stats.hydration_capacity_failures, expected_cap_count);
             assert_eq!(stats.hydration_dependency_failures, expected_dep_count);
+            assert_eq!(stats.hydration_backend_failures, expected_backend_count);
         }
     }
 }

@@ -733,10 +733,16 @@ async fn load_partition_posting_filters(
     let mut any_needed = false;
     let mut all_cached = true;
     for partition in partitions {
-        let needed = partition.posting_filters.is_some()
-            && partition.clusters.iter().any(|cluster| {
-                cluster.may_match(filter) && !cluster.definitely_matches_all(filter)
-            });
+        let partial_match = partition
+            .clusters
+            .iter()
+            .any(|cluster| cluster.may_match(filter) && !cluster.definitely_matches_all(filter));
+        let needed = if partial_match && partition.posting_filters.is_none() {
+            cache.observe_posting_filter_lookup("cache", "absent");
+            false
+        } else {
+            partial_match
+        };
         if needed {
             any_needed = true;
             if cache
@@ -755,7 +761,11 @@ async fn load_partition_posting_filters(
         let mut out = Vec::with_capacity(partitions.len());
         for (partition, needed) in partitions.iter().zip(needs_hydrate) {
             if needed {
-                out.push(cache.cached_hierarchical_posting_filters(key, partition.l0));
+                let hit = cache.cached_hierarchical_posting_filters(key, partition.l0);
+                if hit.is_some() {
+                    cache.observe_posting_filter_lookup("cache", "hit");
+                }
+                out.push(hit);
             } else {
                 out.push(None);
             }

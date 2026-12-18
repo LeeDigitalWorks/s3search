@@ -214,6 +214,38 @@ fn fixed_label_counter_u64_samples(
     families
 }
 
+fn fixed_pair_counter_u64_samples(
+    state: &IntCounterVec,
+    values: &[(&str, &str, u64)],
+) -> Vec<MetricFamily> {
+    let mut families = state.collect();
+    assert_eq!(families.len(), 1, "one initialized counter family");
+    for metric in families[0].mut_metric() {
+        let stage = metric
+            .get_label()
+            .iter()
+            .find(|label| label.name() == "stage")
+            .map(|label| label.value())
+            .expect("fixed counter samples require stage label");
+        let reason = metric
+            .get_label()
+            .iter()
+            .find(|label| label.name() == "reason")
+            .map(|label| label.value())
+            .expect("fixed counter samples require reason label");
+        let value = values
+            .iter()
+            .find(|(s, r, _)| *s == stage && *r == reason)
+            .map(|(_, _, value)| *value)
+            .expect("fixed counter sample label pair must have a supplied value");
+        metric.set_counter(prometheus::proto::Counter {
+            value: Some(value as f64),
+            ..Default::default()
+        });
+    }
+    families
+}
+
 pub(super) struct SnapshotCacheOverheadCollector {
     reporter: Arc<RwLock<Option<SnapshotCacheStatsReporter>>>,
     overhead: IntGaugeVec,
@@ -236,14 +268,17 @@ impl SnapshotCacheOverheadCollector {
         let hydration_failures = IntCounterVec::new(
             Opts::new(
                 "s3search_hydration_failures_total",
-                "Cold snapshot hydration failures grouped by capacity, dependency, or flight timeout reason.",
+                "Cold snapshot hydration failures grouped by hydration stage and reason.",
             ),
-            &["reason"],
+            &["stage", "reason"],
         )
         .expect("static hydration failures metric descriptor");
-        for reason in ["capacity", "dependency", "flight_timeout"] {
-            hydration_failures.with_label_values(&[reason]);
+        for stage in s3v_query::snapshot::HydrationStage::ALL {
+            for reason in s3v_query::snapshot::HydrationFailureReason::ALL {
+                hydration_failures.with_label_values(&[stage.as_str(), reason.as_str()]);
+            }
         }
+        hydration_failures.with_label_values(&["flight", "flight_timeout"]);
         Self {
             reporter,
             overhead,
@@ -276,14 +311,24 @@ impl Collector for SnapshotCacheOverheadCollector {
                 ("scratch", stats.scratch_retained_bytes),
             ],
         );
-        families.extend(fixed_label_counter_u64_samples(
+        let mut hydration_samples = Vec::with_capacity(
+            s3v_query::snapshot::HydrationStage::COUNT
+                * s3v_query::snapshot::HydrationFailureReason::COUNT
+                + 1,
+        );
+        for stage in s3v_query::snapshot::HydrationStage::ALL {
+            for reason in s3v_query::snapshot::HydrationFailureReason::ALL {
+                hydration_samples.push((
+                    stage.as_str(),
+                    reason.as_str(),
+                    stats.hydration_failures_by_stage.get(stage, reason),
+                ));
+            }
+        }
+        hydration_samples.push(("flight", "flight_timeout", stats.hydration_flight_timeouts));
+        families.extend(fixed_pair_counter_u64_samples(
             &self.hydration_failures,
-            "reason",
-            &[
-                ("capacity", stats.hydration_capacity_failures),
-                ("dependency", stats.hydration_dependency_failures),
-                ("flight_timeout", stats.hydration_flight_timeouts),
-            ],
+            &hydration_samples,
         ));
         families
     }
@@ -422,6 +467,7 @@ impl SnapshotCacheCollector {
             "centroid_directories",
             "packed_manifests",
             "hierarchical_l1",
+            "posting_filters",
             "filtered_pages",
             "columnar_rerank",
             "delta_overlays",
@@ -456,6 +502,7 @@ impl Collector for SnapshotCacheCollector {
                 ("centroid_directories", stats.centroid_directories_bytes),
                 ("packed_manifests", stats.packed_manifests_bytes),
                 ("hierarchical_l1", stats.hierarchical_l1_bytes),
+                ("posting_filters", stats.posting_filters_bytes),
                 ("filtered_pages", stats.filtered_pages_bytes),
                 ("columnar_rerank", stats.columnar_rerank_bytes),
                 ("delta_overlays", stats.delta_overlays_bytes),

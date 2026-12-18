@@ -487,6 +487,11 @@ impl SharedSnapshotBytePool {
         self.policy.metadata_ceiling()
     }
 
+    #[inline]
+    pub(super) fn candidates_ceiling(&self) -> usize {
+        self.policy.candidates_ceiling()
+    }
+
     pub(super) fn limit(&self) -> usize {
         self.limit
     }
@@ -4899,8 +4904,18 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         Some((value, charge))
     }
 
+    #[inline]
+    fn effective_budget(&self) -> usize {
+        if self.policy_class == Some(CacheClass::CompactCandidates)
+            && let Some(pool) = &self.byte_pool
+        {
+            return self.budget.min(pool.candidates_ceiling());
+        }
+        self.budget
+    }
+
     pub(super) fn remember(&self, key: K, value: V, charge: usize) -> TrackedArc<V> {
-        self.remember_with_budget(key, value, charge, self.budget, None)
+        self.remember_with_budget(key, value, charge, self.effective_budget(), None)
     }
 
     fn try_reserve_under_stripe_lock(&self, charge: usize, budget: usize) -> bool {

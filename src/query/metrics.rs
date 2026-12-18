@@ -50,6 +50,10 @@ impl SnapshotObserver for QueryMetrics {
         self.0.observe_filtered_page_lookup(cache_hit);
     }
 
+    fn observe_posting_filter_lookup(&self, source: &'static str, outcome: &'static str) {
+        self.0.observe_posting_filter_lookup(source, outcome);
+    }
+
     fn set_decoded_wal_batch_gauge(&self, kind: &'static str, value: usize) {
         self.0.set_decoded_wal_batch_gauge(kind, value);
     }

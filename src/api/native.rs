@@ -1805,7 +1805,7 @@ impl NativeApi {
                             },
                         ));
                     }
-                    let (routed_indices, _) =
+                    let (routed_indices, routed_tree) =
                         super::sharded::resolve_global_tree_routes_with_eligibility(
                             &self.api,
                             record,
@@ -1860,6 +1860,7 @@ impl NativeApi {
                                 principal,
                                 record,
                                 routed_indices,
+                                routed_tree,
                                 selected_snapshots,
                                 options.consistency,
                                 snapshot_age_ms,
@@ -1889,6 +1890,7 @@ impl NativeApi {
                             principal,
                             record,
                             routed_indices,
+                            routed_tree,
                             selected_snapshots,
                             options.consistency,
                             snapshot_age_ms,

@@ -1616,6 +1616,12 @@ struct WaveTracker {
     overlap_observed: bool,
 }
 
+#[inline]
+fn is_wave_overlap_workspace_healthy(pressure: crate::api::wave_policy::WavePressure) -> bool {
+    pressure.workspace_limit_bytes == 0
+        || pressure.workspace_headroom_bytes.saturating_mul(4) >= pressure.workspace_limit_bytes
+}
+
 fn spawn_coordinated_wave<'a, T, F>(
     wave_id: usize,
     chunk: Vec<T>,
@@ -1825,10 +1831,7 @@ where
                     earliest.quorum_or_straggler_ready = true;
                 }
                 let pressure = engine.wave_pressure();
-                let ws_healthy = pressure.workspace_limit_bytes == 0
-                    || pressure.workspace_headroom_bytes.saturating_mul(2)
-                        >= pressure.workspace_limit_bytes;
-                if ws_healthy {
+                if is_wave_overlap_workspace_healthy(pressure) {
                     let budget_width =
                         admission.admitted_width(iter.len().saturating_add(in_flight), pressure);
                     let avail = budget_width.saturating_sub(in_flight).min(iter.len());
@@ -3119,6 +3122,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
         principal,
         record,
         routed_indices,
+        None,
         initial_snapshots,
         consistency,
         snapshot_age_ms,
@@ -3138,6 +3142,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
     principal: &Principal,
     record: &IndexRecord,
     routed_indices: Option<Vec<usize>>,
+    routed_tree: Option<Arc<crate::checkpoint::LoadedGlobalReadTree>>,
     initial_snapshots: BTreeMap<usize, Snapshot>,
     consistency: ReadConsistency,
     snapshot_age_ms: u64,
@@ -3238,7 +3243,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
                         let mut planner = FilteredExpansionPlanner::new(
                             api,
                             record,
-                            None,
+                            routed_tree.as_deref(),
                             prepared_vector,
                             routed,
                             request.filter.as_ref(),
@@ -13324,6 +13329,147 @@ mod tests {
                 .map(|v| v["key"].as_str().unwrap())
                 .collect();
             assert_eq!(listed_keys.len(), 4);
+        }
+
+        #[test]
+        fn wave_overlap_workspace_headroom_matches_twenty_five_percent_threshold() {
+            let base = crate::api::wave_policy::WavePressure {
+                operation_headroom: 16,
+                max_operations: 16,
+                cpu_headroom: 16,
+                cpu_tasks: 16,
+                workspace_headroom_bytes: 0,
+                workspace_limit_bytes: 1_000,
+                pool_used_bytes: 0,
+                pool_limit_bytes: 1_000,
+                queue_delay: Duration::ZERO,
+            };
+            for (name, limit, headroom, expected) in [
+                ("unbounded_workspace", 0usize, 0usize, true),
+                ("below_25_pct", 1_000, 249, false),
+                ("at_25_pct", 1_000, 250, true),
+                ("between_25_and_50_pct", 1_000, 300, true),
+                ("at_50_pct", 1_000, 500, true),
+                ("full_headroom", 1_000, 1_000, true),
+            ] {
+                let mut pressure = base;
+                pressure.workspace_limit_bytes = limit;
+                pressure.workspace_headroom_bytes = headroom;
+                assert_eq!(
+                    super::super::is_wave_overlap_workspace_healthy(pressure),
+                    expected,
+                    "case={name}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn filtered_expansion_planner_reuses_loaded_global_tree_without_cache_fetch() {
+            use crate::{
+                checkpoint::{
+                    GlobalReadTreeManifest, LoadedGlobalReadTree,
+                    global_read_tree::GLOBAL_READ_TREE_FORMAT_VERSION,
+                },
+                model::Metric,
+            };
+
+            let metadata = Arc::new(MemoryMetadata::default());
+            let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+            let catalog = Arc::new(crate::catalog::MemoryCatalog::new(metadata.clone()));
+            let engine = Arc::new(Engine::new(metadata, blobs));
+            let api = Api::new(
+                engine,
+                catalog,
+                ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "tree-reuse-test".into(),
+                },
+            )
+            .expect("api init");
+            let shards: Vec<IndexId> = (0..4)
+                .map(|i| IndexId {
+                    tenant: "t-reuse".into(),
+                    index: format!("s{i}"),
+                })
+                .collect();
+            let record = IndexRecord {
+                bucket: "bucket".into(),
+                name: "logical".into(),
+                id: shards[0].clone(),
+                shard_ids: shards.clone(),
+                shard_buckets: Vec::new(),
+                shard_routing: Default::default(),
+                virtual_partition_map: None,
+                write_fence_epoch: 0,
+                last_committed_rebalance: None,
+                schema: IndexSchema {
+                    version: crate::model::FORMAT_VERSION,
+                    dimension: 4,
+                    metric: Metric::Cosine,
+                },
+                created_at_ms: 1,
+                non_filterable_metadata_keys: Vec::new(),
+                tags: BTreeMap::new(),
+            };
+            let centers = vec![
+                vec![1.0, 0.0, 0.0, 0.0],
+                vec![0.0, 1.0, 0.0, 0.0],
+                vec![0.8, 0.6, 0.0, 0.0],
+                vec![0.95, 0.31, 0.0, 0.0],
+            ];
+            let tree = LoadedGlobalReadTree {
+                manifest: GlobalReadTreeManifest {
+                    format_version: GLOBAL_READ_TREE_FORMAT_VERSION,
+                    tenant: "t-reuse".into(),
+                    logical_index: "logical".into(),
+                    shard_count: 4,
+                    shard_ids: shards,
+                    l0_count: 4,
+                    l0_centers: Vec::new(),
+                    coarse_shard_routing: vec![vec![0], vec![1], vec![2], vec![3]],
+                    shard_manifest_digests: Vec::new(),
+                    shard_rep_counts: Vec::new(),
+                    shard_rep_objects: Vec::new(),
+                    partition_map_version: None,
+                    partition_map_digest: None,
+                    created_at_ms: 1,
+                },
+                l0_centers_f32: s3v_index::FlatCentersF32::from_f64_rows(&centers),
+                l0_centers: centers,
+            };
+            let mut age_ms = 0u64;
+            let planner = super::super::FilteredExpansionPlanner::new(
+                &api,
+                &record,
+                Some(&tree),
+                &[1.0, 0.0, 0.0, 0.0],
+                &[0],
+                None,
+                None,
+                ReadConsistency::Eventual {
+                    max_staleness_ms: 10_000,
+                },
+                &mut age_ms,
+                1,
+                0,
+            )
+            .await
+            .expect("planner should succeed using pre-loaded tree");
+            let ordered: Vec<usize> = planner.remaining.iter().map(|&(idx, _)| idx).collect();
+            assert_eq!(
+                ordered,
+                vec![3, 2, 1],
+                "pre-loaded tree must order remaining shards closest-first without cache refetch"
+            );
+            assert!(
+                api.global_tree_cache
+                    .read()
+                    .expect("global tree cache lock")
+                    .slot_version(&("t-reuse", "logical") as &dyn crate::api::GlobalTreeKeyRef)
+                    == 0,
+                "passing Some(tree) must not trigger a cache fetch/insert"
+            );
         }
     }
 }

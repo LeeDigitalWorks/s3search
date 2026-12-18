@@ -91,6 +91,7 @@ pub(crate) struct CachePolicySnapshot {
     pub targets: [usize; CLASS_COUNT],
     pub rerank_floor: usize,
     pub metadata_ceiling: usize,
+    pub candidates_ceiling: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,6 +267,7 @@ struct PolicyEngineState {
     min_floors: [usize; CLASS_COUNT],
     rerank_floor: usize,
     metadata_ceiling: usize,
+    candidates_ceiling: usize,
     prev_totals: [ClassTotals; CLASS_COUNT],
     ewma_benefit: [u128; CLASS_COUNT],
     probation_streak: [u8; CLASS_COUNT],
@@ -282,6 +284,7 @@ pub(crate) struct AdaptivePoolPolicy {
     pending_obs: AtomicU64,
     published_rerank_floor: AtomicUsize,
     published_metadata_ceiling: AtomicUsize,
+    published_candidates_ceiling: AtomicUsize,
     dir_bytes: Arc<AtomicUsize>,
     class_resident_bytes: [AtomicUsize; CLASS_COUNT],
     shards: [PolicyShard; POLICY_SHARDS],
@@ -397,6 +400,7 @@ impl AdaptivePoolPolicy {
     ) -> Arc<Self> {
         let rerank_floor = rerank_floor_default(limit);
         let metadata_ceiling = metadata_ceiling_default(limit);
+        let candidates_ceiling = limit;
         let (targets, min_floors) = initial_targets_and_floors(limit);
         let ghost_byte_cap = if limit == 0 { 0 } else { limit };
         let ghost_entry_cap = if limit == 0 {
@@ -411,6 +415,7 @@ impl AdaptivePoolPolicy {
             pending_obs: AtomicU64::new(0),
             published_rerank_floor: AtomicUsize::new(rerank_floor),
             published_metadata_ceiling: AtomicUsize::new(metadata_ceiling),
+            published_candidates_ceiling: AtomicUsize::new(candidates_ceiling),
             dir_bytes,
             class_resident_bytes: std::array::from_fn(|_| AtomicUsize::new(0)),
             shards: std::array::from_fn(|_| PolicyShard::default()),
@@ -422,6 +427,7 @@ impl AdaptivePoolPolicy {
                 min_floors,
                 rerank_floor,
                 metadata_ceiling,
+                candidates_ceiling,
                 prev_totals: [ClassTotals::default(); CLASS_COUNT],
                 ewma_benefit: [0; CLASS_COUNT],
                 probation_streak: [0; CLASS_COUNT],
@@ -446,6 +452,11 @@ impl AdaptivePoolPolicy {
     #[inline]
     pub(crate) fn metadata_ceiling(&self) -> usize {
         self.published_metadata_ceiling.load(Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn candidates_ceiling(&self) -> usize {
+        self.published_candidates_ceiling.load(Acquire)
     }
 
     #[inline]
@@ -475,6 +486,7 @@ impl AdaptivePoolPolicy {
             targets: guard.targets,
             rerank_floor: guard.rerank_floor,
             metadata_ceiling: guard.metadata_ceiling,
+            candidates_ceiling: guard.candidates_ceiling,
         }
     }
 
@@ -651,9 +663,11 @@ impl AdaptivePoolPolicy {
         if self.limit == 0 {
             state.rerank_floor = 0;
             state.metadata_ceiling = 0;
+            state.candidates_ceiling = 0;
             state.prev_totals = totals;
             self.published_rerank_floor.store(0, Release);
             self.published_metadata_ceiling.store(0, Release);
+            self.published_candidates_ceiling.store(0, Release);
             return;
         }
 
@@ -712,6 +726,23 @@ impl AdaptivePoolPolicy {
         state.prev_totals = totals;
 
         let max_meta_cap = self.limit / 2;
+        let max_cand_cap = self.limit / 2;
+        let rerank_idx = CacheClass::CompactRerank.index();
+        let cand_idx = CacheClass::CompactCandidates.index();
+        let rerank_has_unmet_demand =
+            delta_ghost_work[rerank_idx] > 0 || delta_rejections[rerank_idx] > 0;
+        let rerank_active = delta_hit_work[rerank_idx] > 0
+            || delta_misses[rerank_idx] > 0
+            || rerank_has_unmet_demand;
+        let cand_has_unmet_demand =
+            delta_ghost_work[cand_idx] > 0 || delta_rejections[cand_idx] > 0;
+        let total_resident: usize = self
+            .class_resident_bytes
+            .iter()
+            .fold(0usize, |acc, c| acc.saturating_add(c.load(Acquire)));
+        let pool_pressured = total_resident.saturating_mul(8) >= self.limit.saturating_mul(7);
+        let rerank_under_pressure =
+            rerank_active && (pool_pressured || rerank_has_unmet_demand || cand_has_unmet_demand);
         let current_meta_target: usize = CacheClass::ALL
             .iter()
             .filter(|c| c.is_metadata_tier())
@@ -733,6 +764,12 @@ impl AdaptivePoolPolicy {
                 continue;
             }
             if class.is_metadata_tier() && current_meta_target >= max_meta_cap {
+                continue;
+            }
+            if class == CacheClass::CompactCandidates
+                && rerank_under_pressure
+                && state.targets[idx] >= max_cand_cap
+            {
                 continue;
             }
             let score = state.ewma_benefit[idx];
@@ -816,6 +853,9 @@ impl AdaptivePoolPolicy {
                     if winner.is_metadata_tier() && !donor.is_metadata_tier() {
                         shift = shift.min(max_meta_cap.saturating_sub(current_meta_target));
                     }
+                    if winner == CacheClass::CompactCandidates && rerank_under_pressure {
+                        shift = shift.min(max_cand_cap.saturating_sub(state.targets[winner_idx]));
+                    }
                     if shift > 0 {
                         state.targets[donor_idx] -= shift;
                         state.targets[winner_idx] += shift;
@@ -833,11 +873,31 @@ impl AdaptivePoolPolicy {
         }
 
         let max_shift = self.limit / MAX_SHIFT_DIVISOR;
-        let min_rerank_floor = self.limit / 8;
+        let min_rerank_floor = if rerank_active {
+            self.limit / 4
+        } else {
+            self.limit / 8
+        };
         let max_rerank_floor = self.limit / 2;
         let desired_rerank = state.targets[CacheClass::CompactRerank.index()]
             .clamp(min_rerank_floor, max_rerank_floor);
         let new_rerank_floor = move_bounded(state.rerank_floor, desired_rerank, max_shift);
+
+        let desired_candidates_ceiling = if rerank_under_pressure {
+            max_cand_cap
+        } else {
+            self.limit
+        };
+        let new_candidates_ceiling = if desired_candidates_ceiling < state.candidates_ceiling {
+            // Tighten immediately so sudden candidate bursts cannot crowd out active rerank.
+            desired_candidates_ceiling
+        } else {
+            move_bounded(
+                state.candidates_ceiling,
+                desired_candidates_ceiling,
+                max_shift,
+            )
+        };
 
         let default_meta = metadata_ceiling_default(self.limit);
         let min_meta = (self.limit / 4).max(dir_used).min(self.limit);
@@ -859,9 +919,12 @@ impl AdaptivePoolPolicy {
 
         state.rerank_floor = new_rerank_floor;
         state.metadata_ceiling = new_meta_ceiling;
+        state.candidates_ceiling = new_candidates_ceiling;
         self.published_rerank_floor.store(new_rerank_floor, Release);
         self.published_metadata_ceiling
             .store(new_meta_ceiling, Release);
+        self.published_candidates_ceiling
+            .store(new_candidates_ceiling, Release);
     }
 }
 
@@ -888,6 +951,7 @@ mod tests {
             let snap = policy.snapshot();
             assert_eq!(snap.rerank_floor, limit / 4);
             assert_eq!(snap.metadata_ceiling, metadata_ceiling_default(limit));
+            assert_eq!(snap.candidates_ceiling, limit);
             let sum: usize = snap.targets.iter().sum();
             assert_eq!(sum, limit, "targets sum must match limit={limit}");
 
@@ -1267,5 +1331,70 @@ mod tests {
             "CompactRerank target must remain bounded >= limit / 8"
         );
         assert_eq!(after_phase_b.targets.iter().sum::<usize>(), limit);
+    }
+
+    #[test]
+    fn ghost_hit_candidate_churn_protects_active_rerank_floor_and_caps_candidates() {
+        let limit = 64 * 1024 * 1024usize;
+        let dir_bytes = Arc::new(AtomicUsize::new(8 * 1024 * 1024));
+        let policy = AdaptivePoolPolicy::with_epoch_observations(limit, dir_bytes, 4_096);
+        assert_eq!(policy.candidates_ceiling(), limit);
+        assert_eq!(policy.rerank_floor(), limit / 4);
+
+        // Simulate 512-shard ghost-hitting candidate scan churn under high pool occupancy
+        // while CompactRerank stays actively queried.
+        let initial_rerank = limit / 4;
+        policy.add_resident_bytes(CacheClass::CompactRerank, initial_rerank);
+        policy.add_resident_bytes(CacheClass::CompactCandidates, limit / 2);
+        policy.add_resident_bytes(CacheClass::Directory, limit / 8);
+
+        for epoch in 0..24usize {
+            for shard in 0..512usize {
+                let fp = (epoch * 1_000 + shard + 1) as u64;
+                policy.record_eviction(CacheClass::CompactCandidates, fp, 1, 64 * 1024);
+                policy.record_miss(CacheClass::CompactCandidates, shard, fp, 1);
+            }
+            policy.record_hit(CacheClass::CompactRerank, epoch, 64 * 1024);
+            policy.force_recompute_epoch();
+
+            let snap = policy.snapshot();
+            assert!(
+                snap.rerank_floor >= limit / 4,
+                "epoch {epoch}: active CompactRerank floor must stay >= limit/4 ({}), got {}",
+                limit / 4,
+                snap.rerank_floor
+            );
+            assert!(
+                snap.candidates_ceiling <= limit / 2,
+                "epoch {epoch}: CompactCandidates ceiling must tighten <= limit/2 ({}), got {}",
+                limit / 2,
+                snap.candidates_ceiling
+            );
+            assert!(
+                snap.targets[CacheClass::CompactCandidates.index()] <= limit / 2,
+                "epoch {epoch}: CompactCandidates target must stay <= limit/2 ({}), got {}",
+                limit / 2,
+                snap.targets[CacheClass::CompactCandidates.index()]
+            );
+            assert_eq!(snap.targets.iter().sum::<usize>(), limit);
+        }
+
+        // Once CompactRerank goes idle, ceiling relaxes gradually and rerank floor may shrink.
+        let before_idle_floor = policy.rerank_floor();
+        let before_idle_cap = policy.candidates_ceiling();
+        for epoch in 0..6usize {
+            policy.record_hit(CacheClass::CompactCandidates, epoch, 64 * 1024);
+            policy.force_recompute_epoch();
+        }
+        let after_idle = policy.snapshot();
+        assert!(
+            after_idle.candidates_ceiling > before_idle_cap,
+            "idle CompactRerank must relax CompactCandidates ceiling (> {before_idle_cap}, got {})",
+            after_idle.candidates_ceiling
+        );
+        assert!(
+            after_idle.rerank_floor <= before_idle_floor,
+            "idle CompactRerank may step rerank floor down toward limit/8"
+        );
     }
 }
