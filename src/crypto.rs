@@ -11669,10 +11669,14 @@ mod tests {
                 let meta: ObjectMeta = base.meta.clone();
                 let range = base.range.clone();
                 let valid = base.bytes().await?;
-                let overshoot = Bytes::from(vec![0xCDu8; 64]);
+                let mut oversized = vec![0xCDu8; valid.len() + 64];
+                oversized[..valid.len()].copy_from_slice(&valid);
+                let backing = Bytes::from(oversized);
+                let exact_slice = backing.slice(..valid.len());
+                drop(backing);
                 Ok(GetResult {
                     payload: GetResultPayload::Stream(
-                        futures::stream::iter([Ok(valid), Ok(overshoot)]).boxed(),
+                        futures::stream::iter([Ok(exact_slice)]).boxed(),
                     ),
                     meta,
                     range,

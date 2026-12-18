@@ -35,7 +35,7 @@ aes-gcm = { version = "=0.11.1", features = ["zeroize"] }
 aws-lc-rs = { version = "=1.18.1", default-features = false, features = ["alloc", "aws-lc-sys"] }
 getrandom = "=0.4.4"
 zeroize = "=1.9.1"
-zstd = "=0.13.3"
+zstd = "=0.14.5"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 hmac = "=0.13.0"
 hkdf = "=0.13.0"
@@ -47,7 +47,7 @@ libc = "0.2"
 lru = "=0.19.2"
 bytes = "1"
 futures = "0.3"
-object_store = { version = "=0.14.2", features = ["aws"] }
+object_store = { version = "=0.14.3", features = ["aws"] }
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
