@@ -387,11 +387,27 @@ pub trait Metadata: Send + Sync {
         unsupported()
     }
     async fn claim_writer(&self, id: &IndexId, owner: &str) -> Result<WriterToken>;
+    async fn claim_writer_for_fence_epochs(
+        &self,
+        _id: &IndexId,
+        _owner: &str,
+        _required: s3v_commit::WriterFenceEpochs,
+    ) -> Result<WriterToken> {
+        unsupported()
+    }
     async fn claim_writer_for_fence_epoch(
         &self,
         _id: &IndexId,
         _owner: &str,
         _fence_epoch: u64,
+    ) -> Result<WriterToken> {
+        unsupported()
+    }
+    async fn fence_rebalance_epoch(
+        &self,
+        _id: &IndexId,
+        _base_owner: &str,
+        _rebalance_epoch: u64,
     ) -> Result<WriterToken> {
         unsupported()
     }

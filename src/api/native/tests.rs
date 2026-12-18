@@ -111,7 +111,7 @@ async fn native_api_supports_typed_namespace_crud_filtered_search_and_idempotenc
                 },
             )
             .await,
-        Err(Error::GenerationConflict)
+        Err(Error::IdempotencyConflict)
     ));
 
     let search = native
@@ -2190,7 +2190,7 @@ async fn native_catalog_local_capacity_maps_to_429_while_durable_capacity_stays_
 }
 
 #[tokio::test]
-async fn mixed_protocol_coalesced_validation_preserves_native_429_and_s3vectors_503() {
+async fn mixed_protocol_coalesced_validation_maps_local_capacity_to_429_and_dependency_to_503() {
     use crate::catalog::CatalogError;
     use tokio::sync::oneshot;
 
@@ -2308,6 +2308,9 @@ async fn mixed_protocol_coalesced_validation_preserves_native_429_and_s3vectors_
         shard_ids: Vec::new(),
         shard_buckets: Vec::new(),
         shard_routing: Default::default(),
+        virtual_partition_map: None,
+        write_fence_epoch: 0,
+        last_committed_rebalance: None,
         tags: Default::default(),
         created_at_ms: 0,
     };
@@ -2391,12 +2394,61 @@ async fn mixed_protocol_coalesced_validation_preserves_native_429_and_s3vectors_
             matches!(
                 s3v_res,
                 Err(crate::api::Failure {
-                    status: 503,
-                    code: "ServiceUnavailableException",
+                    status: 429,
+                    code: "TooManyRequestsException",
                     ..
                 })
             ),
-            "s3v_first={s3v_first}: S3 Vectors must preserve 503 ServiceUnavailableException, got {s3v_res:?}"
+            "s3v_first={s3v_first}: S3 Vectors must map shared local capacity to 429 TooManyRequestsException, got {s3v_res:?}"
         );
     }
+
+    // Genuine storage dependency failures continue mapping to 503 ServiceUnavailableException.
+    *catalog.batch2_error.lock().unwrap() = Some(CatalogError::Dependency(Box::new(
+        s3v_objstore::Error::Dependency("storage outage".into()),
+    )));
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    *catalog.batch1_gate.lock().unwrap() = Some((entered_tx, release_rx));
+    let leader = tokio::spawn({
+        let api = Arc::clone(&api);
+        let record = record.clone();
+        async move { api.verify_index_unchanged_strong(tenant, &record).await }
+    });
+    entered_rx.await.unwrap();
+    let s3v_dep_task = tokio::spawn({
+        let api = Arc::clone(&api);
+        let record = record.clone();
+        async move { api.validate_resource(tenant, &record).await }
+    });
+    while api.pending_strong_verify_waiters(&key) < 1 {
+        tokio::task::yield_now().await;
+    }
+    let native_dep_task = tokio::spawn({
+        let native = Arc::clone(&native);
+        let record = record.clone();
+        async move { native.verify_index_unchanged(tenant, &record).await }
+    });
+    while api.pending_strong_verify_waiters(&key) < 2 {
+        tokio::task::yield_now().await;
+    }
+    let _ = release_tx.send(());
+    let _ = leader.await.unwrap();
+    let s3v_dep = s3v_dep_task.await.unwrap();
+    let native_dep = native_dep_task.await.unwrap();
+    assert!(
+        matches!(native_dep, Err(Error::Dependency(_))),
+        "{native_dep:?}"
+    );
+    assert!(
+        matches!(
+            s3v_dep,
+            Err(crate::api::Failure {
+                status: 503,
+                code: "ServiceUnavailableException",
+                ..
+            })
+        ),
+        "{s3v_dep:?}"
+    );
 }

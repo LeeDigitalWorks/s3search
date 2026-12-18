@@ -288,6 +288,7 @@ pub struct CacheWarmHintResult {
     pub shards_scheduled: usize,
 }
 
+#[derive(Default)]
 pub(super) struct QueryMeterStats {
     pub(super) scanned_vectors: u64,
     pub(super) lexical_docs_scored: u64,
@@ -386,6 +387,52 @@ impl NativeApi {
         shard_count: Option<usize>,
         shard_routing: ShardRouting,
     ) -> Result<IndexRecord> {
+        self.create_namespace_inner(
+            principal,
+            namespace,
+            schema,
+            non_filterable_metadata_keys,
+            shard_count,
+            None,
+            shard_routing,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_namespace_with_virtual_partitions(
+        &self,
+        principal: &Principal,
+        namespace: &NamespaceRef,
+        schema: &IndexSchema,
+        non_filterable_metadata_keys: Vec<String>,
+        shard_count: usize,
+        virtual_partitions: usize,
+        shard_routing: ShardRouting,
+    ) -> Result<IndexRecord> {
+        self.create_namespace_inner(
+            principal,
+            namespace,
+            schema,
+            non_filterable_metadata_keys,
+            Some(shard_count),
+            Some(virtual_partitions),
+            shard_routing,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_namespace_inner(
+        &self,
+        principal: &Principal,
+        namespace: &NamespaceRef,
+        schema: &IndexSchema,
+        non_filterable_metadata_keys: Vec<String>,
+        shard_count: Option<usize>,
+        virtual_partitions: Option<usize>,
+        shard_routing: ShardRouting,
+    ) -> Result<IndexRecord> {
         let _permit = self
             .api
             .operations
@@ -408,7 +455,21 @@ impl NativeApi {
             Ok(_) | Err(CatalogError::Conflict) => {}
             Err(error) => return Err(catalog_error(error)),
         }
-        if effective_shards > 1 || shard_routing != ShardRouting::KeyHash {
+        if let Some(vp_count) = virtual_partitions {
+            self.catalog
+                .create_sharded_index_with_virtual_partitions(
+                    principal.tenant(),
+                    &namespace.namespace,
+                    &namespace.index,
+                    schema,
+                    non_filterable_metadata_keys,
+                    effective_shards,
+                    vp_count,
+                    shard_routing,
+                )
+                .await
+                .map_err(catalog_error)
+        } else if effective_shards > 1 || shard_routing != ShardRouting::KeyHash {
             self.catalog
                 .create_sharded_index_with_routing(
                     principal.tenant(),
@@ -638,7 +699,7 @@ impl NativeApi {
             request.idempotency_key.as_deref(),
             &server_id,
         );
-        if record.is_sharded() {
+        if record.uses_sharded_routing() {
             let (written_bytes, written_vectors) = super::sharded::write_mutations_sharded(
                 &self.api,
                 principal,
@@ -649,7 +710,7 @@ impl NativeApi {
                 true,
             )
             .await
-            .map_err(failure_to_error)?;
+            .map_err(super::group_commit::WriteError::into_engine_error)?;
             self.api.record_usage(UsageEvent {
                 event_id: deterministic_event_id(
                     &format!("{}:{}:{}", record.id.tenant, record.id.index, write_id),
@@ -673,20 +734,22 @@ impl NativeApi {
             return Ok(());
         }
         let chunks = super::s3vectors::plan_mutation_chunks(&record.schema, &mutations)?;
+        let min_fence_epoch = (record.write_fence_epoch > 0).then_some(record.write_fence_epoch);
         if chunks.len() == 1 {
             let (_, bytes) = chunks[0];
             let written_vectors = mutations.len() as u64;
             self.api
-                .write(
+                .write_fenced_engine(
                     principal,
                     &record.id,
                     &write_id,
                     mutations,
                     Some(bytes),
                     fresh_server_id,
+                    min_fence_epoch,
+                    None,
                 )
-                .await
-                .map_err(failure_to_error)?;
+                .await?;
             self.api.record_usage(UsageEvent {
                 event_id: deterministic_event_id(
                     &format!("{}:{}:{}", record.id.tenant, record.id.index, write_id),
@@ -713,16 +776,17 @@ impl NativeApi {
             let chunk_write_id = super::s3vectors::chunk_request_id(&write_id, chunk_idx);
             let written_vectors = range.len() as u64;
             self.api
-                .write(
+                .write_fenced_engine(
                     principal,
                     &record.id,
                     &chunk_write_id,
                     mutations[range].to_vec(),
                     Some(bytes),
                     fresh_server_id,
+                    min_fence_epoch,
+                    None,
                 )
-                .await
-                .map_err(failure_to_error)?;
+                .await?;
             self.api.record_usage(UsageEvent {
                 event_id: deterministic_event_id(
                     &format!(
@@ -777,7 +841,7 @@ impl NativeApi {
             request.idempotency_key.as_deref(),
             &server_id,
         );
-        if record.is_sharded() {
+        if record.uses_sharded_routing() {
             let delete_mutations = request
                 .keys
                 .into_iter()
@@ -793,7 +857,7 @@ impl NativeApi {
                 false,
             )
             .await
-            .map_err(failure_to_error)?;
+            .map_err(super::group_commit::WriteError::into_engine_error)?;
             self.api.record_usage(UsageEvent {
                 event_id: deterministic_event_id(
                     &format!("{}:{}:{}", record.id.tenant, record.id.index, write_id),
@@ -816,10 +880,11 @@ impl NativeApi {
             });
             return Ok(());
         }
+        let min_fence_epoch = (record.write_fence_epoch > 0).then_some(record.write_fence_epoch);
         if request.keys.len() <= MAX_MUTATIONS {
             let written_vectors = request.keys.len() as u64;
             self.api
-                .write(
+                .write_fenced_engine(
                     principal,
                     &record.id,
                     &write_id,
@@ -830,9 +895,10 @@ impl NativeApi {
                         .collect(),
                     None,
                     fresh_server_id,
+                    min_fence_epoch,
+                    None,
                 )
-                .await
-                .map_err(failure_to_error)?;
+                .await?;
             self.api.record_usage(UsageEvent {
                 event_id: deterministic_event_id(
                     &format!("{}:{}:{}", record.id.tenant, record.id.index, write_id),
@@ -859,7 +925,7 @@ impl NativeApi {
             let chunk_write_id = super::s3vectors::chunk_request_id(&write_id, chunk_idx);
             let written_vectors = chunk.len() as u64;
             self.api
-                .write(
+                .write_fenced_engine(
                     principal,
                     &record.id,
                     &chunk_write_id,
@@ -870,9 +936,10 @@ impl NativeApi {
                         .collect(),
                     None,
                     fresh_server_id,
+                    min_fence_epoch,
+                    None,
                 )
-                .await
-                .map_err(failure_to_error)?;
+                .await?;
             self.api.record_usage(UsageEvent {
                 event_id: deterministic_event_id(
                     &format!(
@@ -1601,8 +1668,8 @@ impl NativeApi {
         keys: &[String],
         stage: &mut VectorReadStage,
     ) -> Result<BTreeMap<String, crate::model::VersionedDocument>> {
-        if record.is_sharded() {
-            super::sharded::get_vectors_sharded(&self.engine, principal, record, keys, stage).await
+        if record.uses_sharded_routing() {
+            super::sharded::get_vectors_sharded(&self.api, principal, record, keys, stage).await
         } else {
             let snapshot = self
                 .engine
@@ -1623,7 +1690,7 @@ impl NativeApi {
         BTreeMap<String, crate::model::VersionedDocument>,
     )> {
         let skip_matched = !request.include_metadata;
-        if record.is_sharded() {
+        if record.uses_sharded_routing() {
             let (hits, records, _) = s3v_query::snapshot::with_skip_matched_records(
                 skip_matched,
                 super::sharded::query_vectors_sharded(
@@ -1670,121 +1737,244 @@ impl NativeApi {
         verify_catalog: bool,
         request_hedge_budget: &std::sync::atomic::AtomicUsize,
     ) -> Result<(NativeQueryResponse, QueryMeterStats)> {
+        const MAX_SHARDED_READ_RETRIES: usize = 3;
         let verify_strong = verify_catalog && options.consistency == ReadConsistency::Strong;
-        if record.is_sharded() && request.mode == NativeQueryMode::Vector {
-            let vector = request
-                .vector
-                .as_deref()
-                .expect("validated vector query input");
-            let eligibility = match options.consistency {
-                ReadConsistency::Eventual { max_staleness_ms } => {
-                    super::sharded::ShardFilterEligibility::from_eventual_cache(
+        let initial_fence = record.uses_sharded_routing().then(|| {
+            self.api
+                .rebalance_fence(&record.id.tenant, &record.bucket, &record.name)
+        });
+        if let Some(fence) = initial_fence {
+            let deadline = crate::engine::vector_read_deadline();
+            let mut accumulated_stats = QueryMeterStats::default();
+            for retry in 0..=MAX_SHARDED_READ_RETRIES {
+                let _rebalance_guard = fence.read_owned().await;
+                let resolved_record = self.api.resolve_fenced_record(&fence, record).await?;
+                let record = resolved_record.as_ref();
+                if request.mode == NativeQueryMode::Vector {
+                    let vector = request
+                        .vector
+                        .as_deref()
+                        .expect("validated vector query input");
+                    let eligibility = match options.consistency {
+                        ReadConsistency::Eventual { max_staleness_ms } => {
+                            super::sharded::ShardFilterEligibility::from_eventual_cache(
+                                &self.engine,
+                                record.effective_shards(),
+                                max_staleness_ms,
+                                request.filter.as_ref(),
+                            )
+                        }
+                        ReadConsistency::Strong => None,
+                    };
+                    if eligibility
+                        .as_ref()
+                        .is_some_and(super::sharded::ShardFilterEligibility::is_empty)
+                    {
+                        if options.consistency == ReadConsistency::Strong
+                            && record.virtual_partition_map.is_some()
+                            && self
+                                .api
+                                .revalidate_sharded_read_routing(record)
+                                .await?
+                                .is_some()
+                        {
+                            if retry < MAX_SHARDED_READ_RETRIES {
+                                drop(_rebalance_guard);
+                                continue;
+                            }
+                            return Err(Error::Fenced);
+                        }
+                        return Ok((
+                            NativeQueryResponse {
+                                mode: request.mode,
+                                metric: record.schema.metric,
+                                consistency: options.consistency,
+                                snapshot_age_ms: eligibility.as_ref().map_or(
+                                    0,
+                                    super::sharded::ShardFilterEligibility::skipped_max_age_ms,
+                                ),
+                                hits: Vec::new(),
+                                facets: BTreeMap::new(),
+                            },
+                            QueryMeterStats {
+                                scanned_vectors: accumulated_stats.scanned_vectors,
+                                lexical_docs_scored: accumulated_stats.lexical_docs_scored,
+                                queried_bytes: accumulated_stats
+                                    .queried_bytes
+                                    .saturating_add((vector.len() as u64).saturating_mul(4)),
+                            },
+                        ));
+                    }
+                    let (routed_indices, _) =
+                        super::sharded::resolve_global_tree_routes_with_eligibility(
+                            &self.api,
+                            record,
+                            vector,
+                            request.filter.is_some(),
+                            eligibility.as_ref(),
+                        )
+                        .await?;
+                    let select_fut = super::sharded::select_sharded_query_snapshots_for(
                         &self.engine,
-                        record.effective_shards(),
-                        max_staleness_ms,
-                        request.filter.as_ref(),
-                    )
+                        principal,
+                        record,
+                        options.consistency,
+                        routed_indices.as_deref(),
+                    );
+                    let (selected_snapshots, snapshot_age_ms) = if options.consistency
+                        == ReadConsistency::Strong
+                        && record.virtual_partition_map.is_some()
+                    {
+                        let selected = select_fut.await?;
+                        if self
+                            .api
+                            .revalidate_sharded_read_routing(record)
+                            .await?
+                            .is_some()
+                        {
+                            if retry < MAX_SHARDED_READ_RETRIES {
+                                drop(_rebalance_guard);
+                                continue;
+                            }
+                            return Err(Error::Fenced);
+                        }
+                        selected
+                    } else if verify_strong {
+                        let (selected, ()) = tokio::try_join!(
+                            select_fut,
+                            self.verify_index_unchanged(principal.tenant(), record),
+                        )?;
+                        selected
+                    } else {
+                        select_fut.await?
+                    };
+                    let initial_selected_count = selected_snapshots.len();
+                    let need_post_expand_revalidate = options.consistency
+                        == ReadConsistency::Strong
+                        && record.virtual_partition_map.is_some()
+                        && request.filter.is_some();
+                    if !need_post_expand_revalidate {
+                        let (response, meter_stats, _) =
+                            super::sharded::execute_native_vector_query_sharded_with_eligibility_and_budget(
+                                &self.api,
+                                principal,
+                                record,
+                                routed_indices,
+                                selected_snapshots,
+                                options.consistency,
+                                snapshot_age_ms,
+                                eligibility,
+                                request,
+                                options.facets,
+                                self.limits.max_facet_buckets_per_field,
+                                request_hedge_budget,
+                                deadline,
+                            )
+                            .boxed()
+                            .await?;
+                        accumulated_stats.scanned_vectors = accumulated_stats
+                            .scanned_vectors
+                            .saturating_add(meter_stats.scanned_vectors);
+                        accumulated_stats.lexical_docs_scored = accumulated_stats
+                            .lexical_docs_scored
+                            .saturating_add(meter_stats.lexical_docs_scored);
+                        accumulated_stats.queried_bytes = accumulated_stats
+                            .queried_bytes
+                            .saturating_add(meter_stats.queried_bytes);
+                        return Ok((response, accumulated_stats));
+                    }
+                    let (response, meter_stats, probed_indices) =
+                        super::sharded::execute_native_vector_query_sharded_with_eligibility_and_budget(
+                            &self.api,
+                            principal,
+                            record,
+                            routed_indices,
+                            selected_snapshots,
+                            options.consistency,
+                            snapshot_age_ms,
+                            eligibility,
+                            request.clone(),
+                            options.facets.clone(),
+                            self.limits.max_facet_buckets_per_field,
+                            request_hedge_budget,
+                            deadline,
+                        )
+                        .boxed()
+                        .await?;
+                    accumulated_stats.scanned_vectors = accumulated_stats
+                        .scanned_vectors
+                        .saturating_add(meter_stats.scanned_vectors);
+                    accumulated_stats.lexical_docs_scored = accumulated_stats
+                        .lexical_docs_scored
+                        .saturating_add(meter_stats.lexical_docs_scored);
+                    accumulated_stats.queried_bytes = accumulated_stats
+                        .queried_bytes
+                        .saturating_add(meter_stats.queried_bytes);
+                    if probed_indices.len() > initial_selected_count
+                        && self
+                            .api
+                            .revalidate_sharded_read_routing(record)
+                            .await?
+                            .is_some()
+                    {
+                        if retry < MAX_SHARDED_READ_RETRIES {
+                            drop(_rebalance_guard);
+                            continue;
+                        }
+                        return Err(Error::Fenced);
+                    }
+                    return Ok((response, accumulated_stats));
                 }
-                ReadConsistency::Strong => None,
-            };
-            if eligibility
-                .as_ref()
-                .is_some_and(super::sharded::ShardFilterEligibility::is_empty)
-            {
-                return Ok((
-                    NativeQueryResponse {
-                        mode: request.mode,
-                        metric: record.schema.metric,
-                        consistency: options.consistency,
-                        snapshot_age_ms: eligibility.as_ref().map_or(
-                            0,
-                            super::sharded::ShardFilterEligibility::skipped_max_age_ms,
-                        ),
-                        hits: Vec::new(),
-                        facets: BTreeMap::new(),
-                    },
-                    QueryMeterStats {
-                        scanned_vectors: 0,
-                        lexical_docs_scored: 0,
-                        queried_bytes: (vector.len() as u64).saturating_mul(4),
-                    },
-                ));
-            }
-            let (routed_indices, _) = super::sharded::resolve_global_tree_routes_with_eligibility(
-                &self.api,
-                record,
-                vector,
-                request.filter.is_some(),
-                eligibility.as_ref(),
-            )
-            .await?;
-            let select_fut = super::sharded::select_sharded_query_snapshots_for(
-                &self.engine,
-                principal,
-                record,
-                options.consistency,
-                routed_indices.as_deref(),
-            );
-            let (selected_snapshots, snapshot_age_ms) = if verify_strong {
-                let (selected, ()) = tokio::try_join!(
-                    select_fut,
-                    self.verify_index_unchanged(principal.tenant(), record),
-                )?;
-                selected
-            } else {
-                select_fut.await?
-            };
-            let (response, meter_stats, _) =
-                super::sharded::execute_native_vector_query_sharded_with_eligibility_and_budget(
-                    &self.api,
+
+                let select_fut = super::sharded::select_sharded_query_snapshots(
+                    &self.engine,
                     principal,
                     record,
-                    routed_indices,
-                    selected_snapshots,
+                    options.consistency,
+                );
+                let (snapshots, snapshot_age_ms) = if options.consistency == ReadConsistency::Strong
+                    && record.virtual_partition_map.is_some()
+                {
+                    let selected = select_fut.await?;
+                    if self
+                        .api
+                        .revalidate_sharded_read_routing(record)
+                        .await?
+                        .is_some()
+                    {
+                        if retry < MAX_SHARDED_READ_RETRIES {
+                            drop(_rebalance_guard);
+                            continue;
+                        }
+                        return Err(Error::Fenced);
+                    }
+                    selected
+                } else if verify_strong {
+                    let (selected, ()) = tokio::try_join!(
+                        select_fut,
+                        self.verify_index_unchanged(principal.tenant(), record),
+                    )?;
+                    selected
+                } else {
+                    select_fut.await?
+                };
+                let _engine_permit = self.engine.admit_operation()?;
+                return super::sharded::execute_native_query_sharded_with_budget(
+                    &self.api,
+                    record,
+                    &snapshots,
                     options.consistency,
                     snapshot_age_ms,
-                    eligibility,
                     request,
+                    options.text_fields,
                     options.facets,
                     self.limits.max_facet_buckets_per_field,
                     request_hedge_budget,
                 )
                 .boxed()
-                .await?;
-            return Ok((response, meter_stats));
-        }
-
-        if record.is_sharded() {
-            let select_fut = super::sharded::select_sharded_query_snapshots(
-                &self.engine,
-                principal,
-                record,
-                options.consistency,
-            );
-            let (snapshots, snapshot_age_ms) = if verify_strong {
-                let (selected, ()) = tokio::try_join!(
-                    select_fut,
-                    self.verify_index_unchanged(principal.tenant(), record),
-                )?;
-                selected
-            } else {
-                select_fut.await?
-            };
-            let _engine_permit = self.engine.admit_operation()?;
-            return super::sharded::execute_native_query_sharded_with_budget(
-                &self.api,
-                record,
-                &snapshots,
-                options.consistency,
-                snapshot_age_ms,
-                request,
-                options.text_fields,
-                options.facets,
-                self.limits.max_facet_buckets_per_field,
-                request_hedge_budget,
-            )
-            .boxed()
-            .await;
+                .await;
+            }
+            return Err(Error::Fenced);
         }
 
         let select_fut =
@@ -1821,24 +2011,60 @@ impl NativeApi {
         verify_catalog: bool,
         request_hedge_budget: &std::sync::atomic::AtomicUsize,
     ) -> Result<(Vec<(NativeQueryResponse, QueryMeterStats)>, u64)> {
+        const MAX_SHARDED_READ_RETRIES: usize = 3;
         let item_count = items.len();
         let verify_strong = verify_catalog && consistency == ReadConsistency::Strong;
-        if record.is_sharded() {
-            let select_fut = super::sharded::select_sharded_query_snapshots(
-                &self.engine,
-                principal,
-                record,
-                consistency,
-            );
-            let (snapshots, snapshot_age_ms) = if verify_strong {
-                let (selected, ()) = tokio::try_join!(
-                    select_fut,
-                    self.verify_index_unchanged(principal.tenant(), record),
-                )?;
-                selected
-            } else {
-                select_fut.await?
-            };
+        if record.uses_sharded_routing() {
+            let fence = self
+                .api
+                .rebalance_fence(&record.id.tenant, &record.bucket, &record.name);
+            let mut active_record = None;
+            let mut selected_batch = None;
+            let mut active_guard = None;
+            for retry in 0..=MAX_SHARDED_READ_RETRIES {
+                let guard = fence.read_owned().await;
+                let resolved = self.api.resolve_fenced_record(&fence, record).await?;
+                let select_fut = super::sharded::select_sharded_query_snapshots(
+                    &self.engine,
+                    principal,
+                    resolved.as_ref(),
+                    consistency,
+                );
+                let selected = if consistency == ReadConsistency::Strong
+                    && resolved.virtual_partition_map.is_some()
+                {
+                    let chosen = select_fut.await?;
+                    if self
+                        .api
+                        .revalidate_sharded_read_routing(resolved.as_ref())
+                        .await?
+                        .is_some()
+                    {
+                        if retry < MAX_SHARDED_READ_RETRIES {
+                            drop(guard);
+                            continue;
+                        }
+                        return Err(Error::Fenced);
+                    }
+                    chosen
+                } else if verify_strong {
+                    let (chosen, ()) = tokio::try_join!(
+                        select_fut,
+                        self.verify_index_unchanged(principal.tenant(), resolved.as_ref()),
+                    )?;
+                    chosen
+                } else {
+                    select_fut.await?
+                };
+                active_guard = Some(guard);
+                active_record = Some(resolved);
+                selected_batch = Some(selected);
+                break;
+            }
+            let _rebalance_guard = active_guard.ok_or(Error::Fenced)?;
+            let resolved_record = active_record.ok_or(Error::Fenced)?;
+            let record = resolved_record.as_ref();
+            let (snapshots, snapshot_age_ms) = selected_batch.ok_or(Error::Fenced)?;
             let _engine_permit = self.engine.admit_operation()?;
             let target_concurrency = (self.engine.cpu_tasks() / 2)
                 .clamp(1, self.limits.max_query_batch)

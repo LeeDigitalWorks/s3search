@@ -52,10 +52,59 @@ impl Deref for BudgetedWalBatch {
     }
 }
 
-struct WalBatchReservation {
+pub struct WalBatchReservation {
     owner: SharedWalBatchBudget,
     permit: Option<OwnedSemaphorePermit>,
     bytes: i64,
+}
+
+impl std::fmt::Debug for WalBatchReservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WalBatchReservation")
+            .field("bytes", &self.bytes)
+            .field("has_permit", &self.permit.is_some())
+            .finish()
+    }
+}
+
+impl WalBatchReservation {
+    pub fn absorb(&mut self, mut other: Self) {
+        assert!(self.owner.shares_budget_with(&other.owner));
+        match (&mut self.permit, other.permit.take()) {
+            (Some(left), Some(right)) => left.merge(right),
+            (None, Some(right)) => self.permit = Some(right),
+            (_, None) => {}
+        }
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        other.bytes = 0;
+    }
+
+    pub fn shrink_to(&mut self, new_bytes: u64) {
+        let target = i64::try_from(new_bytes).unwrap_or(i64::MAX);
+        if target >= self.bytes {
+            return;
+        }
+        let diff = (self.bytes - target) as usize;
+        if diff == 0 {
+            return;
+        }
+        if let Some(permit) = self.permit.as_mut()
+            && let Some(surplus) = permit.split(diff)
+        {
+            drop(surplus);
+            self.bytes -= diff as i64;
+            self.owner
+                .observer
+                .adjust_decoded_wal_batch_reserved(-(diff as i64));
+        }
+        if self.bytes == 0 {
+            drop(self.permit.take());
+        }
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes.max(0) as u64
+    }
 }
 
 impl SharedWalBatchBudget {
@@ -108,23 +157,42 @@ impl SharedWalBatchBudget {
         Ok(self)
     }
 
-    pub(super) fn retain(&self, batch: WalBatch, bytes: u64) -> Result<BudgetedWalBatch> {
-        let bytes = self.owner.try_acquire(bytes);
-        let Some(permit) = bytes else {
+    fn acquire_reservation(&self, bytes: u64) -> Result<WalBatchReservation> {
+        let Some(permit) = self.owner.try_acquire(bytes) else {
             self.observer.observe_decoded_wal_batch("rejected");
             return Err(Error::Capacity(WAL_BATCH_BUDGET_ERROR.into()));
         };
-        let bytes = permit.num_permits();
+        let reserved = permit.num_permits();
         self.observer
-            .adjust_decoded_wal_batch_reserved(bytes as i64);
+            .adjust_decoded_wal_batch_reserved(reserved as i64);
         self.observer.observe_decoded_wal_batch("admitted");
+        Ok(WalBatchReservation {
+            owner: self.clone(),
+            permit: Some(permit),
+            bytes: reserved as i64,
+        })
+    }
+
+    pub fn try_reserve_bytes(&self, bytes: u64) -> Result<WalBatchReservation> {
+        self.reserve_transient_bytes(bytes)
+    }
+
+    pub(super) fn reserve_transient_bytes(&self, bytes: u64) -> Result<WalBatchReservation> {
+        if bytes == 0 {
+            return Ok(WalBatchReservation {
+                owner: self.clone(),
+                permit: None,
+                bytes: 0,
+            });
+        }
+        self.acquire_reservation(bytes)
+    }
+
+    pub(super) fn retain(&self, batch: WalBatch, bytes: u64) -> Result<BudgetedWalBatch> {
+        let reservation = self.acquire_reservation(bytes)?;
         Ok(BudgetedWalBatch {
             batch,
-            _reservation: WalBatchReservation {
-                owner: self.clone(),
-                permit: Some(permit),
-                bytes: bytes as i64,
-            },
+            _reservation: reservation,
         })
     }
 

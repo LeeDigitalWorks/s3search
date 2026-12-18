@@ -437,6 +437,8 @@ fn wave6_dek_cache_and_tree_routing_microbench() {
                 shard_manifest_digests: Vec::new(),
                 shard_rep_counts: Vec::new(),
                 shard_rep_objects: Vec::new(),
+                partition_map_version: None,
+                partition_map_digest: None,
                 created_at_ms: 1,
             },
             l0_centers_f32: FlatCentersF32::from_f64_rows(&centers),
@@ -1358,6 +1360,9 @@ fn wave12_control_plane_and_swr_microbench() {
             shard_ids,
             shard_buckets,
             shard_routing: Default::default(),
+            virtual_partition_map: None,
+            write_fence_epoch: 0,
+            last_committed_rebalance: None,
             tags: BTreeMap::new(),
         };
         let owned_map: HashMap<(String, String, String), IndexRecord> = HashMap::from([(

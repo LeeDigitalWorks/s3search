@@ -20,7 +20,13 @@ use crate::{
     query::{Filter, SearchHit},
 };
 use futures::{FutureExt, StreamExt, TryStreamExt};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 fn lookup_shard_doc<'a>(
     maps: &'a [Arc<BTreeMap<String, VersionedDocument>>],
@@ -65,6 +71,195 @@ fn shard_target_indices(shard_count: usize, allowed_shards: Option<&[usize]>) ->
     }
 }
 
+#[derive(Clone, Copy)]
+struct ShardOwnership<'a> {
+    record: &'a IndexRecord,
+    shard_idx: usize,
+}
+
+impl<'a> ShardOwnership<'a> {
+    fn new(record: &'a IndexRecord, shard_idx: usize) -> Self {
+        Self { record, shard_idx }
+    }
+
+    fn owns_key(self, key: &str) -> bool {
+        self.record.shard_for_key(key) == self.shard_idx
+    }
+}
+
+struct ShardOwnershipMap<'a> {
+    record: &'a IndexRecord,
+    map: Arc<s3v_format::VirtualPartitionMap>,
+    index_by_shard: std::collections::HashMap<&'a IndexId, usize>,
+}
+
+impl<'a> ShardOwnershipMap<'a> {
+    fn new(record: &'a IndexRecord) -> Option<Self> {
+        let map = Arc::new(record.virtual_partition_map.as_ref()?.clone());
+        let index_by_shard = record
+            .effective_shards()
+            .iter()
+            .enumerate()
+            .map(|(idx, shard_id)| (shard_id, idx))
+            .collect();
+        Some(Self {
+            record,
+            map,
+            index_by_shard,
+        })
+    }
+
+    fn owns_key(&self, shard_id: &IndexId, key: &str) -> bool {
+        match self.index_by_shard.get(shard_id) {
+            Some(&shard_idx) => self.record.shard_for_key(key) == shard_idx,
+            None => true,
+        }
+    }
+
+    fn ownership_for_shard(
+        &self,
+        shard_id: &IndexId,
+    ) -> Option<s3v_query::snapshot::ShardKeyOwnership> {
+        self.index_by_shard
+            .get(shard_id)
+            .map(|&idx| s3v_query::snapshot::ShardKeyOwnership::new(Arc::clone(&self.map), idx))
+    }
+}
+
+const MAX_LOGICAL_IDEMPOTENCY_ATTEMPTS: usize = 8;
+const MAX_LOGICAL_IDEMPOTENCY_RECEIPT_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LogicalIdempotencyReceipt {
+    digest: String,
+    #[serde(default)]
+    completed: bool,
+    attempts: Vec<LogicalIdempotencyAttempt>,
+}
+
+fn decode_logical_receipt(raw: &[u8]) -> Result<LogicalIdempotencyReceipt> {
+    if raw.len() > MAX_LOGICAL_IDEMPOTENCY_RECEIPT_BYTES {
+        return Err(Error::Corrupt(
+            "idempotency receipt exceeds maximum size".into(),
+        ));
+    }
+    let parsed: LogicalIdempotencyReceipt = serde_json::from_slice(raw)
+        .map_err(|_| Error::Corrupt("corrupt idempotency receipt".into()))?;
+    if parsed.attempts.len() > MAX_LOGICAL_IDEMPOTENCY_ATTEMPTS {
+        return Err(Error::Corrupt(
+            "idempotency receipt exceeds maximum attempts".into(),
+        ));
+    }
+    Ok(parsed)
+}
+
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl std::io::Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "buffer limit exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_logical_receipt(receipt: &LogicalIdempotencyReceipt) -> Result<bytes::Bytes> {
+    if receipt.attempts.len() > MAX_LOGICAL_IDEMPOTENCY_ATTEMPTS {
+        return Err(Error::Invalid(
+            "idempotency receipt exceeds maximum attempts".into(),
+        ));
+    }
+    let mut writer = BoundedVecWriter {
+        buf: Vec::new(),
+        max_bytes: MAX_LOGICAL_IDEMPOTENCY_RECEIPT_BYTES,
+    };
+    if let Err(err) = serde_json::to_writer(&mut writer, receipt) {
+        if err.io_error_kind() == Some(std::io::ErrorKind::WriteZero) {
+            return Err(Error::Invalid(
+                "idempotency receipt exceeds maximum size".into(),
+            ));
+        }
+        return Err(err.into());
+    }
+    Ok(bytes::Bytes::from(writer.buf))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LogicalIdempotencyAttempt {
+    map_version: u64,
+    chunks: Vec<LogicalIdempotencyChunk>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct LogicalIdempotencyChunk {
+    shard_id: IndexId,
+    write_id: String,
+    digest: String,
+    keys: Vec<String>,
+}
+
+fn logical_request_payload_digest(
+    record: &IndexRecord,
+    upsert: bool,
+    mutations: &[Mutation],
+) -> Result<String> {
+    let encoded = serde_json::to_vec(mutations)?;
+    let mut hash = Sha256::new();
+    hash.update(b"s3search/logical-idempotency/v1");
+    hash.update((record.id.tenant.len() as u64).to_le_bytes());
+    hash.update(record.id.tenant.as_bytes());
+    hash.update((record.id.index.len() as u64).to_le_bytes());
+    hash.update(record.id.index.as_bytes());
+    hash.update(record.schema.version.to_le_bytes());
+    hash.update([u8::from(upsert)]);
+    hash.update((encoded.len() as u64).to_le_bytes());
+    hash.update(&encoded);
+    Ok(s3v_format::encode_hex_lower(&hash.finalize()))
+}
+
+fn logical_idempotency_receipt_key(record: &IndexRecord, write_id: &str) -> String {
+    format!(
+        "v1/tenants/{}/indexes/{}/rebalance-idempotency/{write_id}",
+        record.id.tenant, record.id.index
+    )
+}
+
+fn stable_chunk_write_id(
+    write_id: &str,
+    shard_id: &IndexId,
+    mutations: &[Mutation],
+) -> Result<String> {
+    let encoded = serde_json::to_vec(mutations)?;
+    let mut hash = Sha256::new();
+    hash.update(b"s3search/stable-chunk-write-id/v1");
+    hash.update((write_id.len() as u64).to_le_bytes());
+    hash.update(write_id.as_bytes());
+    hash.update((shard_id.tenant.len() as u64).to_le_bytes());
+    hash.update(shard_id.tenant.as_bytes());
+    hash.update((shard_id.index.len() as u64).to_le_bytes());
+    hash.update(shard_id.index.as_bytes());
+    hash.update((encoded.len() as u64).to_le_bytes());
+    hash.update(&encoded);
+    let digest = hash.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(uuid::Uuid::from_bytes(bytes).to_string())
+}
+
 fn mutation_key(mutation: &Mutation) -> &str {
     match mutation {
         Mutation::Upsert { document } => &document.key,
@@ -72,7 +267,7 @@ fn mutation_key(mutation: &Mutation) -> &str {
     }
 }
 
-/// Partition validated `mutations` by `shard_for_key_with_routing`, plan chunk boundaries upfront
+/// Partition validated `mutations` by `IndexRecord::shard_for_key`, plan chunk boundaries upfront
 /// before committing any shard, and submit non-empty shards with bounded concurrency.
 pub(super) async fn write_mutations_sharded(
     api: &Api,
@@ -82,111 +277,432 @@ pub(super) async fn write_mutations_sharded(
     mutations: Vec<Mutation>,
     fresh_server_id: bool,
     upsert: bool,
-) -> ApiResult<(u64, u64)> {
-    let shards = record.effective_shards();
-    let shard_count = shards.len();
-    let mut per_shard: BTreeMap<usize, Vec<Mutation>> = BTreeMap::new();
-    for mutation in mutations {
-        let idx = s3v_format::shard_for_key_with_routing(
-            mutation_key(&mutation),
-            shard_count,
-            record.shard_routing,
-        );
-        per_shard.entry(idx).or_default().push(mutation);
+) -> std::result::Result<(u64, u64), super::group_commit::WriteError> {
+    use super::group_commit::WriteError;
+    const MAX_REBALANCE_FENCE_RETRIES: usize = 3;
+    let engine_err = |err| WriteError::from_engine(&api.engine, "sharded_write", err);
+    let fence = api.rebalance_fence(&record.id.tenant, &record.bucket, &record.name);
+    let initial_record = {
+        let _guard = fence.read_owned().await;
+        api.resolve_fenced_record(&fence, record)
+            .await
+            .map_err(engine_err)?
+    };
+
+    let total_bytes = if upsert {
+        plan_mutation_chunks(&initial_record.schema, &mutations)
+            .map_err(engine_err)?
+            .into_iter()
+            .fold(0u64, |acc, (_, bytes)| acc.saturating_add(bytes as u64))
+    } else {
+        0
+    };
+    let total_vectors = mutations.len() as u64;
+
+    let mut already_committed_keys = HashSet::new();
+    let mut final_receipt_ctx: Option<(String, String)> = None;
+    for retry in 0..=MAX_REBALANCE_FENCE_RETRIES {
+        let rebalance_guard = fence.read_owned().await;
+        let active_record = api
+            .resolve_fenced_record(&fence, record)
+            .await
+            .map_err(engine_err)?;
+        let active = active_record.as_ref();
+        let shards = active.effective_shards();
+        let min_fence_epoch = (active.write_fence_epoch > 0).then_some(active.write_fence_epoch);
+
+        let mut receipt_ctx: Option<(String, String, u64)> = None;
+        if !fresh_server_id && let Some(map) = &active.virtual_partition_map {
+            let map_version = map.map_version();
+            let receipt_key = logical_idempotency_receipt_key(active, write_id);
+            let payload_digest =
+                logical_request_payload_digest(active, upsert, &mutations).map_err(engine_err)?;
+            if let Some((raw, _etag)) = api
+                .engine
+                .blob_store()
+                .read_cas_bytes(&receipt_key)
+                .await
+                .map_err(engine_err)?
+            {
+                let receipt = decode_logical_receipt(&raw).map_err(engine_err)?;
+                if receipt.digest != payload_digest {
+                    return Err(engine_err(Error::IdempotencyConflict));
+                }
+                if receipt.completed {
+                    return Ok((total_bytes, total_vectors));
+                }
+                for attempt in &receipt.attempts {
+                    if attempt.map_version <= map_version {
+                        for chunk in &attempt.chunks {
+                            if api
+                                .engine
+                                .lookup_request_committed(
+                                    &chunk.shard_id,
+                                    &chunk.write_id,
+                                    &chunk.digest,
+                                )
+                                .await
+                                .map_err(engine_err)?
+                            {
+                                for key in &chunk.keys {
+                                    already_committed_keys.insert(key.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            receipt_ctx = Some((receipt_key, payload_digest, map_version));
+        }
+
+        let mut per_shard: BTreeMap<usize, Vec<Mutation>> = BTreeMap::new();
+        for mutation in &mutations {
+            let idx = active.shard_for_key(mutation_key(mutation));
+            per_shard.entry(idx).or_default().push(mutation.clone());
+        }
+
+        let mut plans = Vec::with_capacity(per_shard.len());
+        let mut attempt_chunks = Vec::new();
+        for (shard_idx, shard_mutations) in per_shard {
+            let shard_write_id = s3v_format::shard_idempotency_token(write_id, shard_idx);
+            let shard_id = shards[shard_idx].clone();
+            let mut planned_chunks = Vec::new();
+            let ranges: Vec<(std::ops::Range<usize>, Option<usize>)> = if upsert {
+                plan_mutation_chunks(&active.schema, &shard_mutations)
+                    .map_err(WriteError::from_error)?
+                    .into_iter()
+                    .map(|(range, bytes)| (range, Some(bytes)))
+                    .collect()
+            } else {
+                let mut offset = 0usize;
+                shard_mutations
+                    .chunks(MAX_MUTATIONS)
+                    .map(|chunk| {
+                        let start = offset;
+                        offset += chunk.len();
+                        (start..offset, None)
+                    })
+                    .collect()
+            };
+            for (chunk_idx, (range, bytes)) in ranges.into_iter().enumerate() {
+                let orig_len = range.len();
+                let remaining: Vec<Mutation> = shard_mutations[range]
+                    .iter()
+                    .filter(|m| !already_committed_keys.contains(mutation_key(m)))
+                    .cloned()
+                    .collect();
+                if remaining.is_empty() {
+                    continue;
+                }
+                let effective_bytes = if upsert {
+                    if remaining.len() == orig_len {
+                        bytes
+                    } else {
+                        Some(
+                            plan_mutation_chunks(&active.schema, &remaining)
+                                .map_err(WriteError::from_error)?
+                                .into_iter()
+                                .map(|(_, chunk_bytes)| chunk_bytes)
+                                .sum(),
+                        )
+                    }
+                } else {
+                    None
+                };
+                let chunk_write_id = if receipt_ctx.is_some() {
+                    stable_chunk_write_id(write_id, &shard_id, &remaining)
+                        .map_err(WriteError::from_error)?
+                } else {
+                    chunk_request_id(&shard_write_id, chunk_idx)
+                };
+                let chunk_keys: Vec<String> = remaining
+                    .iter()
+                    .map(|m| mutation_key(m).to_owned())
+                    .collect();
+                if receipt_ctx.is_some() {
+                    let (_, _, chunk_digest) = s3v_ingest::prepare_batch(
+                        &shard_id,
+                        &active.schema,
+                        &chunk_write_id,
+                        remaining.clone(),
+                    )
+                    .map_err(|err| WriteError::from_error(Error::from(err)))?
+                    .into_parts();
+                    attempt_chunks.push(LogicalIdempotencyChunk {
+                        shard_id: shard_id.clone(),
+                        write_id: chunk_write_id.clone(),
+                        digest: chunk_digest,
+                        keys: chunk_keys.clone(),
+                    });
+                }
+                planned_chunks.push((chunk_write_id, remaining, effective_bytes, chunk_keys));
+            }
+            if !planned_chunks.is_empty() {
+                plans.push((shard_id, planned_chunks));
+            }
+        }
+
+        if plans.is_empty() {
+            final_receipt_ctx = receipt_ctx.map(|(key, digest, _)| (key, digest));
+            break;
+        }
+
+        if let Some((receipt_key, payload_digest, map_version)) = receipt_ctx.as_ref() {
+            const RECEIPT_CAS_ATTEMPTS: usize = 8;
+            let mut recorded = false;
+            for _ in 0..RECEIPT_CAS_ATTEMPTS {
+                let current = api
+                    .engine
+                    .blob_store()
+                    .read_cas_bytes(receipt_key)
+                    .await
+                    .map_err(WriteError::from_error)?;
+                let (mut receipt, etag) = match current {
+                    Some((raw, etag)) => {
+                        let parsed =
+                            decode_logical_receipt(&raw).map_err(WriteError::from_error)?;
+                        if parsed.digest != *payload_digest {
+                            return Err(WriteError::from_error(Error::IdempotencyConflict));
+                        }
+                        if parsed.completed {
+                            return Ok((total_bytes, total_vectors));
+                        }
+                        (parsed, Some(etag))
+                    }
+                    None => (
+                        LogicalIdempotencyReceipt {
+                            digest: payload_digest.clone(),
+                            completed: false,
+                            attempts: Vec::new(),
+                        },
+                        None,
+                    ),
+                };
+                if let Some(existing) = receipt
+                    .attempts
+                    .iter_mut()
+                    .find(|a| a.map_version == *map_version)
+                {
+                    for chunk in &attempt_chunks {
+                        if !existing.chunks.contains(chunk) {
+                            existing.chunks.push(chunk.clone());
+                        }
+                    }
+                } else {
+                    receipt.attempts.push(LogicalIdempotencyAttempt {
+                        map_version: *map_version,
+                        chunks: attempt_chunks.clone(),
+                    });
+                }
+                let encoded = encode_logical_receipt(&receipt).map_err(WriteError::from_error)?;
+                let expected_etag = etag.as_ref().and_then(|opt| opt.as_deref());
+                match api
+                    .engine
+                    .blob_store()
+                    .cas_put_bytes(receipt_key, encoded, expected_etag)
+                    .await
+                {
+                    Ok(()) => {
+                        recorded = true;
+                        break;
+                    }
+                    Err(Error::GenerationConflict) => continue,
+                    Err(err) => return Err(WriteError::from_error(err)),
+                }
+            }
+            if !recorded {
+                return Err(WriteError::from_error(Error::GenerationConflict));
+            }
+        }
+
+        let mut stream = futures::stream::iter(plans.into_iter().map(|(shard_id, chunks)| {
+            let guard = Arc::clone(&rebalance_guard);
+            async move {
+                let mut committed_keys = Vec::new();
+                for (chunk_write_id, chunk, bytes, chunk_keys) in chunks {
+                    if let Err(err) = api
+                        .write_raw(
+                            principal,
+                            &shard_id,
+                            &chunk_write_id,
+                            chunk,
+                            bytes,
+                            fresh_server_id,
+                            min_fence_epoch,
+                            Some(Arc::clone(&guard)),
+                        )
+                        .await
+                    {
+                        return (committed_keys, Some(err));
+                    }
+                    committed_keys.extend(chunk_keys);
+                }
+                (committed_keys, None)
+            }
+        }))
+        .buffer_unordered(shard_engine_op_fanout(&api.engine));
+
+        let mut saw_fenced = false;
+        while let Some((committed_keys, shard_err)) = stream.next().await {
+            already_committed_keys.extend(committed_keys);
+            if let Some(err) = shard_err {
+                if matches!(err.error.as_ref(), Error::Fenced) {
+                    saw_fenced = true;
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+        drop(stream);
+        if saw_fenced {
+            if active.virtual_partition_map.is_some() && retry < MAX_REBALANCE_FENCE_RETRIES {
+                drop(rebalance_guard);
+                let fresh = api
+                    .catalog
+                    .get_index(&active.id.tenant, &active.bucket, &active.name)
+                    .await
+                    .map_err(|err| engine_err(super::catalog_error_to_engine_error(err)))?;
+                if fresh.id != active.id {
+                    return Err(engine_err(Error::NotFound));
+                }
+                if fresh.write_fence_epoch > active.write_fence_epoch
+                    || fresh.virtual_partition_map != active.virtual_partition_map
+                {
+                    api.refresh_index_after_rebalance(
+                        &active.id.tenant,
+                        &active.bucket,
+                        &active.name,
+                        Arc::new(fresh),
+                    );
+                    continue;
+                }
+            }
+            return Err(engine_err(Error::Fenced));
+        }
+
+        final_receipt_ctx = receipt_ctx.map(|(key, digest, _)| (key, digest));
+        break;
     }
 
-    let mut plans = Vec::with_capacity(per_shard.len());
-    let mut total_bytes = 0u64;
-    let mut total_vectors = 0u64;
-    for (shard_idx, shard_mutations) in per_shard {
-        let shard_write_id = s3v_format::shard_idempotency_token(write_id, shard_idx);
-        let shard_id = shards[shard_idx].clone();
-        if upsert {
-            let chunks = plan_mutation_chunks(&record.schema, &shard_mutations)?;
-            let mut planned_chunks = Vec::with_capacity(chunks.len());
-            for (chunk_idx, (range, bytes)) in chunks.into_iter().enumerate() {
-                total_bytes = total_bytes.saturating_add(bytes as u64);
-                total_vectors = total_vectors.saturating_add(range.len() as u64);
-                planned_chunks.push((
-                    chunk_request_id(&shard_write_id, chunk_idx),
-                    shard_mutations[range].to_vec(),
-                    Some(bytes),
-                ));
+    if let Some((receipt_key, payload_digest)) = final_receipt_ctx {
+        const RECEIPT_CAS_ATTEMPTS: usize = 8;
+        let mut completed_ok = false;
+        for _ in 0..RECEIPT_CAS_ATTEMPTS {
+            let Some((raw, etag)) =
+                (match api.engine.blob_store().read_cas_bytes(&receipt_key).await {
+                    Ok(current) => current,
+                    Err(
+                        Error::Dependency(_) | Error::ObjectStorage { .. } | Error::LeaseExpired,
+                    ) => {
+                        return Err(engine_err(Error::UnknownOutcome));
+                    }
+                    Err(err) => return Err(engine_err(err)),
+                })
+            else {
+                break;
+            };
+            let mut parsed = decode_logical_receipt(&raw).map_err(engine_err)?;
+            if parsed.digest != payload_digest {
+                return Err(engine_err(Error::IdempotencyConflict));
             }
-            plans.push((shard_id, planned_chunks));
-        } else {
-            let mut planned_chunks =
-                Vec::with_capacity(shard_mutations.len().div_ceil(MAX_MUTATIONS));
-            for (chunk_idx, chunk) in shard_mutations.chunks(MAX_MUTATIONS).enumerate() {
-                total_vectors = total_vectors.saturating_add(chunk.len() as u64);
-                planned_chunks.push((
-                    chunk_request_id(&shard_write_id, chunk_idx),
-                    chunk.to_vec(),
-                    None,
-                ));
+            if parsed.completed {
+                completed_ok = true;
+                break;
             }
-            plans.push((shard_id, planned_chunks));
+            parsed.completed = true;
+            parsed.attempts.clear();
+            let encoded = encode_logical_receipt(&parsed).map_err(engine_err)?;
+            match api
+                .engine
+                .blob_store()
+                .cas_put_bytes(&receipt_key, encoded, etag.as_deref())
+                .await
+            {
+                Ok(()) => {
+                    completed_ok = true;
+                    break;
+                }
+                Err(Error::GenerationConflict) => {
+                    if let Ok(Some((check_raw, _))) =
+                        api.engine.blob_store().read_cas_bytes(&receipt_key).await
+                        && let Ok(check_parsed) = decode_logical_receipt(&check_raw)
+                    {
+                        if check_parsed.digest != payload_digest {
+                            return Err(engine_err(Error::IdempotencyConflict));
+                        }
+                        if check_parsed.completed {
+                            completed_ok = true;
+                            break;
+                        }
+                    }
+                }
+                Err(Error::Dependency(_) | Error::ObjectStorage { .. } | Error::LeaseExpired) => {
+                    return Err(engine_err(Error::UnknownOutcome));
+                }
+                Err(err) => return Err(engine_err(err)),
+            }
+        }
+        if !completed_ok {
+            return Err(engine_err(Error::UnknownOutcome));
         }
     }
 
-    let mut stream =
-        futures::stream::iter(plans.into_iter().map(|(shard_id, chunks)| async move {
-            for (chunk_write_id, chunk, bytes) in chunks {
-                api.write(
-                    principal,
-                    &shard_id,
-                    &chunk_write_id,
-                    chunk,
-                    bytes,
-                    fresh_server_id,
-                )
-                .await?;
-            }
-            Ok::<(), super::Failure>(())
-        }))
-        .buffer_unordered(shard_engine_op_fanout(&api.engine));
-    while stream.try_next().await?.is_some() {}
     Ok((total_bytes, total_vectors))
 }
 
-/// Partition point-lookup `keys` via `shard_for_key_with_routing`, fetch only matching shards in
+/// Partition point-lookup `keys` via `IndexRecord::shard_for_key`, fetch only matching shards in
 /// parallel (`<= 64`, bounded by `engine.max_operations()`), and merge the resulting records.
 pub(super) async fn get_vectors_sharded(
-    engine: &Engine,
+    api: &Api,
     principal: &Principal,
     record: &IndexRecord,
     keys: &[String],
     stage: &mut VectorReadStage,
 ) -> Result<BTreeMap<String, VersionedDocument>> {
-    let shards = record.effective_shards();
-    let shard_count = shards.len();
-    let mut per_shard: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-    for key in keys {
-        let idx = s3v_format::shard_for_key_with_routing(key, shard_count, record.shard_routing);
-        per_shard.entry(idx).or_default().push(key.clone());
-    }
+    const MAX_REBALANCE_READ_RETRIES: usize = 3;
+    let fence = api.rebalance_fence(&record.id.tenant, &record.bucket, &record.name);
+    for retry in 0..=MAX_REBALANCE_READ_RETRIES {
+        let rebalance_guard = fence.read_owned().await;
+        let resolved = api.resolve_fenced_record(&fence, record).await?;
+        let active = resolved.as_ref();
+        let engine = &api.engine;
+        let shards = active.effective_shards();
+        let mut per_shard: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+        for key in keys {
+            let idx = active.shard_for_key(key);
+            per_shard.entry(idx).or_default().push(key.clone());
+        }
 
-    let targets: Vec<(IndexId, Vec<String>)> = per_shard
-        .into_iter()
-        .map(|(idx, shard_keys)| (shards[idx].clone(), shard_keys))
-        .collect();
-    let mut stream = futures::stream::iter(targets.into_iter().map(
-        |(shard_id, shard_keys)| async move {
-            let mut local_stage = VectorReadStage::default();
-            let snapshot = engine
-                .read_vector_keys(principal, &shard_id, &shard_keys, &mut local_stage)
-                .await?;
-            Ok::<_, Error>((snapshot.records, local_stage))
-        },
-    ))
-    .buffer_unordered(shard_engine_op_fanout(engine));
+        let targets: Vec<(IndexId, Vec<String>)> = per_shard
+            .into_iter()
+            .map(|(idx, shard_keys)| (shards[idx].clone(), shard_keys))
+            .collect();
+        let mut stream = futures::stream::iter(targets.into_iter().map(
+            |(shard_id, shard_keys)| async move {
+                let mut local_stage = VectorReadStage::default();
+                let snapshot = engine
+                    .read_vector_keys(principal, &shard_id, &shard_keys, &mut local_stage)
+                    .await?;
+                Ok::<_, Error>((snapshot.records, local_stage))
+            },
+        ))
+        .buffer_unordered(shard_engine_op_fanout(engine));
 
-    let mut merged = BTreeMap::new();
-    while let Some((records, local_stage)) = stream.try_next().await? {
-        *stage = local_stage;
-        merged.extend(records);
+        let mut merged = BTreeMap::new();
+        while let Some((records, local_stage)) = stream.try_next().await? {
+            *stage = local_stage;
+            merged.extend(records);
+        }
+        if api.revalidate_sharded_read_routing(active).await?.is_some() {
+            drop(rebalance_guard);
+            if retry < MAX_REBALANCE_READ_RETRIES {
+                continue;
+            }
+            return Err(Error::Fenced);
+        }
+        return Ok(merged);
     }
-    Ok(merged)
+    Err(Error::Fenced)
 }
 
 fn remaining_shard_indices(shard_count: usize, probed: &[usize]) -> Vec<usize> {
@@ -606,6 +1122,35 @@ fn route_shards_for_tree(
     route_shards_for_tree_with_filter(tree, metric, vector, max_probes, filtered, None)
 }
 
+fn global_tree_matches_record(
+    tree: &crate::checkpoint::LoadedGlobalReadTree,
+    record: &IndexRecord,
+) -> bool {
+    let shards = record.effective_shards();
+    if tree.manifest.shard_count != shards.len()
+        || !tree.manifest.shard_ids.iter().eq(shards.iter())
+    {
+        return false;
+    }
+    match &record.virtual_partition_map {
+        None => {
+            tree.manifest.partition_map_version.is_none()
+                && tree.manifest.partition_map_digest.is_none()
+        }
+        Some(vp_map) => match (
+            tree.manifest.partition_map_version,
+            tree.manifest.partition_map_digest.as_deref(),
+        ) {
+            (Some(version), Some(digest)) => {
+                version == vp_map.map_version()
+                    && digest == crate::checkpoint::virtual_partition_map_digest(vp_map)
+            }
+            (None, None) => vp_map.map_version() == 1 && record.last_committed_rebalance.is_none(),
+            _ => false,
+        },
+    }
+}
+
 pub(super) async fn resolve_global_tree_routes_with_eligibility(
     api: &Api,
     record: &IndexRecord,
@@ -643,9 +1188,7 @@ pub(super) async fn resolve_global_tree_routes_with_eligibility(
             None,
         ));
     };
-    if tree.manifest.shard_count != shards.len()
-        || !tree.manifest.shard_ids.iter().eq(shards.iter())
-    {
+    if !global_tree_matches_record(&tree, record) {
         return Ok((
             filtered
                 .then(|| {
@@ -897,17 +1440,27 @@ fn outcome_hit_len(outcome: &EngineVectorOutcome) -> usize {
 fn push_engine_outcome_payloads(
     shard_id: &IndexId,
     outcome: EngineVectorOutcome,
+    owner_map: Option<&ShardOwnershipMap<'_>>,
     payloads: &mut Vec<ShardHitPayload>,
     deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
 ) -> u64 {
     match outcome {
-        EngineVectorOutcome::HitsOnly(result) => {
+        EngineVectorOutcome::HitsOnly(mut result) => {
+            if let Some(map) = owner_map {
+                result.hits.retain(|hit| map.owns_key(shard_id, &hit.key));
+            }
             let count = result.hits.len() as u64;
             payloads.extend(result.hits.into_iter().map(ShardHitPayload::HitsOnly));
             count
         }
-        EngineVectorOutcome::Materialized { result, records } => {
-            let count = records.len().max(result.hits.len()) as u64;
+        EngineVectorOutcome::Materialized {
+            mut result,
+            records,
+        } => {
+            if let Some(map) = owner_map {
+                result.hits.retain(|hit| map.owns_key(shard_id, &hit.key));
+            }
+            let count = result.hits.len() as u64;
             for hit in result.hits {
                 let doc = records.get(&hit.key).cloned().map(Arc::new);
                 payloads.push(ShardHitPayload::Materialized {
@@ -919,12 +1472,15 @@ fn push_engine_outcome_payloads(
             count
         }
         EngineVectorOutcome::Deferred {
-            hits,
+            mut hits,
             view,
             snapshot,
             shard_id,
             ..
         } => {
+            if let Some(map) = owner_map {
+                hits.retain(|rhit| map.owns_key(&shard_id, &rhit.hit().key));
+            }
             let count = hits.len() as u64;
             if hits.is_empty() {
                 return 0;
@@ -1015,6 +1571,7 @@ fn fold_and_prune_wave(
     wave_outcomes: impl IntoIterator<
         Item = (IndexId, EngineVectorOutcome, Option<VectorReadStage>, usize),
     >,
+    owner_map: Option<&ShardOwnershipMap<'_>>,
     merged_payloads: &mut Vec<ShardHitPayload>,
     deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
     scanned: &mut u64,
@@ -1030,6 +1587,7 @@ fn fold_and_prune_wave(
         *scanned = scanned.saturating_add(push_engine_outcome_payloads(
             &shard_id,
             outcome,
+            owner_map,
             merged_payloads,
             deferred_contexts,
         ));
@@ -1150,6 +1708,7 @@ where
     Ok(results.into_iter().flatten().collect())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn run_coordinated_waves<'a, T, F>(
     engine: &Engine,
@@ -1157,6 +1716,52 @@ async fn run_coordinated_waves<'a, T, F>(
     plan: &GlobalRerankPlan,
     filtered: bool,
     enforces_per_shard_ops: bool,
+    payloads: &mut Vec<ShardHitPayload>,
+    deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
+    scanned: &mut u64,
+    effective_raw_hits: &mut usize,
+    stage: Option<&mut VectorReadStage>,
+    top_k: usize,
+    base_deferred_len: usize,
+    run_shard: F,
+) -> Result<()>
+where
+    T: Send + 'a,
+    F: Fn(
+            usize,
+            T,
+            Arc<s3v_query::snapshot::GlobalRerankCoordinator>,
+        ) -> futures::future::BoxFuture<'a, Result<WaveShardResult>>
+        + Sync
+        + 'a,
+{
+    run_coordinated_waves_with_owner(
+        engine,
+        targets,
+        plan,
+        filtered,
+        enforces_per_shard_ops,
+        None,
+        payloads,
+        deferred_contexts,
+        scanned,
+        effective_raw_hits,
+        stage,
+        top_k,
+        base_deferred_len,
+        run_shard,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_coordinated_waves_with_owner<'a, T, F>(
+    engine: &Engine,
+    targets: Vec<T>,
+    plan: &GlobalRerankPlan,
+    filtered: bool,
+    enforces_per_shard_ops: bool,
+    owner_map: Option<&ShardOwnershipMap<'_>>,
     payloads: &mut Vec<ShardHitPayload>,
     deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
     scanned: &mut u64,
@@ -1290,6 +1895,7 @@ where
         let (wave_id, (shard_id, outcome, local_stage, effective_hits, elapsed)) = res?;
         let pruned = fold_and_prune_wave(
             std::iter::once((shard_id, outcome, local_stage, effective_hits)),
+            owner_map,
             payloads,
             deferred_contexts,
             scanned,
@@ -1450,6 +2056,7 @@ async fn probe_vector_shards(
     top_k: usize,
     filter: Option<&Filter>,
     deadline: tokio::time::Instant,
+    owner_map: Option<&ShardOwnershipMap<'_>>,
     deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
     stage: &mut VectorReadStage,
 ) -> Result<VectorProbeOutcome> {
@@ -1465,12 +2072,13 @@ async fn probe_vector_shards(
         let filtered = filter.is_some();
         let plan = GlobalRerankPlan::new(engine, target_len, top_k, filtered);
         let per_shard_gather = plan.per_shard_gather;
-        run_coordinated_waves(
+        run_coordinated_waves_with_owner(
             engine,
             targets,
             &plan,
             filtered,
             true,
+            owner_map,
             &mut payloads,
             deferred_contexts,
             &mut scanned,
@@ -1479,6 +2087,7 @@ async fn probe_vector_shards(
             top_k,
             base_deferred_len,
             |slot, shard_id, coordinator| {
+                let owner = owner_map.and_then(|m| m.ownership_for_shard(&shard_id));
                 async move {
                     let shard_started = std::time::Instant::now();
                     let mut local_stage = VectorReadStage::default();
@@ -1494,12 +2103,15 @@ async fn probe_vector_shards(
                         )
                         .boxed();
                     coordinator.set_slot_shard_id(slot, &shard_id);
-                    let outcome = s3v_query::snapshot::with_compact_rerank_override(
-                        per_shard_gather,
-                        s3v_query::snapshot::with_global_rerank_shard(
-                            Arc::clone(&coordinator),
-                            slot,
-                            query_fut,
+                    let outcome = s3v_query::snapshot::with_shard_key_ownership(
+                        owner,
+                        s3v_query::snapshot::with_compact_rerank_override(
+                            per_shard_gather,
+                            s3v_query::snapshot::with_global_rerank_shard(
+                                Arc::clone(&coordinator),
+                                slot,
+                                query_fut,
+                            ),
                         ),
                     )
                     .await?;
@@ -1521,6 +2133,7 @@ async fn probe_vector_shards(
         let per_shard_rerank =
             sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), targets.len(), top_k);
         let results = run_work_stealing_fanout(engine, targets, fanout, |_, shard_id| {
+            let owner = owner_map.and_then(|m| m.ownership_for_shard(&shard_id));
             async move {
                 let shard_started = std::time::Instant::now();
                 let mut local_stage = VectorReadStage::default();
@@ -1535,12 +2148,16 @@ async fn probe_vector_shards(
                         &mut local_stage,
                     )
                     .boxed();
-                let outcome = match per_shard_rerank {
-                    Some(rerank) => {
-                        s3v_query::snapshot::with_compact_rerank_override(rerank, query_fut).await?
+                let outcome = s3v_query::snapshot::with_shard_key_ownership(owner, async {
+                    match per_shard_rerank {
+                        Some(rerank) => {
+                            s3v_query::snapshot::with_compact_rerank_override(rerank, query_fut)
+                                .await
+                        }
+                        None => query_fut.await,
                     }
-                    None => query_fut.await?,
-                };
+                })
+                .await?;
                 let effective_hits = outcome_hit_len(&outcome);
                 Ok::<_, Error>((
                     shard_id,
@@ -1565,6 +2182,7 @@ async fn probe_vector_shards(
             results
                 .into_iter()
                 .map(|(id, out, st, hits, _)| (id, out, st, hits)),
+            owner_map,
             &mut payloads,
             deferred_contexts,
             &mut scanned,
@@ -1596,129 +2214,168 @@ pub(super) async fn query_vectors_sharded(
     allowed_shards: Option<&[usize]>,
     stage: &mut VectorReadStage,
 ) -> Result<(Vec<SearchHit>, BTreeMap<String, VersionedDocument>, u64)> {
-    let engine = &api.engine;
-    let shards = record.effective_shards();
-    if shards.is_empty() || top_k == 0 {
-        return Ok((Vec::new(), BTreeMap::new(), 0));
-    }
-
-    let plan_started = std::time::Instant::now();
-    let (routed_indices, routed_tree) = if allowed_shards.is_none() {
-        resolve_global_tree_routes_with_tree(api, record, vector, filter.is_some()).await?
-    } else {
-        (None, None)
-    };
-    let initial_indices = match routed_indices.as_deref() {
-        Some(routed) => routed.to_vec(),
-        None => shard_target_indices(shards.len(), allowed_shards),
-    };
-    engine
-        .metrics()
-        .observe_sharded_plan(plan_started.elapsed());
-    if initial_indices.is_empty() {
-        return Ok((Vec::new(), BTreeMap::new(), 0));
-    }
-
-    let skip_matched = s3v_query::snapshot::skip_matched_records();
+    const MAX_REBALANCE_READ_RETRIES: usize = 3;
+    let fence = api.rebalance_fence(&record.id.tenant, &record.bucket, &record.name);
     let deadline = vector_read_deadline();
-    let prepared = Arc::new(s3v_query::snapshot::PreparedVectorQuery::new(
-        record.schema.metric,
-        record.schema.dimension,
-        vector,
-    ));
-    let (merged_payloads, mut deferred_contexts, scanned) =
-        s3v_query::snapshot::with_prepared_vector_query(
-            Arc::clone(&prepared),
-            async {
-                let prepared_vector = prepared.vector();
-                let mut deferred_contexts = Vec::new();
-                let initial = probe_vector_shards(
-                    engine,
-                    principal,
-                    shards,
-                    &initial_indices,
-                    prepared_vector,
-                    top_k,
-                    filter,
-                    deadline,
-                    &mut deferred_contexts,
-                    stage,
-                )
-                .boxed()
-                .await?;
-                let mut scanned = initial.scanned;
-                let initial_raw_hits = initial.effective_raw_hits;
-                let mut merged_payloads = merge_sharded_hit_payloads(initial.payloads, top_k);
-                prune_unreferenced_deferred_contexts(&mut deferred_contexts, &merged_payloads);
+    let mut total_scanned = 0u64;
+    for retry in 0..=MAX_REBALANCE_READ_RETRIES {
+        let rebalance_guard = fence.read_owned().await;
+        let resolved = api.resolve_fenced_record(&fence, record).await?;
+        let active = resolved.as_ref();
+        let engine = &api.engine;
+        let shards = active.effective_shards();
+        if shards.is_empty() || top_k == 0 {
+            return Ok((Vec::new(), BTreeMap::new(), total_scanned));
+        }
+        let owner_map = ShardOwnershipMap::new(active);
 
-                if filter.is_some()
-                    && let Some(routed) = routed_indices.as_deref()
-                {
-                    let mut ignored_age = 0u64;
-                    let expand_plan_started = std::time::Instant::now();
-                    let mut planner = FilteredExpansionPlanner::new(
-                        api,
-                        record,
-                        routed_tree.as_deref(),
-                        prepared_vector,
-                        routed,
-                        filter,
-                        None,
-                        ReadConsistency::Strong,
-                        &mut ignored_age,
-                        initial_indices.len(),
-                        initial_raw_hits,
-                    )
-                    .await?;
-                    engine
-                        .metrics()
-                        .observe_sharded_plan(expand_plan_started.elapsed());
-                    while let Some(batch_indices) = planner.next_batch(&merged_payloads, top_k) {
-                        let batch_len = batch_indices.len();
-                        let extra = probe_vector_shards(
-                            engine,
-                            principal,
-                            shards,
-                            &batch_indices,
-                            prepared_vector,
-                            top_k,
-                            filter,
-                            deadline,
-                            &mut deferred_contexts,
-                            stage,
-                        )
-                        .boxed()
-                        .await?;
-                        let batch_raw_hits = extra.effective_raw_hits;
-                        scanned = scanned.saturating_add(extra.scanned);
-                        merged_payloads.extend(extra.payloads);
-                        merged_payloads = merge_sharded_hit_payloads(merged_payloads, top_k);
-                        let pruned = prune_unreferenced_deferred_contexts(
-                            &mut deferred_contexts,
-                            &merged_payloads,
-                        );
-                        engine.metrics().observe_sharded_pruned_contexts(pruned);
-                        planner.record_round(batch_len, batch_raw_hits);
-                    }
+        let plan_started = std::time::Instant::now();
+        let (routed_indices, routed_tree) = if allowed_shards.is_none() {
+            resolve_global_tree_routes_with_tree(api, active, vector, filter.is_some()).await?
+        } else {
+            (None, None)
+        };
+        let initial_indices = match routed_indices.as_deref() {
+            Some(routed) => routed.to_vec(),
+            None => shard_target_indices(shards.len(), allowed_shards),
+        };
+        engine
+            .metrics()
+            .observe_sharded_plan(plan_started.elapsed());
+        if initial_indices.is_empty() {
+            if api.revalidate_sharded_read_routing(active).await?.is_some() {
+                drop(rebalance_guard);
+                if retry < MAX_REBALANCE_READ_RETRIES {
+                    continue;
                 }
-                Ok::<_, Error>((merged_payloads, deferred_contexts, scanned))
+                return Err(Error::Fenced);
             }
-            .boxed(),
+            return Ok((Vec::new(), BTreeMap::new(), total_scanned));
+        }
+
+        let skip_matched = s3v_query::snapshot::skip_matched_records();
+        let prepared = Arc::new(s3v_query::snapshot::PreparedVectorQuery::new(
+            active.schema.metric,
+            active.schema.dimension,
+            vector,
+        ));
+        let mut local_stage = VectorReadStage::default();
+        *stage = VectorReadStage::default();
+        let (merged_payloads, mut deferred_contexts, scanned) =
+            match s3v_query::snapshot::with_prepared_vector_query(
+                Arc::clone(&prepared),
+                async {
+                    let prepared_vector = prepared.vector();
+                    let mut deferred_contexts = Vec::new();
+                    let initial = probe_vector_shards(
+                        engine,
+                        principal,
+                        shards,
+                        &initial_indices,
+                        prepared_vector,
+                        top_k,
+                        filter,
+                        deadline,
+                        owner_map.as_ref(),
+                        &mut deferred_contexts,
+                        &mut local_stage,
+                    )
+                    .boxed()
+                    .await?;
+                    let mut scanned = initial.scanned;
+                    let initial_raw_hits = initial.effective_raw_hits;
+                    let mut merged_payloads = merge_sharded_hit_payloads(initial.payloads, top_k);
+                    prune_unreferenced_deferred_contexts(&mut deferred_contexts, &merged_payloads);
+
+                    if filter.is_some()
+                        && let Some(routed) = routed_indices.as_deref()
+                    {
+                        let mut ignored_age = 0u64;
+                        let expand_plan_started = std::time::Instant::now();
+                        let mut planner = FilteredExpansionPlanner::new(
+                            api,
+                            active,
+                            routed_tree.as_deref(),
+                            prepared_vector,
+                            routed,
+                            filter,
+                            None,
+                            ReadConsistency::Strong,
+                            &mut ignored_age,
+                            initial_indices.len(),
+                            initial_raw_hits,
+                        )
+                        .await?;
+                        engine
+                            .metrics()
+                            .observe_sharded_plan(expand_plan_started.elapsed());
+                        while let Some(batch_indices) = planner.next_batch(&merged_payloads, top_k)
+                        {
+                            let batch_len = batch_indices.len();
+                            let extra = probe_vector_shards(
+                                engine,
+                                principal,
+                                shards,
+                                &batch_indices,
+                                prepared_vector,
+                                top_k,
+                                filter,
+                                deadline,
+                                owner_map.as_ref(),
+                                &mut deferred_contexts,
+                                &mut local_stage,
+                            )
+                            .boxed()
+                            .await?;
+                            let batch_raw_hits = extra.effective_raw_hits;
+                            scanned = scanned.saturating_add(extra.scanned);
+                            merged_payloads.extend(extra.payloads);
+                            merged_payloads = merge_sharded_hit_payloads(merged_payloads, top_k);
+                            let pruned = prune_unreferenced_deferred_contexts(
+                                &mut deferred_contexts,
+                                &merged_payloads,
+                            );
+                            engine.metrics().observe_sharded_pruned_contexts(pruned);
+                            planner.record_round(batch_len, batch_raw_hits);
+                        }
+                    }
+                    Ok::<_, Error>((merged_payloads, deferred_contexts, scanned))
+                }
+                .boxed(),
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    *stage = local_stage;
+                    return Err(err);
+                }
+            };
+
+        if !skip_matched {
+            *stage = VectorReadStage::Materialize;
+        } else {
+            *stage = local_stage;
+        }
+        let (merged_hits, winning_records) = materialize_merged_winners(
+            engine,
+            merged_payloads,
+            &mut deferred_contexts,
+            !skip_matched,
+            deadline,
         )
         .await?;
-
-    if !skip_matched {
-        *stage = VectorReadStage::Materialize;
+        total_scanned = total_scanned.saturating_add(scanned);
+        if api.revalidate_sharded_read_routing(active).await?.is_some() {
+            drop(rebalance_guard);
+            if retry < MAX_REBALANCE_READ_RETRIES {
+                continue;
+            }
+            return Err(Error::Fenced);
+        }
+        return Ok((merged_hits, winning_records, total_scanned));
     }
-    let (merged_hits, winning_records) = materialize_merged_winners(
-        engine,
-        merged_payloads,
-        &mut deferred_contexts,
-        !skip_matched,
-        deadline,
-    )
-    .await?;
-    Ok((merged_hits, winning_records, scanned))
+    Err(Error::Fenced)
 }
 
 #[cfg(test)]
@@ -1733,53 +2390,72 @@ fn merge_vector_hits(hits: Vec<SearchHit>, top_k: usize) -> Vec<SearchHit> {
 }
 
 /// Stateless merged lexicographical pagination across all `K` shards using `after_key`,
-/// bounding retained memory per request to at most `max_results + 1` records.
+/// bounding retained memory per request to at most `max_results + 1` records while preserving
+/// their `SharedWalBatchBudget` reservation until dropped.
 fn merge_shard_list_page(
-    merged: &mut Vec<VersionedDocument>,
-    page: Vec<VersionedDocument>,
+    merged: &mut crate::query::snapshot::MaterializedVectorPage,
+    page: crate::query::snapshot::MaterializedVectorPage,
     max_results: usize,
 ) {
-    let limit = max_results.saturating_add(1);
-    merged.extend(page);
-    merged.sort_by(|a, b| a.document.key.cmp(&b.document.key));
-    merged.dedup_by(|a, b| a.document.key == b.document.key);
-    merged.truncate(limit);
+    merged.merge_sorted(page, max_results.saturating_add(1));
 }
 
 pub(super) async fn list_vectors_sharded(
-    engine: &Engine,
+    api: &Api,
     principal: &Principal,
     record: &IndexRecord,
     after_key: &str,
     max_results: usize,
     segment_count: Option<u32>,
     segment_index: Option<u32>,
-) -> ApiResult<(Vec<VersionedDocument>, bool)> {
-    let shards = record.effective_shards().to_vec();
-    let mut stream = futures::stream::iter(shards.into_iter().map(|shard_id| async move {
-        let mut cut = engine.select_list_snapshot(principal, &shard_id).await?;
-        cut.slot_cut = None;
-        read_shard_list_page(
-            engine,
-            principal,
-            &shard_id,
-            &cut,
-            after_key,
-            max_results,
-            segment_count,
-            segment_index,
-        )
-        .await
-    }))
-    .buffer_unordered(shard_engine_op_fanout(engine));
+) -> ApiResult<(crate::query::snapshot::MaterializedVectorPage, bool)> {
+    const MAX_REBALANCE_READ_RETRIES: usize = 3;
+    let fence = api.rebalance_fence(&record.id.tenant, &record.bucket, &record.name);
+    for retry in 0..=MAX_REBALANCE_READ_RETRIES {
+        let rebalance_guard = fence.read_owned().await;
+        let resolved = api.resolve_fenced_record(&fence, record).await?;
+        let active = resolved.as_ref();
+        let engine = &api.engine;
+        let ownership = active.virtual_partition_map.is_some().then_some(active);
+        let shards = active.effective_shards().to_vec();
+        let mut stream = futures::stream::iter(shards.into_iter().enumerate().map(
+            |(shard_idx, shard_id)| async move {
+                let mut cut = engine.select_list_snapshot(principal, &shard_id).await?;
+                cut.slot_cut = None;
+                let owner_filter =
+                    ownership.map(|owner_record| ShardOwnership::new(owner_record, shard_idx));
+                read_shard_list_page(
+                    engine,
+                    principal,
+                    &shard_id,
+                    &cut,
+                    after_key,
+                    max_results,
+                    segment_count,
+                    segment_index,
+                    owner_filter,
+                )
+                .await
+            },
+        ))
+        .buffer_unordered(shard_engine_op_fanout(engine));
 
-    let mut merged = Vec::with_capacity(max_results.saturating_add(1));
-    while let Some(page) = stream.try_next().await? {
-        merge_shard_list_page(&mut merged, page, max_results);
+        let mut merged = crate::query::snapshot::MaterializedVectorPage::empty();
+        while let Some(page) = stream.try_next().await? {
+            merge_shard_list_page(&mut merged, page, max_results);
+        }
+        if api.revalidate_sharded_read_routing(active).await?.is_some() {
+            drop(rebalance_guard);
+            if retry < MAX_REBALANCE_READ_RETRIES {
+                continue;
+            }
+            return Err(Error::Fenced.into());
+        }
+        let has_more = merged.len() > max_results;
+        merged.filter_and_truncate(|_| true, max_results);
+        return Ok((merged, has_more));
     }
-    let has_more = merged.len() > max_results;
-    merged.truncate(max_results);
-    Ok((merged, has_more))
+    Err(Error::Fenced.into())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1792,31 +2468,58 @@ async fn read_shard_list_page(
     max_results: usize,
     segment_count: Option<u32>,
     segment_index: Option<u32>,
-) -> ApiResult<Vec<VersionedDocument>> {
-    match (segment_count, segment_index) {
-        (None, None) => Ok(engine
+    owner_filter: Option<ShardOwnership<'_>>,
+) -> ApiResult<crate::query::snapshot::MaterializedVectorPage> {
+    match (segment_count, segment_index, owner_filter) {
+        (None, None, None) => Ok(engine
             .read_vector_page(principal, id, cut, cursor, max_results + 1)
             .await?),
-        (Some(count), Some(index)) => {
+        (Some(count), Some(index), owner) => {
             let batch_limit = (max_results + 1)
                 .saturating_mul(count as usize)
                 .clamp(max_results + 1, 512);
             let mut scan_cursor = cursor.to_owned();
-            let mut collected = Vec::with_capacity(max_results + 1);
+            let mut collected = crate::query::snapshot::MaterializedVectorPage::empty();
             loop {
-                let batch = engine
+                let mut batch = engine
                     .read_vector_page(principal, id, cut, &scan_cursor, batch_limit)
                     .await?;
                 let batch_len = batch.len();
                 let next_cursor = batch.last().map(|r| r.document.key.clone());
-                for record in batch {
-                    if key_in_segment(&record.document.key, count, index) {
-                        collected.push(record);
-                        if collected.len() > max_results {
-                            break;
-                        }
-                    }
+                let remaining = (max_results + 1).saturating_sub(collected.len());
+                batch.filter_and_truncate(
+                    |record| {
+                        key_in_segment(&record.document.key, count, index)
+                            && owner.is_none_or(|check| check.owns_key(&record.document.key))
+                    },
+                    remaining,
+                );
+                collected.merge_sorted(batch, max_results + 1);
+                if collected.len() > max_results || batch_len < batch_limit {
+                    break;
                 }
+                let Some(next) = next_cursor else {
+                    break;
+                };
+                scan_cursor = next;
+            }
+            Ok(collected)
+        }
+        (None, None, Some(owner)) => {
+            let batch_limit = (max_results + 1)
+                .saturating_mul(2)
+                .clamp(max_results + 1, 512);
+            let mut scan_cursor = cursor.to_owned();
+            let mut collected = crate::query::snapshot::MaterializedVectorPage::empty();
+            loop {
+                let mut batch = engine
+                    .read_vector_page(principal, id, cut, &scan_cursor, batch_limit)
+                    .await?;
+                let batch_len = batch.len();
+                let next_cursor = batch.last().map(|r| r.document.key.clone());
+                let remaining = (max_results + 1).saturating_sub(collected.len());
+                batch.filter_and_truncate(|record| owner.owns_key(&record.document.key), remaining);
+                collected.merge_sorted(batch, max_results + 1);
                 if collected.len() > max_results || batch_len < batch_limit {
                     break;
                 }
@@ -2159,6 +2862,7 @@ async fn run_snapshot_shard_with_optional_hedge(
     Ok((shard_id, outcome, None, effective_hits, elapsed))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn probe_vector_snapshots(
     engine: &Engine,
@@ -2168,6 +2872,34 @@ async fn probe_vector_snapshots(
     filter: Option<&Filter>,
     consistency: ReadConsistency,
     deadline: tokio::time::Instant,
+    deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
+    request_hedge_budget: &std::sync::atomic::AtomicUsize,
+) -> Result<VectorProbeOutcome> {
+    probe_vector_snapshots_with_owner(
+        engine,
+        targets,
+        vector,
+        top_k,
+        filter,
+        consistency,
+        deadline,
+        None,
+        deferred_contexts,
+        request_hedge_budget,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_vector_snapshots_with_owner(
+    engine: &Engine,
+    targets: Vec<(IndexId, Snapshot)>,
+    vector: &[f32],
+    top_k: usize,
+    filter: Option<&Filter>,
+    consistency: ReadConsistency,
+    deadline: tokio::time::Instant,
+    owner_map: Option<&ShardOwnershipMap<'_>>,
     deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
     request_hedge_budget: &std::sync::atomic::AtomicUsize,
 ) -> Result<VectorProbeOutcome> {
@@ -2209,12 +2941,13 @@ async fn probe_vector_snapshots(
         let plan_ref = &plan;
         let hedge_ref = hedge_policy;
         let budget_ref = request_hedge_budget;
-        run_coordinated_waves(
+        run_coordinated_waves_with_owner(
             engine,
             targets,
             &plan,
             filtered,
             false,
+            owner_map,
             &mut payloads,
             deferred_contexts,
             &mut scanned_vectors,
@@ -2223,19 +2956,23 @@ async fn probe_vector_snapshots(
             top_k,
             base_deferred_len,
             |slot, (shard_id, cut), coordinator| {
-                run_snapshot_shard_with_optional_hedge(
-                    engine,
-                    shard_id,
-                    cut,
-                    vector,
-                    top_k,
-                    filter,
-                    deadline,
-                    Some(per_shard_gather),
-                    Some((slot, coordinator)),
-                    Some((plan_ref, filtered)),
-                    hedge_ref,
-                    budget_ref,
+                let owner = owner_map.and_then(|m| m.ownership_for_shard(&shard_id));
+                s3v_query::snapshot::with_shard_key_ownership(
+                    owner,
+                    run_snapshot_shard_with_optional_hedge(
+                        engine,
+                        shard_id,
+                        cut,
+                        vector,
+                        top_k,
+                        filter,
+                        deadline,
+                        Some(per_shard_gather),
+                        Some((slot, coordinator)),
+                        Some((plan_ref, filtered)),
+                        hedge_ref,
+                        budget_ref,
+                    ),
                 )
                 .boxed()
             },
@@ -2247,19 +2984,23 @@ async fn probe_vector_snapshots(
         let hedge_ref = hedge_policy;
         let budget_ref = request_hedge_budget;
         let results = run_work_stealing_fanout(engine, targets, fanout, |_, (shard_id, cut)| {
-            run_snapshot_shard_with_optional_hedge(
-                engine,
-                shard_id,
-                cut,
-                vector,
-                top_k,
-                filter,
-                deadline,
-                per_shard_rerank,
-                None,
-                None,
-                hedge_ref,
-                budget_ref,
+            let owner = owner_map.and_then(|m| m.ownership_for_shard(&shard_id));
+            s3v_query::snapshot::with_shard_key_ownership(
+                owner,
+                run_snapshot_shard_with_optional_hedge(
+                    engine,
+                    shard_id,
+                    cut,
+                    vector,
+                    top_k,
+                    filter,
+                    deadline,
+                    per_shard_rerank,
+                    None,
+                    None,
+                    hedge_ref,
+                    budget_ref,
+                ),
             )
             .boxed()
         })
@@ -2276,6 +3017,7 @@ async fn probe_vector_snapshots(
             results
                 .into_iter()
                 .map(|(id, out, st, hits, _)| (id, out, st, hits)),
+            owner_map,
             &mut payloads,
             deferred_contexts,
             &mut scanned_vectors,
@@ -2385,6 +3127,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
         facet_fields,
         max_facet_buckets_per_field,
         &request_hedge_budget,
+        vector_read_deadline(),
     )
     .await
 }
@@ -2403,6 +3146,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
     facet_fields: Vec<String>,
     max_facet_buckets_per_field: usize,
     request_hedge_budget: &std::sync::atomic::AtomicUsize,
+    deadline: tokio::time::Instant,
 ) -> Result<(NativeQueryResponse, QueryMeterStats, Vec<usize>)> {
     let engine = &api.engine;
     let need_facets = !facet_fields.is_empty();
@@ -2440,12 +3184,12 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
         ));
     }
     let shards = record.effective_shards();
+    let owner_map = ShardOwnershipMap::new(record);
     let mut probed_indices: Vec<usize> = initial_snapshots.keys().copied().collect();
     let targets: Vec<(IndexId, Snapshot)> = initial_snapshots
         .into_iter()
         .map(|(idx, cut)| (shards[idx].clone(), cut))
         .collect();
-    let deadline = vector_read_deadline();
     let prepared = Arc::new(s3v_query::snapshot::PreparedVectorQuery::new(
         record.schema.metric,
         record.schema.dimension,
@@ -2466,7 +3210,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
                         engine
                             .metrics()
                             .observe_sharded_admission_wait(admit_started.elapsed());
-                        probe_vector_snapshots(
+                        probe_vector_snapshots_with_owner(
                             engine,
                             targets,
                             prepared_vector,
@@ -2474,6 +3218,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
                             request.filter.as_ref(),
                             consistency,
                             deadline,
+                            owner_map.as_ref(),
                             &mut deferred_contexts,
                             request_hedge_budget,
                         )
@@ -2531,7 +3276,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
                                 engine
                                     .metrics()
                                     .observe_sharded_admission_wait(admit_started.elapsed());
-                                probe_vector_snapshots(
+                                probe_vector_snapshots_with_owner(
                                     engine,
                                     extra_targets,
                                     prepared_vector,
@@ -2539,6 +3284,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
                                     request.filter.as_ref(),
                                     consistency,
                                     deadline,
+                                    owner_map.as_ref(),
                                     &mut deferred_contexts,
                                     request_hedge_budget,
                                 )
@@ -2687,6 +3433,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
         request.include_vector || request.include_metadata || request.include_text || need_facets;
     let shards = record.effective_shards();
     let shard_len = shards.len();
+    let owner_map = ShardOwnershipMap::new(record);
     let (hits, shard_maps, stats) = match request.mode {
         NativeQueryMode::Vector => {
             let vector = request
@@ -2755,7 +3502,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                             let prepared_vector = prepared.vector();
                             let initial_probed = targets.len();
                             let mut deferred_contexts = Vec::new();
-                            let initial = probe_vector_snapshots(
+                            let initial = probe_vector_snapshots_with_owner(
                                 engine,
                                 targets,
                                 prepared_vector,
@@ -2763,6 +3510,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                 request.filter.as_ref(),
                                 consistency,
                                 deadline,
+                                owner_map.as_ref(),
                                 &mut deferred_contexts,
                                 request_hedge_budget,
                             )
@@ -2803,7 +3551,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                         .iter()
                                         .map(|&idx| (shards[idx].clone(), snapshots[idx].clone()))
                                         .collect();
-                                    let extra = probe_vector_snapshots(
+                                    let extra = probe_vector_snapshots_with_owner(
                                         engine,
                                         extra_targets,
                                         prepared_vector,
@@ -2811,6 +3559,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                         request.filter.as_ref(),
                                         consistency,
                                         deadline,
+                                        owner_map.as_ref(),
                                         &mut deferred_contexts,
                                         request_hedge_budget,
                                     )
@@ -2881,14 +3630,20 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                     .as_deref()
                     .expect("validated lexical query input");
                 let text_fields_ref = text_fields.as_ref();
-                let mut stream =
-                    futures::stream::iter(
-                        shards.iter().cloned().zip(snapshots.iter().cloned()).map(
-                            |(shard_id, cut)| {
-                                let filter = request.filter.as_ref();
-                                async move {
-                                    let (result, shard_docs) = engine
-                                        .lexical_snapshot_observed(
+                let owner_ref = owner_map.as_ref();
+                let mut stream = futures::stream::iter(
+                    shards
+                        .iter()
+                        .cloned()
+                        .zip(snapshots.iter().cloned())
+                        .map(|(shard_id, cut)| {
+                            let filter = request.filter.as_ref();
+                            let owner = owner_ref.and_then(|m| m.ownership_for_shard(&shard_id));
+                            async move {
+                                let (mut result, mut shard_docs) =
+                                    s3v_query::snapshot::with_shard_key_ownership(
+                                        owner,
+                                        engine.lexical_snapshot_observed(
                                             &shard_id,
                                             cut,
                                             text_query,
@@ -2896,14 +3651,20 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                             filter,
                                             text_fields_ref,
                                             need_docs,
-                                        )
-                                        .await?;
-                                    Ok::<_, Error>((result.lexical_stats, result.hits, shard_docs))
+                                        ),
+                                    )
+                                    .await?;
+                                if let Some(map) = owner_ref {
+                                    result.hits.retain(|hit| map.owns_key(&shard_id, &hit.key));
+                                    if need_docs && !shard_docs.is_empty() {
+                                        shard_docs.retain(|key, _| map.owns_key(&shard_id, key));
+                                    }
                                 }
-                            },
-                        ),
-                    )
-                    .buffer_unordered(shard_cpu_fanout(engine));
+                                Ok::<_, Error>((result.lexical_stats, result.hits, shard_docs))
+                            }
+                        }),
+                )
+                .buffer_unordered(shard_cpu_fanout(engine));
 
                 let mut per_shard = Vec::with_capacity(shard_len);
                 let mut shard_maps = Vec::with_capacity(shard_len);
@@ -3021,6 +3782,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                         Arc::clone(&prepared),
                         async {
                             let prepared_vector = prepared.vector();
+                            let owner_ref = owner_map.as_ref();
                             let mut stream = futures::stream::iter((0..shard_len).map(|idx| {
                                 let shard_id = shards[idx].clone();
                                 let cut_lex = snapshots[idx].clone();
@@ -3033,29 +3795,53 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                             indices.binary_search(&idx).is_ok()
                                         });
                                 async move {
-                                    let lex_fut = engine.lexical_snapshot_observed(
-                                        &shard_id,
-                                        cut_lex,
-                                        text_query,
-                                        request.top_k,
-                                        filter,
-                                        text_fields_ref,
-                                        need_docs,
-                                    );
+                                    let lex_owner =
+                                        owner_ref.and_then(|m| m.ownership_for_shard(&shard_id));
+                                    let vec_owner = owner_ref
+                                        .and_then(|m| m.ownership_for_shard(&shard_id_vec));
+                                    let lex_fut = async {
+                                        let (mut lex_res, mut lex_docs) =
+                                            s3v_query::snapshot::with_shard_key_ownership(
+                                                lex_owner,
+                                                engine.lexical_snapshot_observed(
+                                                    &shard_id,
+                                                    cut_lex,
+                                                    text_query,
+                                                    request.top_k,
+                                                    filter,
+                                                    text_fields_ref,
+                                                    need_docs,
+                                                ),
+                                            )
+                                            .await?;
+                                        if let Some(map) = owner_ref {
+                                            lex_res
+                                                .hits
+                                                .retain(|hit| map.owns_key(&shard_id, &hit.key));
+                                            if need_docs && !lex_docs.is_empty() {
+                                                lex_docs
+                                                    .retain(|key, _| map.owns_key(&shard_id, key));
+                                            }
+                                        }
+                                        Ok::<_, Error>((lex_res, lex_docs))
+                                    };
                                     let vec_fut = async move {
                                         if !run_vec {
                                             return Ok(None);
                                         }
                                         let mut stage = VectorReadStage::default();
-                                        let outcome = engine
-                                            .query_vector_documents_deferred_on_snapshot(
-                                                &shard_id_vec,
-                                                cut_vec,
-                                                prepared_vector,
-                                                request.top_k,
-                                                filter,
-                                                Some(deadline),
-                                                &mut stage,
+                                        let outcome =
+                                            s3v_query::snapshot::with_shard_key_ownership(
+                                                vec_owner,
+                                                engine.query_vector_documents_deferred_on_snapshot(
+                                                    &shard_id_vec,
+                                                    cut_vec,
+                                                    prepared_vector,
+                                                    request.top_k,
+                                                    filter,
+                                                    Some(deadline),
+                                                    &mut stage,
+                                                ),
                                             )
                                             .await?;
                                         Ok::<_, Error>(Some(outcome))
@@ -3098,6 +3884,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                             None,
                                             effective_hits,
                                         )),
+                                        owner_map.as_ref(),
                                         &mut merged_vector_payloads,
                                         &mut deferred_contexts,
                                         &mut ignored_scanned,
@@ -3140,7 +3927,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                         .iter()
                                         .map(|&idx| (shards[idx].clone(), snapshots[idx].clone()))
                                         .collect();
-                                    let extra = probe_vector_snapshots(
+                                    let extra = probe_vector_snapshots_with_owner(
                                         engine,
                                         extra_targets,
                                         prepared_vector,
@@ -3148,6 +3935,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                         request.filter.as_ref(),
                                         consistency,
                                         deadline,
+                                        owner_map.as_ref(),
                                         &mut deferred_contexts,
                                         request_hedge_budget,
                                     )
@@ -3391,23 +4179,27 @@ mod tests {
             sequence: seq,
         };
         let mut merged = Vec::with_capacity(4);
-        merge_shard_list_page(
+        crate::query::snapshot::MaterializedVectorPage::merge_sorted_vec(
             &mut merged,
             vec![doc("k-05", 1), doc("k-02", 2), doc("k-08", 3)],
-            3,
+            4,
         );
         assert_eq!(merged.len(), 3);
         // Interleaved and duplicate keys across subsequent pages must stay bounded at max_results + 1 = 4.
-        merge_shard_list_page(
+        crate::query::snapshot::MaterializedVectorPage::merge_sorted_vec(
             &mut merged,
             vec![doc("k-02", 9), doc("k-01", 4), doc("k-04", 5)],
-            3,
+            4,
         );
         assert_eq!(merged.len(), 4);
         let keys: Vec<&str> = merged.iter().map(|d| d.document.key.as_str()).collect();
         assert_eq!(keys, vec!["k-01", "k-02", "k-04", "k-05"]);
 
-        merge_shard_list_page(&mut merged, vec![doc("k-03", 6), doc("k-00", 7)], 3);
+        crate::query::snapshot::MaterializedVectorPage::merge_sorted_vec(
+            &mut merged,
+            vec![doc("k-03", 6), doc("k-00", 7)],
+            4,
+        );
         assert_eq!(merged.len(), 4);
         let has_more = merged.len() > 3;
         merged.truncate(3);
@@ -3568,6 +4360,9 @@ mod tests {
             shard_ids,
             shard_buckets: Vec::new(),
             shard_routing: Default::default(),
+            virtual_partition_map: None,
+            write_fence_epoch: 0,
+            last_committed_rebalance: None,
             schema,
             created_at_ms: 1,
             non_filterable_metadata_keys: Vec::new(),
@@ -3670,6 +4465,9 @@ mod tests {
             shard_ids,
             shard_buckets: Vec::new(),
             shard_routing: Default::default(),
+            virtual_partition_map: None,
+            write_fence_epoch: 0,
+            last_committed_rebalance: None,
             schema,
             created_at_ms: 1,
             non_filterable_metadata_keys: Vec::new(),
@@ -4136,6 +4934,9 @@ mod tests {
             shard_ids: fresh_shards.to_vec(),
             shard_buckets: Vec::new(),
             shard_routing: Default::default(),
+            virtual_partition_map: None,
+            write_fence_epoch: 0,
+            last_committed_rebalance: None,
             schema: schema.clone(),
             created_at_ms: 1,
             non_filterable_metadata_keys: Vec::new(),
@@ -4148,6 +4949,9 @@ mod tests {
             shard_ids: churned_shards.to_vec(),
             shard_buckets: Vec::new(),
             shard_routing: Default::default(),
+            virtual_partition_map: None,
+            write_fence_epoch: 0,
+            last_committed_rebalance: None,
             schema: schema.clone(),
             created_at_ms: 1,
             non_filterable_metadata_keys: Vec::new(),
@@ -4475,6 +5279,9 @@ mod tests {
             shard_ids: shards.to_vec(),
             shard_buckets: Vec::new(),
             shard_routing: Default::default(),
+            virtual_partition_map: None,
+            write_fence_epoch: 0,
+            last_committed_rebalance: None,
             schema,
             created_at_ms: 1,
             non_filterable_metadata_keys: Vec::new(),
@@ -4624,6 +5431,8 @@ mod tests {
                 shard_manifest_digests: Vec::new(),
                 shard_rep_counts: Vec::new(),
                 shard_rep_objects: Vec::new(),
+                partition_map_version: None,
+                partition_map_digest: None,
                 created_at_ms: 1,
             },
             l0_centers_f32: s3v_index::FlatCentersF32::from_f64_rows(&centers),
@@ -4743,6 +5552,9 @@ mod tests {
             shard_ids: shards.to_vec(),
             shard_buckets: Vec::new(),
             shard_routing: Default::default(),
+            virtual_partition_map: None,
+            write_fence_epoch: 0,
+            last_committed_rebalance: None,
             schema,
             created_at_ms: 1,
             non_filterable_metadata_keys: Vec::new(),
@@ -5274,11 +6086,20 @@ mod tests {
             shard_ids: shards.clone(),
             shard_buckets: Vec::new(),
             shard_routing: Default::default(),
+            virtual_partition_map: None,
+            write_fence_epoch: 0,
+            last_committed_rebalance: None,
             schema,
             created_at_ms: 1,
             non_filterable_metadata_keys: Vec::new(),
             tags: BTreeMap::new(),
         };
+        api.refresh_index_after_rebalance(
+            principal.tenant(),
+            &record.bucket,
+            &record.name,
+            Arc::new(record.clone()),
+        );
         (metadata, blobs, engine, api, principal, record, shards)
     }
 
@@ -6205,11 +7026,20 @@ mod tests {
                 shard_ids: shards.clone(),
                 shard_buckets: Vec::new(),
                 shard_routing: Default::default(),
+                virtual_partition_map: None,
+                write_fence_epoch: 0,
+                last_committed_rebalance: None,
                 schema: schema.clone(),
                 created_at_ms: 1,
                 non_filterable_metadata_keys: Vec::new(),
                 tags: BTreeMap::new(),
             };
+            api.refresh_index_after_rebalance(
+                principal.tenant(),
+                &record.bucket,
+                &record.name,
+                Arc::new(record.clone()),
+            );
             let _ = build_and_publish_global_read_tree(
                 blobs.as_ref(),
                 metadata.as_ref(),
@@ -11999,6 +12829,501 @@ mod tests {
                 "catalog-refresh retry must share the same batch hedge budget (expected 1 launch total): {prom_end}"
             );
             assert_eq!(stage_event_count(&prom_end, "hedge_budget_exhausted"), 1);
+        }
+
+        #[tokio::test]
+        async fn fenced_sharded_entrypoints_reload_authoritative_record_after_cache_eviction() {
+            use crate::{
+                api::ApiConfig,
+                catalog::ObjectCatalog,
+                metadata::object::ObjectMetadata,
+                model::{Document, FORMAT_VERSION, IndexSchema, Metric},
+                storage::ObjectStoreBlob,
+            };
+            use object_store::memory::InMemory;
+            use s3v_catalog::Catalog;
+            use s3v_format::ShardRouting;
+
+            let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+            let metadata = Arc::new(ObjectMetadata::new(store.clone(), "h1-unit", None).unwrap());
+            let catalog = Arc::new(
+                ObjectCatalog::new(store.clone(), "h1-unit", None, metadata.clone()).unwrap(),
+            );
+            let blobs = Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+            let engine = Arc::new(Engine::new(metadata, blobs));
+            let api = Arc::new(
+                Api::new(
+                    engine.clone(),
+                    catalog.clone(),
+                    ApiConfig {
+                        region: "us-east-1".into(),
+                        account_id: "000000000000".into(),
+                        writer_owner: "h1-test-writer".into(),
+                    },
+                )
+                .unwrap(),
+            );
+            let principal = Principal::local("tenant-h1-unit".into()).unwrap();
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 4,
+                metric: Metric::Cosine,
+            };
+            catalog
+                .create_bucket(principal.tenant(), "bkt")
+                .await
+                .unwrap();
+            let v1 = catalog
+                .create_sharded_index_with_virtual_partitions(
+                    principal.tenant(),
+                    "bkt",
+                    "idx",
+                    &schema,
+                    Vec::new(),
+                    4,
+                    32,
+                    ShardRouting::KeyHash,
+                )
+                .await
+                .unwrap();
+            let plan = v1
+                .virtual_partition_map
+                .as_ref()
+                .unwrap()
+                .plan_expand(8)
+                .unwrap();
+            let staged = catalog
+                .prepare_index_rebalance(principal.tenant(), "bkt", "idx", 1, "h1-tok", &plan)
+                .await
+                .unwrap();
+            let cutover = catalog
+                .begin_index_rebalance_cutover(
+                    principal.tenant(),
+                    "bkt",
+                    "idx",
+                    1,
+                    "h1-tok",
+                    staged.pending.executor_epoch,
+                )
+                .await
+                .unwrap();
+            let v2 = catalog
+                .commit_index_rebalance(
+                    principal.tenant(),
+                    "bkt",
+                    "idx",
+                    1,
+                    "h1-tok",
+                    cutover.executor_epoch,
+                )
+                .await
+                .unwrap();
+
+            // Evict both index_cache and fence.authoritative before calling fenced entrypoints with stale v1.
+            api.invalidate_cached_index(principal.tenant(), "bkt", "idx");
+            api.clear_rebalance_fence_key(principal.tenant(), "bkt", "idx");
+
+            let moved_key = (0..500usize)
+                .map(|i| format!("h1-key-{i:04}"))
+                .find(|k| v1.shard_for_key(k) != v2.shard_for_key(k))
+                .expect("expected key whose owner changed in 4 -> 8 expansion");
+            let old_shard_idx = v1.shard_for_key(&moved_key);
+            let new_shard_idx = v2.shard_for_key(&moved_key);
+            let doc = Document {
+                key: moved_key.clone(),
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            };
+
+            write_mutations_sharded(
+                &api,
+                &principal,
+                &v1,
+                "h1-client-write-1",
+                vec![Mutation::Upsert {
+                    document: doc.clone(),
+                }],
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+
+            let old_snap = engine
+                .read(&principal, &v1.shard_ids[old_shard_idx])
+                .await
+                .unwrap();
+            assert!(
+                !old_snap.records.contains_key(&moved_key),
+                "write with stale v1 snapshot after eviction must NOT land on old shard {old_shard_idx}"
+            );
+            let new_snap = engine
+                .read(&principal, &v2.shard_ids[new_shard_idx])
+                .await
+                .unwrap();
+            assert!(
+                new_snap.records.contains_key(&moved_key),
+                "write with stale v1 snapshot after eviction must reload v2 and land on new shard {new_shard_idx}"
+            );
+
+            // Repeat eviction and pass stale v1 to get_vectors_sharded.
+            api.invalidate_cached_index(principal.tenant(), "bkt", "idx");
+            api.clear_rebalance_fence_key(principal.tenant(), "bkt", "idx");
+            let mut stage = VectorReadStage::default();
+            let got = get_vectors_sharded(
+                &api,
+                &principal,
+                &v1,
+                std::slice::from_ref(&moved_key),
+                &mut stage,
+            )
+            .await
+            .unwrap();
+            assert_eq!(got.get(&moved_key).map(|v| &v.document), Some(&doc));
+        }
+
+        #[test]
+        fn m_01_logical_idempotency_receipt_enforces_attempt_and_size_bounds() {
+            let mk_attempt = |version: u64, key_len: usize| LogicalIdempotencyAttempt {
+                map_version: version,
+                chunks: vec![LogicalIdempotencyChunk {
+                    shard_id: IndexId {
+                        tenant: "t".into(),
+                        index: "shard-0".into(),
+                    },
+                    write_id: format!("w-{version}"),
+                    digest: "00".repeat(32),
+                    keys: vec!["k".repeat(key_len)],
+                }],
+            };
+
+            let at_limit = LogicalIdempotencyReceipt {
+                digest: "11".repeat(32),
+                completed: false,
+                attempts: (1..=MAX_LOGICAL_IDEMPOTENCY_ATTEMPTS as u64)
+                    .map(|v| mk_attempt(v, 8))
+                    .collect(),
+            };
+            let encoded = encode_logical_receipt(&at_limit).expect("at-limit receipt encodes");
+            let decoded = decode_logical_receipt(&encoded).expect("at-limit receipt decodes");
+            assert_eq!(decoded.attempts.len(), MAX_LOGICAL_IDEMPOTENCY_ATTEMPTS);
+
+            let too_many_attempts = LogicalIdempotencyReceipt {
+                digest: "11".repeat(32),
+                completed: false,
+                attempts: (1..=(MAX_LOGICAL_IDEMPOTENCY_ATTEMPTS as u64 + 1))
+                    .map(|v| mk_attempt(v, 4))
+                    .collect(),
+            };
+            assert!(matches!(
+                encode_logical_receipt(&too_many_attempts),
+                Err(Error::Invalid(_))
+            ));
+            let too_many_raw = serde_json::to_vec(&too_many_attempts).unwrap();
+            assert!(matches!(
+                decode_logical_receipt(&too_many_raw),
+                Err(Error::Corrupt(_))
+            ));
+
+            let oversized = LogicalIdempotencyReceipt {
+                digest: "11".repeat(32),
+                completed: false,
+                attempts: vec![mk_attempt(1, MAX_LOGICAL_IDEMPOTENCY_RECEIPT_BYTES)],
+            };
+            assert!(matches!(
+                encode_logical_receipt(&oversized),
+                Err(Error::Invalid(_))
+            ));
+            let oversized_raw = vec![b'{'; MAX_LOGICAL_IDEMPOTENCY_RECEIPT_BYTES + 1];
+            assert!(matches!(
+                decode_logical_receipt(&oversized_raw),
+                Err(Error::Corrupt(_))
+            ));
+
+            use std::io::Write;
+            let mut bounded = BoundedVecWriter {
+                buf: Vec::new(),
+                max_bytes: 16,
+            };
+            bounded.write_all(b"0123456789abcdef").unwrap();
+            let err = bounded.write_all(b"x").unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+            assert_eq!(bounded.buf.len(), 16);
+        }
+
+        #[tokio::test]
+        async fn m_02_write_fenced_engine_preserves_capacity_error_direct_and_queued() {
+            use crate::{
+                api::ApiConfig,
+                catalog::ObjectCatalog,
+                engine::EngineLimits,
+                metadata::object::ObjectMetadata,
+                model::{Document, FORMAT_VERSION, IndexSchema, Metric},
+                storage::ObjectStoreBlob,
+            };
+            use object_store::memory::InMemory;
+            use s3v_catalog::Catalog;
+            use std::time::Duration;
+
+            let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+            let metadata = Arc::new(ObjectMetadata::new(store.clone(), "m02-unit", None).unwrap());
+            let catalog = Arc::new(
+                ObjectCatalog::new(store.clone(), "m02-unit", None, metadata.clone()).unwrap(),
+            );
+            let blobs = Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+            let engine = Arc::new(
+                Engine::with_limits(
+                    metadata,
+                    blobs,
+                    EngineLimits {
+                        operations: 1,
+                        cpu_tasks: 1,
+                        background_operations: 1,
+                    },
+                )
+                .unwrap(),
+            );
+            let principal = Principal::local("tenant-m02-unit".into()).unwrap();
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 4,
+                metric: Metric::Cosine,
+            };
+            catalog
+                .create_bucket(principal.tenant(), "bkt")
+                .await
+                .unwrap();
+            let rec = catalog
+                .create_index(principal.tenant(), "bkt", "idx", &schema)
+                .await
+                .unwrap();
+
+            let doc = Document {
+                key: "k-m02".into(),
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            };
+            let make_cfg = || ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "m02-writer".into(),
+            };
+            let direct_api =
+                Arc::new(Api::new(engine.clone(), catalog.clone(), make_cfg()).unwrap());
+            let queued_api = Arc::new(
+                Api::new(engine.clone(), catalog, make_cfg())
+                    .unwrap()
+                    .with_group_commit_queue(Duration::from_millis(1), 64 * 1024),
+            );
+
+            // Hold the sole Engine::operations permit so commit_mutations_inner returns Error::Capacity.
+            let _permit = engine.admit().unwrap();
+            let direct_err = direct_api
+                .write_fenced_engine(
+                    &principal,
+                    &rec.id,
+                    "m02-direct",
+                    vec![Mutation::Upsert {
+                        document: doc.clone(),
+                    }],
+                    Some(64),
+                    false,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(direct_err, Error::Capacity(_)),
+                "direct write_fenced_engine must preserve Error::Capacity, got {direct_err:?}"
+            );
+
+            let queued_err = queued_api
+                .write_fenced_engine(
+                    &principal,
+                    &rec.id,
+                    "m02-queued",
+                    vec![Mutation::Upsert { document: doc }],
+                    Some(64),
+                    false,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(queued_err, Error::Capacity(_)),
+                "queued write_fenced_engine must preserve Error::Capacity, got {queued_err:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn m6_02_sharded_list_vectors_retained_page_capacity_returns_429_with_metrics_and_recovers()
+         {
+            use crate::{
+                catalog::{Catalog, ObjectCatalog},
+                metadata::object::ObjectMetadata,
+            };
+            use serde_json::json;
+
+            let store = Arc::new(InMemory::new());
+            let meta = Arc::new(ObjectMetadata::new(store.clone(), "m6-02", None).unwrap());
+            let blobs = Arc::new(ObjectStoreBlob::new(store.clone()).with_conditional_blobs());
+            let catalog = Arc::new(
+                ObjectCatalog::new(store, "m6-02", None, meta.clone())
+                    .unwrap()
+                    .with_bucket_pool(vec!["p0".into(), "p1".into()]),
+            );
+            let engine = Arc::new(
+                Engine::new(meta, blobs)
+                    .with_decoded_wal_batch_budget(64 * 1024)
+                    .unwrap(),
+            );
+            let api = Arc::new(
+                Api::new(
+                    engine.clone(),
+                    catalog.clone(),
+                    ApiConfig {
+                        region: "us-east-1".into(),
+                        account_id: "000000000000".into(),
+                        writer_owner: "m602-writer".into(),
+                    },
+                )
+                .unwrap(),
+            );
+            let native = NativeApi::new(api.clone());
+            let principal = Principal::local("tenant-m6-02".into()).unwrap();
+            catalog
+                .create_bucket(principal.tenant(), "bkt")
+                .await
+                .unwrap();
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 4,
+                metric: Metric::Cosine,
+            };
+            let ns = crate::api::native::NamespaceRef {
+                namespace: "bkt".into(),
+                index: "idx".into(),
+            };
+            let sharded = native
+                .create_namespace_with_virtual_partitions(
+                    &principal,
+                    &ns,
+                    &schema,
+                    vec!["blob".to_string()],
+                    2,
+                    16,
+                    s3v_format::ShardRouting::KeyHash,
+                )
+                .await
+                .unwrap();
+
+            // `document_charge` applies an 8x metadata multiplier: 1.3 KiB metadata ≈ 10.8 KiB charge.
+            // 3 docs on shard 0 (~32.5 KiB retained) + 1 on shard 1 (~10.9 KiB) fit inside 64 KiB solo,
+            // while holding shard 0's 3-doc page (~32.5 KiB) leaves ~31.5 KiB and rejects ListVectors (429).
+            let shard0_keys: Vec<String> = (0..1000usize)
+                .map(|i| format!("m602-k-{i:04}"))
+                .filter(|k| sharded.shard_for_key(k) == 0)
+                .take(3)
+                .collect();
+            let shard1_keys: Vec<String> = (0..1000usize)
+                .map(|i| format!("m602-k-{i:04}"))
+                .filter(|k| sharded.shard_for_key(k) == 1)
+                .take(1)
+                .collect();
+            let large_pad = "x".repeat(1300);
+            let mut vectors = Vec::new();
+            for key in shard0_keys.iter().chain(shard1_keys.iter()) {
+                vectors.push(json!({
+                    "key": key,
+                    "data": { "float32": [1.0, 0.0, 0.0, 0.0] },
+                    "metadata": { "blob": large_pad },
+                }));
+            }
+            let put_body = serde_json::to_vec(&json!({
+                "vectorBucketName": "bkt",
+                "indexName": "idx",
+                "vectors": vectors,
+            }))
+            .unwrap();
+            let put_resp = api
+                .dispatch_authenticated(&principal, "m602-seed", "PutVectors", &put_body, None)
+                .await;
+            assert_eq!(
+                put_resp.status, 200,
+                "seed PutVectors failed: {}",
+                put_resp.body
+            );
+
+            // Hold shard 0's retained page (~32.5 KiB of the 64 KiB budget) alive across ListVectors.
+            let cut = engine
+                .select_list_snapshot(&principal, &sharded.shard_ids[0])
+                .await
+                .unwrap();
+            let held_page = engine
+                .read_vector_page(&principal, &sharded.shard_ids[0], &cut, "", 3)
+                .await
+                .unwrap();
+            assert_eq!(held_page.len(), 3);
+
+            let list_body = serde_json::to_vec(&json!({
+                "vectorBucketName": "bkt",
+                "indexName": "idx",
+                "maxResults": 10,
+                "returnMetadata": true,
+            }))
+            .unwrap();
+            let rejected = api
+                .dispatch_authenticated(&principal, "m602-list-1", "ListVectors", &list_body, None)
+                .await;
+            assert_eq!(
+                rejected.status, 429,
+                "sharded ListVectors under retained-page capacity exhaustion must return 429: status={} error={:?} body={}",
+                rejected.status, rejected.error_code, rejected.body
+            );
+            assert_eq!(rejected.error_code, Some("TooManyRequestsException"));
+
+            let metrics_text = engine.metrics().render_prometheus_text().unwrap();
+            let metric_at_least_one = |prefix: &str| {
+                metrics_text.lines().any(|line| {
+                    line.strip_prefix(prefix)
+                        .and_then(|rest| rest.trim().parse::<f64>().ok())
+                        .is_some_and(|val| val >= 1.0)
+                })
+            };
+            assert!(
+                metric_at_least_one(
+                    "s3search_operations_total{operation=\"read\",outcome=\"capacity\"}"
+                ),
+                "expected read capacity outcome metric >= 1: {metrics_text}"
+            );
+            assert!(
+                metric_at_least_one(
+                    "s3search_decoded_wal_batch_reservations_total{outcome=\"rejected\"}"
+                ),
+                "expected rejected WAL batch reservation metric >= 1: {metrics_text}"
+            );
+
+            // Releasing the held page restores headroom so retrying ListVectors succeeds.
+            drop(held_page);
+            let retry = api
+                .dispatch_authenticated(&principal, "m602-list-2", "ListVectors", &list_body, None)
+                .await;
+            assert_eq!(
+                retry.status, 200,
+                "ListVectors retry after releasing page must succeed: status={} body={}",
+                retry.status, retry.body
+            );
+            let listed_keys: Vec<&str> = retry.body["vectors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["key"].as_str().unwrap())
+                .collect();
+            assert_eq!(listed_keys.len(), 4);
         }
     }
 }

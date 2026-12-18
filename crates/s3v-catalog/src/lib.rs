@@ -13,7 +13,7 @@ pub use object::{
     TenantBucketPoolResolver,
 };
 use s3v_commit::CommitError;
-pub use s3v_format::ShardRouting;
+pub use s3v_format::{PartitionMove, RebalancePlan, ShardRouting, VirtualPartitionMap};
 use s3v_proto::{FORMAT_VERSION, IndexSchema};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -78,6 +78,16 @@ pub struct BucketRecord {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: BTreeMap<String, String>,
 }
+/// Durable receipt identifying the committed online rebalance operation on [`IndexRecord`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CommittedRebalanceReceipt {
+    pub fencing_token: String,
+    pub from_version: u64,
+    pub to_version: u64,
+    pub executor_epoch: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct IndexRecord {
@@ -90,12 +100,54 @@ pub struct IndexRecord {
     pub shard_buckets: Vec<String>,
     #[serde(default, skip_serializing_if = "ShardRouting::is_default")]
     pub shard_routing: ShardRouting,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_partition_map: Option<VirtualPartitionMap>,
+    #[serde(default)]
+    pub write_fence_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_committed_rebalance: Option<CommittedRebalanceReceipt>,
     pub schema: IndexSchema,
     pub created_at_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub non_filterable_metadata_keys: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: BTreeMap<String, String>,
+}
+
+/// Lifecycle phase for a durable online rebalance control-plane record.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingRebalancePhase {
+    #[default]
+    Staging,
+    CuttingOver,
+    Aborting,
+}
+
+/// Durable control-plane lease for an in-flight online rebalance / shard-split.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PendingRebalance {
+    pub fencing_token: String,
+    pub expected_map_version: u64,
+    pub plan: RebalancePlan,
+    pub staged_shard_ids: Vec<s3v_proto::IndexId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_shard_buckets: Vec<String>,
+    #[serde(default)]
+    pub phase: PendingRebalancePhase,
+    #[serde(default)]
+    pub executor_epoch: u64,
+    #[serde(default)]
+    pub cutover_fence_epoch: u64,
+}
+
+/// Prepared target-shard layout returned when fencing a new online rebalance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebalanceStaging {
+    pub current_record: IndexRecord,
+    pub pending: PendingRebalance,
+    pub target_shards: Vec<s3v_proto::IndexId>,
 }
 
 impl IndexRecord {
@@ -132,6 +184,38 @@ impl IndexRecord {
     /// Returns true when the index distributes records across multiple shards.
     pub fn is_sharded(&self) -> bool {
         self.shard_ids.len() > 1
+    }
+
+    /// Returns true when requests must enter the virtual-partition / fenced routing plane
+    /// (covering multi-shard indexes and single-shard indexes enabled for online virtual-partition splits).
+    pub fn uses_sharded_routing(&self) -> bool {
+        self.is_sharded() || self.virtual_partition_map.is_some()
+    }
+
+    /// Maps `key` to its authoritative physical shard ordinal, honoring any attached
+    /// versioned [`VirtualPartitionMap`] and falling back to modulo routing otherwise.
+    pub fn shard_for_key(&self, key: &str) -> usize {
+        if let Some(map) = &self.virtual_partition_map {
+            map.shard_for_key(key)
+        } else {
+            s3v_format::shard_for_key_with_routing(key, self.shard_count(), self.shard_routing)
+        }
+    }
+
+    /// Validates any attached [`VirtualPartitionMap`] against this record's shard topology
+    /// and routing mode.
+    pub fn validate_virtual_partition_map(&self) -> CatalogResult<()> {
+        let Some(map) = &self.virtual_partition_map else {
+            return Ok(());
+        };
+        map.validate().map_err(CatalogError::Invalid)?;
+        if map.shard_count() != self.shard_count() || map.routing() != self.shard_routing {
+            return Err(CatalogError::Invalid(
+                "virtual_partition_map disagrees with IndexRecord shard_count or shard_routing"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,6 +273,12 @@ pub trait CatalogMetadata: Send + Sync {
         &self,
         id: &s3v_proto::IndexId,
     ) -> Result<s3v_proto::LifecycleView, MetadataError>;
+    async fn fence_rebalance_epoch(
+        &self,
+        id: &s3v_proto::IndexId,
+        base_owner: &str,
+        rebalance_epoch: u64,
+    ) -> Result<(), MetadataError>;
 }
 
 #[async_trait]
@@ -218,6 +308,18 @@ impl CatalogMetadata for s3v_commit::ObjectMetadata {
     ) -> Result<s3v_proto::LifecycleView, MetadataError> {
         self.retired_lifecycle_view(id)
             .await
+            .map_err(|error| Box::new(error) as MetadataError)
+    }
+
+    async fn fence_rebalance_epoch(
+        &self,
+        id: &s3v_proto::IndexId,
+        base_owner: &str,
+        rebalance_epoch: u64,
+    ) -> Result<(), MetadataError> {
+        self.fence_rebalance_epoch(id, base_owner, rebalance_epoch)
+            .await
+            .map(|_| ())
             .map_err(|error| Box::new(error) as MetadataError)
     }
 }
@@ -389,6 +491,72 @@ pub trait Catalog: Send + Sync {
             shard_count,
         )
         .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn create_sharded_index_with_virtual_partitions(
+        &self,
+        _tenant: &str,
+        _bucket: &str,
+        _name: &str,
+        _schema: &IndexSchema,
+        _non_filterable_metadata_keys: Vec<String>,
+        _shard_count: usize,
+        _virtual_partitions: usize,
+        _shard_routing: ShardRouting,
+    ) -> CatalogResult<IndexRecord> {
+        Err(CatalogError::Unsupported)
+    }
+    async fn prepare_index_rebalance(
+        &self,
+        _tenant: &str,
+        _bucket: &str,
+        _name: &str,
+        _expected_map_version: u64,
+        _fencing_token: &str,
+        _plan: &RebalancePlan,
+    ) -> CatalogResult<RebalanceStaging> {
+        Err(CatalogError::Unsupported)
+    }
+    async fn begin_index_rebalance_cutover(
+        &self,
+        _tenant: &str,
+        _bucket: &str,
+        _name: &str,
+        _expected_map_version: u64,
+        _fencing_token: &str,
+        _expected_executor_epoch: u64,
+    ) -> CatalogResult<PendingRebalance> {
+        Err(CatalogError::Unsupported)
+    }
+    async fn commit_index_rebalance(
+        &self,
+        _tenant: &str,
+        _bucket: &str,
+        _name: &str,
+        _expected_map_version: u64,
+        _fencing_token: &str,
+        _expected_executor_epoch: u64,
+    ) -> CatalogResult<IndexRecord> {
+        Err(CatalogError::Unsupported)
+    }
+    async fn abort_index_rebalance(
+        &self,
+        _tenant: &str,
+        _bucket: &str,
+        _name: &str,
+        _expected_map_version: u64,
+        _fencing_token: &str,
+        _expected_executor_epoch: Option<u64>,
+    ) -> CatalogResult<Vec<s3v_proto::IndexId>> {
+        Err(CatalogError::Unsupported)
+    }
+    async fn get_pending_rebalance(
+        &self,
+        _tenant: &str,
+        _bucket: &str,
+        _name: &str,
+    ) -> CatalogResult<Option<PendingRebalance>> {
+        Err(CatalogError::Unsupported)
     }
     async fn put_bucket_policy(
         &self,
@@ -920,6 +1088,9 @@ pub fn inventory_record(record: &IndexRecord, tenant: &str) -> CatalogResult<()>
     if !record.tags.is_empty() {
         validate_tags(&record.tags).map_err(|_| CatalogError::Corrupt)?;
     }
+    record
+        .validate_virtual_partition_map()
+        .map_err(|_| CatalogError::Corrupt)?;
     Ok(())
 }
 

@@ -542,6 +542,7 @@ impl Default for MetricsInner {
             "wait_timeout",
             "pod_queue_full",
             "handoff_wait_full",
+            "engine_capacity",
         ] {
             index_write_rejections.with_label_values(&[reason]);
         }
@@ -2162,6 +2163,12 @@ impl Metrics {
     #[cfg(test)]
     pub(crate) fn encode_for_test(&self) -> Result<Vec<u8>> {
         self.encode()
+    }
+
+    #[doc(hidden)]
+    pub fn render_prometheus_text(&self) -> Result<String> {
+        let bytes = self.encode()?;
+        String::from_utf8(bytes).map_err(|_| Error::Dependency("metrics utf8 error".into()))
     }
 }
 

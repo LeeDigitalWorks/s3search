@@ -94,12 +94,168 @@ pub struct HierarchicalCentroids {
     l1_centers: Vec<Vec<Vec<f64>>>,
 }
 
+struct L0TrainingStage {
+    dimension: usize,
+    metric: Metric,
+    samples_flat: Vec<f64>,
+    l0_flat: Vec<f64>,
+    partitions: Vec<Vec<usize>>,
+    deadline: Instant,
+}
+
 impl HierarchicalCentroids {
     pub fn train(
         schema: &IndexSchema,
         samples: &[Vec<f32>],
         options: HierarchicalTrainingOptions,
     ) -> Result<Self> {
+        let L0TrainingStage {
+            dimension,
+            metric,
+            samples_flat,
+            l0_flat,
+            partitions,
+            deadline,
+        } = Self::train_l0_stage(schema, samples, options)?;
+
+        let mut l0_centers = Vec::new();
+        let mut l1_centers = Vec::new();
+        for (l0_idx, indices) in partitions.into_iter().enumerate() {
+            if indices.is_empty() {
+                continue;
+            }
+            let raw_l0 = Self::checked_l0_center(&l0_flat, l0_idx, dimension)?;
+            let part_count = indices.len();
+            let mut part_flat = Vec::with_capacity(part_count * dimension);
+            for row in indices {
+                part_flat.extend_from_slice(&samples_flat[row * dimension..][..dimension]);
+            }
+            let k1 = options.l1_per_l0.min(part_count).max(1);
+            let l1_seed = options.seed.wrapping_add((l0_idx as u64).wrapping_add(1));
+            let l1_flat = train_level(
+                metric, &part_flat, part_count, dimension, k1, l1_seed, deadline,
+            )?;
+            let sub_partitions = partition_indices(&l1_flat, dimension, &part_flat, part_count, k1);
+            let mut non_empty_l1 = Vec::new();
+            for (l1_idx, sub) in sub_partitions.into_iter().enumerate() {
+                if sub.is_empty() {
+                    continue;
+                }
+                let center = l1_flat[l1_idx * dimension..][..dimension].to_vec();
+                if !center.iter().all(|v| v.is_finite()) {
+                    return Err(Error::Invalid(
+                        "non-finite hierarchical L1 center produced".into(),
+                    ));
+                }
+                non_empty_l1.push(center);
+            }
+            if !non_empty_l1.is_empty() {
+                l0_centers.push(raw_l0.to_vec());
+                l1_centers.push(non_empty_l1);
+            }
+        }
+        if l0_centers.is_empty() {
+            return Err(Error::Invalid(
+                "hierarchical centroid training produced zero partitions".into(),
+            ));
+        }
+        Ok(Self {
+            dimension,
+            metric,
+            l0_centers,
+            l1_centers,
+        })
+    }
+
+    /// Trains only the coarse L0 level without sub-partitioning samples for L1.
+    pub fn train_l0_only(
+        schema: &IndexSchema,
+        samples: &[Vec<f32>],
+        options: HierarchicalTrainingOptions,
+    ) -> Result<Vec<Vec<f64>>> {
+        let L0TrainingStage {
+            dimension,
+            metric: _,
+            samples_flat,
+            l0_flat,
+            partitions,
+            deadline: _,
+        } = Self::train_l0_stage(schema, samples, options)?;
+        drop(samples_flat);
+        let mut l0_centers = Vec::new();
+        for (l0_idx, indices) in partitions.into_iter().enumerate() {
+            if indices.is_empty() {
+                continue;
+            }
+            let raw_l0 = Self::checked_l0_center(&l0_flat, l0_idx, dimension)?;
+            l0_centers.push(raw_l0.to_vec());
+        }
+        if l0_centers.is_empty() {
+            return Err(Error::Invalid(
+                "hierarchical centroid training produced zero partitions".into(),
+            ));
+        }
+        Ok(l0_centers)
+    }
+
+    /// Returns a conservative byte estimate of peak heap allocations retained inside
+    /// `HierarchicalCentroids::train_l0_only` (excluding the input `samples` slice and the final
+    /// `Vec<Vec<f64>>` output returned to the caller).
+    pub fn l0_only_workspace_bytes(
+        sample_count: usize,
+        l0_clusters: usize,
+        dimension: usize,
+    ) -> u64 {
+        if sample_count == 0 || dimension == 0 {
+            return 0;
+        }
+        let k0 = l0_clusters.min(sample_count).max(1);
+        let f64_bytes = std::mem::size_of::<f64>() as u64;
+        let usize_bytes = std::mem::size_of::<usize>() as u64;
+        let samples_flat = (sample_count as u64)
+            .saturating_mul(dimension as u64)
+            .saturating_mul(f64_bytes);
+        let centers_flat = (k0 as u64)
+            .saturating_mul(dimension as u64)
+            .saturating_mul(f64_bytes);
+        let seed_peak =
+            centers_flat.saturating_add((sample_count as u64).saturating_mul(usize_bytes));
+        let train_peak = if k0 == 1 {
+            centers_flat.saturating_add((dimension as u64).saturating_mul(f64_bytes))
+        } else if sample_count > k0 {
+            centers_flat.saturating_add(emeans::train_rows_workspace_bytes(
+                sample_count,
+                k0,
+                dimension,
+            ))
+        } else {
+            centers_flat
+        };
+        let partition_peak = centers_flat
+            .saturating_add((k0 as u64).saturating_mul(std::mem::size_of::<Vec<usize>>() as u64))
+            .saturating_add(
+                (sample_count as u64)
+                    .saturating_mul(2)
+                    .saturating_mul(usize_bytes),
+            );
+        samples_flat.saturating_add(seed_peak.max(train_peak).max(partition_peak))
+    }
+
+    fn checked_l0_center(l0_flat: &[f64], l0_idx: usize, dimension: usize) -> Result<&[f64]> {
+        let raw_l0 = &l0_flat[l0_idx * dimension..][..dimension];
+        if !raw_l0.iter().all(|v| v.is_finite()) {
+            return Err(Error::Invalid(
+                "non-finite hierarchical L0 center produced".into(),
+            ));
+        }
+        Ok(raw_l0)
+    }
+
+    fn train_l0_stage(
+        schema: &IndexSchema,
+        samples: &[Vec<f32>],
+        options: HierarchicalTrainingOptions,
+    ) -> Result<L0TrainingStage> {
         options.validate()?;
         if !(1..=MAX_SCALED_FLAT_DIMENSION).contains(&schema.dimension) {
             return Err(Error::Invalid(
@@ -150,58 +306,13 @@ impl HierarchicalCentroids {
             deadline,
         )?;
         let partitions = partition_indices(&l0_flat, dimension, &samples_flat, samples.len(), k0);
-
-        let mut l0_centers = Vec::new();
-        let mut l1_centers = Vec::new();
-        for (l0_idx, indices) in partitions.into_iter().enumerate() {
-            if indices.is_empty() {
-                continue;
-            }
-            let raw_l0 = &l0_flat[l0_idx * dimension..][..dimension];
-            if !raw_l0.iter().all(|v| v.is_finite()) {
-                return Err(Error::Invalid(
-                    "non-finite hierarchical L0 center produced".into(),
-                ));
-            }
-            let part_count = indices.len();
-            let mut part_flat = Vec::with_capacity(part_count * dimension);
-            for row in indices {
-                part_flat.extend_from_slice(&samples_flat[row * dimension..][..dimension]);
-            }
-            let k1 = options.l1_per_l0.min(part_count).max(1);
-            let l1_seed = options.seed.wrapping_add((l0_idx as u64).wrapping_add(1));
-            let l1_flat = train_level(
-                metric, &part_flat, part_count, dimension, k1, l1_seed, deadline,
-            )?;
-            let sub_partitions = partition_indices(&l1_flat, dimension, &part_flat, part_count, k1);
-            let mut non_empty_l1 = Vec::new();
-            for (l1_idx, sub) in sub_partitions.into_iter().enumerate() {
-                if sub.is_empty() {
-                    continue;
-                }
-                let center = l1_flat[l1_idx * dimension..][..dimension].to_vec();
-                if !center.iter().all(|v| v.is_finite()) {
-                    return Err(Error::Invalid(
-                        "non-finite hierarchical L1 center produced".into(),
-                    ));
-                }
-                non_empty_l1.push(center);
-            }
-            if !non_empty_l1.is_empty() {
-                l0_centers.push(raw_l0.to_vec());
-                l1_centers.push(non_empty_l1);
-            }
-        }
-        if l0_centers.is_empty() {
-            return Err(Error::Invalid(
-                "hierarchical centroid training produced zero partitions".into(),
-            ));
-        }
-        Ok(Self {
+        Ok(L0TrainingStage {
             dimension,
             metric,
-            l0_centers,
-            l1_centers,
+            samples_flat,
+            l0_flat,
+            partitions,
+            deadline,
         })
     }
 
@@ -284,7 +395,7 @@ pub fn rank_centers_with_distances(
         ranked.select_nth_unstable_by(keep, |a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         ranked.truncate(keep);
     }
-    ranked.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     ranked
 }
 
@@ -335,6 +446,7 @@ fn train_level(
     for &row in order.iter().take(k) {
         centers_flat.extend_from_slice(&samples_flat[row * dimension..][..dimension]);
     }
+    drop(order);
     if k == 1 {
         let mut mean = vec![0.0_f64; dimension];
         for chunk in samples_flat.chunks_exact(dimension) {
@@ -666,5 +778,86 @@ mod tests {
         // 10M x 768d float32 (~28.6 GiB): scales cleanly to configured 256 x 128 cap.
         let m10 = base.sized_for_bytes(10_000_000 * 768 * 4);
         assert_eq!((m10.l0_clusters, m10.l1_per_l0), (256, 128));
+    }
+
+    #[test]
+    fn train_l0_only_matches_full_train_l0_centers() {
+        for metric in [Metric::Cosine, Metric::Euclidean] {
+            let schema = IndexSchema {
+                version: 1,
+                dimension: 16,
+                metric,
+            };
+            let dataset = clustered_dataset(16, 8, 12);
+            let options = HierarchicalTrainingOptions {
+                l0_clusters: 8,
+                l1_per_l0: 1,
+                seed: 77,
+                ..Default::default()
+            };
+            let full = HierarchicalCentroids::train(&schema, &dataset, options).unwrap();
+            let l0_only = HierarchicalCentroids::train_l0_only(&schema, &dataset, options).unwrap();
+            assert_eq!(l0_only, full.l0_centers());
+        }
+    }
+
+    #[test]
+    fn l0_only_workspace_bytes_accounts_for_samples_and_four_center_arrays() {
+        assert_eq!(
+            HierarchicalCentroids::l0_only_workspace_bytes(0, 16, 256),
+            0
+        );
+        assert_eq!(HierarchicalCentroids::l0_only_workspace_bytes(16, 4, 0), 0);
+        let ws = HierarchicalCentroids::l0_only_workspace_bytes(576, 256, 4096);
+        let samples_flat = 576 * 4096 * std::mem::size_of::<f64>() as u64;
+        let four_center_arrays = 4 * 256 * 4096 * std::mem::size_of::<f64>() as u64;
+        assert!(
+            ws > samples_flat + four_center_arrays,
+            "workspace {ws} must exceed samples_flat ({samples_flat}) + four center arrays ({four_center_arrays})"
+        );
+    }
+
+    #[test]
+    fn rank_centers_with_distances_is_deterministic_with_exact_capacity_at_257_and_512_centers() {
+        for center_count in [257usize, 512usize] {
+            let dim = 8usize;
+            let mut centers = Vec::with_capacity(center_count);
+            for idx in 0..center_count {
+                let mut c = vec![0.0_f64; dim];
+                // Create deliberate distance ties across distinct centers to exercise tie-breaking.
+                c[idx % dim] = 1.0 + ((idx / (dim * 2)) as f64) * 0.25;
+                centers.push(c);
+            }
+            let query = vec![1.0_f32, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            for metric in [Metric::Cosine, Metric::Euclidean] {
+                for top_k in [1usize, 64usize, center_count] {
+                    let ranked = rank_centers_with_distances(metric, &centers, &query, top_k);
+                    assert_eq!(ranked.len(), top_k);
+                    assert_eq!(
+                        ranked.capacity(),
+                        center_count,
+                        "rank_centers_with_distances must not grow capacity beyond center_count"
+                    );
+
+                    let q_coords = super::safe_query_coordinates(metric, &query);
+                    let mut reference: Vec<(usize, f64)> = centers
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, center)| (idx, super::squared_distance(center, &q_coords)))
+                        .collect();
+                    reference
+                        .sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                    reference.truncate(top_k);
+                    assert_eq!(ranked, reference);
+
+                    let expected_ordinals: Vec<usize> =
+                        ranked.iter().map(|&(idx, _)| idx).collect();
+                    assert_eq!(
+                        rank_centers(metric, &centers, &query, top_k),
+                        expected_ordinals
+                    );
+                }
+            }
+        }
     }
 }

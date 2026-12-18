@@ -129,7 +129,7 @@ pub(super) struct SlotRuntime {
     publications: IndexLocks,
     active_attempts: Mutex<BTreeMap<IndexId, WriterAttempt>>,
     api_claims: Mutex<BTreeMap<IndexId, ApiClaim>>,
-    fenced_claims: Mutex<BTreeMap<(IndexId, String, u64, u64), ApiClaim>>,
+    fenced_claims: Mutex<BTreeMap<(IndexId, String, crate::WriterFenceEpochs, u64), ApiClaim>>,
     discoveries: Mutex<BTreeMap<IndexId, DiscoveryCursor>>,
     published_bases: std::sync::RwLock<HashMap<IndexId, Arc<CachedPublishedBase>>>,
     collapsed_writers: Mutex<HashMap<IndexId, Box<CollapsedWriterState>>>,

@@ -49,6 +49,21 @@ struct ReusedPostingScopes {
     watermarks: BTreeMap<String, u64>,
 }
 
+impl ScaledFlatDirectory {
+    pub(super) fn retained_bytes(&self) -> u64 {
+        let centers_bytes = super::object_ref_vec_bytes(&self.centers);
+        let reused_bytes = self.reused.as_ref().map_or(0, |r| {
+            r.watermarks.iter().fold(0_u64, |acc, (k, _)| {
+                acc.saturating_add(
+                    (k.capacity() as u64)
+                        .saturating_add((size_of::<String>() + size_of::<u64>() + 48) as u64),
+                )
+            })
+        });
+        centers_bytes.saturating_add(reused_bytes)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CompactRerankMode {
     Canonical,

@@ -6,7 +6,10 @@ use super::{
 use crate::{
     Error, Result,
     model::{IndexId, IndexSchema, ObjectRef},
-    query,
+    query::{
+        self,
+        snapshot::{SharedWalBatchBudget, WalBatchReservation},
+    },
     storage::BlobStore,
 };
 use bytes::Bytes;
@@ -22,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const TREE_MANIFEST_VERSION: u32 = 16;
 const TREE_DIR_UPLOAD_WIDTH: usize = 4;
+const TREE_DIR_FETCH_WINDOW: usize = 4;
 const TARGET_DIR_CHUNK_JSON_BYTES: usize = 768 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -202,6 +206,218 @@ pub(super) async fn hydrate_checkpoint_records_only(
     hydrate_checkpoint_with_options(store, checkpoint, false).await
 }
 
+pub(super) async fn hydrate_checkpoint_budgeted(
+    store: &dyn BlobStore,
+    checkpoint: &mut Checkpoint,
+    hydrate_centroids: bool,
+    wal_budget: &SharedWalBatchBudget,
+) -> Result<WalBatchReservation> {
+    let record_refs = checkpoint
+        .record_directory
+        .as_ref()
+        .ok_or_else(|| corrupt("tree manifest missing record_directory"))?;
+    let total_pages: usize = record_refs
+        .iter()
+        .try_fold(0usize, |acc, r| acc.checked_add(r.page_count))
+        .ok_or_else(|| corrupt("tree manifest record page count overflow"))?;
+    let mut retained_res = wal_budget.try_reserve_bytes(0).map_err(Error::from)?;
+    let mut retained_bytes = 0_u64;
+
+    let initial_table_bytes = (total_pages as u64).saturating_mul(
+        (size_of::<ObjectRef>() + size_of::<RecordPageRange>() + size_of::<u64>()) as u64,
+    );
+    super::adjust_wal_reservation(
+        wal_budget,
+        &mut retained_res,
+        &mut retained_bytes,
+        initial_table_bytes,
+    )?;
+    let mut pages = Vec::with_capacity(total_pages);
+    let mut ranges = Vec::with_capacity(total_pages);
+    let mut watermarks = Vec::with_capacity(total_pages);
+
+    let max_window_bytes =
+        ((wal_budget.capacity_bytes() as u64) / 4).clamp(1, MAX_BATCH_BYTES as u64);
+    let mut cursor = 0usize;
+    while cursor < record_refs.len() {
+        let mut window_end = cursor + 1;
+        let mut window_declared = record_refs[cursor].object.bytes;
+        while window_end < record_refs.len() && (window_end - cursor) < TREE_DIR_FETCH_WINDOW {
+            let next_bytes = record_refs[window_end].object.bytes;
+            if window_declared.saturating_add(next_bytes) > max_window_bytes {
+                break;
+            }
+            window_declared = window_declared.saturating_add(next_bytes);
+            window_end += 1;
+        }
+        let window = &record_refs[cursor..window_end];
+        let mut window_res = wal_budget
+            .try_reserve_bytes(window_declared)
+            .map_err(Error::from)?;
+        let tasks: Vec<(usize, usize, &ObjectRef)> = window
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| (0usize, idx, &entry.object))
+            .collect();
+        let mut payloads: Vec<Option<Bytes>> = vec![None; window.len()];
+        for (_, idx, payload) in fetch_refs_bounded(store, tasks).await? {
+            payloads[idx] = Some(payload);
+        }
+        for (entry, maybe_payload) in window.iter().zip(payloads) {
+            let payload = maybe_payload.ok_or_else(|| corrupt("missing record directory chunk"))?;
+            let actual_len = payload.len() as u64;
+            if actual_len > entry.object.bytes {
+                let extra = wal_budget
+                    .try_reserve_bytes(actual_len - entry.object.bytes)
+                    .map_err(Error::from)?;
+                window_res.absorb(extra);
+            }
+            let decode_res = wal_budget
+                .try_reserve_bytes(actual_len.saturating_mul(8))
+                .map_err(Error::from)?;
+            let chunk: RecordDirChunk = decode(&payload)?;
+            drop(payload);
+            if chunk.pages.len() != entry.page_count
+                || chunk.ranges.len() != entry.page_count
+                || chunk.watermarks.len() != entry.page_count
+            {
+                return Err(corrupt("record directory chunk count mismatch"));
+            }
+            let first = chunk
+                .ranges
+                .first()
+                .map(RecordPageRange::first)
+                .ok_or_else(|| corrupt("empty record directory chunk"))?;
+            let last = chunk
+                .ranges
+                .last()
+                .map(RecordPageRange::last)
+                .ok_or_else(|| corrupt("empty record directory chunk"))?;
+            let sum: u64 = chunk
+                .ranges
+                .iter()
+                .try_fold(0_u64, |acc, r| acc.checked_add(r.plaintext_bytes()))
+                .ok_or_else(|| corrupt("record directory plaintext byte sum overflow"))?;
+            if first != entry.first_key || last != entry.last_key || sum != entry.plaintext_bytes {
+                return Err(corrupt("record directory chunk summary mismatch"));
+            }
+            let added_heap: u64 = chunk
+                .pages
+                .iter()
+                .map(super::object_ref_heap_bytes)
+                .sum::<u64>()
+                .saturating_add(
+                    chunk
+                        .ranges
+                        .iter()
+                        .map(super::record_page_range_heap_bytes)
+                        .sum::<u64>(),
+                );
+            let next_retained = retained_bytes.saturating_add(added_heap);
+            super::adjust_wal_reservation(
+                wal_budget,
+                &mut retained_res,
+                &mut retained_bytes,
+                next_retained,
+            )?;
+            pages.extend(chunk.pages);
+            ranges.extend(chunk.ranges);
+            watermarks.extend(chunk.watermarks);
+            drop(decode_res);
+        }
+        drop(window_res);
+        cursor = window_end;
+    }
+
+    checkpoint.records_pages = pages;
+    checkpoint.record_page_ranges = Some(ranges);
+    checkpoint.page_watermarks = Some(watermarks);
+
+    if hydrate_centroids && let Some(centroid_refs) = checkpoint.centroid_directory.as_ref() {
+        let mut clusters: Vec<centroid_blocks::Cluster> = Vec::new();
+        let mut c_cursor = 0usize;
+        while c_cursor < centroid_refs.len() {
+            let mut window_end = c_cursor + 1;
+            let mut window_declared = centroid_refs[c_cursor].bytes;
+            while window_end < centroid_refs.len()
+                && (window_end - c_cursor) < TREE_DIR_FETCH_WINDOW
+            {
+                let next_bytes = centroid_refs[window_end].bytes;
+                if window_declared.saturating_add(next_bytes) > max_window_bytes {
+                    break;
+                }
+                window_declared = window_declared.saturating_add(next_bytes);
+                window_end += 1;
+            }
+            let window = &centroid_refs[c_cursor..window_end];
+            let mut window_res = wal_budget
+                .try_reserve_bytes(window_declared)
+                .map_err(Error::from)?;
+            let tasks: Vec<(usize, usize, &ObjectRef)> = window
+                .iter()
+                .enumerate()
+                .map(|(idx, reference)| (1usize, idx, reference))
+                .collect();
+            let mut payloads: Vec<Option<Bytes>> = vec![None; window.len()];
+            for (_, idx, payload) in fetch_refs_bounded(store, tasks).await? {
+                payloads[idx] = Some(payload);
+            }
+            for (reference, maybe_payload) in window.iter().zip(payloads) {
+                let payload =
+                    maybe_payload.ok_or_else(|| corrupt("missing centroid directory chunk"))?;
+                let actual_len = payload.len() as u64;
+                if actual_len > reference.bytes {
+                    let extra = wal_budget
+                        .try_reserve_bytes(actual_len - reference.bytes)
+                        .map_err(Error::from)?;
+                    window_res.absorb(extra);
+                }
+                let decode_res = wal_budget
+                    .try_reserve_bytes(actual_len.saturating_mul(8))
+                    .map_err(Error::from)?;
+                let chunk: CentroidDirChunk = decode(&payload)?;
+                drop(payload);
+                if chunk.clusters.is_empty() {
+                    return Err(corrupt("empty centroid directory chunk"));
+                }
+                let old_cap = clusters.capacity();
+                let needed_len = clusters.len().saturating_add(chunk.clusters.len());
+                let next_outer_cap = if needed_len > old_cap {
+                    needed_len.max(old_cap.saturating_mul(2))
+                } else {
+                    old_cap
+                };
+                let outer_delta = (next_outer_cap.saturating_sub(old_cap) as u64)
+                    .saturating_mul(size_of::<centroid_blocks::Cluster>() as u64);
+                let clusters_bytes: u64 = chunk
+                    .clusters
+                    .iter()
+                    .map(super::cluster_retained_bytes)
+                    .sum();
+                let next_retained = retained_bytes
+                    .saturating_add(outer_delta)
+                    .saturating_add(clusters_bytes);
+                super::adjust_wal_reservation(
+                    wal_budget,
+                    &mut retained_res,
+                    &mut retained_bytes,
+                    next_retained,
+                )?;
+                if next_outer_cap > old_cap {
+                    clusters.reserve_exact(next_outer_cap - clusters.len());
+                }
+                clusters.extend(chunk.clusters);
+                drop(decode_res);
+            }
+            drop(window_res);
+            c_cursor = window_end;
+        }
+        checkpoint.centroids = Some(clusters);
+    }
+
+    Ok(retained_res)
+}
+
 async fn hydrate_checkpoint_with_options(
     store: &dyn BlobStore,
     checkpoint: &mut Checkpoint,
@@ -262,8 +478,8 @@ async fn hydrate_checkpoint_with_options(
         let sum: u64 = chunk
             .ranges
             .iter()
-            .map(RecordPageRange::plaintext_bytes)
-            .sum();
+            .try_fold(0_u64, |acc, r| acc.checked_add(r.plaintext_bytes()))
+            .ok_or_else(|| corrupt("record directory plaintext byte sum overflow"))?;
         if first != entry.first_key || last != entry.last_key || sum != entry.plaintext_bytes {
             return Err(corrupt("record directory chunk summary mismatch"));
         }

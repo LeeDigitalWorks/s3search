@@ -89,6 +89,19 @@ impl BlobStore for DeleteGuard {
             .cas_put_global_tree_head(key, bytes, expected_etag)
             .await
     }
+
+    async fn read_cas_bytes(&self, key: &str) -> Result<Option<(Bytes, Option<String>)>> {
+        self.inner.read_cas_bytes(key).await
+    }
+
+    async fn cas_put_bytes(
+        &self,
+        key: &str,
+        bytes: Bytes,
+        expected_etag: Option<&str>,
+    ) -> Result<()> {
+        self.inner.cas_put_bytes(key, bytes, expected_etag).await
+    }
 }
 
 pub(crate) fn with_guard(

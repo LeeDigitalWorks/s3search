@@ -657,6 +657,12 @@ where
 struct CompletionMetadata {
     inner: Arc<ObjectMetadata>,
     blocked: std::sync::Mutex<Option<(IndexId, Interference)>>,
+    create_hook: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<IndexId>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
 }
 impl CompletionMetadata {
     fn block(&self, id: IndexId, interference: Interference) {
@@ -666,6 +672,13 @@ impl CompletionMetadata {
         *self.blocked.lock().unwrap() = None;
     }
 }
+fn test_metadata_error(error: Error) -> s3v_catalog::MetadataError {
+    match error {
+        Error::NotFound => Box::new(s3v_catalog::CatalogError::NotFound),
+        Error::Invalid(message) => Box::new(s3v_catalog::CatalogError::Invalid(message)),
+        other => Box::new(other),
+    }
+}
 #[async_trait]
 impl s3v_catalog::CatalogMetadata for CompletionMetadata {
     async fn create_index(
@@ -673,9 +686,14 @@ impl s3v_catalog::CatalogMetadata for CompletionMetadata {
         id: &IndexId,
         schema: &crate::model::IndexSchema,
     ) -> std::result::Result<(), s3v_catalog::MetadataError> {
+        let hook = self.create_hook.lock().unwrap().take();
+        if let Some((entered, release)) = hook {
+            let _ = entered.send(id.clone());
+            let _ = release.await;
+        }
         Metadata::create_index(self.inner.as_ref(), id, schema)
             .await
-            .map_err(|error| Box::new(error) as s3v_catalog::MetadataError)
+            .map_err(test_metadata_error)
     }
     async fn retire_resource(
         &self,
@@ -683,7 +701,7 @@ impl s3v_catalog::CatalogMetadata for CompletionMetadata {
     ) -> std::result::Result<crate::model::ResourceRetirement, s3v_catalog::MetadataError> {
         Metadata::retire_resource(self.inner.as_ref(), id)
             .await
-            .map_err(|error| Box::new(error) as s3v_catalog::MetadataError)
+            .map_err(test_metadata_error)
     }
     async fn retired_lifecycle_view(
         &self,
@@ -704,8 +722,19 @@ impl s3v_catalog::CatalogMetadata for CompletionMetadata {
                 as s3v_catalog::MetadataError),
             None => Metadata::retired_lifecycle_view(self.inner.as_ref(), id)
                 .await
-                .map_err(|error| Box::new(error) as s3v_catalog::MetadataError),
+                .map_err(test_metadata_error),
         }
+    }
+    async fn fence_rebalance_epoch(
+        &self,
+        id: &IndexId,
+        owner: &str,
+        fence_epoch: u64,
+    ) -> std::result::Result<(), s3v_catalog::MetadataError> {
+        Metadata::fence_rebalance_epoch(self.inner.as_ref(), id, owner, fence_epoch)
+            .await
+            .map(|_| ())
+            .map_err(test_metadata_error)
     }
 }
 
@@ -734,6 +763,7 @@ async fn retirement_case(
     let completions = Arc::new(CompletionMetadata {
         inner: metadata.clone(),
         blocked: std::sync::Mutex::new(None),
+        create_hook: std::sync::Mutex::new(None),
     });
     let catalog = Arc::new(
         s3v_catalog::ObjectCatalog::new(
@@ -957,6 +987,138 @@ async fn retirement_worker_fault_does_not_block_an_independent_resource() {
         }
         assert!(retired_ids(composition.catalog.as_ref()).await.is_empty());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn maintenance_closes_and_drains_late_activated_aborted_secondary_shard() {
+    let fixture = Fixture::new("maintenance_late_activated_orphan").await;
+    let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+    let blobs = Arc::new(ObjectStoreBlob::new(fixture.store.clone()));
+    let metadata = Arc::new(
+        ObjectMetadata::new(fixture.store.clone(), &fixture.namespace, None)
+            .unwrap()
+            .with_clock(clock.clone())
+            .with_checkpoint_retention_store(blobs.clone()),
+    );
+    let completions_a = Arc::new(CompletionMetadata {
+        inner: metadata.clone(),
+        blocked: std::sync::Mutex::new(None),
+        create_hook: std::sync::Mutex::new(None),
+    });
+    let completions_b = Arc::new(CompletionMetadata {
+        inner: metadata.clone(),
+        blocked: std::sync::Mutex::new(None),
+        create_hook: std::sync::Mutex::new(None),
+    });
+    let catalog_a = Arc::new(
+        s3v_catalog::ObjectCatalog::new(
+            fixture.store.clone(),
+            &fixture.namespace,
+            None,
+            completions_a.clone(),
+        )
+        .unwrap()
+        .with_clock(clock.clone())
+        .with_bucket_pool((0..8).map(|i| format!("pool-{i}")).collect()),
+    );
+    let catalog_b = Arc::new(
+        s3v_catalog::ObjectCatalog::new(
+            fixture.store.clone(),
+            &fixture.namespace,
+            None,
+            completions_b,
+        )
+        .unwrap()
+        .with_clock(clock)
+        .with_bucket_pool((0..8).map(|i| format!("pool-{i}")).collect()),
+    );
+    let engine = Engine::new(metadata.clone(), blobs);
+    let principal = Principal::local("tenant".into()).unwrap();
+    catalog_a
+        .create_bucket("tenant", "maintenance")
+        .await
+        .unwrap();
+    let index_schema = schema();
+    let v1 = catalog_a
+        .create_sharded_index_with_virtual_partitions(
+            "tenant",
+            "maintenance",
+            "idx",
+            &index_schema,
+            Vec::new(),
+            2,
+            8,
+            s3v_format::ShardRouting::KeyHash,
+        )
+        .await
+        .unwrap();
+    let plan = v1
+        .virtual_partition_map
+        .as_ref()
+        .unwrap()
+        .plan_expand(4)
+        .unwrap();
+
+    // Pause delayed shard activation right before physical creation.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *completions_a.create_hook.lock().unwrap() = Some((entered_tx, release_rx));
+    let prepare_task = tokio::spawn({
+        let catalog_a = Arc::clone(&catalog_a);
+        async move {
+            catalog_a
+                .prepare_index_rebalance("tenant", "maintenance", "idx", 1, "tok-maint", &plan)
+                .await
+        }
+    });
+    let orphan = tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("create_index hook timed out")
+        .unwrap();
+
+    // Abort establishes durable tombstones + secondary receipts; maintenance drains receipts to empty
+    // BEFORE delayed create_index resumes.
+    catalog_b
+        .abort_index_rebalance("tenant", "maintenance", "idx", 1, "tok-maint", None)
+        .await
+        .unwrap();
+    let mut scheduler = MaintenanceScheduler {
+        budget: retirement_budget(8),
+        ..MaintenanceScheduler::default()
+    };
+    let mut retired_before = retired_ids(catalog_b.as_ref()).await;
+    retired_before.sort();
+    assert!(retired_before.contains(&orphan.index));
+
+    for _ in 0..4 {
+        scheduler
+            .maintain_retired(&engine, catalog_b.as_ref(), &principal, &stopped())
+            .await
+            .unwrap();
+    }
+    assert!(
+        retired_ids(catalog_b.as_ref()).await.is_empty(),
+        "maintenance must clear drained secondary shard retirement receipts"
+    );
+
+    // Delayed activation resumes after maintenance finished: tombstone blocks activation permanently.
+    let _ = release_tx.send(());
+    let err = prepare_task.await.unwrap().unwrap_err();
+    assert!(matches!(err, s3v_catalog::CatalogError::Conflict));
+    assert!(
+        Metadata::retired_lifecycle_view(metadata.as_ref(), &orphan)
+            .await
+            .is_ok(),
+        "closed tombstone must block late-activated aborted secondary shard after maintenance"
+    );
+    assert!(matches!(
+        Metadata::claim_writer(metadata.as_ref(), &orphan, "late-writer").await,
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        Metadata::create_index(metadata.as_ref(), &orphan, &index_schema).await,
+        Err(Error::NotFound)
+    ));
 }
 
 #[tokio::test(start_paused = true)]

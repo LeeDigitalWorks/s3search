@@ -49,6 +49,19 @@ impl s3v_catalog::CatalogMetadata for RootMetadata {
             .await
             .map_err(metadata_transport)
     }
+
+    async fn fence_rebalance_epoch(
+        &self,
+        id: &IndexId,
+        base_owner: &str,
+        rebalance_epoch: u64,
+    ) -> std::result::Result<(), s3v_catalog::MetadataError> {
+        self.0
+            .fence_rebalance_epoch(id, base_owner, rebalance_epoch)
+            .await
+            .map(|_| ())
+            .map_err(metadata_transport)
+    }
 }
 
 /// Restore the root error contract at the compatibility boundary. Native
@@ -311,6 +324,120 @@ impl Catalog for ObjectCatalog {
             shard_routing,
         ))
         .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_sharded_index_with_virtual_partitions(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        schema: &IndexSchema,
+        non_filterable_metadata_keys: Vec<String>,
+        shard_count: usize,
+        virtual_partitions: usize,
+        shard_routing: ShardRouting,
+    ) -> CatalogResult<IndexRecord> {
+        adapt(self.inner.create_sharded_index_with_virtual_partitions(
+            tenant,
+            bucket,
+            name,
+            schema,
+            non_filterable_metadata_keys,
+            shard_count,
+            virtual_partitions,
+            shard_routing,
+        ))
+        .await
+    }
+
+    async fn prepare_index_rebalance(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        expected_map_version: u64,
+        fencing_token: &str,
+        plan: &RebalancePlan,
+    ) -> CatalogResult<RebalanceStaging> {
+        adapt(self.inner.prepare_index_rebalance(
+            tenant,
+            bucket,
+            name,
+            expected_map_version,
+            fencing_token,
+            plan,
+        ))
+        .await
+    }
+
+    async fn begin_index_rebalance_cutover(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        expected_map_version: u64,
+        fencing_token: &str,
+        expected_executor_epoch: u64,
+    ) -> CatalogResult<PendingRebalance> {
+        adapt(self.inner.begin_index_rebalance_cutover(
+            tenant,
+            bucket,
+            name,
+            expected_map_version,
+            fencing_token,
+            expected_executor_epoch,
+        ))
+        .await
+    }
+
+    async fn commit_index_rebalance(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        expected_map_version: u64,
+        fencing_token: &str,
+        expected_executor_epoch: u64,
+    ) -> CatalogResult<IndexRecord> {
+        adapt(self.inner.commit_index_rebalance(
+            tenant,
+            bucket,
+            name,
+            expected_map_version,
+            fencing_token,
+            expected_executor_epoch,
+        ))
+        .await
+    }
+
+    async fn abort_index_rebalance(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        expected_map_version: u64,
+        fencing_token: &str,
+        expected_executor_epoch: Option<u64>,
+    ) -> CatalogResult<Vec<IndexId>> {
+        adapt(self.inner.abort_index_rebalance(
+            tenant,
+            bucket,
+            name,
+            expected_map_version,
+            fencing_token,
+            expected_executor_epoch,
+        ))
+        .await
+    }
+
+    async fn get_pending_rebalance(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) -> CatalogResult<Option<PendingRebalance>> {
+        adapt(self.inner.get_pending_rebalance(tenant, bucket, name)).await
     }
 
     async fn put_bucket_policy(

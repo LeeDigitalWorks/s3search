@@ -491,6 +491,17 @@ impl ObjectMetadata {
         self.slots.claim_writer(id, owner).await
     }
 
+    pub async fn claim_writer_for_fence_epochs(
+        &self,
+        id: &IndexId,
+        owner: &str,
+        required: crate::WriterFenceEpochs,
+    ) -> Result<WriterToken> {
+        self.slots
+            .claim_writer_for_fence_epochs(id, owner, required)
+            .await
+    }
+
     pub async fn claim_writer_for_fence_epoch(
         &self,
         id: &IndexId,
@@ -499,6 +510,17 @@ impl ObjectMetadata {
     ) -> Result<WriterToken> {
         self.slots
             .claim_writer_for_fence_epoch(id, owner, fence_epoch)
+            .await
+    }
+
+    pub async fn fence_rebalance_epoch(
+        &self,
+        id: &IndexId,
+        base_owner: &str,
+        rebalance_epoch: u64,
+    ) -> Result<WriterToken> {
+        self.slots
+            .fence_rebalance_epoch(id, base_owner, rebalance_epoch)
             .await
     }
 
@@ -511,6 +533,18 @@ impl ObjectMetadata {
     ) -> Result<WriterToken> {
         self.slots
             .claim_writer_for_lease_fence(id, fence_epoch, lease_owner, lease_epoch)
+            .await
+    }
+
+    pub async fn claim_writer_for_lease_preserve_fences(
+        &self,
+        id: &IndexId,
+        cell_epoch: Option<u64>,
+        lease_owner: &str,
+        lease_epoch: u64,
+    ) -> Result<WriterToken> {
+        self.slots
+            .claim_writer_for_lease_preserve_fences(id, cell_epoch, lease_owner, lease_epoch)
             .await
     }
 

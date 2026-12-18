@@ -261,7 +261,24 @@ mod tests {
                 scoped.len()
             );
             assert_eq!(parse_cell_fence_epoch(&scoped), Some(epoch));
+            let combined =
+                s3v_commit::format_scoped_writer_owner(&max_owner, Some(epoch), Some(u64::MAX))
+                    .unwrap();
+            assert!(
+                combined.len() <= 128,
+                "combined len {} for epoch {epoch}",
+                combined.len()
+            );
+            assert_eq!(parse_cell_fence_epoch(&combined), Some(epoch));
+            assert_eq!(
+                s3v_commit::parse_rebalance_fence_epoch(&combined),
+                Some(u64::MAX)
+            );
         }
+        let max_combined =
+            s3v_commit::format_scoped_writer_owner(&max_owner, Some(u64::MAX), Some(u64::MAX))
+                .unwrap();
+        assert_eq!(max_combined.len(), 128);
 
         let too_long = "a".repeat(MAX_BASE_WRITER_OWNER_LEN + 1);
         assert!(matches!(

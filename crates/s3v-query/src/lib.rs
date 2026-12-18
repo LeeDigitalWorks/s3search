@@ -394,6 +394,48 @@ pub fn replay_borrowed<'a>(
     )
 }
 
+pub(crate) fn replay_borrowed_page_overlay<'a>(
+    snapshot: &Snapshot,
+    batches: impl ExactSizeIterator<Item = &'a WalBatch>,
+    indexed_through: u64,
+    after: &str,
+    mut on_new_key: impl FnMut(&'a str) -> Result<()>,
+) -> Result<BTreeMap<&'a str, Option<(u64, &'a Document)>>> {
+    validate_replay_header(snapshot, indexed_through)?;
+    let mut latest: BTreeMap<&'a str, Option<(u64, &'a Document)>> = BTreeMap::new();
+    visit_validated_wal_batches(
+        &snapshot.schema,
+        snapshot.cursor,
+        &snapshot.wal,
+        batches,
+        indexed_through,
+        validate_original_wal_pair,
+        |sequence, mutation| match mutation {
+            Mutation::Upsert { document } => {
+                let key = document.key.as_str();
+                if key > after {
+                    if !latest.contains_key(key) {
+                        on_new_key(key)?;
+                    }
+                    latest.insert(key, Some((sequence, document)));
+                }
+                Ok(())
+            }
+            Mutation::Delete { key } => {
+                let key_str = key.as_str();
+                if key_str > after {
+                    if !latest.contains_key(key_str) {
+                        on_new_key(key_str)?;
+                    }
+                    latest.insert(key_str, None);
+                }
+                Ok(())
+            }
+        },
+    )?;
+    Ok(latest)
+}
+
 fn validate_checkpoint_records(
     schema: &IndexSchema,
     records: &BTreeMap<String, VersionedDocument>,
@@ -414,13 +456,7 @@ fn validate_checkpoint_records(
     Ok(())
 }
 
-fn replay_batches<'a>(
-    snapshot: &Snapshot,
-    batches: impl ExactSizeIterator<Item = &'a WalBatch>,
-    indexed_through: u64,
-    records: BTreeMap<String, VersionedDocument>,
-    check_pair: impl Fn(&IndexSchema, &WalRef, &WalBatch) -> Result<()>,
-) -> Result<BTreeMap<String, VersionedDocument>> {
+fn validate_replay_header(snapshot: &Snapshot, indexed_through: u64) -> Result<()> {
     validate_schema(&snapshot.schema).map_err(|_| corrupt("invalid snapshot schema"))?;
     if snapshot.wal_floor > indexed_through || indexed_through > snapshot.cursor {
         return Err(corrupt("checkpoint outside retained snapshot range"));
@@ -434,6 +470,17 @@ fn replay_batches<'a>(
     {
         return Err(corrupt("compacted replay requires its selected checkpoint"));
     }
+    Ok(())
+}
+
+fn replay_batches<'a>(
+    snapshot: &Snapshot,
+    batches: impl ExactSizeIterator<Item = &'a WalBatch>,
+    indexed_through: u64,
+    records: BTreeMap<String, VersionedDocument>,
+    check_pair: impl Fn(&IndexSchema, &WalRef, &WalBatch) -> Result<()>,
+) -> Result<BTreeMap<String, VersionedDocument>> {
+    validate_replay_header(snapshot, indexed_through)?;
     validate_checkpoint_records(&snapshot.schema, &records, indexed_through)?;
     replay_selected_refs(
         &snapshot.schema,
@@ -446,17 +493,15 @@ fn replay_batches<'a>(
     )
 }
 
-// The caller has validated the full selection. Initial records are either the
-// validated checkpoint or a completed replay for the exact immutable prefix.
-fn replay_selected_refs<'a>(
+fn visit_validated_wal_batches<'a>(
     schema: &IndexSchema,
     cursor: u64,
     refs: &[WalRef],
     batches: impl ExactSizeIterator<Item = &'a WalBatch>,
     indexed_through: u64,
-    mut records: BTreeMap<String, VersionedDocument>,
     check_pair: impl Fn(&IndexSchema, &WalRef, &WalBatch) -> Result<()>,
-) -> Result<BTreeMap<String, VersionedDocument>> {
+    mut on_mutation: impl FnMut(u64, &'a Mutation) -> Result<()>,
+) -> Result<()> {
     if refs.len() != batches.len() || batches.len() > MAX_WAL_BATCHES {
         return Err(corrupt("snapshot WAL membership mismatch"));
     }
@@ -495,6 +540,34 @@ fn replay_selected_refs<'a>(
         }
         for mutation in &batch.mutations {
             sequence += 1;
+            on_mutation(sequence, mutation)?;
+        }
+    }
+    if sequence != cursor {
+        return Err(corrupt("WAL does not reach snapshot cursor"));
+    }
+    Ok(())
+}
+
+// The caller has validated the full selection. Initial records are either the
+// validated checkpoint or a completed replay for the exact immutable prefix.
+fn replay_selected_refs<'a>(
+    schema: &IndexSchema,
+    cursor: u64,
+    refs: &[WalRef],
+    batches: impl ExactSizeIterator<Item = &'a WalBatch>,
+    indexed_through: u64,
+    mut records: BTreeMap<String, VersionedDocument>,
+    check_pair: impl Fn(&IndexSchema, &WalRef, &WalBatch) -> Result<()>,
+) -> Result<BTreeMap<String, VersionedDocument>> {
+    visit_validated_wal_batches(
+        schema,
+        cursor,
+        refs,
+        batches,
+        indexed_through,
+        check_pair,
+        |sequence, mutation| {
             match mutation {
                 Mutation::Upsert { document } => {
                     records.insert(
@@ -509,11 +582,9 @@ fn replay_selected_refs<'a>(
                     records.remove(key);
                 }
             }
-        }
-    }
-    if sequence != cursor {
-        return Err(corrupt("WAL does not reach snapshot cursor"));
-    }
+            Ok(())
+        },
+    )?;
     Ok(records)
 }
 
@@ -953,6 +1024,9 @@ fn rank_records<'a>(
         if key != &record.document.key {
             return Err(corrupt("record key mismatch"));
         }
+        if !crate::snapshot::shard_owns_key(key.as_str()) {
+            continue;
+        }
         if filter.is_some_and(|f| !matches(f, &record.document.metadata)) {
             continue;
         }
@@ -1184,6 +1258,9 @@ fn score_prevalidated_and_overlay_tagged_core<'a, T>(
             let mut cosine_batch = CosineBatch4::new();
             for item in prevalidated {
                 let (cand, tag) = item?;
+                if !crate::snapshot::shard_owns_key(cand.key) {
+                    continue;
+                }
                 if let Some(inv_norm) = cand.inv_norm {
                     cosine_batch.push(
                         cand.key,
@@ -1205,6 +1282,9 @@ fn score_prevalidated_and_overlay_tagged_core<'a, T>(
             let mut euclidean_batch = EuclideanBatch4::new();
             for item in prevalidated {
                 let (cand, tag) = item?;
+                if !crate::snapshot::shard_owns_key(cand.key) {
+                    continue;
+                }
                 euclidean_batch.push(
                     cand.key,
                     cand.vector,
@@ -1222,6 +1302,9 @@ fn score_prevalidated_and_overlay_tagged_core<'a, T>(
         validate_document(schema, &record.document).map_err(|_| corrupt("invalid query record"))?;
         if key != &record.document.key {
             return Err(corrupt("record key mismatch"));
+        }
+        if !crate::snapshot::shard_owns_key(key.as_str()) {
+            continue;
         }
         if filter.is_some_and(|f| !matches(f, &record.document.metadata)) {
             continue;
@@ -1471,7 +1554,9 @@ pub(crate) fn rank_prevalidated_centroid_page<'a>(
         };
         let mut cosine_batch = CosineBatch4::new();
         for (idx, record) in records.iter().enumerate() {
-            if !skip_empty && skip_keys.contains(&record.document.key) {
+            if (!skip_empty && skip_keys.contains(&record.document.key))
+                || !crate::snapshot::shard_owns_key(record.document.key.as_str())
+            {
                 continue;
             }
             if filter.is_some_and(|f| !matches(f, &record.document.metadata)) {
@@ -1504,6 +1589,9 @@ pub(crate) fn rank_prevalidated_centroid_page<'a>(
                 // Fail closed even when a corrupt record would be excluded by the filter.
                 validate_document(schema, &record.document)
                     .map_err(|_| corrupt("invalid query record"))?;
+            }
+            if !crate::snapshot::shard_owns_key(key.as_str()) {
+                continue;
             }
             if filter.is_some_and(|f| !matches(f, &record.document.metadata)) {
                 continue;

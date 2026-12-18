@@ -587,3 +587,33 @@ async fn cold_collapsed_snapshots_bound_speculative_slot_probes_under_tight_io_b
         }
     }
 }
+
+#[test]
+fn state_claim_rejects_unscoped_or_regressed_fence_epochs() {
+    let id = IndexId {
+        tenant: "tenant-state".into(),
+        index: "idx".into(),
+    };
+    let schema = IndexSchema {
+        version: s3v_proto::FORMAT_VERSION,
+        dimension: 4,
+        metric: s3v_proto::Metric::Cosine,
+    };
+    let mut state = crate::IndexState::new(schema, true);
+    let cf2 = crate::format_scoped_writer_owner("w-init", Some(2), None).unwrap();
+    state.claim_writer_for_fence_epoch(&id, &cf2, 2).unwrap();
+    state.fence_rebalance_epoch(&id, "w-rebal", 3).unwrap();
+
+    assert!(matches!(
+        state.claim_writer(&id, "unscoped-owner"),
+        Err(crate::CommitError::Fenced)
+    ));
+    assert!(matches!(
+        state.ensure_api_writer(&id, "cf2__rf1__stale"),
+        Err(crate::CommitError::Fenced)
+    ));
+    assert!(matches!(
+        state.claim("cf1__rf3__stale"),
+        Err(crate::CommitError::Fenced)
+    ));
+}

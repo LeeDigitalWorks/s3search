@@ -777,7 +777,7 @@ async fn duplicate_postings_split_deterministically_across_publications() {
         .dispatch(&cut.principal, "QueryVectors", &body)
         .await;
     assert!(unavailable.reached.load(Ordering::SeqCst));
-    assert_eq!(rejected.status, 503, "{}", rejected.body);
+    assert_eq!(rejected.status, 429, "{}", rejected.body);
     assert!(rejected.body.get("vectors").is_none());
     eprintln!(
         "skew rows={ROWS} identical={duplicates} physical_pages={pages} hot_group_pages={} max_page_bytes={largest_page} max_object_bytes={largest_object}",

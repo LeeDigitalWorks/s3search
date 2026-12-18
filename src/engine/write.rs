@@ -353,6 +353,7 @@ impl Engine {
         self.metadata.slot_commit_accounting() != crate::metadata::SlotCommitAccounting::Unavailable
     }
 
+    #[cfg(test)]
     pub(crate) async fn resolve_publication_writer<'a>(
         &'a self,
         principal: &Principal,
@@ -360,26 +361,44 @@ impl Engine {
         owner: &str,
         predecessor: Option<&WriterToken>,
     ) -> Result<PublicationWriter<'a>> {
+        self.resolve_publication_writer_with_fence(principal, id, owner, predecessor, None)
+            .await
+    }
+
+    pub(crate) async fn resolve_publication_writer_with_fence<'a>(
+        &'a self,
+        principal: &Principal,
+        id: &'a IndexId,
+        owner: &str,
+        predecessor: Option<&WriterToken>,
+        min_fence_epoch: Option<u64>,
+    ) -> Result<PublicationWriter<'a>> {
         principal.authorize(id)?;
-        let required_fence_epoch = self.resolve_cell_write_fence(&id.tenant)?;
+        let cell_epoch = self.resolve_cell_write_fence(&id.tenant)?;
+        let rebalance_epoch = min_fence_epoch.filter(|&epoch| epoch > 0);
+        let required = s3v_commit::WriterFenceEpochs {
+            cell: cell_epoch.unwrap_or(0),
+            rebalance: rebalance_epoch.unwrap_or(0),
+        };
         query::validate_request_id(owner)?;
         let observation = self.metrics.start(crate::metrics::Operation::ClaimWriter);
         let result = async {
             let _permit = self.admit()?;
             tokio::time::timeout(Duration::from_secs(30), async {
-                let effective_owner: std::borrow::Cow<'_, str> =
-                    if let Some(fence_epoch) = required_fence_epoch {
-                        std::borrow::Cow::Owned(crate::cell_placement::fenced_writer_owner(
-                            owner,
-                            fence_epoch,
-                        )?)
-                    } else {
-                        std::borrow::Cow::Borrowed(owner)
-                    };
-                if let (Some(prior), Some(fence_epoch)) = (predecessor, required_fence_epoch) {
-                    let prior_fence =
-                        crate::cell_placement::parse_cell_fence_epoch(&prior.owner).unwrap_or(0);
-                    if prior_fence > fence_epoch {
+                let effective_owner: std::borrow::Cow<'_, str> = if required.is_fenced() {
+                    std::borrow::Cow::Owned(s3v_commit::format_scoped_writer_owner(
+                        owner,
+                        cell_epoch,
+                        rebalance_epoch,
+                    )?)
+                } else {
+                    std::borrow::Cow::Borrowed(owner)
+                };
+                if let Some(prior) = predecessor {
+                    let prior_epochs = s3v_commit::parse_writer_fence_epochs(&prior.owner);
+                    if prior_epochs.cell > required.cell
+                        || prior_epochs.rebalance > required.rebalance
+                    {
                         return Err(Error::Fenced);
                     }
                 }
@@ -397,24 +416,27 @@ impl Engine {
                                 .assigned_api_writer(id, prior, &effective_owner)
                                 .await?
                         }
-                        None => match required_fence_epoch {
-                            Some(fence_epoch) => {
+                        None => {
+                            if required.is_fenced() {
                                 self.metadata
-                                    .claim_writer_for_fence_epoch(id, &effective_owner, fence_epoch)
+                                    .claim_writer_for_fence_epochs(id, &effective_owner, required)
                                     .await?
-                            }
-                            None => {
+                            } else {
                                 self.metadata
                                     .ensure_api_writer(id, &effective_owner)
                                     .await?
                             }
-                        },
+                        }
                     };
                     (writer, None)
                 };
-                if let Some(fence_epoch) = required_fence_epoch
-                    && crate::cell_placement::parse_cell_fence_epoch(&writer.owner).unwrap_or(0)
-                        < fence_epoch
+                let actual_epochs = s3v_commit::parse_writer_fence_epochs(&writer.owner);
+                if actual_epochs.regresses_below(required) {
+                    return Err(Error::Fenced);
+                }
+                if self
+                    .resolve_cell_write_fence(&id.tenant)?
+                    .is_some_and(|latest_cell| latest_cell > actual_epochs.cell)
                 {
                     return Err(Error::Fenced);
                 }
@@ -431,6 +453,23 @@ impl Engine {
         .await;
         observation.finish(&result);
         result
+    }
+
+    pub(crate) async fn claim_rebalance_fence_epoch(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        owner: &str,
+        fence_epoch: u64,
+    ) -> Result<()> {
+        if fence_epoch == 0 {
+            return Err(Error::Invalid(
+                "rebalance fence epoch must be positive".into(),
+            ));
+        }
+        self.resolve_publication_writer_with_fence(principal, id, owner, None, Some(fence_epoch))
+            .await
+            .map(|_| ())
     }
 
     #[allow(clippy::too_many_arguments)]

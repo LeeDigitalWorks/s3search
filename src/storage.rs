@@ -152,6 +152,25 @@ pub trait BlobStore: Send + Sync {
     ) -> Result<ObjectRef> {
         self.put(key, bytes).await
     }
+
+    /// Reads a CAS-managed scoped control object (`v1/tenants/{t}/indexes/{i}/...`) plus its ETag.
+    async fn read_cas_bytes(&self, _key: &str) -> Result<Option<(Bytes, Option<String>)>> {
+        Err(Error::Unsupported(
+            "conditional CAS read is unsupported by this BlobStore",
+        ))
+    }
+
+    /// Atomically publishes `bytes` to a scoped control object using ETag compare-and-swap.
+    async fn cas_put_bytes(
+        &self,
+        _key: &str,
+        _bytes: Bytes,
+        _expected_etag: Option<&str>,
+    ) -> Result<()> {
+        Err(Error::Unsupported(
+            "conditional CAS write is unsupported by this BlobStore",
+        ))
+    }
 }
 
 /// Root-error adapter for the actual object-core implementation. It performs no raw object I/O.
@@ -455,49 +474,13 @@ impl BlobStore for ObjectStoreBlob {
     }
 
     async fn read_global_tree_head(&self, key: &str) -> Result<Option<(Bytes, Option<String>)>> {
-        use object_store::ObjectStoreExt as _;
         s3v_format::layout::validate_global_read_tree_key(key).map_err(Error::from)?;
         if !key.ends_with("/head") {
             return Err(Error::Invalid(
                 "global read tree head read requires a /head key".into(),
             ));
         }
-        let path = checked_path(key)?;
-        let backend = self.read_backend();
-        let timeout = self.inner.operation_timeout();
-        let response = match tokio::time::timeout(timeout, backend.get(&path)).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(object_store::Error::NotFound { .. })) => return Ok(None),
-            Ok(Err(error)) => {
-                return Err(Error::Dependency(format!(
-                    "global read tree head get failed: {error}"
-                )));
-            }
-            Err(_) => {
-                return Err(Error::Dependency(
-                    "global read tree head get timed out".into(),
-                ));
-            }
-        };
-        let etag = response.meta.e_tag.clone();
-        let encoded = tokio::time::timeout(timeout, response.bytes())
-            .await
-            .map_err(|_| Error::Dependency("global read tree head body timed out".into()))?
-            .map_err(|error| {
-                Error::Dependency(format!("global read tree head body failed: {error}"))
-            })?;
-        if encoded.len() > MAX_OBJECT_BYTES {
-            return Err(Error::Corrupt(
-                "global read tree head exceeds maximum object bytes".into(),
-            ));
-        }
-        let payload = if let Some(cipher) = self.inner.inventory_cipher() {
-            let context = s3v_format::layout::encryption_context(key)?;
-            cipher.decrypt(&context, encoded).await?
-        } else {
-            decode_envelope(encoded)?
-        };
-        Ok(Some((payload, etag)))
+        self.read_cas_object_inner(key).await
     }
 
     async fn cas_put_global_tree_head(
@@ -512,6 +495,102 @@ impl BlobStore for ObjectStoreBlob {
                 "global read tree CAS requires a /head key".into(),
             ));
         }
+        self.cas_put_object_inner(key, bytes, expected_etag).await
+    }
+
+    async fn read_cas_bytes(&self, key: &str) -> Result<Option<(Bytes, Option<String>)>> {
+        s3v_format::layout::encryption_context(key).map_err(Error::from)?;
+        self.read_cas_object_inner(key).await
+    }
+
+    async fn cas_put_bytes(
+        &self,
+        key: &str,
+        bytes: Bytes,
+        expected_etag: Option<&str>,
+    ) -> Result<()> {
+        s3v_format::layout::encryption_context(key).map_err(Error::from)?;
+        self.cas_put_object_inner(key, bytes, expected_etag)
+            .await
+            .map(|_| ())
+    }
+}
+
+impl ObjectStoreBlob {
+    async fn read_cas_object_inner(&self, key: &str) -> Result<Option<(Bytes, Option<String>)>> {
+        use object_store::ObjectStoreExt as _;
+        let path = checked_path(key)?;
+        let backend = self.read_backend();
+        let timeout = self.inner.operation_timeout();
+        let response = match tokio::time::timeout(timeout, backend.get(&path)).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(object_store::Error::NotFound { .. })) => return Ok(None),
+            Ok(Err(error)) => {
+                return Err(Error::Dependency(format!(
+                    "conditional object get failed: {error}"
+                )));
+            }
+            Err(_) => {
+                return Err(Error::Dependency("conditional object get timed out".into()));
+            }
+        };
+        let declared_len = usize::try_from(response.meta.size)
+            .ok()
+            .filter(|&size| size <= MAX_OBJECT_BYTES)
+            .ok_or_else(|| {
+                Error::Corrupt("conditional object exceeds maximum object bytes".into())
+            })?;
+        let etag = response.meta.e_tag.clone().map(|tag| {
+            if self.uses_spaces_etags() {
+                tag.strip_prefix('"')
+                    .and_then(|t| t.strip_suffix('"'))
+                    .unwrap_or(&tag)
+                    .to_owned()
+            } else {
+                tag
+            }
+        });
+        let encoded = {
+            use futures::TryStreamExt as _;
+            let mut data = bytes::BytesMut::with_capacity(declared_len);
+            let mut stream = response.into_stream();
+            tokio::time::timeout(timeout, async {
+                while let Some(chunk) = stream.try_next().await.map_err(|error| {
+                    Error::Dependency(format!("conditional object body failed: {error}"))
+                })? {
+                    if chunk.len() > MAX_OBJECT_BYTES.saturating_sub(data.len())
+                        || chunk.len() > declared_len.saturating_sub(data.len())
+                    {
+                        return Err(Error::Corrupt(
+                            "conditional object exceeds maximum object bytes".into(),
+                        ));
+                    }
+                    data.extend_from_slice(&chunk);
+                }
+                Ok::<_, Error>(())
+            })
+            .await
+            .map_err(|_| Error::Dependency("conditional object body timed out".into()))??;
+            if data.len() != declared_len {
+                return Err(Error::Corrupt("truncated conditional object body".into()));
+            }
+            data.freeze()
+        };
+        let payload = if let Some(cipher) = self.inner.inventory_cipher() {
+            let context = s3v_format::layout::encryption_context(key)?;
+            cipher.decrypt(&context, encoded).await?
+        } else {
+            decode_envelope(encoded)?
+        };
+        Ok(Some((payload, etag)))
+    }
+
+    async fn cas_put_object_inner(
+        &self,
+        key: &str,
+        bytes: Bytes,
+        expected_etag: Option<&str>,
+    ) -> Result<ObjectRef> {
         let path = checked_path(key)?;
         let encoded = if let Some(cipher) = self.inner.inventory_cipher() {
             let context = s3v_format::layout::encryption_context(key)?;
@@ -521,7 +600,7 @@ impl BlobStore for ObjectStoreBlob {
         };
         if encoded.len() > MAX_OBJECT_BYTES {
             return Err(Error::Capacity(
-                "global read tree head exceeds maximum object bytes".into(),
+                "conditional object exceeds maximum object bytes".into(),
             ));
         }
         let mode = match expected_etag {
@@ -553,7 +632,7 @@ impl BlobStore for ObjectStoreBlob {
                 | object_store::Error::Precondition { .. },
             )) => Err(Error::GenerationConflict),
             Ok(Err(error)) => Err(Error::Dependency(format!(
-                "global read tree head CAS put failed: {error}"
+                "conditional object CAS put failed: {error}"
             ))),
             Err(_) => Err(Error::UnknownOutcome),
         }
@@ -574,4 +653,259 @@ pub fn encode_envelope(payload: &[u8]) -> Result<Bytes> {
 
 pub fn decode_envelope(encoded: Bytes) -> Result<Bytes> {
     s3v_format::layout::decode_envelope(encoded).map_err(Error::from)
+}
+
+#[cfg(test)]
+mod cas_storage_contract_tests {
+    use super::*;
+    use crate::metadata::memory::MemoryMetadata;
+    use futures::stream::BoxStream;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload,
+        ObjectMeta, PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Barrier;
+
+    struct DefaultCasBlob;
+
+    #[async_trait]
+    impl BlobStore for DefaultCasBlob {
+        async fn put(&self, _key: &str, _bytes: Bytes) -> Result<ObjectRef> {
+            unreachable!("default CAS path must fail closed before put")
+        }
+
+        async fn get(&self, _reference: &ObjectRef) -> Result<Bytes> {
+            unreachable!()
+        }
+
+        async fn prepare_put(&self, _key: &str, _payload: Bytes) -> Result<PreparedBlob> {
+            unreachable!()
+        }
+
+        async fn put_prepared(&self, _prepared: PreparedBlob) -> Result<ObjectRef> {
+            unreachable!()
+        }
+
+        async fn delete(&self, _id: &IndexId, _reference: &ObjectRef) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[derive(Debug)]
+    struct SyntheticCasReadStore {
+        claimed_size: u64,
+        chunk: Bytes,
+        polled: Arc<AtomicBool>,
+    }
+
+    impl std::fmt::Display for SyntheticCasReadStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("synthetic-cas-read-store")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for SyntheticCasReadStore {
+        async fn put_opts(
+            &self,
+            _location: &Path,
+            _payload: PutPayload,
+            _options: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            unreachable!()
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            _location: &Path,
+            _options: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            unreachable!()
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            _options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            let len = usize::try_from(self.claimed_size).unwrap_or(usize::MAX);
+            let meta = ObjectMeta {
+                location: location.clone(),
+                last_modified: Default::default(),
+                size: self.claimed_size,
+                e_tag: Some("etag-0".into()),
+                version: None,
+            };
+            let chunk = self.chunk.clone();
+            let polled = Arc::clone(&self.polled);
+            let stream = futures::stream::once(async move {
+                polled.store(true, Ordering::SeqCst);
+                Ok(chunk)
+            });
+            Ok(GetResult {
+                payload: GetResultPayload::Stream(Box::pin(stream)),
+                meta,
+                range: 0..(len as u64),
+                attributes: Default::default(),
+                extensions: Default::default(),
+            })
+        }
+
+        fn delete_stream(
+            &self,
+            _locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            unreachable!()
+        }
+
+        fn list(
+            &self,
+            _prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            unreachable!()
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            _prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            unreachable!()
+        }
+
+        async fn copy_opts(
+            &self,
+            _from: &Path,
+            _to: &Path,
+            _options: CopyOptions,
+        ) -> object_store::Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn cas_storage_contract_and_bounds() {
+        // 1. Default BlobStore impl must fail closed instead of faking None/unconditional put.
+        let default_blob = DefaultCasBlob;
+        let key = "v1/tenants/tenant-cas/indexes/idx-0/rebalance-idempotency/req-1";
+        assert!(matches!(
+            default_blob.read_cas_bytes(key).await,
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            default_blob
+                .cas_put_bytes(key, Bytes::from_static(b"{}"), None)
+                .await,
+            Err(Error::Unsupported(_))
+        ));
+
+        // 2. Concurrent CAS create and update races through DeleteGuard preserve single winner + ETag.
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let raw_blob: Arc<dyn BlobStore> =
+            Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+        let meta: Arc<dyn crate::metadata::Metadata> = Arc::new(MemoryMetadata::default());
+        let guarded = deletion_guard::with_guard(&meta, raw_blob);
+
+        let barrier_create = Arc::new(Barrier::new(2));
+        let (r1, r2) = tokio::join!(
+            {
+                let g = Arc::clone(&guarded);
+                let b = Arc::clone(&barrier_create);
+                async move {
+                    b.wait().await;
+                    g.cas_put_bytes(key, Bytes::from_static(b"v1-a"), None)
+                        .await
+                }
+            },
+            {
+                let g = Arc::clone(&guarded);
+                let b = Arc::clone(&barrier_create);
+                async move {
+                    b.wait().await;
+                    g.cas_put_bytes(key, Bytes::from_static(b"v1-b"), None)
+                        .await
+                }
+            }
+        );
+        let create_ok = [r1.is_ok(), r2.is_ok()]
+            .into_iter()
+            .filter(|&ok| ok)
+            .count();
+        let create_conflict = [r1, r2]
+            .into_iter()
+            .filter(|r| matches!(r, Err(Error::GenerationConflict)))
+            .count();
+        assert_eq!(create_ok, 1);
+        assert_eq!(create_conflict, 1);
+
+        let (val, etag) = guarded.read_cas_bytes(key).await.unwrap().unwrap();
+        let etag = etag.expect("InMemory CAS read must return etag");
+        assert!(val == Bytes::from_static(b"v1-a") || val == Bytes::from_static(b"v1-b"));
+
+        let barrier_upd = Arc::new(Barrier::new(2));
+        let (u1, u2) = tokio::join!(
+            {
+                let g = Arc::clone(&guarded);
+                let b = Arc::clone(&barrier_upd);
+                let t = etag.clone();
+                async move {
+                    b.wait().await;
+                    g.cas_put_bytes(key, Bytes::from_static(b"v2-a"), Some(&t))
+                        .await
+                }
+            },
+            {
+                let g = Arc::clone(&guarded);
+                let b = Arc::clone(&barrier_upd);
+                let t = etag.clone();
+                async move {
+                    b.wait().await;
+                    g.cas_put_bytes(key, Bytes::from_static(b"v2-b"), Some(&t))
+                        .await
+                }
+            }
+        );
+        assert_eq!(
+            [u1.is_ok(), u2.is_ok()]
+                .into_iter()
+                .filter(|&ok| ok)
+                .count(),
+            1
+        );
+        assert_eq!(
+            [u1, u2]
+                .into_iter()
+                .filter(|r| matches!(r, Err(Error::GenerationConflict)))
+                .count(),
+            1
+        );
+
+        // 3. Oversized declared size is rejected BEFORE polling stream; mismatch chunk exceeds declared.
+        let polled_oversized = Arc::new(AtomicBool::new(false));
+        let oversized_blob = ObjectStoreBlob::new(Arc::new(SyntheticCasReadStore {
+            claimed_size: (MAX_OBJECT_BYTES + 1) as u64,
+            chunk: Bytes::from_static(b"never-polled"),
+            polled: Arc::clone(&polled_oversized),
+        }));
+        assert!(matches!(
+            oversized_blob.read_cas_bytes(key).await,
+            Err(Error::Corrupt(_))
+        ));
+        assert!(
+            !polled_oversized.load(Ordering::SeqCst),
+            "oversized CAS object must be rejected before polling body stream"
+        );
+
+        let polled_overflow = Arc::new(AtomicBool::new(false));
+        let overflow_blob = ObjectStoreBlob::new(Arc::new(SyntheticCasReadStore {
+            claimed_size: 4,
+            chunk: Bytes::from_static(b"excessive-payload-bytes"),
+            polled: Arc::clone(&polled_overflow),
+        }));
+        assert!(matches!(
+            overflow_blob.read_cas_bytes(key).await,
+            Err(Error::Corrupt(_))
+        ));
+        assert!(polled_overflow.load(Ordering::SeqCst));
+    }
 }

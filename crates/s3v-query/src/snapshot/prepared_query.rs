@@ -184,12 +184,35 @@ impl PreparedVectorQuery {
     }
 }
 
+/// Per-shard virtual-partition key ownership predicate scoped across async and blocking
+/// search execution so donor shards never admit moved/unowned keys into shard-local top-k.
+#[derive(Clone, Debug)]
+pub struct ShardKeyOwnership {
+    map: Arc<s3v_format::VirtualPartitionMap>,
+    shard_idx: usize,
+}
+
+impl ShardKeyOwnership {
+    pub fn new(map: Arc<s3v_format::VirtualPartitionMap>, shard_idx: usize) -> Self {
+        Self { map, shard_idx }
+    }
+
+    #[inline]
+    pub fn owns_key(&self, key: &str) -> bool {
+        self.map.shard_for_key(key) == self.shard_idx
+    }
+}
+
 tokio::task_local! {
     static PREPARED_VECTOR_QUERY: Arc<PreparedVectorQuery>;
 }
 
 tokio::task_local! {
     static SKIP_MATCHED_RECORDS: bool;
+}
+
+tokio::task_local! {
+    static SHARD_KEY_OWNERSHIP: Option<ShardKeyOwnership>;
 }
 
 /// Scope a precomputed query transform for shard snapshot searches on the current task.
@@ -209,6 +232,41 @@ where
     F: std::future::Future,
 {
     SKIP_MATCHED_RECORDS.scope(skip, future).await
+}
+
+/// Scope key ownership filtering for shard vector/lexical candidate selection.
+pub async fn with_shard_key_ownership<F>(
+    ownership: Option<ShardKeyOwnership>,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    SHARD_KEY_OWNERSHIP.scope(ownership, future).await
+}
+
+/// Propagate key ownership filtering into synchronous `spawn_blocking` workers.
+pub fn with_shard_key_ownership_sync<F, R>(ownership: Option<ShardKeyOwnership>, f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    match ownership {
+        Some(owner) => SHARD_KEY_OWNERSHIP.sync_scope(Some(owner), f),
+        None => f(),
+    }
+}
+
+/// Return any active [`ShardKeyOwnership`] scoped to the current task.
+pub fn current_shard_key_ownership() -> Option<ShardKeyOwnership> {
+    SHARD_KEY_OWNERSHIP.try_with(Clone::clone).ok().flatten()
+}
+
+/// Return whether the current task's shard owns `key` (`true` when unscoped).
+#[inline]
+pub fn shard_owns_key(key: &str) -> bool {
+    SHARD_KEY_OWNERSHIP
+        .try_with(|owner| owner.as_ref().is_none_or(|check| check.owns_key(key)))
+        .unwrap_or(true)
 }
 
 /// Return whether the current task requested skipping matched `Records` materialization.

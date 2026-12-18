@@ -44,6 +44,23 @@ pub struct TrainingPass {
     pub revivals: usize,
 }
 
+pub(super) fn train_rows_workspace_bytes(rows: usize, clusters: usize, dimension: usize) -> u64 {
+    let f64_bytes = std::mem::size_of::<f64>() as u64;
+    let usize_bytes = std::mem::size_of::<usize>() as u64;
+    let center_f64_arrays = (clusters as u64)
+        .saturating_mul(dimension as u64)
+        .saturating_mul(3)
+        .saturating_mul(f64_bytes);
+    let cluster_meta =
+        (clusters as u64).saturating_mul(f64_bytes.saturating_add(usize_bytes.saturating_mul(3)));
+    let row_order = (rows as u64).saturating_mul(usize_bytes);
+    let sample_scratch = (dimension as u64).saturating_mul(f64_bytes);
+    center_f64_arrays
+        .saturating_add(cluster_meta)
+        .saturating_add(row_order)
+        .saturating_add(sample_scratch)
+}
+
 pub(super) fn train_rows(
     metric: Metric,
     rows: usize,

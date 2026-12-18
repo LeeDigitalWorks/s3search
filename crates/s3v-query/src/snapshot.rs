@@ -95,8 +95,9 @@ pub(crate) use ports::UnitObserver;
 pub use ports::*;
 pub(crate) use prepared_query::active_prepared_query;
 pub use prepared_query::{
-    PreparedVectorQuery, skip_matched_records, with_prepared_vector_query,
-    with_skip_matched_records,
+    PreparedVectorQuery, ShardKeyOwnership, current_shard_key_ownership, shard_owns_key,
+    skip_matched_records, with_prepared_vector_query, with_shard_key_ownership,
+    with_shard_key_ownership_sync, with_skip_matched_records,
 };
 pub(crate) use read_cache::CheckpointPageKey;
 pub(in crate::snapshot) use read_cache::{
@@ -115,6 +116,7 @@ pub use route_plan::{
 pub use route_work::{QueryRouteActual, QueryRouteWork};
 pub use wal_batch_budget::{
     DEFAULT_WAL_BATCH_BUDGET_BYTES, MAX_WAL_BATCH_BUDGET_BYTES, SharedWalBatchBudget,
+    WalBatchReservation,
 };
 use wal_key_summary::WalKeySummary;
 pub(in crate::snapshot) use wal_replay::{
@@ -122,10 +124,11 @@ pub(in crate::snapshot) use wal_replay::{
     read_cpu_permit,
 };
 pub use wal_replay::{
-    MaterializationTiming, QueueDelayEwma, ReplayWorkerTiming, WalRetentionTiming, checkpoint_tail,
-    materialize_checkpoint_input, materialize_original_snapshot, materialize_vector_keys,
-    materialize_vector_page, materialize_vector_snapshot, materialized_read_cpu_permit,
-    record_active_cpu_queue_wait, with_cpu_queue_delay_ewma, with_materialized_read_cpu_wait,
+    MaterializationTiming, MaterializedVectorPage, QueueDelayEwma, ReplayWorkerTiming,
+    WalRetentionTiming, checkpoint_tail, materialize_checkpoint_input,
+    materialize_original_snapshot, materialize_vector_keys, materialize_vector_page,
+    materialize_vector_snapshot, materialized_read_cpu_permit, record_active_cpu_queue_wait,
+    with_cpu_queue_delay_ewma, with_materialized_read_cpu_wait,
 };
 pub use winner_materialization::{
     AuthenticatedRerankPage, DeferredCentroidSearch, RerankedHit, SearchOutput, StageBPageStats,

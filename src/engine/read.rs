@@ -278,7 +278,7 @@ impl Engine {
         cut: &Snapshot,
         after: &str,
         limit: usize,
-    ) -> Result<Vec<crate::model::VersionedDocument>> {
+    ) -> Result<crate::query::snapshot::MaterializedVectorPage> {
         let observation = self.metrics.start(crate::metrics::Operation::Read);
         let result = async {
             principal.authorize(id)?;
@@ -1044,19 +1044,23 @@ impl Engine {
                 "exact_scoring",
             )
             .await?;
+            let ownership = query::snapshot::current_shard_key_ownership();
             // Blocking CPU work keeps its permit and TrackedArc allocation guard until scoring ends.
             let (hits, matched_records) = tokio::task::spawn_blocking(move || {
                 let _permit = cpu;
-                let hits = query::exact_search(&schema, &records, &vector, top_k, filter.as_ref())?;
-                let matched_records = if skip_matched {
-                    BTreeMap::new()
-                } else {
-                    hits.iter()
-                        .filter_map(|hit| records.get_key_value(&hit.key))
-                        .map(|(key, record)| (key.clone(), record.clone()))
-                        .collect::<BTreeMap<_, _>>()
-                };
-                Ok::<_, Error>((hits, matched_records))
+                query::snapshot::with_shard_key_ownership_sync(ownership, || {
+                    let hits =
+                        query::exact_search(&schema, &records, &vector, top_k, filter.as_ref())?;
+                    let matched_records = if skip_matched {
+                        BTreeMap::new()
+                    } else {
+                        hits.iter()
+                            .filter_map(|hit| records.get_key_value(&hit.key))
+                            .map(|(key, record)| (key.clone(), record.clone()))
+                            .collect::<BTreeMap<_, _>>()
+                    };
+                    Ok::<_, Error>((hits, matched_records))
+                })
             })
             .await
             .map_err(|_| Error::Dependency("query worker failed".into()))??;

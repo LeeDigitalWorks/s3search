@@ -13,6 +13,7 @@ use bytes::Bytes;
 use futures::stream::{FuturesUnordered, StreamExt};
 use s3v_query::snapshot::{
     CompactPageKind, CompactWorkspaceReservation, SharedCompactWorkspaceBudget,
+    SharedWalBatchBudget, WalBatchReservation,
 };
 pub(crate) mod candidate_bundles {
     //! Compatibility facade for derived candidate bundles.
@@ -85,7 +86,10 @@ pub use global_read_tree::{
     DEFAULT_GLOBAL_TREE_L0_CLUSTERS, DEFAULT_GLOBAL_TREE_MULTI_ASSIGN, GlobalReadTreeHead,
     GlobalReadTreeManifest, LoadedGlobalReadTree, MAX_GLOBAL_READ_TREE_L0_CLUSTERS,
     build_and_publish_global_read_tree, build_and_publish_global_read_tree_from_representatives,
-    load_global_read_tree,
+    build_and_publish_global_read_tree_from_representatives_with_partition_map,
+    build_and_publish_global_read_tree_with_partition_map,
+    build_and_publish_global_read_tree_with_partition_map_and_budget, load_global_read_tree,
+    virtual_partition_map_digest,
 };
 #[allow(unused_imports)]
 pub(crate) use hierarchical_ivf::HierarchicalBuildConfig;
@@ -900,6 +904,479 @@ async fn read_manifest(
     }
     validate_checkpoint(&checkpoint, id, schema, indexed_through, &prefix)?;
     Ok(checkpoint)
+}
+
+pub(super) fn adjust_wal_reservation(
+    wal_budget: &SharedWalBatchBudget,
+    reservation: &mut WalBatchReservation,
+    current_bytes: &mut u64,
+    next_bytes: u64,
+) -> Result<()> {
+    if next_bytes > *current_bytes {
+        let extra = wal_budget
+            .try_reserve_bytes(next_bytes - *current_bytes)
+            .map_err(Error::from)?;
+        reservation.absorb(extra);
+    } else if next_bytes < *current_bytes {
+        reservation.shrink_to(next_bytes);
+    }
+    *current_bytes = next_bytes;
+    Ok(())
+}
+
+pub(super) fn object_ref_heap_bytes(reference: &ObjectRef) -> u64 {
+    (reference.key.capacity() as u64).saturating_add(reference.sha256.capacity() as u64)
+}
+
+#[allow(clippy::ptr_arg)]
+pub(super) fn object_ref_vec_bytes(refs: &Vec<ObjectRef>) -> u64 {
+    refs.iter().fold(
+        (refs.capacity() as u64).saturating_mul(size_of::<ObjectRef>() as u64),
+        |acc, r| acc.saturating_add(object_ref_heap_bytes(r)),
+    )
+}
+
+pub(super) fn record_page_range_heap_bytes(range: &RecordPageRange) -> u64 {
+    range.key_buffer_bytes() as u64
+}
+
+fn file_ref_retained_bytes(file: &FileRef) -> u64 {
+    (file.name.capacity() as u64)
+        .saturating_add(file.sha256.capacity() as u64)
+        .saturating_add(object_ref_vec_bytes(&file.chunks))
+}
+
+pub(super) fn cluster_retained_bytes(cluster: &centroid_blocks::Cluster) -> u64 {
+    let center_bytes = (cluster.center.capacity() as u64).saturating_mul(size_of::<f64>() as u64);
+    let pages_bytes = object_ref_vec_bytes(&cluster.pages);
+    let rerank_bytes = object_ref_vec_bytes(&cluster.rerank_pages);
+    let filter_terms_bytes = cluster.filter_terms.as_ref().map_or(0, |t| {
+        (t.capacity() as u64).saturating_mul(size_of::<u64>() as u64)
+    });
+    let hints_bytes = cluster.filter_hints.as_ref().map_or(0, |h| {
+        h.fields.iter().fold(0_u64, |acc, (k, _)| {
+            acc.saturating_add(
+                (k.capacity() as u64)
+                    .saturating_add((size_of::<String>() + size_of_val(h) + 64) as u64),
+            )
+        })
+    });
+    let col_meta_bytes = (cluster.columnar_rerank_meta.capacity() as u64)
+        .saturating_mul(size_of::<s3v_format::ColumnarRerankPageMeta>() as u64);
+    let offsets_bytes =
+        (cluster.posting_row_offsets.capacity() as u64).saturating_mul(size_of::<u32>() as u64);
+    let range_desc_bytes = (cluster.rerank_range_descriptors.capacity() as u64)
+        .saturating_mul(size_of::<Option<s3v_format::EnvelopeRangeDescriptor>>() as u64);
+    center_bytes
+        .saturating_add(pages_bytes)
+        .saturating_add(rerank_bytes)
+        .saturating_add(filter_terms_bytes)
+        .saturating_add(hints_bytes)
+        .saturating_add(col_meta_bytes)
+        .saturating_add(offsets_bytes)
+        .saturating_add(range_desc_bytes)
+}
+
+fn lexical_pack_retained_bytes(pack: &LexicalCheckpointPack) -> u64 {
+    let mut total = (pack.files.capacity() as u64)
+        .saturating_mul(size_of::<FileRef>() as u64)
+        .saturating_add(object_ref_heap_bytes(&pack.members))
+        .saturating_add(object_ref_vec_bytes(&pack.members_extra_chunks))
+        .saturating_add(
+            pack.members_sha256
+                .as_ref()
+                .map_or(0, |s| s.capacity() as u64),
+        );
+    for file in &pack.files {
+        total = total.saturating_add(file_ref_retained_bytes(file));
+    }
+    total
+}
+
+fn checkpoint_retained_bytes(checkpoint: &Checkpoint) -> u64 {
+    let mut total = (size_of::<Checkpoint>() as u64)
+        .saturating_add(checkpoint.index.tenant.capacity() as u64)
+        .saturating_add(checkpoint.index.index.capacity() as u64)
+        .saturating_add(object_ref_vec_bytes(&checkpoint.records_pages));
+
+    if let Some(ranges) = &checkpoint.record_page_ranges {
+        total = total.saturating_add(
+            (ranges.capacity() as u64).saturating_mul(size_of::<RecordPageRange>() as u64),
+        );
+        for range in ranges {
+            total = total.saturating_add(record_page_range_heap_bytes(range));
+        }
+    }
+    if let Some(watermarks) = &checkpoint.page_watermarks {
+        total = total
+            .saturating_add((watermarks.capacity() as u64).saturating_mul(size_of::<u64>() as u64));
+    }
+    total = total.saturating_add(
+        (checkpoint.text_files.capacity() as u64).saturating_mul(size_of::<FileRef>() as u64),
+    );
+    for file in &checkpoint.text_files {
+        total = total.saturating_add(file_ref_retained_bytes(file));
+    }
+    if let Some(clusters) = &checkpoint.centroids {
+        total = total.saturating_add(
+            (clusters.capacity() as u64)
+                .saturating_mul(size_of::<centroid_blocks::Cluster>() as u64),
+        );
+        for cluster in clusters {
+            total = total.saturating_add(cluster_retained_bytes(cluster));
+        }
+    }
+    if let Some(scaled) = &checkpoint.scaled_flat {
+        total = total.saturating_add(scaled.retained_bytes());
+    }
+    if let Some(pack) = &checkpoint.lexical_pack {
+        total = total.saturating_add(lexical_pack_retained_bytes(pack));
+    }
+    if let Some(dir) = &checkpoint.record_directory {
+        total = total.saturating_add(
+            (dir.capacity() as u64)
+                .saturating_mul(size_of::<tree_manifest::RecordDirChunkRef>() as u64),
+        );
+        for entry in dir {
+            total = total
+                .saturating_add(object_ref_heap_bytes(&entry.object))
+                .saturating_add(entry.first_key.capacity() as u64)
+                .saturating_add(entry.last_key.capacity() as u64);
+        }
+    }
+    if let Some(dir) = &checkpoint.centroid_directory {
+        total = total.saturating_add(object_ref_vec_bytes(dir));
+    }
+    if let Some(packs) = &checkpoint.lexical_packs {
+        total = total.saturating_add(
+            (packs.capacity() as u64)
+                .saturating_mul(size_of::<tree_manifest::LexicalShardPack>() as u64),
+        );
+        for entry in packs {
+            total = total.saturating_add(lexical_pack_retained_bytes(&entry.pack));
+        }
+    }
+    if let Some(hier) = &checkpoint.hierarchical_ivf {
+        total = total
+            .saturating_add(object_ref_vec_bytes(&hier.l0_centers))
+            .saturating_add(object_ref_vec_bytes(&hier.l1_partitions))
+            .saturating_add(
+                (hier.l1_partition_watermarks.capacity() as u64)
+                    .saturating_mul(size_of::<u64>() as u64),
+            )
+            .saturating_add(
+                (hier.l1_partition_leaf_counts.capacity() as u64)
+                    .saturating_mul(size_of::<u32>() as u64),
+            );
+    }
+    if let Some(deltas) = &checkpoint.delta_segments {
+        total = total.saturating_add(
+            (deltas.capacity() as u64)
+                .saturating_mul(size_of::<delta_segments::DeltaSegmentRef>() as u64),
+        );
+        for seg in deltas {
+            total = total
+                .saturating_add(object_ref_vec_bytes(&seg.records_pages))
+                .saturating_add(
+                    (seg.record_page_ranges.capacity() as u64).saturating_mul(size_of::<
+                        RecordPageRange,
+                    >(
+                    )
+                        as u64),
+                )
+                .saturating_add(seg.tombstones.as_ref().map_or(0, object_ref_heap_bytes));
+            for range in &seg.record_page_ranges {
+                total = total.saturating_add(record_page_range_heap_bytes(range));
+            }
+        }
+    }
+    if let Some(l0) = &checkpoint.l0_centers_cache {
+        total = total
+            .saturating_add((l0.capacity() as u64).saturating_mul(size_of::<Vec<f64>>() as u64));
+        for c in l0 {
+            total =
+                total.saturating_add((c.capacity() as u64).saturating_mul(size_of::<f64>() as u64));
+        }
+    }
+    total
+}
+
+async fn read_manifest_budgeted(
+    store: &dyn BlobStore,
+    id: &IndexId,
+    schema: &IndexSchema,
+    indexed_through: u64,
+    reference: &ObjectRef,
+    hydrate_centroids: bool,
+    wal_budget: &SharedWalBatchBudget,
+) -> Result<(Checkpoint, WalBatchReservation)> {
+    query::validate_id(id)?;
+    query::validate_schema(schema)?;
+    let prefix = manifest_prefix(id, reference)?;
+    let mut root_wire_res = wal_budget
+        .try_reserve_bytes(reference.bytes)
+        .map_err(Error::from)?;
+    let payload = store.get(reference).await?;
+    let actual_len = payload.len() as u64;
+    if actual_len > reference.bytes {
+        let extra = wal_budget
+            .try_reserve_bytes(actual_len - reference.bytes)
+            .map_err(Error::from)?;
+        root_wire_res.absorb(extra);
+    }
+    let mut checkpoint_res = wal_budget
+        .try_reserve_bytes(actual_len.saturating_mul(8))
+        .map_err(Error::from)?;
+    let mut held_bytes = checkpoint_res.bytes();
+    let mut checkpoint: Checkpoint = decode(&payload)?;
+    drop(payload);
+    drop(root_wire_res);
+    adjust_wal_reservation(
+        wal_budget,
+        &mut checkpoint_res,
+        &mut held_bytes,
+        checkpoint_retained_bytes(&checkpoint),
+    )?;
+    if checkpoint.format_version == TREE_MANIFEST_VERSION {
+        let root_validate_res = wal_budget
+            .try_reserve_bytes(max_file_refs_validation_bytes(&checkpoint))
+            .map_err(Error::from)?;
+        tree_manifest::validate_root_shape(&checkpoint, id, schema, indexed_through, &prefix)?;
+        drop(root_validate_res);
+        let must_hydrate_centroids = hydrate_centroids || checkpoint.scaled_flat.is_some();
+        let dir_res = tree_manifest::hydrate_checkpoint_budgeted(
+            store,
+            &mut checkpoint,
+            must_hydrate_centroids,
+            wal_budget,
+        )
+        .await?;
+        checkpoint_res.absorb(dir_res);
+        held_bytes = checkpoint_res.bytes();
+        adjust_wal_reservation(
+            wal_budget,
+            &mut checkpoint_res,
+            &mut held_bytes,
+            checkpoint_retained_bytes(&checkpoint),
+        )?;
+    } else if checkpoint.record_directory.is_some()
+        || checkpoint.centroid_directory.is_some()
+        || checkpoint.lexical_packs.is_some()
+        || checkpoint.hierarchical_ivf.is_some()
+    {
+        return Err(corrupt(
+            "legacy manifest cannot carry tree directory fields",
+        ));
+    }
+    let page_uniqueness_bytes = if checkpoint.page_watermarks.is_some() {
+        (checkpoint.records_pages.len() as u64).saturating_mul(64)
+    } else {
+        0
+    };
+    let cluster_validate_bytes = checkpoint.centroids.as_ref().map_or(0_u64, |clusters| {
+        clusters
+            .iter()
+            .fold(0_u64, |acc, cluster| {
+                acc.saturating_add(cluster.pages.len() as u64)
+                    .saturating_add(cluster.rerank_pages.len() as u64)
+            })
+            .saturating_mul(64)
+    });
+    let file_refs_validate_bytes = max_file_refs_validation_bytes(&checkpoint);
+    let validate_res = wal_budget
+        .try_reserve_bytes(
+            page_uniqueness_bytes
+                .saturating_add(cluster_validate_bytes)
+                .saturating_add(file_refs_validate_bytes),
+        )
+        .map_err(Error::from)?;
+    validate_checkpoint(&checkpoint, id, schema, indexed_through, &prefix)?;
+    drop(validate_res);
+    Ok((checkpoint, checkpoint_res))
+}
+
+fn max_file_refs_validation_bytes(checkpoint: &Checkpoint) -> u64 {
+    let mut max_files = checkpoint.text_files.len();
+    if let Some(pack) = &checkpoint.lexical_pack {
+        max_files = max_files.max(pack.files.len());
+    }
+    if let Some(packs) = &checkpoint.lexical_packs {
+        for entry in packs {
+            max_files = max_files.max(entry.pack.files.len());
+        }
+    }
+    (max_files as u64).saturating_mul(64)
+}
+
+pub(super) fn scan_json_structural_and_quoted_bytes(
+    payload: &[u8],
+) -> (usize, usize, usize, usize) {
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut colons = 0usize;
+    let mut commas = 0usize;
+    let mut quoted_bytes = 0usize;
+    let mut current_quoted_len = 0usize;
+    let mut max_quoted_len = 0usize;
+    for &b in payload {
+        if !in_string {
+            if b == b'"' {
+                in_string = true;
+                escaped = false;
+                current_quoted_len = 0;
+            } else if b == b':' {
+                colons = colons.saturating_add(1);
+            } else if b == b',' {
+                commas = commas.saturating_add(1);
+            }
+            continue;
+        }
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            in_string = false;
+            max_quoted_len = max_quoted_len.max(current_quoted_len);
+            continue;
+        }
+        quoted_bytes = quoted_bytes.saturating_add(1);
+        current_quoted_len = current_quoted_len.saturating_add(1);
+    }
+    if in_string {
+        max_quoted_len = max_quoted_len.max(current_quoted_len);
+    }
+    (colons, commas, quoted_bytes, max_quoted_len)
+}
+
+fn record_page_decode_workspace_bytes(
+    payload: &[u8],
+    record_count: usize,
+    dimension: usize,
+    packed_header_bytes: Option<usize>,
+) -> u64 {
+    let is_packed = packed_header_bytes.is_some();
+    let structs = (record_count as u64).saturating_mul(
+        (size_of::<VersionedDocument>() + size_of::<String>() + size_of::<u64>() + 96) as u64,
+    );
+    let vec_elems = if is_packed {
+        dimension
+    } else {
+        dimension.max(4).next_power_of_two()
+    };
+    let vectors = (record_count as u64)
+        .saturating_mul(vec_elems as u64)
+        .saturating_mul(size_of::<f32>() as u64);
+    let extra = if let Some(header_bytes) = packed_header_bytes {
+        (header_bytes as u64).saturating_mul(24)
+    } else {
+        let (colon_count, commas, quoted_bytes, max_quoted_len) =
+            scan_json_structural_and_quoted_bytes(payload);
+        let max_meta_entries = record_count
+            .saturating_mul(s3v_format::MAX_METADATA_FIELDS)
+            .min(colon_count);
+        let meta_overhead = (max_meta_entries as u64)
+            .saturating_mul((size_of::<String>() + size_of::<serde_json::Value>() + 64) as u64);
+        let extra_array_elements = (commas.saturating_sub(record_count.saturating_mul(dimension))
+            as u64)
+            .saturating_mul((size_of::<serde_json::Value>() + 16) as u64);
+        let parser_scratch = if max_quoted_len == 0 {
+            0
+        } else {
+            (max_quoted_len as u64)
+                .checked_next_power_of_two()
+                .unwrap_or(u64::MAX)
+        };
+        let strings_and_scratch = (quoted_bytes as u64)
+            .saturating_mul(2)
+            .saturating_add(parser_scratch)
+            .saturating_add((record_count as u64).saturating_mul(64));
+        meta_overhead
+            .saturating_add(extra_array_elements)
+            .saturating_add(strings_and_scratch)
+    };
+    structs.saturating_add(vectors).saturating_add(extra)
+}
+
+async fn read_record_page_with_wal_budget(
+    store: &dyn BlobStore,
+    id: &IndexId,
+    schema: &IndexSchema,
+    indexed_through: u64,
+    checkpoint: &Checkpoint,
+    ordinal: usize,
+    wal_budget: &SharedWalBatchBudget,
+) -> Result<(
+    BTreeMap<String, VersionedDocument>,
+    u64,
+    WalBatchReservation,
+)> {
+    let reference = checkpoint
+        .records_pages
+        .get(ordinal)
+        .ok_or_else(|| corrupt("record page ordinal out of range"))?;
+    let range = checkpoint.record_page_ranges.as_ref().map(|ranges| {
+        let r = &ranges[ordinal];
+        (r.first(), r.last(), r.plaintext_bytes(), r.filter_bits())
+    });
+    let watermark = checkpoint
+        .page_watermarks
+        .as_ref()
+        .map_or(indexed_through, |watermarks| watermarks[ordinal]);
+    let mut wire_res = wal_budget
+        .try_reserve_bytes(reference.bytes)
+        .map_err(Error::from)?;
+    let payload = store.get(reference).await?;
+    let actual_len = payload.len() as u64;
+    if actual_len > reference.bytes {
+        let extra = wal_budget
+            .try_reserve_bytes(actual_len - reference.bytes)
+            .map_err(Error::from)?;
+        wire_res.absorb(extra);
+    }
+    let packed = is_packed_page(reference);
+    let (record_count, packed_header_bytes) = if packed {
+        let stats = packed_vectors::inspect_packed_records(&payload, id, schema, watermark)?;
+        (stats.record_count, Some(stats.header_bytes))
+    } else {
+        (
+            inspect_canonical_page(&payload, id, schema, watermark)?.record_count,
+            None,
+        )
+    };
+    let decode_bytes = record_page_decode_workspace_bytes(
+        &payload,
+        record_count,
+        schema.dimension,
+        packed_header_bytes,
+    );
+    let decode_res = wal_budget
+        .try_reserve_bytes(decode_bytes)
+        .map_err(Error::from)?;
+    let mut page_reservation = None;
+    let mut page = CanonicalPageBody::new(
+        None,
+        #[cfg(test)]
+        false,
+    );
+    apply_record_page_payload(
+        RecordPageSpec {
+            id,
+            schema,
+            reference,
+            range,
+            watermark,
+            max_canonical_bytes: checkpoint.record_limits().1,
+        },
+        None,
+        &payload,
+        &RecordSelection::All,
+        &mut page,
+        &mut page_reservation,
+    )?;
+    drop(payload);
+    drop(wire_res);
+    Ok((page.records, page.canonical_bytes, decode_res))
 }
 
 async fn read_record_pages(
@@ -1876,6 +2353,221 @@ fn validate_file_refs(files: &[FileRef], prefix: &str, subdir: &str) -> Result<(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod file_refs_budget_tests {
+    use super::*;
+    use crate::{
+        metrics::Metrics,
+        model::Metric,
+        query::snapshot::decoded_wal_batch_budget,
+        storage::{BlobStore, ObjectStoreBlob},
+    };
+    use object_store::memory::InMemory;
+    use std::sync::Arc;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn l18_01_manifest_validation_reserves_filename_uniqueness_workspace() {
+        let store = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+        let id = IndexId {
+            tenant: "tenant-l18-01".into(),
+            index: "l1801-lex".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let ckpt_id = "00000000-0000-4000-8000-000000000181";
+        let prefix = format!(
+            "v1/tenants/{}/indexes/{}/checkpoints/{ckpt_id}",
+            id.tenant, id.index
+        );
+        let sha = "a".repeat(64);
+
+        let chunk_count = 128usize;
+        let pages_per_chunk = 16usize;
+        let total_pages = chunk_count * pages_per_chunk;
+        let mut record_dir = Vec::with_capacity(chunk_count);
+        let mut key_seq = 0usize;
+        for dir_idx in 0..chunk_count {
+            let mut pages = Vec::with_capacity(pages_per_chunk);
+            let mut ranges = Vec::with_capacity(pages_per_chunk);
+            let mut watermarks = Vec::with_capacity(pages_per_chunk);
+            for page_idx in 0..pages_per_chunk {
+                let first_k = format!("k-{key_seq:06}");
+                key_seq += 1;
+                let last_k = format!("k-{key_seq:06}");
+                key_seq += 1;
+                pages.push(ObjectRef {
+                    key: format!(
+                        "{prefix}/packed-records/{}",
+                        dir_idx * pages_per_chunk + page_idx
+                    ),
+                    sha256: sha.clone(),
+                    bytes: 1024,
+                });
+                ranges.push(RecordPageRange::new(first_k, last_k, 1024));
+                watermarks.push(1);
+            }
+            let first_key = ranges.first().unwrap().first().to_string();
+            let last_key = ranges.last().unwrap().last().to_string();
+            let chunk = tree_manifest::RecordDirChunk {
+                pages,
+                ranges,
+                watermarks,
+            };
+            let chunk_ref = blobs
+                .put(
+                    &format!("{prefix}/record-dir/{dir_idx}"),
+                    Bytes::from(serde_json::to_vec(&chunk).unwrap()),
+                )
+                .await
+                .unwrap();
+            record_dir.push(tree_manifest::RecordDirChunkRef {
+                object: chunk_ref,
+                page_count: pages_per_chunk,
+                first_key,
+                last_key,
+                plaintext_bytes: (pages_per_chunk as u64) * 1024,
+            });
+        }
+
+        let file_count = MAX_ARCHIVE_FILES;
+        assert_eq!(file_count, 128);
+        let files: Vec<FileRef> = (0..file_count)
+            .map(|i| FileRef {
+                name: format!("doc-{i:03}.txt"),
+                bytes: 1,
+                sha256: sha.clone(),
+                chunks: vec![ObjectRef {
+                    key: format!("{prefix}/lexical/packs/0/files/{i}/0"),
+                    sha256: sha.clone(),
+                    bytes: ENVELOPE_HEADER_BYTES as u64,
+                }],
+            })
+            .collect();
+        let pack = LexicalCheckpointPack {
+            doc_count: file_count as u64,
+            total_tokens: file_count as u64,
+            members: ObjectRef {
+                key: format!("{prefix}/lexical/packs/0/members"),
+                sha256: sha.clone(),
+                bytes: ENVELOPE_HEADER_BYTES as u64,
+            },
+            members_bytes: None,
+            members_sha256: None,
+            members_extra_chunks: Vec::new(),
+            files,
+        };
+        let root = Checkpoint {
+            format_version: TREE_MANIFEST_VERSION,
+            index: id.clone(),
+            schema: schema.clone(),
+            indexed_through: 1,
+            records_pages: Vec::new(),
+            record_page_ranges: None,
+            text_files: Vec::new(),
+            centroids: None,
+            scaled_flat: None,
+            page_watermarks: None,
+            lexical_pack: None,
+            record_directory: Some(record_dir),
+            centroid_directory: None,
+            lexical_packs: Some(vec![tree_manifest::LexicalShardPack { shard: 0, pack }]),
+            hierarchical_ivf: None,
+            delta_segments: None,
+            l0_centers_cache: None,
+        };
+        assert_eq!(max_file_refs_validation_bytes(&root), 128 * 64);
+        let root_ref = blobs
+            .put(
+                &format!("{prefix}/manifest"),
+                Bytes::from(serde_json::to_vec(&root).unwrap()),
+            )
+            .await
+            .unwrap();
+
+        let ample_budget =
+            decoded_wal_batch_budget(16 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let (hydrated, ample_res) = read_manifest_budgeted(
+            blobs.as_ref(),
+            &id,
+            &schema,
+            1,
+            &root_ref,
+            false,
+            &ample_budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hydrated.records_pages.len(), total_pages);
+        assert_eq!(
+            hydrated.lexical_packs.as_ref().unwrap()[0].pack.files.len(),
+            file_count
+        );
+        let retained_bytes = ample_res.bytes();
+        drop(ample_res);
+        assert_eq!(ample_budget.reserved_bytes(), 0);
+
+        let page_uniqueness_bytes = (total_pages as u64) * 64;
+        let file_refs_workspace = (file_count as u64) * 64;
+        let tight_cap = retained_bytes + page_uniqueness_bytes + file_refs_workspace / 2;
+        let root_bytes = blobs.get(&root_ref).await.unwrap().len() as u64;
+        assert!(
+            tight_cap > root_bytes.saturating_mul(9),
+            "tight cap {tight_cap} must exceed root wire+decode peak {}",
+            root_bytes.saturating_mul(9)
+        );
+        let tight_budget =
+            decoded_wal_batch_budget(tight_cap, Arc::new(Metrics::default())).unwrap();
+        let err = match read_manifest_budgeted(
+            blobs.as_ref(),
+            &id,
+            &schema,
+            1,
+            &root_ref,
+            false,
+            &tight_budget,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected Error::Capacity when filename validation exceeds budget"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, Error::Capacity(_)), "got {err:?}");
+        assert_eq!(tight_budget.reserved_bytes(), 0);
+
+        let exact_budget = decoded_wal_batch_budget(
+            retained_bytes + page_uniqueness_bytes + file_refs_workspace,
+            Arc::new(Metrics::default()),
+        )
+        .unwrap();
+        let (ok_hydrated, ok_res) = read_manifest_budgeted(
+            blobs.as_ref(),
+            &id,
+            &schema,
+            1,
+            &root_ref,
+            false,
+            &exact_budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_hydrated.records_pages.len(), total_pages);
+        assert_eq!(
+            ok_hydrated.lexical_packs.as_ref().unwrap()[0]
+                .pack
+                .files
+                .len(),
+            file_count
+        );
+        assert_eq!(ok_res.bytes(), retained_bytes);
+        drop(ok_res);
+        assert_eq!(exact_budget.reserved_bytes(), 0);
+    }
 }
 
 #[cfg(test)]

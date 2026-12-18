@@ -1,13 +1,25 @@
 //! Decoupled Global 2-Level Centroid Read Tree (`L0` coarse shard router)
 //! for `K`-shard logical indexes (`v1/tenants/{tenant}/global-trees/...`).
+#[cfg(test)]
+use super::read_manifest;
 use super::{
-    MAX_BATCH_BYTES, RecordSelection, checked_reference, corrupt, decode, fetch_refs_bounded,
-    read_manifest, read_record_pages,
+    Checkpoint, MAX_BATCH_BYTES, adjust_wal_reservation as adjust_reservation, checked_reference,
+    corrupt, decode,
+    delta_segments::{
+        load_delta_vectors_budgeted, overlay_delete_entry_bytes as wal_delete_entry_bytes,
+        overlay_retained_bytes, overlay_upsert_entry_bytes as wal_upsert_entry_bytes,
+    },
+    fetch_refs_bounded, read_manifest_budgeted, read_record_page_with_wal_budget,
 };
 use crate::{
     Error, Result,
     metadata::Metadata,
-    model::{IndexId, IndexSchema, Metric, Mutation, ObjectRef, Snapshot},
+    metrics::Metrics,
+    model::{IndexId, IndexSchema, Metric, Mutation, ObjectRef, Snapshot, WalRef},
+    query::snapshot::{
+        DEFAULT_WAL_BATCH_BUDGET_BYTES, SharedWalBatchBudget, WalBatchReservation,
+        decoded_wal_batch_budget,
+    },
     storage::BlobStore,
 };
 use bytes::Bytes;
@@ -21,10 +33,17 @@ use s3v_format::{
         MAX_HIERARCHICAL_L0_CLUSTERS, MAX_SCALED_FLAT_DIMENSION,
     },
 };
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Serialize,
+    de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
+};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
-    io::{Cursor, Read},
+    fmt,
+    io::{self, BufReader, Cursor, Read, Write},
+    marker::PhantomData,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -34,6 +53,7 @@ pub const DEFAULT_GLOBAL_TREE_L0_CLUSTERS: usize = 64;
 pub const DEFAULT_GLOBAL_TREE_MULTI_ASSIGN: usize = 2;
 
 const SHARD_SAMPLE_CONCURRENCY: usize = 16;
+const GLOBAL_TREE_WAL_FETCH_WINDOW: usize = 4;
 const MAX_SAMPLES_PER_SHARD: usize = 64;
 const MAX_GLOBAL_TRAIN_SAMPLES: usize = 32_768;
 const GLOBAL_TREE_MANIFEST_ZSTD_MAGIC: &[u8; 5] = b"S3GM\x01";
@@ -41,41 +61,1920 @@ const GLOBAL_TREE_MANIFEST_ZSTD_HEADER_BYTES: usize =
     GLOBAL_TREE_MANIFEST_ZSTD_MAGIC.len() + size_of::<u32>();
 const MAX_GLOBAL_TREE_MANIFEST_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 const GLOBAL_TREE_MANIFEST_ZSTD_LEVEL: i32 = 3;
+const GLOBAL_TREE_MANIFEST_ZSTD_WINDOW_LOG: u32 = 21;
+const ZSTD_MANIFEST_COMPRESS_WORKSPACE_BYTES: u64 = 4 * 1024 * 1024;
+// Explicit 2 MiB window (log 21) plus 1 MiB covering ZSTD_DCtx tables, two 128 KiB output blocks,
+// and a 128 KiB input block.
+const ZSTD_MANIFEST_DECOMPRESS_WORKSPACE_BYTES: u64 =
+    (1u64 << GLOBAL_TREE_MANIFEST_ZSTD_WINDOW_LOG) + 1024 * 1024;
+const MANIFEST_DECODE_READ_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_MANIFEST_JSON_STRING_BYTES: usize = 8 * 1024;
+const MAX_MANIFEST_JSON_NUMBER_BYTES: usize = 64;
+const MANIFEST_JSON_STREAM_SCRATCH_BYTES: u64 =
+    (MAX_MANIFEST_JSON_STRING_BYTES.next_power_of_two() * 2) as u64;
+const WAL_METADATA_ENTRY_OVERHEAD_BYTES: u64 =
+    (size_of::<String>() + size_of::<serde_json::Value>() + 64) as u64;
 
-fn encode_global_tree_manifest(manifest: &GlobalReadTreeManifest) -> Result<Bytes> {
-    let encoded = serde_json::to_vec(manifest)?;
-    if encoded.len() <= MAX_BATCH_BYTES {
-        return Ok(Bytes::from(encoded));
-    }
-    if encoded.len() > MAX_GLOBAL_TREE_MANIFEST_UNCOMPRESSED_BYTES {
-        return Err(Error::Capacity(
-            "global read tree manifest exceeds maximum uncompressed size".into(),
-        ));
-    }
-    let uncompressed_len = u32::try_from(encoded.len()).map_err(|_| {
-        Error::Capacity("global read tree manifest exceeds maximum framing length".into())
-    })?;
-    let compressed = zstd::bulk::compress(&encoded, GLOBAL_TREE_MANIFEST_ZSTD_LEVEL)
-        .map_err(|_| corrupt("global read tree manifest compression failed"))?;
-    let mut framed = Vec::with_capacity(GLOBAL_TREE_MANIFEST_ZSTD_HEADER_BYTES + compressed.len());
-    framed.extend_from_slice(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC);
-    framed.extend_from_slice(&uncompressed_len.to_le_bytes());
-    framed.extend_from_slice(&compressed);
-    if framed.len() > MAX_BATCH_BYTES {
-        return Err(Error::Capacity(
-            "global read tree manifest exceeds 1 MiB object limit".into(),
-        ));
-    }
-    Ok(Bytes::from(framed))
+struct BoundedCountingWriter {
+    written: usize,
+    limit: usize,
 }
 
-fn decode_global_tree_manifest(bytes: &[u8]) -> Result<GlobalReadTreeManifest> {
+impl Write for BoundedCountingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let next = self
+            .written
+            .checked_add(buf.len())
+            .filter(|&n| n <= self.limit)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::WriteZero, "limit exceeded"))?;
+        self.written = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for BoundedVecWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let next = self
+            .buf
+            .len()
+            .checked_add(buf.len())
+            .filter(|&n| n <= self.limit)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::WriteZero, "limit exceeded"))?;
+        self.buf.extend_from_slice(buf);
+        debug_assert_eq!(self.buf.len(), next);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct JsonTokenLenLimiter {
+    max_string_bytes: usize,
+    max_number_bytes: usize,
+    in_string: bool,
+    escaped: bool,
+    current_string_len: usize,
+    current_number_len: usize,
+    max_token_len: usize,
+}
+
+impl JsonTokenLenLimiter {
+    fn new(max_string_bytes: usize, max_number_bytes: usize) -> Self {
+        Self {
+            max_string_bytes,
+            max_number_bytes,
+            in_string: false,
+            escaped: false,
+            current_string_len: 0,
+            current_number_len: 0,
+            max_token_len: 0,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) -> std::result::Result<(), ()> {
+        for &b in bytes {
+            if !self.in_string {
+                if b == b'"' {
+                    self.max_token_len = self.max_token_len.max(self.current_number_len);
+                    self.current_number_len = 0;
+                    self.in_string = true;
+                    self.escaped = false;
+                    self.current_string_len = 0;
+                } else if matches!(b, b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+                    self.current_number_len = self.current_number_len.saturating_add(1);
+                    if self.current_number_len > self.max_number_bytes {
+                        return Err(());
+                    }
+                } else {
+                    self.max_token_len = self.max_token_len.max(self.current_number_len);
+                    self.current_number_len = 0;
+                }
+                continue;
+            }
+            if self.escaped {
+                self.escaped = false;
+            } else if b == b'\\' {
+                self.escaped = true;
+            } else if b == b'"' {
+                self.max_token_len = self.max_token_len.max(self.current_string_len);
+                self.in_string = false;
+                self.current_string_len = 0;
+                continue;
+            }
+            self.current_string_len = self.current_string_len.saturating_add(1);
+            if self.current_string_len > self.max_string_bytes {
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> std::result::Result<usize, ()> {
+        if self.in_string {
+            return Err(());
+        }
+        self.max_token_len = self.max_token_len.max(self.current_number_len);
+        self.current_number_len = 0;
+        Ok(self.max_token_len)
+    }
+}
+
+fn scan_max_json_token_bytes_with_limits(
+    bytes: &[u8],
+    max_string_bytes: usize,
+    max_number_bytes: usize,
+) -> Result<usize> {
+    let mut limiter = JsonTokenLenLimiter::new(max_string_bytes, max_number_bytes);
+    limiter
+        .feed(bytes)
+        .and_then(|()| limiter.finish())
+        .map_err(|()| corrupt("JSON token invalid or exceeds maximum length"))
+}
+
+fn scan_max_json_token_bytes(bytes: &[u8]) -> Result<usize> {
+    scan_max_json_token_bytes_with_limits(
+        bytes,
+        MAX_MANIFEST_JSON_STRING_BYTES,
+        MAX_MANIFEST_JSON_NUMBER_BYTES,
+    )
+}
+
+fn json_token_scratch_bound(max_token_bytes: usize) -> u64 {
+    if max_token_bytes == 0 {
+        0
+    } else {
+        (max_token_bytes.max(4).next_power_of_two() * 2) as u64
+    }
+}
+
+struct ManifestFrameReader<R> {
+    inner: R,
+    expected_len: usize,
+    read_bytes: usize,
+    checked_prefix: bool,
+    token_limiter: JsonTokenLenLimiter,
+}
+
+impl<R> ManifestFrameReader<R> {
+    fn new(inner: R, expected_len: usize) -> Self {
+        Self {
+            inner,
+            expected_len,
+            read_bytes: 0,
+            checked_prefix: false,
+            token_limiter: JsonTokenLenLimiter::new(
+                MAX_MANIFEST_JSON_STRING_BYTES,
+                MAX_MANIFEST_JSON_NUMBER_BYTES,
+            ),
+        }
+    }
+}
+
+impl<R: Read> Read for ManifestFrameReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            self.token_limiter.finish().map_err(|()| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "global read tree manifest ended inside unterminated JSON string",
+                )
+            })?;
+            return Ok(0);
+        }
+        if !self.checked_prefix {
+            self.checked_prefix = true;
+            if buf[0] != b'{' {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "global read tree manifest missing JSON object prefix",
+                ));
+            }
+        }
+        let next = self
+            .read_bytes
+            .checked_add(n)
+            .filter(|&total| total <= self.expected_len)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "global read tree manifest decompressed length exceeded header claim",
+                )
+            })?;
+        self.token_limiter.feed(&buf[..n]).map_err(|()| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "global read tree manifest JSON token exceeds maximum length",
+            )
+        })?;
+        self.read_bytes = next;
+        Ok(n)
+    }
+}
+
+fn measure_json_bytes_bounded<T: Serialize>(
+    value: &T,
+    limit: usize,
+    over_limit_msg: &'static str,
+) -> Result<usize> {
+    let mut counter = BoundedCountingWriter { written: 0, limit };
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => Ok(counter.written),
+        Err(err) if err.io_error_kind() == Some(io::ErrorKind::WriteZero) => {
+            Err(Error::Capacity(over_limit_msg.into()))
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn encode_global_tree_manifest_budgeted(
+    manifest: &GlobalReadTreeManifest,
+    wal_budget: Option<&SharedWalBatchBudget>,
+) -> Result<(Bytes, Option<WalBatchReservation>)> {
+    let exact_json_bytes = measure_json_bytes_bounded(
+        manifest,
+        MAX_GLOBAL_TREE_MANIFEST_UNCOMPRESSED_BYTES,
+        "global read tree manifest exceeds maximum uncompressed size",
+    )?;
+    if exact_json_bytes <= MAX_BATCH_BYTES {
+        let mut res = wal_budget
+            .map(|b| {
+                b.try_reserve_bytes(exact_json_bytes as u64)
+                    .map_err(Error::from)
+            })
+            .transpose()?;
+        let mut encoded = Vec::with_capacity(exact_json_bytes);
+        serde_json::to_writer(&mut encoded, manifest)?;
+        let cap = encoded.capacity() as u64;
+        if let (Some(b), Some(r)) = (wal_budget, res.as_mut())
+            && cap != exact_json_bytes as u64
+        {
+            let mut held = exact_json_bytes as u64;
+            adjust_reservation(b, r, &mut held, cap)?;
+        }
+        return Ok((Bytes::from(encoded), res));
+    }
+
+    let uncompressed_len = u32::try_from(exact_json_bytes).map_err(|_| {
+        Error::Capacity("global read tree manifest exceeds maximum framing length".into())
+    })?;
+    let peak_bytes =
+        (MAX_BATCH_BYTES as u64).saturating_add(ZSTD_MANIFEST_COMPRESS_WORKSPACE_BYTES);
+    let mut res = wal_budget
+        .map(|b| b.try_reserve_bytes(peak_bytes).map_err(Error::from))
+        .transpose()?;
+    let mut out = BoundedVecWriter {
+        buf: Vec::with_capacity(MAX_BATCH_BYTES),
+        limit: MAX_BATCH_BYTES,
+    };
+    out.buf.extend_from_slice(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC);
+    out.buf.extend_from_slice(&uncompressed_len.to_le_bytes());
+
+    let mut encoder = zstd::stream::write::Encoder::new(out, GLOBAL_TREE_MANIFEST_ZSTD_LEVEL)
+        .map_err(|_| corrupt("global read tree manifest encoder init failed"))?;
+    encoder
+        .set_pledged_src_size(Some(exact_json_bytes as u64))
+        .map_err(|_| corrupt("global read tree manifest encoder size init failed"))?;
+    encoder
+        .window_log(GLOBAL_TREE_MANIFEST_ZSTD_WINDOW_LOG)
+        .map_err(|_| corrupt("global read tree manifest encoder window init failed"))?;
+    match serde_json::to_writer(&mut encoder, manifest) {
+        Ok(()) => {}
+        Err(err) if err.io_error_kind() == Some(io::ErrorKind::WriteZero) => {
+            return Err(Error::Capacity(
+                "global read tree manifest exceeds 1 MiB object limit".into(),
+            ));
+        }
+        Err(err) => return Err(err.into()),
+    }
+    let finished = match encoder.finish() {
+        Ok(writer) => writer,
+        Err(err) if err.kind() == io::ErrorKind::WriteZero => {
+            return Err(Error::Capacity(
+                "global read tree manifest exceeds 1 MiB object limit".into(),
+            ));
+        }
+        Err(_) => return Err(corrupt("global read tree manifest compression failed")),
+    };
+    let compact = if finished.buf.capacity() == finished.buf.len() {
+        finished.buf
+    } else {
+        let mut exact = Vec::with_capacity(finished.buf.len());
+        exact.extend_from_slice(&finished.buf);
+        drop(finished);
+        exact
+    };
+    if let Some(reservation) = res.as_mut() {
+        reservation.shrink_to(compact.capacity() as u64);
+    }
+    Ok((Bytes::from(compact), res))
+}
+
+#[cfg(test)]
+fn encode_global_tree_manifest(manifest: &GlobalReadTreeManifest) -> Result<Bytes> {
+    encode_global_tree_manifest_budgeted(manifest, None).map(|(bytes, _)| bytes)
+}
+
+fn encode_global_tree_head_budgeted(
+    head: &GlobalReadTreeHead,
+    wal_budget: Option<&SharedWalBatchBudget>,
+) -> Result<(Bytes, Option<WalBatchReservation>)> {
+    let exact_head_bytes = measure_json_bytes_bounded(
+        head,
+        MAX_BATCH_BYTES,
+        "global read tree head exceeds 1 MiB object limit",
+    )?;
+    let mut res = wal_budget
+        .map(|b| {
+            b.try_reserve_bytes(exact_head_bytes as u64)
+                .map_err(Error::from)
+        })
+        .transpose()?;
+    let mut encoded = Vec::with_capacity(exact_head_bytes);
+    serde_json::to_writer(&mut encoded, head)?;
+    let cap = encoded.capacity() as u64;
+    if let (Some(b), Some(r)) = (wal_budget, res.as_mut())
+        && cap != exact_head_bytes as u64
+    {
+        let mut held = exact_head_bytes as u64;
+        adjust_reservation(b, r, &mut held, cap)?;
+    }
+    Ok((Bytes::from(encoded), res))
+}
+
+fn object_ref_heap_capacity(obj: &ObjectRef) -> usize {
+    obj.key.capacity().saturating_add(obj.sha256.capacity())
+}
+
+fn global_tree_manifest_retained_bytes(manifest: &GlobalReadTreeManifest) -> u64 {
+    let shard_ids_bytes = manifest
+        .shard_ids
+        .capacity()
+        .saturating_mul(size_of::<IndexId>())
+        .saturating_add(
+            manifest
+                .shard_ids
+                .iter()
+                .map(|id| id.tenant.capacity().saturating_add(id.index.capacity()))
+                .sum::<usize>(),
+        );
+    let l0_centers_bytes = manifest
+        .l0_centers
+        .capacity()
+        .saturating_mul(size_of::<ObjectRef>())
+        .saturating_add(
+            manifest
+                .l0_centers
+                .iter()
+                .map(object_ref_heap_capacity)
+                .sum::<usize>(),
+        );
+    let digests_bytes = manifest
+        .shard_manifest_digests
+        .capacity()
+        .saturating_mul(size_of::<String>())
+        .saturating_add(
+            manifest
+                .shard_manifest_digests
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>(),
+        );
+    let rep_counts_bytes = manifest
+        .shard_rep_counts
+        .capacity()
+        .saturating_mul(size_of::<u32>());
+    let rep_objects_bytes = manifest
+        .shard_rep_objects
+        .capacity()
+        .saturating_mul(size_of::<ObjectRef>())
+        .saturating_add(
+            manifest
+                .shard_rep_objects
+                .iter()
+                .map(object_ref_heap_capacity)
+                .sum::<usize>(),
+        );
+    let pm_digest_bytes = manifest
+        .partition_map_digest
+        .as_ref()
+        .map_or(0, String::capacity);
+    (size_of::<GlobalReadTreeManifest>() as u64)
+        .saturating_add(manifest.tenant.capacity() as u64)
+        .saturating_add(manifest.logical_index.capacity() as u64)
+        .saturating_add(shard_ids_bytes as u64)
+        .saturating_add(l0_centers_bytes as u64)
+        .saturating_add(coarse_routing_retained_bytes(
+            &manifest.coarse_shard_routing,
+        ))
+        .saturating_add(digests_bytes as u64)
+        .saturating_add(rep_counts_bytes as u64)
+        .saturating_add(rep_objects_bytes as u64)
+        .saturating_add(pm_digest_bytes as u64)
+}
+
+struct ManifestBudgetTracker<'a> {
+    wal_budget: Option<&'a SharedWalBatchBudget>,
+    reservation: Option<WalBatchReservation>,
+    held_bytes: u64,
+    capacity_error: Option<Error>,
+}
+
+impl<'a> ManifestBudgetTracker<'a> {
+    fn new(wal_budget: Option<&'a SharedWalBatchBudget>, initial_bytes: u64) -> Result<Self> {
+        let reservation = wal_budget
+            .map(|b| b.try_reserve_bytes(initial_bytes).map_err(Error::from))
+            .transpose()?;
+        let held_bytes = if reservation.is_some() {
+            initial_bytes
+        } else {
+            0
+        };
+        Ok(Self {
+            wal_budget,
+            reservation,
+            held_bytes,
+            capacity_error: None,
+        })
+    }
+
+    fn reserve_delta<E: de::Error>(&mut self, add_bytes: u64) -> std::result::Result<(), E> {
+        if add_bytes == 0 {
+            return Ok(());
+        }
+        if let (Some(budget), Some(reservation)) = (self.wal_budget, self.reservation.as_mut()) {
+            match budget.try_reserve_bytes(add_bytes) {
+                Ok(extra) => {
+                    reservation.absorb(extra);
+                    self.held_bytes = self.held_bytes.saturating_add(add_bytes);
+                }
+                Err(err) => {
+                    self.capacity_error = Some(Error::from(err));
+                    return Err(E::custom(
+                        "global read tree manifest decode exceeded WAL budget",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reserve_for_vec_push<T, E: de::Error>(
+        &mut self,
+        vec: &mut Vec<T>,
+    ) -> std::result::Result<(), E> {
+        let old_cap = vec.capacity();
+        if vec.len() < old_cap {
+            return Ok(());
+        }
+        let next_cap = if old_cap == 0 {
+            4usize
+        } else {
+            old_cap.checked_mul(2).ok_or_else(|| {
+                self.capacity_error =
+                    Some(Error::Capacity("manifest vector capacity overflow".into()));
+                E::custom("manifest vector capacity overflow")
+            })?
+        };
+        let delta_elems = next_cap - old_cap;
+        let delta_bytes = (delta_elems as u64)
+            .checked_mul(size_of::<T>() as u64)
+            .ok_or_else(|| {
+                self.capacity_error = Some(Error::Capacity("manifest vector byte overflow".into()));
+                E::custom("manifest vector byte overflow")
+            })?;
+        self.reserve_delta::<E>(delta_bytes)?;
+        vec.reserve_exact(delta_elems);
+        let actual_cap = vec.capacity();
+        if actual_cap > next_cap {
+            let extra = ((actual_cap - next_cap) as u64).saturating_mul(size_of::<T>() as u64);
+            self.reserve_delta::<E>(extra)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BudgetedCopySeed<T>(PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for BudgetedCopySeed<T> {
+    type Value = T;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        T::deserialize(deserializer)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BudgetedStringSeed<'a, 'b> {
+    tracker: &'b RefCell<ManifestBudgetTracker<'a>>,
+}
+
+impl<'de, 'a, 'b> Visitor<'de> for BudgetedStringSeed<'a, 'b> {
+    type Value = String;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+        let len = v.len();
+        self.tracker.borrow_mut().reserve_delta::<E>(len as u64)?;
+        let mut s = String::with_capacity(len);
+        s.push_str(v);
+        if s.capacity() > len {
+            self.tracker
+                .borrow_mut()
+                .reserve_delta::<E>((s.capacity() - len) as u64)?;
+        }
+        Ok(s)
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+        self.tracker
+            .borrow_mut()
+            .reserve_delta::<E>(v.capacity() as u64)?;
+        Ok(v)
+    }
+}
+
+impl<'de, 'a, 'b> DeserializeSeed<'de> for BudgetedStringSeed<'a, 'b> {
+    type Value = String;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_string(self)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BudgetedOptionStringSeed<'a, 'b> {
+    tracker: &'b RefCell<ManifestBudgetTracker<'a>>,
+}
+
+impl<'de, 'a, 'b> Visitor<'de> for BudgetedOptionStringSeed<'a, 'b> {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an optional string")
+    }
+
+    fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        BudgetedStringSeed {
+            tracker: self.tracker,
+        }
+        .deserialize(deserializer)
+        .map(Some)
+    }
+}
+
+impl<'de, 'a, 'b> DeserializeSeed<'de> for BudgetedOptionStringSeed<'a, 'b> {
+    type Value = Option<String>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_option(self)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BudgetedVecSeed<'a, 'b, S> {
+    tracker: &'b RefCell<ManifestBudgetTracker<'a>>,
+    item_seed: S,
+}
+
+impl<'de, 'a, 'b, S> Visitor<'de> for BudgetedVecSeed<'a, 'b, S>
+where
+    S: DeserializeSeed<'de> + Copy,
+{
+    type Value = Vec<S::Value>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a sequence")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut vec = Vec::new();
+        while let Some(elem) = seq.next_element_seed(self.item_seed)? {
+            self.tracker
+                .borrow_mut()
+                .reserve_for_vec_push::<S::Value, A::Error>(&mut vec)?;
+            vec.push(elem);
+        }
+        Ok(vec)
+    }
+}
+
+impl<'de, 'a, 'b, S> DeserializeSeed<'de> for BudgetedVecSeed<'a, 'b, S>
+where
+    S: DeserializeSeed<'de> + Copy,
+{
+    type Value = Vec<S::Value>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum BudgetedIndexIdField {
+    Tenant,
+    Index,
+}
+
+#[derive(Clone, Copy)]
+struct BudgetedIndexIdSeed<'a, 'b> {
+    tracker: &'b RefCell<ManifestBudgetTracker<'a>>,
+}
+
+impl<'de, 'a, 'b> Visitor<'de> for BudgetedIndexIdSeed<'a, 'b> {
+    type Value = IndexId;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("struct IndexId")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut tenant = None;
+        let mut index = None;
+        let str_seed = BudgetedStringSeed {
+            tracker: self.tracker,
+        };
+        while let Some(key) = map.next_key()? {
+            match key {
+                BudgetedIndexIdField::Tenant => {
+                    if tenant.is_some() {
+                        return Err(de::Error::duplicate_field("tenant"));
+                    }
+                    tenant = Some(map.next_value_seed(str_seed)?);
+                }
+                BudgetedIndexIdField::Index => {
+                    if index.is_some() {
+                        return Err(de::Error::duplicate_field("index"));
+                    }
+                    index = Some(map.next_value_seed(str_seed)?);
+                }
+            }
+        }
+        Ok(IndexId {
+            tenant: tenant.ok_or_else(|| de::Error::missing_field("tenant"))?,
+            index: index.ok_or_else(|| de::Error::missing_field("index"))?,
+        })
+    }
+}
+
+impl<'de, 'a, 'b> DeserializeSeed<'de> for BudgetedIndexIdSeed<'a, 'b> {
+    type Value = IndexId;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_struct("IndexId", &["tenant", "index"], self)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum BudgetedObjectRefField {
+    Key,
+    Sha256,
+    Bytes,
+}
+
+#[derive(Clone, Copy)]
+struct BudgetedObjectRefSeed<'a, 'b> {
+    tracker: &'b RefCell<ManifestBudgetTracker<'a>>,
+}
+
+impl<'de, 'a, 'b> Visitor<'de> for BudgetedObjectRefSeed<'a, 'b> {
+    type Value = ObjectRef;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("struct ObjectRef")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut key = None;
+        let mut sha256 = None;
+        let mut bytes = None;
+        let str_seed = BudgetedStringSeed {
+            tracker: self.tracker,
+        };
+        while let Some(field) = map.next_key()? {
+            match field {
+                BudgetedObjectRefField::Key => {
+                    if key.is_some() {
+                        return Err(de::Error::duplicate_field("key"));
+                    }
+                    key = Some(map.next_value_seed(str_seed)?);
+                }
+                BudgetedObjectRefField::Sha256 => {
+                    if sha256.is_some() {
+                        return Err(de::Error::duplicate_field("sha256"));
+                    }
+                    sha256 = Some(map.next_value_seed(str_seed)?);
+                }
+                BudgetedObjectRefField::Bytes => {
+                    if bytes.is_some() {
+                        return Err(de::Error::duplicate_field("bytes"));
+                    }
+                    bytes = Some(map.next_value()?);
+                }
+            }
+        }
+        Ok(ObjectRef {
+            key: key.ok_or_else(|| de::Error::missing_field("key"))?,
+            sha256: sha256.ok_or_else(|| de::Error::missing_field("sha256"))?,
+            bytes: bytes.ok_or_else(|| de::Error::missing_field("bytes"))?,
+        })
+    }
+}
+
+impl<'de, 'a, 'b> DeserializeSeed<'de> for BudgetedObjectRefSeed<'a, 'b> {
+    type Value = ObjectRef;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_struct("ObjectRef", &["key", "sha256", "bytes"], self)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum BudgetedManifestField {
+    FormatVersion,
+    Tenant,
+    LogicalIndex,
+    ShardCount,
+    ShardIds,
+    L0Count,
+    L0Centers,
+    CoarseShardRouting,
+    ShardManifestDigests,
+    ShardRepCounts,
+    ShardRepObjects,
+    PartitionMapVersion,
+    PartitionMapDigest,
+    CreatedAtMs,
+}
+
+#[derive(Clone, Copy)]
+struct BudgetedManifestSeed<'a, 'b> {
+    tracker: &'b RefCell<ManifestBudgetTracker<'a>>,
+}
+
+impl<'de, 'a, 'b> Visitor<'de> for BudgetedManifestSeed<'a, 'b> {
+    type Value = GlobalReadTreeManifest;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("struct GlobalReadTreeManifest")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut format_version = None;
+        let mut tenant = None;
+        let mut logical_index = None;
+        let mut shard_count = None;
+        let mut shard_ids = None;
+        let mut l0_count = None;
+        let mut l0_centers = None;
+        let mut coarse_shard_routing = None;
+        let mut shard_manifest_digests = None;
+        let mut shard_rep_counts = None;
+        let mut shard_rep_objects = None;
+        let mut partition_map_version = None;
+        let mut partition_map_digest = None;
+        let mut created_at_ms = None;
+
+        let str_seed = BudgetedStringSeed {
+            tracker: self.tracker,
+        };
+        let index_id_vec_seed = BudgetedVecSeed {
+            tracker: self.tracker,
+            item_seed: BudgetedIndexIdSeed {
+                tracker: self.tracker,
+            },
+        };
+        let obj_ref_vec_seed = BudgetedVecSeed {
+            tracker: self.tracker,
+            item_seed: BudgetedObjectRefSeed {
+                tracker: self.tracker,
+            },
+        };
+        let routing_seed = BudgetedVecSeed {
+            tracker: self.tracker,
+            item_seed: BudgetedVecSeed {
+                tracker: self.tracker,
+                item_seed: BudgetedCopySeed::<usize>(PhantomData),
+            },
+        };
+        let string_vec_seed = BudgetedVecSeed {
+            tracker: self.tracker,
+            item_seed: str_seed,
+        };
+        let u32_vec_seed = BudgetedVecSeed {
+            tracker: self.tracker,
+            item_seed: BudgetedCopySeed::<u32>(PhantomData),
+        };
+        let opt_str_seed = BudgetedOptionStringSeed {
+            tracker: self.tracker,
+        };
+
+        while let Some(field) = map.next_key()? {
+            match field {
+                BudgetedManifestField::FormatVersion => {
+                    if format_version.is_some() {
+                        return Err(de::Error::duplicate_field("format_version"));
+                    }
+                    format_version = Some(map.next_value()?);
+                }
+                BudgetedManifestField::Tenant => {
+                    if tenant.is_some() {
+                        return Err(de::Error::duplicate_field("tenant"));
+                    }
+                    tenant = Some(map.next_value_seed(str_seed)?);
+                }
+                BudgetedManifestField::LogicalIndex => {
+                    if logical_index.is_some() {
+                        return Err(de::Error::duplicate_field("logical_index"));
+                    }
+                    logical_index = Some(map.next_value_seed(str_seed)?);
+                }
+                BudgetedManifestField::ShardCount => {
+                    if shard_count.is_some() {
+                        return Err(de::Error::duplicate_field("shard_count"));
+                    }
+                    shard_count = Some(map.next_value()?);
+                }
+                BudgetedManifestField::ShardIds => {
+                    if shard_ids.is_some() {
+                        return Err(de::Error::duplicate_field("shard_ids"));
+                    }
+                    shard_ids = Some(map.next_value_seed(index_id_vec_seed)?);
+                }
+                BudgetedManifestField::L0Count => {
+                    if l0_count.is_some() {
+                        return Err(de::Error::duplicate_field("l0_count"));
+                    }
+                    l0_count = Some(map.next_value()?);
+                }
+                BudgetedManifestField::L0Centers => {
+                    if l0_centers.is_some() {
+                        return Err(de::Error::duplicate_field("l0_centers"));
+                    }
+                    l0_centers = Some(map.next_value_seed(obj_ref_vec_seed)?);
+                }
+                BudgetedManifestField::CoarseShardRouting => {
+                    if coarse_shard_routing.is_some() {
+                        return Err(de::Error::duplicate_field("coarse_shard_routing"));
+                    }
+                    coarse_shard_routing = Some(map.next_value_seed(routing_seed)?);
+                }
+                BudgetedManifestField::ShardManifestDigests => {
+                    if shard_manifest_digests.is_some() {
+                        return Err(de::Error::duplicate_field("shard_manifest_digests"));
+                    }
+                    shard_manifest_digests = Some(map.next_value_seed(string_vec_seed)?);
+                }
+                BudgetedManifestField::ShardRepCounts => {
+                    if shard_rep_counts.is_some() {
+                        return Err(de::Error::duplicate_field("shard_rep_counts"));
+                    }
+                    shard_rep_counts = Some(map.next_value_seed(u32_vec_seed)?);
+                }
+                BudgetedManifestField::ShardRepObjects => {
+                    if shard_rep_objects.is_some() {
+                        return Err(de::Error::duplicate_field("shard_rep_objects"));
+                    }
+                    shard_rep_objects = Some(map.next_value_seed(obj_ref_vec_seed)?);
+                }
+                BudgetedManifestField::PartitionMapVersion => {
+                    if partition_map_version.is_some() {
+                        return Err(de::Error::duplicate_field("partition_map_version"));
+                    }
+                    partition_map_version = Some(map.next_value()?);
+                }
+                BudgetedManifestField::PartitionMapDigest => {
+                    if partition_map_digest.is_some() {
+                        return Err(de::Error::duplicate_field("partition_map_digest"));
+                    }
+                    partition_map_digest = Some(map.next_value_seed(opt_str_seed)?);
+                }
+                BudgetedManifestField::CreatedAtMs => {
+                    if created_at_ms.is_some() {
+                        return Err(de::Error::duplicate_field("created_at_ms"));
+                    }
+                    created_at_ms = Some(map.next_value()?);
+                }
+            }
+        }
+        Ok(GlobalReadTreeManifest {
+            format_version: format_version
+                .ok_or_else(|| de::Error::missing_field("format_version"))?,
+            tenant: tenant.ok_or_else(|| de::Error::missing_field("tenant"))?,
+            logical_index: logical_index
+                .ok_or_else(|| de::Error::missing_field("logical_index"))?,
+            shard_count: shard_count.ok_or_else(|| de::Error::missing_field("shard_count"))?,
+            shard_ids: shard_ids.ok_or_else(|| de::Error::missing_field("shard_ids"))?,
+            l0_count: l0_count.ok_or_else(|| de::Error::missing_field("l0_count"))?,
+            l0_centers: l0_centers.ok_or_else(|| de::Error::missing_field("l0_centers"))?,
+            coarse_shard_routing: coarse_shard_routing
+                .ok_or_else(|| de::Error::missing_field("coarse_shard_routing"))?,
+            shard_manifest_digests: shard_manifest_digests.unwrap_or_default(),
+            shard_rep_counts: shard_rep_counts.unwrap_or_default(),
+            shard_rep_objects: shard_rep_objects.unwrap_or_default(),
+            partition_map_version: partition_map_version.unwrap_or_default(),
+            partition_map_digest: partition_map_digest.unwrap_or_default(),
+            created_at_ms: created_at_ms
+                .ok_or_else(|| de::Error::missing_field("created_at_ms"))?,
+        })
+    }
+}
+
+impl<'de, 'a, 'b> DeserializeSeed<'de> for BudgetedManifestSeed<'a, 'b> {
+    type Value = GlobalReadTreeManifest;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_struct(
+            "GlobalReadTreeManifest",
+            &[
+                "format_version",
+                "tenant",
+                "logical_index",
+                "shard_count",
+                "shard_ids",
+                "l0_count",
+                "l0_centers",
+                "coarse_shard_routing",
+                "shard_manifest_digests",
+                "shard_rep_counts",
+                "shard_rep_objects",
+                "partition_map_version",
+                "partition_map_digest",
+                "created_at_ms",
+            ],
+            self,
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BudgetedWalScalarSeed<'a, 'b> {
+    tracker: &'b RefCell<ManifestBudgetTracker<'a>>,
+}
+
+impl<'de, 'a, 'b> Visitor<'de> for BudgetedWalScalarSeed<'a, 'b> {
+    type Value = serde_json::Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a finite JSON scalar")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+        Ok(serde_json::Value::Null)
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<Self::Value, E> {
+        Ok(serde_json::Value::Bool(v))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(v.into()))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+        Ok(serde_json::Value::Number(v.into()))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+        serde_json::Number::from_f64(v)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| de::Error::custom("non-finite metadata number"))
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+        BudgetedStringSeed {
+            tracker: self.tracker,
+        }
+        .visit_str(v)
+        .map(serde_json::Value::String)
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
+        BudgetedStringSeed {
+            tracker: self.tracker,
+        }
+        .visit_string(v)
+        .map(serde_json::Value::String)
+    }
+}
+
+impl<'de, 'a, 'b> DeserializeSeed<'de> for BudgetedWalScalarSeed<'a, 'b> {
+    type Value = serde_json::Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BudgetedWalMetadataSeed<'a, 'b> {
+    tracker: &'b RefCell<ManifestBudgetTracker<'a>>,
+}
+
+impl<'de, 'a, 'b> Visitor<'de> for BudgetedWalMetadataSeed<'a, 'b> {
+    type Value = BTreeMap<String, serde_json::Value>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a document metadata map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut out = BTreeMap::new();
+        let key_seed = BudgetedStringSeed {
+            tracker: self.tracker,
+        };
+        let val_seed = BudgetedWalScalarSeed {
+            tracker: self.tracker,
+        };
+        while let Some((key, value)) = map.next_entry_seed(key_seed, val_seed)? {
+            if !out.contains_key(&key) {
+                if out.len() >= s3v_format::MAX_METADATA_FIELDS {
+                    return Err(de::Error::custom("metadata exceeds 32 fields"));
+                }
+                self.tracker
+                    .borrow_mut()
+                    .reserve_delta::<A::Error>(WAL_METADATA_ENTRY_OVERHEAD_BYTES)?;
+            }
+            out.insert(key, value);
+        }
+        Ok(out)
+    }
+}
+
+impl<'de, 'a, 'b> DeserializeSeed<'de> for BudgetedWalMetadataSeed<'a, 'b> {
+    type Value = BTreeMap<String, serde_json::Value>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum BudgetedDocumentField {
+    Key,
+    Vector,
+    Metadata,
+    Text,
+}
+
+#[derive(Clone, Copy)]
+struct BudgetedDocumentSeed<'a, 'b> {
+    tracker: &'b RefCell<ManifestBudgetTracker<'a>>,
+}
+
+impl<'de, 'a, 'b> Visitor<'de> for BudgetedDocumentSeed<'a, 'b> {
+    type Value = crate::model::Document;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("struct Document")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut key = None;
+        let mut vector = None;
+        let mut metadata = None;
+        let mut text = None;
+        let str_seed = BudgetedStringSeed {
+            tracker: self.tracker,
+        };
+        let opt_str_seed = BudgetedOptionStringSeed {
+            tracker: self.tracker,
+        };
+        let f32_vec_seed = BudgetedVecSeed {
+            tracker: self.tracker,
+            item_seed: BudgetedCopySeed::<f32>(PhantomData),
+        };
+        let meta_seed = BudgetedWalMetadataSeed {
+            tracker: self.tracker,
+        };
+        while let Some(field) = map.next_key()? {
+            match field {
+                BudgetedDocumentField::Key => {
+                    if key.is_some() {
+                        return Err(de::Error::duplicate_field("key"));
+                    }
+                    key = Some(map.next_value_seed(str_seed)?);
+                }
+                BudgetedDocumentField::Vector => {
+                    if vector.is_some() {
+                        return Err(de::Error::duplicate_field("vector"));
+                    }
+                    vector = Some(map.next_value_seed(f32_vec_seed)?);
+                }
+                BudgetedDocumentField::Metadata => {
+                    if metadata.is_some() {
+                        return Err(de::Error::duplicate_field("metadata"));
+                    }
+                    metadata = Some(map.next_value_seed(meta_seed)?);
+                }
+                BudgetedDocumentField::Text => {
+                    if text.is_some() {
+                        return Err(de::Error::duplicate_field("text"));
+                    }
+                    text = Some(map.next_value_seed(opt_str_seed)?);
+                }
+            }
+        }
+        Ok(crate::model::Document {
+            key: key.ok_or_else(|| de::Error::missing_field("key"))?,
+            vector: vector.ok_or_else(|| de::Error::missing_field("vector"))?,
+            metadata: metadata.unwrap_or_default(),
+            text: text.unwrap_or_default(),
+        })
+    }
+}
+
+impl<'de, 'a, 'b> DeserializeSeed<'de> for BudgetedDocumentSeed<'a, 'b> {
+    type Value = crate::model::Document;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_struct("Document", &["key", "vector", "metadata", "text"], self)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BudgetedMutationOp {
+    Upsert,
+    Delete,
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum BudgetedMutationField {
+    Op,
+    Document,
+    Key,
+}
+
+#[derive(Clone, Copy)]
+struct BudgetedMutationSeed<'a, 'b> {
+    tracker: &'b RefCell<ManifestBudgetTracker<'a>>,
+}
+
+impl<'de, 'a, 'b> Visitor<'de> for BudgetedMutationSeed<'a, 'b> {
+    type Value = Mutation;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("enum Mutation")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut op = None;
+        let mut document = None;
+        let mut key = None;
+        let doc_seed = BudgetedDocumentSeed {
+            tracker: self.tracker,
+        };
+        let str_seed = BudgetedStringSeed {
+            tracker: self.tracker,
+        };
+        while let Some(field) = map.next_key()? {
+            match field {
+                BudgetedMutationField::Op => {
+                    if op.is_some() {
+                        return Err(de::Error::duplicate_field("op"));
+                    }
+                    op = Some(map.next_value::<BudgetedMutationOp>()?);
+                }
+                BudgetedMutationField::Document => {
+                    if document.is_some() {
+                        return Err(de::Error::duplicate_field("document"));
+                    }
+                    document = Some(map.next_value_seed(doc_seed)?);
+                }
+                BudgetedMutationField::Key => {
+                    if key.is_some() {
+                        return Err(de::Error::duplicate_field("key"));
+                    }
+                    key = Some(map.next_value_seed(str_seed)?);
+                }
+            }
+        }
+        match (
+            op.ok_or_else(|| de::Error::missing_field("op"))?,
+            document,
+            key,
+        ) {
+            (BudgetedMutationOp::Upsert, Some(document), None) => Ok(Mutation::Upsert { document }),
+            (BudgetedMutationOp::Upsert, None, _) => Err(de::Error::missing_field("document")),
+            (BudgetedMutationOp::Upsert, _, Some(_)) => {
+                Err(de::Error::unknown_field("key", &["document"]))
+            }
+            (BudgetedMutationOp::Delete, None, Some(key)) => Ok(Mutation::Delete { key }),
+            (BudgetedMutationOp::Delete, _, None) => Err(de::Error::missing_field("key")),
+            (BudgetedMutationOp::Delete, Some(_), _) => {
+                Err(de::Error::unknown_field("document", &["key"]))
+            }
+        }
+    }
+}
+
+impl<'de, 'a, 'b> DeserializeSeed<'de> for BudgetedMutationSeed<'a, 'b> {
+    type Value = Mutation;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum BudgetedWalBatchField {
+    FormatVersion,
+    Index,
+    SchemaVersion,
+    RequestId,
+    Mutations,
+}
+
+#[derive(Clone, Copy)]
+struct BudgetedWalBatchSeed<'a, 'b> {
+    tracker: &'b RefCell<ManifestBudgetTracker<'a>>,
+}
+
+impl<'de, 'a, 'b> Visitor<'de> for BudgetedWalBatchSeed<'a, 'b> {
+    type Value = crate::model::WalBatch;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("struct WalBatch")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut format_version = None;
+        let mut index = None;
+        let mut schema_version = None;
+        let mut request_id = None;
+        let mut mutations = None;
+        let id_seed = BudgetedIndexIdSeed {
+            tracker: self.tracker,
+        };
+        let str_seed = BudgetedStringSeed {
+            tracker: self.tracker,
+        };
+        let mutations_seed = BudgetedVecSeed {
+            tracker: self.tracker,
+            item_seed: BudgetedMutationSeed {
+                tracker: self.tracker,
+            },
+        };
+        while let Some(field) = map.next_key()? {
+            match field {
+                BudgetedWalBatchField::FormatVersion => {
+                    if format_version.is_some() {
+                        return Err(de::Error::duplicate_field("format_version"));
+                    }
+                    format_version = Some(map.next_value()?);
+                }
+                BudgetedWalBatchField::Index => {
+                    if index.is_some() {
+                        return Err(de::Error::duplicate_field("index"));
+                    }
+                    index = Some(map.next_value_seed(id_seed)?);
+                }
+                BudgetedWalBatchField::SchemaVersion => {
+                    if schema_version.is_some() {
+                        return Err(de::Error::duplicate_field("schema_version"));
+                    }
+                    schema_version = Some(map.next_value()?);
+                }
+                BudgetedWalBatchField::RequestId => {
+                    if request_id.is_some() {
+                        return Err(de::Error::duplicate_field("request_id"));
+                    }
+                    request_id = Some(map.next_value_seed(str_seed)?);
+                }
+                BudgetedWalBatchField::Mutations => {
+                    if mutations.is_some() {
+                        return Err(de::Error::duplicate_field("mutations"));
+                    }
+                    mutations = Some(map.next_value_seed(mutations_seed)?);
+                }
+            }
+        }
+        Ok(crate::model::WalBatch {
+            format_version: format_version
+                .ok_or_else(|| de::Error::missing_field("format_version"))?,
+            index: index.ok_or_else(|| de::Error::missing_field("index"))?,
+            schema_version: schema_version
+                .ok_or_else(|| de::Error::missing_field("schema_version"))?,
+            request_id: request_id.ok_or_else(|| de::Error::missing_field("request_id"))?,
+            mutations: mutations.ok_or_else(|| de::Error::missing_field("mutations"))?,
+        })
+    }
+}
+
+impl<'de, 'a, 'b> DeserializeSeed<'de> for BudgetedWalBatchSeed<'a, 'b> {
+    type Value = crate::model::WalBatch;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_struct(
+            "WalBatch",
+            &[
+                "format_version",
+                "index",
+                "schema_version",
+                "request_id",
+                "mutations",
+            ],
+            self,
+        )
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum BudgetedSlotHeaderField {
+    SlotFormatVersion,
+    Index,
+    Slot,
+    Kind,
+    Epoch,
+    Owner,
+    AttemptId,
+}
+
+#[derive(Clone, Copy)]
+struct BudgetedSlotHeaderSeed<'a, 'b> {
+    tracker: &'b RefCell<ManifestBudgetTracker<'a>>,
+}
+
+impl<'de, 'a, 'b> Visitor<'de> for BudgetedSlotHeaderSeed<'a, 'b> {
+    type Value = s3v_proto::SlotHeader;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("struct SlotHeader")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut slot_format_version = None;
+        let mut index = None;
+        let mut slot = None;
+        let mut kind = None;
+        let mut epoch = None;
+        let mut owner = None;
+        let mut attempt_id = None;
+        let id_seed = BudgetedIndexIdSeed {
+            tracker: self.tracker,
+        };
+        let str_seed = BudgetedStringSeed {
+            tracker: self.tracker,
+        };
+        while let Some(field) = map.next_key()? {
+            match field {
+                BudgetedSlotHeaderField::SlotFormatVersion => {
+                    if slot_format_version.is_some() {
+                        return Err(de::Error::duplicate_field("slot_format_version"));
+                    }
+                    slot_format_version = Some(map.next_value()?);
+                }
+                BudgetedSlotHeaderField::Index => {
+                    if index.is_some() {
+                        return Err(de::Error::duplicate_field("index"));
+                    }
+                    index = Some(map.next_value_seed(id_seed)?);
+                }
+                BudgetedSlotHeaderField::Slot => {
+                    if slot.is_some() {
+                        return Err(de::Error::duplicate_field("slot"));
+                    }
+                    slot = Some(map.next_value()?);
+                }
+                BudgetedSlotHeaderField::Kind => {
+                    if kind.is_some() {
+                        return Err(de::Error::duplicate_field("kind"));
+                    }
+                    kind = Some(map.next_value()?);
+                }
+                BudgetedSlotHeaderField::Epoch => {
+                    if epoch.is_some() {
+                        return Err(de::Error::duplicate_field("epoch"));
+                    }
+                    epoch = Some(map.next_value()?);
+                }
+                BudgetedSlotHeaderField::Owner => {
+                    if owner.is_some() {
+                        return Err(de::Error::duplicate_field("owner"));
+                    }
+                    owner = Some(map.next_value_seed(str_seed)?);
+                }
+                BudgetedSlotHeaderField::AttemptId => {
+                    if attempt_id.is_some() {
+                        return Err(de::Error::duplicate_field("attempt_id"));
+                    }
+                    attempt_id = Some(map.next_value_seed(str_seed)?);
+                }
+            }
+        }
+        Ok(s3v_proto::SlotHeader {
+            slot_format_version: slot_format_version
+                .ok_or_else(|| de::Error::missing_field("slot_format_version"))?,
+            index: index.ok_or_else(|| de::Error::missing_field("index"))?,
+            slot: slot.ok_or_else(|| de::Error::missing_field("slot"))?,
+            kind: kind.ok_or_else(|| de::Error::missing_field("kind"))?,
+            epoch: epoch.ok_or_else(|| de::Error::missing_field("epoch"))?,
+            owner: owner.ok_or_else(|| de::Error::missing_field("owner"))?,
+            attempt_id: attempt_id.ok_or_else(|| de::Error::missing_field("attempt_id"))?,
+        })
+    }
+}
+
+impl<'de, 'a, 'b> DeserializeSeed<'de> for BudgetedSlotHeaderSeed<'a, 'b> {
+    type Value = s3v_proto::SlotHeader;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_struct(
+            "SlotHeader",
+            &[
+                "slot_format_version",
+                "index",
+                "slot",
+                "kind",
+                "epoch",
+                "owner",
+                "attempt_id",
+            ],
+            self,
+        )
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum BudgetedSlotPlanField {
+    Header,
+    SchemaVersion,
+    RequestId,
+    BatchDigest,
+    Token,
+}
+
+#[derive(Clone, Copy)]
+struct BudgetedSlotPlanSeed<'a, 'b> {
+    tracker: &'b RefCell<ManifestBudgetTracker<'a>>,
+}
+
+impl<'de, 'a, 'b> Visitor<'de> for BudgetedSlotPlanSeed<'a, 'b> {
+    type Value = s3v_proto::SlotPlan;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("struct SlotPlan")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut header = None;
+        let mut schema_version = None;
+        let mut request_id = None;
+        let mut batch_digest = None;
+        let mut token = None;
+        let header_seed = BudgetedSlotHeaderSeed {
+            tracker: self.tracker,
+        };
+        let str_seed = BudgetedStringSeed {
+            tracker: self.tracker,
+        };
+        while let Some(field) = map.next_key()? {
+            match field {
+                BudgetedSlotPlanField::Header => {
+                    if header.is_some() {
+                        return Err(de::Error::duplicate_field("header"));
+                    }
+                    header = Some(map.next_value_seed(header_seed)?);
+                }
+                BudgetedSlotPlanField::SchemaVersion => {
+                    if schema_version.is_some() {
+                        return Err(de::Error::duplicate_field("schema_version"));
+                    }
+                    schema_version = Some(map.next_value()?);
+                }
+                BudgetedSlotPlanField::RequestId => {
+                    if request_id.is_some() {
+                        return Err(de::Error::duplicate_field("request_id"));
+                    }
+                    request_id = Some(map.next_value_seed(str_seed)?);
+                }
+                BudgetedSlotPlanField::BatchDigest => {
+                    if batch_digest.is_some() {
+                        return Err(de::Error::duplicate_field("batch_digest"));
+                    }
+                    batch_digest = Some(map.next_value_seed(str_seed)?);
+                }
+                BudgetedSlotPlanField::Token => {
+                    if token.is_some() {
+                        return Err(de::Error::duplicate_field("token"));
+                    }
+                    token = Some(map.next_value()?);
+                }
+            }
+        }
+        Ok(s3v_proto::SlotPlan {
+            header: header.ok_or_else(|| de::Error::missing_field("header"))?,
+            schema_version: schema_version
+                .ok_or_else(|| de::Error::missing_field("schema_version"))?,
+            request_id: request_id.ok_or_else(|| de::Error::missing_field("request_id"))?,
+            batch_digest: batch_digest.ok_or_else(|| de::Error::missing_field("batch_digest"))?,
+            token: token.ok_or_else(|| de::Error::missing_field("token"))?,
+        })
+    }
+}
+
+impl<'de, 'a, 'b> DeserializeSeed<'de> for BudgetedSlotPlanSeed<'a, 'b> {
+    type Value = s3v_proto::SlotPlan;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_struct(
+            "SlotPlan",
+            &[
+                "header",
+                "schema_version",
+                "request_id",
+                "batch_digest",
+                "token",
+            ],
+            self,
+        )
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum BudgetedSlotDataField {
+    Plan,
+    Batch,
+}
+
+#[derive(Clone, Copy)]
+struct BudgetedSlotDataSeed<'a, 'b> {
+    tracker: &'b RefCell<ManifestBudgetTracker<'a>>,
+}
+
+impl<'de, 'a, 'b> Visitor<'de> for BudgetedSlotDataSeed<'a, 'b> {
+    type Value = s3v_proto::SlotData;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("struct SlotData")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut plan = None;
+        let mut batch = None;
+        let plan_seed = BudgetedSlotPlanSeed {
+            tracker: self.tracker,
+        };
+        let batch_seed = BudgetedWalBatchSeed {
+            tracker: self.tracker,
+        };
+        while let Some(field) = map.next_key()? {
+            match field {
+                BudgetedSlotDataField::Plan => {
+                    if plan.is_some() {
+                        return Err(de::Error::duplicate_field("plan"));
+                    }
+                    plan = Some(map.next_value_seed(plan_seed)?);
+                }
+                BudgetedSlotDataField::Batch => {
+                    if batch.is_some() {
+                        return Err(de::Error::duplicate_field("batch"));
+                    }
+                    batch = Some(map.next_value_seed(batch_seed)?);
+                }
+            }
+        }
+        Ok(s3v_proto::SlotData {
+            plan: plan.ok_or_else(|| de::Error::missing_field("plan"))?,
+            batch: batch.ok_or_else(|| de::Error::missing_field("batch"))?,
+        })
+    }
+}
+
+impl<'de, 'a, 'b> DeserializeSeed<'de> for BudgetedSlotDataSeed<'a, 'b> {
+    type Value = s3v_proto::SlotData;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_struct("SlotData", &["plan", "batch"], self)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum BudgetedSlotRecordField {
+    Kind,
+    Record,
+}
+
+#[derive(Clone, Copy)]
+struct BudgetedSlotDataRecordSeed<'a, 'b> {
+    tracker: &'b RefCell<ManifestBudgetTracker<'a>>,
+}
+
+impl<'de, 'a, 'b> Visitor<'de> for BudgetedSlotDataRecordSeed<'a, 'b> {
+    type Value = s3v_proto::SlotData;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("struct SlotRecord::Data")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut kind = None;
+        let mut record = None;
+        let data_seed = BudgetedSlotDataSeed {
+            tracker: self.tracker,
+        };
+        while let Some(field) = map.next_key()? {
+            match field {
+                BudgetedSlotRecordField::Kind => {
+                    if kind.is_some() {
+                        return Err(de::Error::duplicate_field("kind"));
+                    }
+                    let k: s3v_proto::SlotKind = map.next_value()?;
+                    if k != s3v_proto::SlotKind::Data {
+                        return Err(de::Error::custom(
+                            "committed WAL reference resolves to a fence",
+                        ));
+                    }
+                    kind = Some(k);
+                }
+                BudgetedSlotRecordField::Record => {
+                    if record.is_some() {
+                        return Err(de::Error::duplicate_field("record"));
+                    }
+                    record = Some(map.next_value_seed(data_seed)?);
+                }
+            }
+        }
+        let _ = kind.ok_or_else(|| de::Error::missing_field("kind"))?;
+        record.ok_or_else(|| de::Error::missing_field("record"))
+    }
+}
+
+impl<'de, 'a, 'b> DeserializeSeed<'de> for BudgetedSlotDataRecordSeed<'a, 'b> {
+    type Value = s3v_proto::SlotData;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+fn decode_wal_payload_budgeted(
+    shard_id: &IndexId,
+    schema: &IndexSchema,
+    reference: &WalRef,
+    payload: &[u8],
+    wal_budget: &SharedWalBatchBudget,
+) -> Result<(crate::model::WalBatch, WalBatchReservation)> {
+    if reference.slot.is_none() {
+        if payload.len() > MAX_BATCH_BYTES
+            || s3v_format::layout::checksum(payload) != reference.digest
+        {
+            return Err(corrupt("WAL digest or length mismatch"));
+        }
+        let max_token = scan_max_json_token_bytes_with_limits(
+            payload,
+            MAX_BATCH_BYTES,
+            MAX_MANIFEST_JSON_NUMBER_BYTES,
+        )?;
+        let initial_bytes = (size_of::<crate::model::WalBatch>() as u64)
+            .saturating_add(json_token_scratch_bound(max_token));
+        let tracker = RefCell::new(ManifestBudgetTracker::new(Some(wal_budget), initial_bytes)?);
+        let mut de = serde_json::Deserializer::from_slice(payload);
+        let batch = match (BudgetedWalBatchSeed { tracker: &tracker }).deserialize(&mut de) {
+            Ok(batch) => batch,
+            Err(_) => {
+                if let Some(err) = tracker.borrow_mut().capacity_error.take() {
+                    return Err(err);
+                }
+                return Err(corrupt("invalid WAL encoding"));
+            }
+        };
+        de.end().map_err(|_| corrupt("invalid WAL encoding"))?;
+        drop(de);
+        if batch.index != *shard_id {
+            return Err(corrupt("WAL index identity mismatch"));
+        }
+        s3v_query::validate_original_wal_pair(schema, reference, &batch)
+            .map_err(|err| Error::Corrupt(format!("global tree WAL decode failed: {err}")))?;
+        let tracker = tracker.into_inner();
+        return Ok((
+            batch,
+            tracker
+                .reservation
+                .expect("wal_budget produces reservation"),
+        ));
+    }
+
+    let ordinal = reference.slot.expect("checked slot ordinal");
+    if payload.is_empty() {
+        return Err(corrupt("empty slot payload"));
+    }
+    if payload.len() > MAX_BATCH_BYTES {
+        return Err(Error::Capacity("slot payload exceeds 1 MiB".into()));
+    }
+    let expected_slot = s3v_format::layout::slot_ordinal(shard_id, &reference.object.key)
+        .map_err(|err| Error::Corrupt(format!("global tree WAL decode failed: {err}")))?;
+    let max_token = scan_max_json_token_bytes_with_limits(
+        payload,
+        MAX_BATCH_BYTES,
+        MAX_MANIFEST_JSON_NUMBER_BYTES,
+    )?;
+    let initial_bytes = (size_of::<s3v_proto::SlotData>() as u64)
+        .saturating_add(json_token_scratch_bound(max_token));
+    let tracker = RefCell::new(ManifestBudgetTracker::new(Some(wal_budget), initial_bytes)?);
+    let mut de = serde_json::Deserializer::from_slice(payload);
+    let data = match (BudgetedSlotDataRecordSeed { tracker: &tracker }).deserialize(&mut de) {
+        Ok(data) => data,
+        Err(_) => {
+            if let Some(err) = tracker.borrow_mut().capacity_error.take() {
+                return Err(err);
+            }
+            return Err(corrupt("invalid slot payload encoding"));
+        }
+    };
+    de.end()
+        .map_err(|_| corrupt("invalid slot payload encoding"))?;
+    drop(de);
+    if data.plan.header.slot != expected_slot {
+        return Err(corrupt("slot header does not match its object key"));
+    }
+    let validate_res = wal_budget
+        .try_reserve_bytes(payload.len().max(4).next_power_of_two() as u64)
+        .map_err(Error::from)?;
+    let slot_record = s3v_proto::SlotRecord::Data(data);
+    s3v_format::slot::validate_slot(&slot_record, shard_id, schema)
+        .map_err(|err| Error::Corrupt(format!("global tree WAL decode failed: {err}")))?;
+    drop(validate_res);
+    let s3v_proto::SlotRecord::Data(data) = slot_record else {
+        unreachable!("SlotData was just wrapped in SlotRecord::Data");
+    };
+    if data.plan.batch_digest != reference.digest
+        || data.plan.request_id != reference.request_id
+        || data.plan.header.slot != ordinal
+        || data.plan.token != reference.token
+        || data.batch.index != *shard_id
+    {
+        return Err(corrupt("slot frame does not match its committed reference"));
+    }
+    let tracker = tracker.into_inner();
+    Ok((
+        data.batch,
+        tracker
+            .reservation
+            .expect("wal_budget produces reservation"),
+    ))
+}
+
+fn decode_global_tree_manifest_budgeted(
+    bytes: &[u8],
+    wal_budget: Option<&SharedWalBatchBudget>,
+) -> Result<(GlobalReadTreeManifest, Option<WalBatchReservation>)> {
     if bytes.len() > MAX_BATCH_BYTES {
         return Err(corrupt("payload exceeds 1 MiB"));
     }
     if bytes.starts_with(b"{") {
-        return serde_json::from_slice(bytes)
-            .map_err(|_| corrupt("invalid global read tree manifest JSON encoding"));
+        let max_token_bytes = scan_max_json_token_bytes(bytes)?;
+        let initial_bytes = (size_of::<GlobalReadTreeManifest>() as u64)
+            .saturating_add(json_token_scratch_bound(max_token_bytes));
+        let tracker = RefCell::new(ManifestBudgetTracker::new(wal_budget, initial_bytes)?);
+        let mut de = serde_json::Deserializer::from_slice(bytes);
+        let manifest = match (BudgetedManifestSeed { tracker: &tracker }).deserialize(&mut de) {
+            Ok(manifest) => manifest,
+            Err(_) => {
+                if let Some(err) = tracker.borrow_mut().capacity_error.take() {
+                    return Err(err);
+                }
+                return Err(corrupt("invalid global read tree manifest JSON encoding"));
+            }
+        };
+        de.end()
+            .map_err(|_| corrupt("invalid global read tree manifest JSON encoding"))?;
+        drop(de);
+        let mut tracker = tracker.into_inner();
+        if let (Some(b), Some(reservation)) = (wal_budget, tracker.reservation.as_mut()) {
+            adjust_reservation(
+                b,
+                reservation,
+                &mut tracker.held_bytes,
+                global_tree_manifest_retained_bytes(&manifest),
+            )?;
+        }
+        return Ok((manifest, tracker.reservation));
     }
     if bytes.starts_with(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC) {
         if bytes.len() <= GLOBAL_TREE_MANIFEST_ZSTD_HEADER_BYTES {
@@ -93,23 +1992,58 @@ fn decode_global_tree_manifest(bytes: &[u8]) -> Result<GlobalReadTreeManifest> {
                 "global read tree manifest uncompressed length invalid",
             ));
         }
+        let initial_bytes = (size_of::<GlobalReadTreeManifest>() as u64)
+            .saturating_add(ZSTD_MANIFEST_DECOMPRESS_WORKSPACE_BYTES)
+            .saturating_add(MANIFEST_DECODE_READ_BUFFER_BYTES as u64)
+            .saturating_add(MANIFEST_JSON_STREAM_SCRATCH_BYTES);
+        let tracker = RefCell::new(ManifestBudgetTracker::new(wal_budget, initial_bytes)?);
         let compressed = &bytes[GLOBAL_TREE_MANIFEST_ZSTD_HEADER_BYTES..];
-        let decoder = zstd::stream::read::Decoder::new(Cursor::new(compressed))
-            .map_err(|_| corrupt("invalid global read tree manifest zstd stream"))?
-            .single_frame();
-        let mut decompressed = Vec::with_capacity(uncompressed_len);
-        let mut limited = decoder.take((uncompressed_len + 1) as u64);
-        limited
-            .read_to_end(&mut decompressed)
-            .map_err(|_| corrupt("corrupt global read tree manifest zstd payload"))?;
-        if decompressed.len() != uncompressed_len || !decompressed.starts_with(b"{") {
+        let mut decoder = zstd::stream::read::Decoder::with_buffer(Cursor::new(compressed))
+            .map_err(|_| corrupt("invalid global read tree manifest zstd stream"))?;
+        decoder
+            .window_log_max(GLOBAL_TREE_MANIFEST_ZSTD_WINDOW_LOG)
+            .map_err(|_| corrupt("global read tree manifest decoder window init failed"))?;
+        let decoder = decoder.single_frame();
+        let mut buf_reader = BufReader::with_capacity(
+            MANIFEST_DECODE_READ_BUFFER_BYTES,
+            ManifestFrameReader::new(decoder, uncompressed_len),
+        );
+        let mut de = serde_json::Deserializer::from_reader(&mut buf_reader);
+        let manifest = match (BudgetedManifestSeed { tracker: &tracker }).deserialize(&mut de) {
+            Ok(manifest) => manifest,
+            Err(_) => {
+                if let Some(err) = tracker.borrow_mut().capacity_error.take() {
+                    return Err(err);
+                }
+                return Err(corrupt("invalid global read tree manifest JSON encoding"));
+            }
+        };
+        de.end()
+            .map_err(|_| corrupt("trailing bytes inside global read tree manifest JSON stream"))?;
+        drop(de);
+        let mut tail = [0u8; 256];
+        loop {
+            let n = buf_reader
+                .read(&mut tail)
+                .map_err(|_| corrupt("corrupt global read tree manifest zstd payload"))?;
+            if n == 0 {
+                break;
+            }
+            if !tail[..n].iter().all(u8::is_ascii_whitespace) {
+                return Err(corrupt(
+                    "trailing bytes inside global read tree manifest zstd payload",
+                ));
+            }
+        }
+        let frame_reader = buf_reader.into_inner();
+        if frame_reader.read_bytes != uncompressed_len {
             return Err(corrupt(
-                "global read tree manifest decompressed payload mismatch",
+                "global read tree manifest decompressed length mismatch",
             ));
         }
-        let mut reader = limited.into_inner().finish();
+        let mut raw = frame_reader.inner.finish();
         let mut trailing = [0u8; 1];
-        if reader
+        if raw
             .read(&mut trailing)
             .map_err(|_| corrupt("invalid trailing global read tree manifest zstd bytes"))?
             != 0
@@ -118,10 +2052,22 @@ fn decode_global_tree_manifest(bytes: &[u8]) -> Result<GlobalReadTreeManifest> {
                 "trailing bytes after global read tree manifest zstd frame",
             ));
         }
-        return serde_json::from_slice(&decompressed)
-            .map_err(|_| corrupt("invalid global read tree manifest JSON encoding"));
+        let mut tracker = tracker.into_inner();
+        if let (Some(b), Some(reservation)) = (wal_budget, tracker.reservation.as_mut()) {
+            adjust_reservation(
+                b,
+                reservation,
+                &mut tracker.held_bytes,
+                global_tree_manifest_retained_bytes(&manifest),
+            )?;
+        }
+        return Ok((manifest, tracker.reservation));
     }
     Err(corrupt("invalid global read tree manifest framing"))
+}
+
+fn decode_global_tree_manifest(bytes: &[u8]) -> Result<GlobalReadTreeManifest> {
+    decode_global_tree_manifest_budgeted(bytes, None).map(|(manifest, _)| manifest)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,7 +2087,24 @@ pub struct GlobalReadTreeManifest {
     pub shard_rep_counts: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shard_rep_objects: Vec<ObjectRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_map_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_map_digest: Option<String>,
     pub created_at_ms: u64,
+}
+
+/// Deterministic content digest over the partition map's routing generation and ownership table.
+pub fn virtual_partition_map_digest(map: &s3v_format::VirtualPartitionMap) -> String {
+    let encoded = serde_json::to_vec(&(
+        map.map_version(),
+        map.shard_count(),
+        map.pin_shard_count(),
+        map.routing(),
+        map.owners(),
+    ))
+    .expect("VirtualPartitionMap fields serialize cleanly");
+    crate::engine::hex_digest(&encoded)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -494,7 +2457,7 @@ async fn upload_chunked_bytes(
         checked_reference(&reference, &key)?;
         Ok::<_, Error>(reference)
     })
-    .buffered(SHARD_SAMPLE_CONCURRENCY)
+    .buffered(GLOBAL_TREE_WAL_FETCH_WINDOW)
     .try_collect()
     .await
 }
@@ -504,7 +2467,19 @@ async fn upload_center_chunks(
     key_prefix: &str,
     centers: &[Vec<f64>],
     dimension: usize,
+    wal_budget: Option<&SharedWalBatchBudget>,
 ) -> Result<Vec<ObjectRef>> {
+    let estimated_bytes = centers
+        .len()
+        .checked_mul(dimension)
+        .and_then(|n| n.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| Error::Capacity("global read tree center byte overflow".into()))?;
+    let _raw_res = wal_budget
+        .map(|b| {
+            b.try_reserve_bytes(estimated_bytes as u64)
+                .map_err(Error::from)
+        })
+        .transpose()?;
     let raw = Bytes::from(encode_centers_f32(centers, dimension)?);
     upload_chunked_bytes(blobs, key_prefix, raw).await
 }
@@ -615,7 +2590,9 @@ async fn upload_shard_rep_chunk(
     key_prefix: &str,
     ordinal: usize,
     payload: Bytes,
+    payload_res: Option<WalBatchReservation>,
 ) -> Result<ObjectRef> {
+    let _payload_res = payload_res;
     let key = format!("{key_prefix}/{ordinal}");
     let reference = blobs.put(&key, payload).await?;
     checked_reference(&reference, &key)?;
@@ -628,6 +2605,7 @@ async fn upload_shard_reps_f32_streamed_with_chunk_bytes(
     shard_reps: &[Vec<Vec<f32>>],
     dimension: usize,
     chunk_bytes: usize,
+    wal_budget: Option<&SharedWalBatchBudget>,
 ) -> Result<(Vec<u32>, Vec<ObjectRef>)> {
     if chunk_bytes == 0 {
         return Err(Error::Invalid("shard rep chunk_bytes must be > 0".into()));
@@ -640,22 +2618,37 @@ async fn upload_shard_reps_f32_streamed_with_chunk_bytes(
     let max_total_vecs = max_total_bytes / vec_bytes;
     let per_shard_cache_cap =
         (max_total_vecs / shard_reps.len().max(1)).clamp(1, MAX_SAMPLES_PER_SHARD);
+
+    let mut sim_remaining = max_total_vecs;
+    let mut total_selected_vecs = 0usize;
+    for reps in shard_reps {
+        let cap = per_shard_cache_cap.min(sim_remaining);
+        let take = reps.len().min(cap);
+        sim_remaining = sim_remaining.saturating_sub(take);
+        total_selected_vecs = total_selected_vecs.saturating_add(take);
+    }
+    let mut remaining_upload_bytes = total_selected_vecs
+        .checked_mul(vec_bytes)
+        .ok_or_else(|| Error::Capacity("global read tree rep upload byte overflow".into()))?;
+
     let mut remaining = max_total_vecs;
     let mut counts = Vec::with_capacity(shard_reps.len());
     let mut chunk_buf: Vec<u8> = Vec::new();
+    let mut active_buf_res: Option<WalBatchReservation> = None;
     let mut next_ordinal = 0usize;
     let mut uploaded_refs = Vec::new();
     let mut in_flight = FuturesOrdered::new();
 
     for reps in shard_reps {
         let cap = per_shard_cache_cap.min(remaining);
-        let selected = select_evenly_spaced(reps, cap);
-        remaining = remaining.saturating_sub(selected.len());
+        let selected_indices = select_evenly_spaced_indices(reps.len(), cap);
+        remaining = remaining.saturating_sub(selected_indices.len());
         counts.push(
-            u32::try_from(selected.len())
+            u32::try_from(selected_indices.len())
                 .map_err(|_| Error::Capacity("shard rep count overflow".into()))?,
         );
-        for vec in &selected {
+        for vec_idx in selected_indices {
+            let vec = &reps[vec_idx];
             if vec.len() != dimension {
                 return Err(corrupt("global read tree shard rep dimension mismatch"));
             }
@@ -667,22 +2660,33 @@ async fn upload_shard_reps_f32_streamed_with_chunk_bytes(
                 let mut offset = 0usize;
                 while offset < le_bytes.len() {
                     if chunk_buf.is_empty() {
-                        chunk_buf.reserve(chunk_bytes);
+                        if in_flight.len() >= GLOBAL_TREE_WAL_FETCH_WINDOW
+                            && let Some(res) = in_flight.next().await
+                        {
+                            uploaded_refs.push(res?);
+                        }
+                        let chunk_cap = chunk_bytes.min(remaining_upload_bytes);
+                        active_buf_res = wal_budget
+                            .map(|b| b.try_reserve_bytes(chunk_cap as u64).map_err(Error::from))
+                            .transpose()?;
+                        remaining_upload_bytes = remaining_upload_bytes.saturating_sub(chunk_cap);
+                        chunk_buf.reserve(chunk_cap);
                     }
                     let take = (chunk_bytes - chunk_buf.len()).min(le_bytes.len() - offset);
                     chunk_buf.extend_from_slice(&le_bytes[offset..offset + take]);
                     offset += take;
                     if chunk_buf.len() == chunk_bytes {
-                        if in_flight.len() >= SHARD_SAMPLE_CONCURRENCY
-                            && let Some(res) = in_flight.next().await
-                        {
-                            uploaded_refs.push(res?);
-                        }
                         let payload = Bytes::from(std::mem::take(&mut chunk_buf));
+                        let payload_res = active_buf_res.take();
                         let ordinal = next_ordinal;
                         next_ordinal += 1;
-                        in_flight
-                            .push_back(upload_shard_rep_chunk(blobs, key_prefix, ordinal, payload));
+                        in_flight.push_back(upload_shard_rep_chunk(
+                            blobs,
+                            key_prefix,
+                            ordinal,
+                            payload,
+                            payload_res,
+                        ));
                     }
                 }
             }
@@ -690,17 +2694,19 @@ async fn upload_shard_reps_f32_streamed_with_chunk_bytes(
     }
 
     if !chunk_buf.is_empty() {
-        if in_flight.len() >= SHARD_SAMPLE_CONCURRENCY
+        if in_flight.len() >= GLOBAL_TREE_WAL_FETCH_WINDOW
             && let Some(res) = in_flight.next().await
         {
             uploaded_refs.push(res?);
         }
         let payload = Bytes::from(chunk_buf);
+        let payload_res = active_buf_res.take();
         in_flight.push_back(upload_shard_rep_chunk(
             blobs,
             key_prefix,
             next_ordinal,
             payload,
+            payload_res,
         ));
     }
 
@@ -715,6 +2721,7 @@ async fn upload_shard_reps_f32_streamed(
     key_prefix: &str,
     shard_reps: &[Vec<Vec<f32>>],
     dimension: usize,
+    wal_budget: Option<&SharedWalBatchBudget>,
 ) -> Result<(Vec<u32>, Vec<ObjectRef>)> {
     upload_shard_reps_f32_streamed_with_chunk_bytes(
         blobs,
@@ -722,16 +2729,36 @@ async fn upload_shard_reps_f32_streamed(
         shard_reps,
         dimension,
         MAX_BATCH_BYTES,
+        wal_budget,
     )
     .await
 }
 
+#[cfg(test)]
 async fn fetch_and_decode_cached_shard_reps_with_chunk_bytes(
     blobs: &dyn BlobStore,
     manifest: &GlobalReadTreeManifest,
     dimension: usize,
     chunk_bytes: usize,
 ) -> Result<Vec<(String, Vec<Vec<f32>>)>> {
+    let (decoded, _) = fetch_and_decode_cached_shard_reps_budgeted_with_chunk_bytes(
+        blobs,
+        manifest,
+        dimension,
+        chunk_bytes,
+        None,
+    )
+    .await?;
+    Ok(decoded)
+}
+
+async fn fetch_and_decode_cached_shard_reps_budgeted_with_chunk_bytes(
+    blobs: &dyn BlobStore,
+    manifest: &GlobalReadTreeManifest,
+    dimension: usize,
+    chunk_bytes: usize,
+    wal_budget: Option<&SharedWalBatchBudget>,
+) -> Result<(Vec<(String, Vec<Vec<f32>>)>, Option<WalBatchReservation>)> {
     if chunk_bytes == 0 || dimension == 0 {
         return Err(corrupt("global read tree shard rep geometry invalid"));
     }
@@ -760,7 +2787,13 @@ async fn fetch_and_decode_cached_shard_reps_with_chunk_bytes(
                 "global read tree zero shard reps with non-empty objects",
             ));
         }
-        return Ok(vec![(String::new(), Vec::new()); manifest.shard_count]);
+        let empty_res = wal_budget
+            .map(|b| b.try_reserve_bytes(0).map_err(Error::from))
+            .transpose()?;
+        return Ok((
+            vec![(String::new(), Vec::new()); manifest.shard_count],
+            empty_res,
+        ));
     }
     let expected_bytes = total_vecs
         .checked_mul(dimension)
@@ -773,12 +2806,32 @@ async fn fetch_and_decode_cached_shard_reps_with_chunk_bytes(
         return Err(corrupt("global read tree shard rep chunk count mismatch"));
     }
 
+    let decoded_res = wal_budget
+        .map(|b| {
+            let per_vec_bytes = (dimension as u64)
+                .saturating_mul(size_of::<f32>() as u64)
+                .saturating_add(24);
+            let total_decoded_bytes = (total_vecs as u64).saturating_mul(per_vec_bytes);
+            b.try_reserve_bytes(total_decoded_bytes)
+                .map_err(Error::from)
+        })
+        .transpose()?;
+
     let mut decoder = ShardRepChunkDecoder::new(manifest, dimension);
     for (window_idx, chunk_refs) in manifest
         .shard_rep_objects
-        .chunks(SHARD_SAMPLE_CONCURRENCY)
+        .chunks(GLOBAL_TREE_WAL_FETCH_WINDOW)
         .enumerate()
     {
+        let window_declared_bytes: u64 = chunk_refs
+            .iter()
+            .fold(0_u64, |acc, r| acc.saturating_add(r.bytes));
+        let mut _window_res = wal_budget
+            .map(|b| {
+                b.try_reserve_bytes(window_declared_bytes)
+                    .map_err(Error::from)
+            })
+            .transpose()?;
         let tasks: Vec<(usize, usize, &ObjectRef)> = chunk_refs
             .iter()
             .enumerate()
@@ -789,19 +2842,32 @@ async fn fetch_and_decode_cached_shard_reps_with_chunk_bytes(
             window_payloads[local_idx] = Some(payload);
         }
         for (local_idx, maybe_payload) in window_payloads.into_iter().enumerate() {
-            let chunk_idx = window_idx * SHARD_SAMPLE_CONCURRENCY + local_idx;
+            let chunk_idx = window_idx * GLOBAL_TREE_WAL_FETCH_WINDOW + local_idx;
             let payload = maybe_payload.ok_or_else(|| corrupt("missing global shard rep chunk"))?;
             let chunk_start = chunk_idx * chunk_bytes;
             let expected_len = (expected_bytes - chunk_start).min(chunk_bytes);
             if payload.len() != expected_len {
                 return Err(corrupt("global read tree shard rep chunk length mismatch"));
             }
+            if let Some(budget) = wal_budget
+                && let Some(window_res) = _window_res.as_mut()
+            {
+                let declared = chunk_refs[local_idx].bytes;
+                let actual = payload.len() as u64;
+                if actual > declared {
+                    let extra = budget
+                        .try_reserve_bytes(actual - declared)
+                        .map_err(Error::from)?;
+                    window_res.absorb(extra);
+                }
+            }
             decoder.push_chunk(&payload)?;
         }
     }
-    decoder.finish()
+    Ok((decoder.finish()?, decoded_res))
 }
 
+#[cfg(test)]
 async fn fetch_and_decode_cached_shard_reps(
     blobs: &dyn BlobStore,
     manifest: &GlobalReadTreeManifest,
@@ -811,9 +2877,30 @@ async fn fetch_and_decode_cached_shard_reps(
         .await
 }
 
+async fn fetch_and_decode_cached_shard_reps_budgeted(
+    blobs: &dyn BlobStore,
+    manifest: &GlobalReadTreeManifest,
+    dimension: usize,
+    wal_budget: &SharedWalBatchBudget,
+) -> Result<(Vec<(String, Vec<Vec<f32>>)>, WalBatchReservation)> {
+    let (decoded, maybe_res) = fetch_and_decode_cached_shard_reps_budgeted_with_chunk_bytes(
+        blobs,
+        manifest,
+        dimension,
+        MAX_BATCH_BYTES,
+        Some(wal_budget),
+    )
+    .await?;
+    Ok((
+        decoded,
+        maybe_res.expect("budgeted cached shard reps must return reservation"),
+    ))
+}
+
 struct PriorTreeState {
     head: Option<GlobalReadTreeHead>,
     manifest: Option<GlobalReadTreeManifest>,
+    manifest_res: Option<WalBatchReservation>,
     head_etag: Option<String>,
     head_present: bool,
 }
@@ -825,24 +2912,52 @@ async fn try_load_prior_manifest_body(
     logical_index: &str,
     shard_ids: &[IndexId],
     head_bytes: &[u8],
-) -> Option<(GlobalReadTreeHead, GlobalReadTreeManifest)> {
-    let head = decode::<GlobalReadTreeHead>(head_bytes).ok()?;
-    if head.shard_count != shard_ids.len() {
-        return None;
+    wal_budget: Option<&SharedWalBatchBudget>,
+) -> Result<
+    Option<(
+        GlobalReadTreeHead,
+        GlobalReadTreeManifest,
+        Option<WalBatchReservation>,
+    )>,
+> {
+    let Ok(head) = decode::<GlobalReadTreeHead>(head_bytes) else {
+        return Ok(None);
+    };
+    if head.shard_count != shard_ids.len() || head.manifest.bytes > MAX_BATCH_BYTES as u64 {
+        return Ok(None);
     }
     let expected_manifest_key = format!("{base_prefix}/{}/manifest", head.tree_uuid);
-    checked_reference(&head.manifest, &expected_manifest_key).ok()?;
-    let manifest_payload = blobs.get(&head.manifest).await.ok()?;
-    let manifest = decode_global_tree_manifest(&manifest_payload).ok()?;
+    if checked_reference(&head.manifest, &expected_manifest_key).is_err() {
+        return Ok(None);
+    }
+    let payload_res = wal_budget
+        .map(|b| {
+            b.try_reserve_bytes(head.manifest.bytes)
+                .map_err(Error::from)
+        })
+        .transpose()?;
+    let manifest_payload = match blobs.get(&head.manifest).await {
+        Ok(payload) => payload,
+        Err(err @ Error::Capacity(_)) => return Err(err),
+        Err(_) => return Ok(None),
+    };
+    let (manifest, manifest_res) =
+        match decode_global_tree_manifest_budgeted(&manifest_payload, wal_budget) {
+            Ok(decoded) => decoded,
+            Err(err @ Error::Capacity(_)) => return Err(err),
+            Err(_) => return Ok(None),
+        };
+    drop(manifest_payload);
+    drop(payload_res);
     if manifest.shard_ids != shard_ids
         || manifest.shard_manifest_digests.len() != shard_ids.len()
         || manifest.shard_rep_counts.len() != shard_ids.len()
         || manifest.shard_rep_objects.is_empty()
         || validate_tree_manifest(&manifest, tenant, logical_index, &head.tree_uuid).is_err()
     {
-        return None;
+        return Ok(None);
     }
-    Some((head, manifest))
+    Ok(Some((head, manifest, manifest_res)))
 }
 
 async fn load_prior_tree_manifest(
@@ -850,6 +2965,7 @@ async fn load_prior_tree_manifest(
     tenant: &str,
     logical_index: &str,
     shard_ids: &[IndexId],
+    wal_budget: Option<&SharedWalBatchBudget>,
 ) -> Result<PriorTreeState> {
     let base_prefix = format!("v1/tenants/{tenant}/global-trees/{logical_index}");
     let head_key = format!("{base_prefix}/head");
@@ -857,26 +2973,29 @@ async fn load_prior_tree_manifest(
         return Ok(PriorTreeState {
             head: None,
             manifest: None,
+            manifest_res: None,
             head_etag: None,
             head_present: false,
         });
     };
-    let (head, manifest) = match try_load_prior_manifest_body(
+    let (head, manifest, manifest_res) = match try_load_prior_manifest_body(
         blobs,
         &base_prefix,
         tenant,
         logical_index,
         shard_ids,
         &head_bytes,
+        wal_budget,
     )
-    .await
+    .await?
     {
-        Some((head, manifest)) => (Some(head), Some(manifest)),
-        None => (None, None),
+        Some((head, manifest, manifest_res)) => (Some(head), Some(manifest), manifest_res),
+        None => (None, None, None),
     };
     Ok(PriorTreeState {
         head,
         manifest,
+        manifest_res,
         head_etag,
         head_present: true,
     })
@@ -887,9 +3006,25 @@ async fn fetch_and_decode_global_centers(
     refs: &[ObjectRef],
     count: usize,
 ) -> Result<Vec<Vec<f64>>> {
+    let (centers, _) = fetch_and_decode_global_centers_budgeted(blobs, refs, count, None).await?;
+    Ok(centers)
+}
+
+async fn fetch_and_decode_global_centers_budgeted(
+    blobs: &dyn BlobStore,
+    refs: &[ObjectRef],
+    count: usize,
+    wal_budget: Option<&SharedWalBatchBudget>,
+) -> Result<(Vec<Vec<f64>>, Option<WalBatchReservation>)> {
     if refs.is_empty() || refs.len() > MAX_HIERARCHICAL_L0_CENTER_OBJECTS || count == 0 {
         return Err(corrupt("global read tree center object bounds invalid"));
     }
+    let declared_bytes: u64 = refs
+        .iter()
+        .fold(0_u64, |acc, r| acc.saturating_add(r.bytes));
+    let _fetch_res = wal_budget
+        .map(|b| b.try_reserve_bytes(declared_bytes).map_err(Error::from))
+        .transpose()?;
     let tasks: Vec<(usize, usize, &ObjectRef)> = refs
         .iter()
         .enumerate()
@@ -925,6 +3060,16 @@ async fn fetch_and_decode_global_centers(
         return Err(corrupt("global read tree center chunk count mismatch"));
     }
 
+    let retained_res = wal_budget
+        .map(|b| {
+            let per_center = (dimension as u64)
+                .saturating_mul(size_of::<f64>() as u64)
+                .saturating_add(24);
+            b.try_reserve_bytes((count as u64).saturating_mul(per_center))
+                .map_err(Error::from)
+        })
+        .transpose()?;
+
     let mut centers = vec![Vec::with_capacity(dimension); count];
     let mut scalar_idx = 0usize;
     for (maybe_payload, expected_scalars) in payloads.into_iter().zip(expected_counts) {
@@ -941,14 +3086,7 @@ async fn fetch_and_decode_global_centers(
             scalar_idx += 1;
         }
     }
-    Ok(centers)
-}
-
-fn narrow_f64_centers(centers: &[Vec<f64>]) -> Vec<Vec<f32>> {
-    centers
-        .iter()
-        .map(|center| center.iter().map(|&c| c as f32).collect())
-        .collect()
+    Ok((centers, retained_res))
 }
 
 /// Deterministically selects up to `limit` evenly spaced indices from `0..len`
@@ -993,6 +3131,109 @@ fn select_evenly_spaced(items: &[Vec<f32>], limit: usize) -> Vec<Vec<f32>> {
         .collect()
 }
 
+fn take_evenly_spaced(mut items: Vec<Vec<f32>>, limit: usize) -> Vec<Vec<f32>> {
+    let indices = select_evenly_spaced_indices(items.len(), limit);
+    let mut out = Vec::with_capacity(indices.len());
+    for idx in indices {
+        out.push(std::mem::take(&mut items[idx]));
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+struct GroupShardDist {
+    dist: f64,
+    shard_idx: u32,
+    group: u16,
+}
+
+#[allow(clippy::ptr_arg)]
+fn coarse_routing_retained_bytes(routing: &Vec<Vec<usize>>) -> u64 {
+    let inner: usize = routing.iter().map(Vec::capacity).sum();
+    (routing
+        .capacity()
+        .saturating_mul(size_of::<Vec<usize>>())
+        .saturating_add(inner.saturating_mul(size_of::<usize>()))) as u64
+}
+
+fn ranking_scratch_bytes(g_count: usize, eff_multi: usize, dimension: usize) -> u64 {
+    if g_count == 0 || eff_multi == 0 {
+        return 0;
+    }
+    (g_count as u64)
+        .saturating_mul(size_of::<(usize, f64)>() as u64)
+        .saturating_add((dimension as u64).saturating_mul(size_of::<f64>() as u64))
+}
+
+fn coarse_routing_workspace_bytes(
+    max_assoc: usize,
+    g_count: usize,
+    eff_multi: usize,
+    workers: usize,
+    dimension: usize,
+) -> u64 {
+    let worker_scratch = (workers as u64).saturating_mul(
+        (g_count as u64)
+            .saturating_mul((size_of::<f64>() + size_of::<usize>() + size_of::<bool>()) as u64)
+            .saturating_add(ranking_scratch_bytes(g_count, eff_multi, dimension)),
+    );
+    let pair_lists = (max_assoc as u64)
+        .saturating_mul(2)
+        .saturating_mul(size_of::<GroupShardDist>() as u64);
+    let output_lists = (g_count as u64)
+        .saturating_mul(size_of::<Vec<usize>>() as u64)
+        .saturating_add((max_assoc as u64).saturating_mul(size_of::<usize>() as u64));
+    worker_scratch
+        .saturating_add(pair_lists)
+        .saturating_add(output_lists)
+}
+
+#[allow(clippy::ptr_arg)]
+fn delta_routing_workspace_bytes(
+    prior_routing: &Vec<Vec<usize>>,
+    per_shard_reps: &[Vec<Vec<f32>>],
+    changed_indices: &[usize],
+    g_count: usize,
+    eff_multi: usize,
+    dimension: usize,
+    include_prior_clone: bool,
+) -> u64 {
+    let shard_count = per_shard_reps.len();
+    let total_assoc: usize = per_shard_reps
+        .iter()
+        .map(|reps| reps.len().saturating_mul(eff_multi).min(g_count))
+        .sum();
+    let delta_assoc: usize = changed_indices
+        .iter()
+        .filter_map(|&idx| per_shard_reps.get(idx))
+        .map(|reps| reps.len().saturating_mul(eff_multi).min(g_count))
+        .sum();
+    let unchanged_assoc = total_assoc.saturating_sub(delta_assoc);
+
+    let prior_bytes = coarse_routing_retained_bytes(prior_routing);
+    let prior_clone_bytes = if include_prior_clone { prior_bytes } else { 0 };
+    let unchanged_cache_bytes = (shard_count as u64)
+        .saturating_mul(size_of::<Option<Vec<(u16, f64)>>>() as u64)
+        .saturating_add((unchanged_assoc as u64).saturating_mul(size_of::<(u16, f64)>() as u64));
+    let delta_triples_bytes =
+        (delta_assoc as u64).saturating_mul(size_of::<GroupShardDist>() as u64);
+    let output_bytes =
+        prior_bytes.saturating_add((delta_assoc as u64).saturating_mul(size_of::<usize>() as u64));
+    let scratch_bytes = (shard_count as u64)
+        .saturating_mul((size_of::<bool>() + size_of::<(usize, f64)>()) as u64)
+        .saturating_add(
+            (g_count as u64)
+                .saturating_mul((size_of::<f64>() + size_of::<usize>() + size_of::<bool>()) as u64),
+        )
+        .saturating_add(ranking_scratch_bytes(g_count, eff_multi, dimension));
+
+    prior_clone_bytes
+        .saturating_add(unchanged_cache_bytes)
+        .saturating_add(delta_triples_bytes)
+        .saturating_add(output_bytes)
+        .saturating_add(scratch_bytes)
+}
+
 fn select_record_page_ordinals(page_count: usize, limit: usize) -> Vec<usize> {
     select_evenly_spaced_indices(page_count, limit)
 }
@@ -1009,6 +3250,8 @@ fn sample_global_training_representatives(
     shard_reps: &[(usize, Vec<Vec<f32>>)],
     limit: usize,
 ) -> Vec<Vec<f32>> {
+    #[cfg(test)]
+    blocking_worker_test_hooks::record_training_sample_call();
     if limit == 0 {
         return Vec::new();
     }
@@ -1080,88 +3323,595 @@ fn sample_global_training_representatives(
     out
 }
 
+#[allow(clippy::ptr_arg)]
+fn sampled_vector_bytes(vector: &Vec<f32>) -> u64 {
+    (vector.capacity() as u64)
+        .saturating_mul(size_of::<f32>() as u64)
+        .saturating_add(size_of::<Vec<f32>>() as u64)
+}
+
+#[allow(clippy::ptr_arg)]
+fn vecs_retained_bytes(vecs: &Vec<Vec<f32>>) -> u64 {
+    let outer_slack = vecs
+        .capacity()
+        .saturating_sub(vecs.len())
+        .saturating_mul(size_of::<Vec<f32>>()) as u64;
+    vecs.iter().fold(outer_slack, |acc, v| {
+        acc.saturating_add(sampled_vector_bytes(v))
+    })
+}
+
+#[cfg(test)]
+mod blocking_worker_test_hooks {
+    use std::sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum BlockingPhase {
+        DeltaRouting,
+        CentroidTraining,
+        CoarseRouting,
+    }
+
+    struct ActiveGate {
+        logical_index: String,
+        phase: BlockingPhase,
+        entered: Option<std::sync::mpsc::Sender<()>>,
+        release: Option<std::sync::mpsc::Receiver<()>>,
+        exited: std::sync::mpsc::Sender<()>,
+    }
+
+    pub(super) struct ExitGuard(Option<std::sync::mpsc::Sender<()>>);
+
+    impl Drop for ExitGuard {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    tokio::task_local! {
+        pub(super) static TASK_TRAIN_CALLS: Arc<AtomicUsize>;
+    }
+    static ACTIVE_GATE: OnceLock<Mutex<Vec<ActiveGate>>> = OnceLock::new();
+
+    pub(super) fn record_training_sample_call() {
+        let _ = TASK_TRAIN_CALLS.try_with(|c| {
+            c.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+
+    pub(super) fn arm_gate(
+        logical_index: &str,
+        phase: BlockingPhase,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    ) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (exited_tx, exited_rx) = std::sync::mpsc::channel();
+        let mut gates = ACTIVE_GATE
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap();
+        gates.retain(|g| !(g.logical_index == logical_index && g.phase == phase));
+        gates.push(ActiveGate {
+            logical_index: logical_index.to_owned(),
+            phase,
+            entered: Some(entered_tx),
+            release: Some(release_rx),
+            exited: exited_tx,
+        });
+        (entered_rx, release_tx, exited_rx)
+    }
+
+    pub(super) fn disarm_gate(logical_index: &str, phase: BlockingPhase) {
+        let mut gates = ACTIVE_GATE
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap();
+        gates.retain(|g| !(g.logical_index == logical_index && g.phase == phase));
+    }
+
+    pub(super) fn enter(logical_index: &str, phase: BlockingPhase) -> ExitGuard {
+        let gate = {
+            let mut gates = ACTIVE_GATE
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .unwrap();
+            gates
+                .iter()
+                .position(|g| g.logical_index == logical_index && g.phase == phase)
+                .map(|idx| gates.swap_remove(idx))
+        };
+        if let Some(mut g) = gate {
+            if let Some(entered) = g.entered.take() {
+                let _ = entered.send(());
+            }
+            if let Some(release) = g.release.take() {
+                let _ = release.recv();
+            }
+            ExitGuard(Some(g.exited))
+        } else {
+            ExitGuard(None)
+        }
+    }
+}
+
+async fn load_checkpoint_centers_budgeted(
+    blobs: &dyn BlobStore,
+    checkpoint: &mut Checkpoint,
+    wal_budget: &SharedWalBatchBudget,
+) -> Result<Option<(Vec<Vec<f32>>, WalBatchReservation)>> {
+    let dim = u64::try_from(checkpoint.schema.dimension).unwrap_or(0);
+    let f64_vec_bytes = dim
+        .saturating_mul(size_of::<f64>() as u64)
+        .saturating_add(24);
+    let f32_vec_bytes = dim
+        .saturating_mul(size_of::<f32>() as u64)
+        .saturating_add(24);
+    let mut load_bytes = 0_u64;
+    if let Some(scaled) = &checkpoint.scaled_flat {
+        for r in &scaled.centers {
+            load_bytes = load_bytes.saturating_add(r.bytes);
+        }
+        let centroid_count = checkpoint.centroids.as_ref().map_or(0, Vec::len) as u64;
+        load_bytes = load_bytes.saturating_add(centroid_count.saturating_mul(f64_vec_bytes));
+    }
+    if let Some(hier) = &checkpoint.hierarchical_ivf
+        && checkpoint.l0_centers_cache.is_none()
+    {
+        for r in &hier.l0_centers {
+            load_bytes = load_bytes.saturating_add(r.bytes);
+        }
+        load_bytes =
+            load_bytes.saturating_add((hier.l0_count as u64).saturating_mul(f64_vec_bytes));
+    }
+    let load_res = wal_budget
+        .try_reserve_bytes(load_bytes)
+        .map_err(Error::from)?;
+    checkpoint.load_scaled_centers(blobs).await?;
+    let res_and_vecs = if let Some(l0_centers) = &checkpoint.l0_centers_cache
+        && !l0_centers.is_empty()
+    {
+        let indices = select_evenly_spaced_indices(l0_centers.len(), MAX_SAMPLES_PER_SHARD);
+        let mut res = wal_budget
+            .try_reserve_bytes((indices.len() as u64).saturating_mul(f32_vec_bytes))
+            .map_err(Error::from)?;
+        let mut held = res.bytes();
+        let vecs: Vec<Vec<f32>> = indices
+            .into_iter()
+            .map(|idx| l0_centers[idx].iter().map(|&c| c as f32).collect())
+            .collect();
+        adjust_reservation(wal_budget, &mut res, &mut held, vecs_retained_bytes(&vecs))?;
+        Some((vecs, res))
+    } else if let Some(clusters) = &checkpoint.centroids
+        && !clusters.is_empty()
+    {
+        let indices = select_evenly_spaced_indices(clusters.len(), MAX_SAMPLES_PER_SHARD);
+        let mut res = wal_budget
+            .try_reserve_bytes((indices.len() as u64).saturating_mul(f32_vec_bytes))
+            .map_err(Error::from)?;
+        let mut held = res.bytes();
+        let vecs: Vec<Vec<f32>> = indices
+            .into_iter()
+            .map(|idx| clusters[idx].center.iter().map(|&c| c as f32).collect())
+            .collect();
+        adjust_reservation(wal_budget, &mut res, &mut held, vecs_retained_bytes(&vecs))?;
+        Some((vecs, res))
+    } else {
+        None
+    };
+    checkpoint.l0_centers_cache = None;
+    checkpoint.centroids = None;
+    drop(load_res);
+    Ok(res_and_vecs)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sample_checkpoint_record_pages(
+    blobs: &dyn BlobStore,
+    shard_id: &IndexId,
+    shard_idx: usize,
+    schema: &IndexSchema,
+    indexed_through: u64,
+    checkpoint: &Checkpoint,
+    wal_upserts: &BTreeMap<String, Vec<f32>>,
+    wal_deletes: &BTreeSet<String>,
+    partition_map: Option<&s3v_format::VirtualPartitionMap>,
+    wal_budget: &SharedWalBatchBudget,
+) -> Result<(Vec<Vec<f32>>, WalBatchReservation)> {
+    let mut ckpt_vecs = Vec::new();
+    let mut ckpt_res = wal_budget.try_reserve_bytes(0).map_err(Error::from)?;
+    let mut ckpt_bytes = 0_u64;
+    let page_count = checkpoint.records_pages.len();
+    for ordinal in select_record_page_ordinals(page_count, MAX_SAMPLES_PER_SHARD) {
+        let (records, _, page_decode_res) = read_record_page_with_wal_budget(
+            blobs,
+            shard_id,
+            schema,
+            indexed_through,
+            checkpoint,
+            ordinal,
+            wal_budget,
+        )
+        .await?;
+        let mut page_vecs = Vec::new();
+        for (key, record) in records {
+            if !wal_deletes.contains(&key)
+                && !wal_upserts.contains_key(&key)
+                && partition_map.is_none_or(|map| map.shard_for_key(&key) == shard_idx)
+            {
+                page_vecs.push(record.document.vector);
+            }
+        }
+        let sampled = take_evenly_spaced(page_vecs, MAX_SAMPLES_PER_SHARD);
+        let added_bytes = vecs_retained_bytes(&sampled);
+        let next_bytes = ckpt_bytes.saturating_add(added_bytes);
+        adjust_reservation(wal_budget, &mut ckpt_res, &mut ckpt_bytes, next_bytes)?;
+        ckpt_vecs.extend(sampled);
+        if ckpt_vecs.len() > MAX_SAMPLES_PER_SHARD * 2 {
+            ckpt_vecs = take_evenly_spaced(ckpt_vecs, MAX_SAMPLES_PER_SHARD);
+        }
+        adjust_reservation(
+            wal_budget,
+            &mut ckpt_res,
+            &mut ckpt_bytes,
+            vecs_retained_bytes(&ckpt_vecs),
+        )?;
+        drop(page_decode_res);
+    }
+    Ok((ckpt_vecs, ckpt_res))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn replay_wal_sampling_overlay(
+    blobs: &dyn BlobStore,
+    shard_id: &IndexId,
+    shard_idx: usize,
+    schema: &IndexSchema,
+    entries: &[&WalRef],
+    partition_map: Option<&s3v_format::VirtualPartitionMap>,
+    track_deletes: bool,
+    wal_budget: &SharedWalBatchBudget,
+) -> Result<(
+    BTreeMap<String, Vec<f32>>,
+    BTreeSet<String>,
+    WalBatchReservation,
+)> {
+    let mut wal_upserts: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+    let mut wal_deletes: BTreeSet<String> = BTreeSet::new();
+    let mut overlay_res = wal_budget.try_reserve_bytes(0).map_err(Error::from)?;
+    let mut overlay_bytes = 0_u64;
+    if entries.is_empty() {
+        return Ok((wal_upserts, wal_deletes, overlay_res));
+    }
+
+    let max_window_bytes =
+        ((wal_budget.capacity_bytes() as u64) / 4).clamp(1, MAX_BATCH_BYTES as u64);
+    let mut cursor = 0usize;
+    while cursor < entries.len() {
+        let mut window_end = cursor + 1;
+        let mut window_declared_bytes = entries[cursor].object.bytes;
+        while window_end < entries.len() && (window_end - cursor) < GLOBAL_TREE_WAL_FETCH_WINDOW {
+            let next_bytes = entries[window_end].object.bytes;
+            if window_declared_bytes.saturating_add(next_bytes) > max_window_bytes {
+                break;
+            }
+            window_declared_bytes = window_declared_bytes.saturating_add(next_bytes);
+            window_end += 1;
+        }
+        let window_entries = &entries[cursor..window_end];
+        let mut window_res = wal_budget
+            .try_reserve_bytes(window_declared_bytes)
+            .map_err(Error::from)?;
+        let tasks: Vec<(usize, usize, &ObjectRef)> = window_entries
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| (idx, 0, &entry.object))
+            .collect();
+        let mut payloads: Vec<Option<Bytes>> = vec![None; window_entries.len()];
+        for (idx, _, payload) in fetch_refs_bounded(blobs, tasks).await? {
+            payloads[idx] = Some(payload);
+        }
+        for (entry, maybe_payload) in window_entries.iter().zip(payloads) {
+            let payload =
+                maybe_payload.ok_or_else(|| corrupt("missing WAL payload for global tree"))?;
+            let actual_len = payload.len() as u64;
+            if actual_len > entry.object.bytes {
+                let extra = wal_budget
+                    .try_reserve_bytes(actual_len - entry.object.bytes)
+                    .map_err(Error::from)?;
+                window_res.absorb(extra);
+            }
+            let (batch, decode_res) =
+                decode_wal_payload_budgeted(shard_id, schema, entry, &payload, wal_budget)?;
+            drop(payload);
+            for mutation in batch.mutations {
+                match mutation {
+                    Mutation::Upsert { document } => {
+                        let owned = partition_map
+                            .is_none_or(|map| map.shard_for_key(&document.key) == shard_idx);
+                        let mut next_bytes = overlay_bytes;
+                        if let Some((prev_key, prev_vec)) = wal_upserts.get_key_value(&document.key)
+                        {
+                            next_bytes = next_bytes
+                                .saturating_sub(wal_upsert_entry_bytes(prev_key, prev_vec));
+                        }
+                        if let Some(prev_del) = wal_deletes.get(&document.key) {
+                            next_bytes =
+                                next_bytes.saturating_sub(wal_delete_entry_bytes(prev_del));
+                        }
+                        if owned {
+                            next_bytes = next_bytes.saturating_add(wal_upsert_entry_bytes(
+                                &document.key,
+                                &document.vector,
+                            ));
+                            adjust_reservation(
+                                wal_budget,
+                                &mut overlay_res,
+                                &mut overlay_bytes,
+                                next_bytes,
+                            )?;
+                            wal_deletes.remove(&document.key);
+                            wal_upserts.insert(document.key, document.vector);
+                        } else {
+                            if track_deletes {
+                                next_bytes = next_bytes
+                                    .saturating_add(wal_delete_entry_bytes(&document.key));
+                            }
+                            adjust_reservation(
+                                wal_budget,
+                                &mut overlay_res,
+                                &mut overlay_bytes,
+                                next_bytes,
+                            )?;
+                            wal_upserts.remove(&document.key);
+                            if track_deletes {
+                                wal_deletes.insert(document.key);
+                            }
+                        }
+                    }
+                    Mutation::Delete { key } => {
+                        let mut next_bytes = overlay_bytes;
+                        if let Some((prev_key, prev_vec)) = wal_upserts.get_key_value(&key) {
+                            next_bytes = next_bytes
+                                .saturating_sub(wal_upsert_entry_bytes(prev_key, prev_vec));
+                        }
+                        if let Some(prev_del) = wal_deletes.get(&key) {
+                            next_bytes =
+                                next_bytes.saturating_sub(wal_delete_entry_bytes(prev_del));
+                        }
+                        if track_deletes {
+                            next_bytes = next_bytes.saturating_add(wal_delete_entry_bytes(&key));
+                        }
+                        adjust_reservation(
+                            wal_budget,
+                            &mut overlay_res,
+                            &mut overlay_bytes,
+                            next_bytes,
+                        )?;
+                        wal_upserts.remove(&key);
+                        if track_deletes {
+                            wal_deletes.insert(key);
+                        }
+                    }
+                }
+            }
+            drop(decode_res);
+        }
+        drop(window_res);
+        cursor = window_end;
+    }
+    Ok((wal_upserts, wal_deletes, overlay_res))
+}
+
 async fn sample_shard_representatives_from_snapshot(
     blobs: &dyn BlobStore,
     shard_id: &IndexId,
+    shard_idx: usize,
     schema: &IndexSchema,
     snapshot: &Snapshot,
-) -> Result<Vec<Vec<f32>>> {
+    partition_map: Option<&s3v_format::VirtualPartitionMap>,
+    wal_budget: &SharedWalBatchBudget,
+) -> Result<(Vec<Vec<f32>>, WalBatchReservation)> {
+    let unindexed_wal = snapshot_has_unindexed_wal(snapshot);
+    let rebalanced_map = partition_map.is_some_and(|map| map.map_version() > 1);
+    if !unindexed_wal && !rebalanced_map {
+        if let Some(manifest_ref) = &snapshot.manifest {
+            let (mut checkpoint, checkpoint_res) = read_manifest_budgeted(
+                blobs,
+                shard_id,
+                schema,
+                manifest_ref.indexed_through,
+                &manifest_ref.object,
+                true,
+                wal_budget,
+            )
+            .await?;
+            if let Some((centers, centers_res)) =
+                load_checkpoint_centers_budgeted(blobs, &mut checkpoint, wal_budget).await?
+            {
+                drop(checkpoint);
+                drop(checkpoint_res);
+                return Ok((centers, centers_res));
+            }
+            if !checkpoint.records_pages.is_empty() {
+                let empty_upserts = BTreeMap::new();
+                let empty_deletes = BTreeSet::new();
+                let (vectors, mut ckpt_res) = sample_checkpoint_record_pages(
+                    blobs,
+                    shard_id,
+                    shard_idx,
+                    schema,
+                    manifest_ref.indexed_through,
+                    &checkpoint,
+                    &empty_upserts,
+                    &empty_deletes,
+                    None,
+                    wal_budget,
+                )
+                .await?;
+                drop(checkpoint);
+                drop(checkpoint_res);
+                if !vectors.is_empty() {
+                    let final_vecs = take_evenly_spaced(vectors, MAX_SAMPLES_PER_SHARD);
+                    let mut held = ckpt_res.bytes();
+                    adjust_reservation(
+                        wal_budget,
+                        &mut ckpt_res,
+                        &mut held,
+                        vecs_retained_bytes(&final_vecs),
+                    )?;
+                    return Ok((final_vecs, ckpt_res));
+                }
+            } else {
+                drop(checkpoint);
+                drop(checkpoint_res);
+            }
+        }
+
+        if snapshot.wal.is_empty() {
+            return Ok((
+                Vec::new(),
+                wal_budget.try_reserve_bytes(0).map_err(Error::from)?,
+            ));
+        }
+        let wal_entries: Vec<&WalRef> = snapshot.wal.iter().collect();
+        let (live, _, mut overlay_res) = replay_wal_sampling_overlay(
+            blobs,
+            shard_id,
+            shard_idx,
+            schema,
+            &wal_entries,
+            None,
+            false,
+            wal_budget,
+        )
+        .await?;
+        let live_vecs: Vec<Vec<f32>> = live.into_values().collect();
+        let final_vecs = take_evenly_spaced(live_vecs, MAX_SAMPLES_PER_SHARD);
+        let mut held = overlay_res.bytes();
+        adjust_reservation(
+            wal_budget,
+            &mut overlay_res,
+            &mut held,
+            vecs_retained_bytes(&final_vecs),
+        )?;
+        return Ok((final_vecs, overlay_res));
+    }
+
+    let indexed_through = snapshot.manifest.as_ref().map_or(0, |m| m.indexed_through);
+    let unindexed_entries: Vec<&WalRef> = snapshot
+        .wal
+        .iter()
+        .filter(|entry| entry.token.last_sequence > indexed_through)
+        .collect();
+    let (mut wal_upserts, mut wal_deletes, mut overlay_res) = replay_wal_sampling_overlay(
+        blobs,
+        shard_id,
+        shard_idx,
+        schema,
+        &unindexed_entries,
+        partition_map,
+        snapshot.manifest.is_some(),
+        wal_budget,
+    )
+    .await?;
+
+    let mut ckpt_vecs = Vec::new();
+    let mut ckpt_res = None;
     if let Some(manifest_ref) = &snapshot.manifest {
-        let mut checkpoint = read_manifest(
+        let (mut checkpoint, checkpoint_res) = read_manifest_budgeted(
             blobs,
             shard_id,
             schema,
             manifest_ref.indexed_through,
             &manifest_ref.object,
+            !rebalanced_map,
+            wal_budget,
         )
         .await?;
-        checkpoint.load_scaled_centers(blobs).await?;
-        if let Some(l0_centers) = &checkpoint.l0_centers_cache
-            && !l0_centers.is_empty()
-        {
-            return Ok(narrow_f64_centers(l0_centers));
-        }
-        if let Some(clusters) = &checkpoint.centroids
-            && !clusters.is_empty()
-        {
-            let centers: Vec<Vec<f64>> = clusters.iter().map(|c| c.center.clone()).collect();
-            return Ok(narrow_f64_centers(&centers));
-        }
         if !checkpoint.records_pages.is_empty() {
-            let page_count = checkpoint.records_pages.len();
-            let mut vectors = Vec::new();
-            for ordinal in select_record_page_ordinals(page_count, MAX_SAMPLES_PER_SHARD) {
-                let (records, _) = read_record_pages(
+            if let Some(segments) = checkpoint.delta_segments.as_deref() {
+                let (delta_upserts, delta_deletes, delta_res) = load_delta_vectors_budgeted(
                     blobs,
                     shard_id,
                     schema,
-                    manifest_ref.indexed_through,
-                    &checkpoint,
-                    RecordSelection::Ordinal(ordinal),
+                    shard_idx,
+                    segments,
+                    partition_map,
+                    &wal_upserts,
+                    &wal_deletes,
+                    wal_budget,
                 )
                 .await?;
-                for record in records.into_values() {
-                    vectors.push(record.document.vector);
-                }
+                overlay_res.absorb(delta_res);
+                wal_upserts.extend(delta_upserts);
+                wal_deletes.extend(delta_deletes);
+                let mut held = overlay_res.bytes();
+                adjust_reservation(
+                    wal_budget,
+                    &mut overlay_res,
+                    &mut held,
+                    overlay_retained_bytes(&wal_upserts, &wal_deletes),
+                )?;
             }
-            if !vectors.is_empty() {
-                return Ok(select_evenly_spaced(&vectors, MAX_SAMPLES_PER_SHARD));
-            }
+            let (vecs, res) = sample_checkpoint_record_pages(
+                blobs,
+                shard_id,
+                shard_idx,
+                schema,
+                manifest_ref.indexed_through,
+                &checkpoint,
+                &wal_upserts,
+                &wal_deletes,
+                partition_map,
+                wal_budget,
+            )
+            .await?;
+            ckpt_vecs = vecs;
+            ckpt_res = Some(res);
+        } else if !rebalanced_map
+            && let Some((centers, res)) =
+                load_checkpoint_centers_budgeted(blobs, &mut checkpoint, wal_budget).await?
+        {
+            ckpt_vecs = centers;
+            ckpt_res = Some(res);
         }
+        drop(checkpoint);
+        drop(checkpoint_res);
     }
 
-    if snapshot.wal.is_empty() {
-        return Ok(Vec::new());
+    if let Some(res) = ckpt_res.take() {
+        overlay_res.absorb(res);
     }
-    let tasks: Vec<(usize, usize, &ObjectRef)> = snapshot
-        .wal
-        .iter()
-        .enumerate()
-        .map(|(idx, entry)| (idx, 0, &entry.object))
-        .collect();
-    let mut payloads: Vec<Option<Bytes>> = vec![None; snapshot.wal.len()];
-    for (idx, _, payload) in fetch_refs_bounded(blobs, tasks).await? {
-        payloads[idx] = Some(payload);
-    }
-    let mut live: BTreeMap<String, Vec<f32>> = BTreeMap::new();
-    for (entry, maybe_payload) in snapshot.wal.iter().zip(payloads) {
-        let payload =
-            maybe_payload.ok_or_else(|| corrupt("missing WAL payload for global tree"))?;
-        let batch = s3v_query::decode_wal_payload(shard_id, schema, entry, &payload)
-            .map_err(|err| Error::Corrupt(format!("global tree WAL decode failed: {err}")))?;
-        for mutation in batch.mutations {
-            match mutation {
-                Mutation::Upsert { document } => {
-                    live.insert(document.key, document.vector);
-                }
-                Mutation::Delete { key } => {
-                    live.remove(&key);
-                }
-            }
+    let wal_vecs: Vec<Vec<f32>> = wal_upserts.into_values().collect();
+    let final_vecs = match (ckpt_vecs.is_empty(), wal_vecs.is_empty()) {
+        (true, true) => Vec::new(),
+        (false, true) => take_evenly_spaced(ckpt_vecs, MAX_SAMPLES_PER_SHARD),
+        (true, false) => take_evenly_spaced(wal_vecs, MAX_SAMPLES_PER_SHARD),
+        (false, false) => {
+            let wal_take = wal_vecs.len().clamp(1, (MAX_SAMPLES_PER_SHARD / 2).max(1));
+            let ckpt_take = MAX_SAMPLES_PER_SHARD.saturating_sub(wal_take);
+            let mut combined = take_evenly_spaced(ckpt_vecs, ckpt_take);
+            combined.extend(take_evenly_spaced(wal_vecs, wal_take));
+            combined
         }
-    }
-    let live_vecs: Vec<Vec<f32>> = live.into_values().collect();
-    Ok(select_evenly_spaced(&live_vecs, MAX_SAMPLES_PER_SHARD))
+    };
+    let mut held = overlay_res.bytes();
+    adjust_reservation(
+        wal_budget,
+        &mut overlay_res,
+        &mut held,
+        vecs_retained_bytes(&final_vecs),
+    )?;
+    Ok((final_vecs, overlay_res))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1217,9 +3967,75 @@ pub async fn build_and_publish_global_read_tree(
     l0_clusters: usize,
     multi_assign: usize,
 ) -> Result<GlobalReadTreeHead> {
-    validate_global_tree_build_params(tenant, logical_index, shard_ids, l0_clusters, multi_assign)?;
+    build_and_publish_global_read_tree_with_partition_map(
+        blobs,
+        metadata,
+        tenant,
+        logical_index,
+        schema,
+        shard_ids,
+        l0_clusters,
+        multi_assign,
+        None,
+    )
+    .await
+}
 
-    let prior_state = load_prior_tree_manifest(blobs, tenant, logical_index, shard_ids).await?;
+#[allow(clippy::too_many_arguments)]
+pub async fn build_and_publish_global_read_tree_with_partition_map(
+    blobs: &dyn BlobStore,
+    metadata: &dyn Metadata,
+    tenant: &str,
+    logical_index: &str,
+    schema: &IndexSchema,
+    shard_ids: &[IndexId],
+    l0_clusters: usize,
+    multi_assign: usize,
+    partition_map: Option<&s3v_format::VirtualPartitionMap>,
+) -> Result<GlobalReadTreeHead> {
+    build_and_publish_global_read_tree_with_partition_map_and_budget(
+        blobs,
+        metadata,
+        tenant,
+        logical_index,
+        schema,
+        shard_ids,
+        l0_clusters,
+        multi_assign,
+        partition_map,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn build_and_publish_global_read_tree_with_partition_map_and_budget(
+    blobs: &dyn BlobStore,
+    metadata: &dyn Metadata,
+    tenant: &str,
+    logical_index: &str,
+    schema: &IndexSchema,
+    shard_ids: &[IndexId],
+    l0_clusters: usize,
+    multi_assign: usize,
+    partition_map: Option<&s3v_format::VirtualPartitionMap>,
+    wal_budget: Option<&SharedWalBatchBudget>,
+) -> Result<GlobalReadTreeHead> {
+    validate_global_tree_build_params(tenant, logical_index, shard_ids, l0_clusters, multi_assign)?;
+    let default_wal_budget;
+    let wal_budget = match wal_budget {
+        Some(budget) => budget,
+        None => {
+            default_wal_budget = decoded_wal_batch_budget(
+                DEFAULT_WAL_BATCH_BUDGET_BYTES as u64,
+                Arc::new(Metrics::default()),
+            )?;
+            &default_wal_budget
+        }
+    };
+
+    let mut prior_state =
+        load_prior_tree_manifest(blobs, tenant, logical_index, shard_ids, Some(wal_budget)).await?;
     if prior_state.head_present && prior_state.head_etag.is_none() {
         return Err(Error::GenerationConflict);
     }
@@ -1247,9 +4063,16 @@ pub async fn build_and_publish_global_read_tree(
         snapshots[idx] = Some((snapshot, digest));
     }
 
+    let expected_pm_version = partition_map.map(s3v_format::VirtualPartitionMap::map_version);
+    let expected_pm_digest = partition_map.map(virtual_partition_map_digest);
+    let same_partition_map = prior_state.manifest.as_ref().is_some_and(|pm| {
+        pm.partition_map_version == expected_pm_version
+            && pm.partition_map_digest == expected_pm_digest
+    });
+
     let mut matched_shards = vec![false; shard_ids.len()];
     let mut matched_count = 0usize;
-    if let Some(pm) = prior_state.manifest.as_ref() {
+    if same_partition_map && let Some(pm) = prior_state.manifest.as_ref() {
         for (idx, entry) in snapshots.iter().enumerate() {
             let (_, current_digest) = entry.as_ref().expect("every shard snapshot fetched");
             if !current_digest.is_empty()
@@ -1264,14 +4087,19 @@ pub async fn build_and_publish_global_read_tree(
         }
     }
 
-    let cached_reps = if matched_count > 0 {
+    let mut retained_reps_res = wal_budget.try_reserve_bytes(0).map_err(Error::from)?;
+    let mut cached_reps = if matched_count > 0 {
         let pm = prior_state
             .manifest
             .as_ref()
             .expect("matched_count > 0 requires prior_manifest");
-        fetch_and_decode_cached_shard_reps(blobs, pm, schema.dimension)
+        match fetch_and_decode_cached_shard_reps_budgeted(blobs, pm, schema.dimension, wal_budget)
             .await
-            .ok()
+        {
+            Ok(res) => Some(res),
+            Err(err @ Error::Capacity(_)) => return Err(err),
+            Err(_) => None,
+        }
     } else {
         None
     };
@@ -1279,24 +4107,33 @@ pub async fn build_and_publish_global_read_tree(
     let mut ordered_reps: Vec<Option<(Vec<Vec<f32>>, String)>> = vec![None; shard_ids.len()];
     let mut unmatched_indices = Vec::new();
     let mut changed_count = 0usize;
+    let mut matched_cached_bytes = 0_u64;
     for idx in 0..shard_ids.len() {
         let (_, current_digest) = snapshots[idx]
             .as_ref()
             .expect("every shard snapshot fetched");
         if matched_shards[idx]
-            && let Some(reps_list) = cached_reps.as_ref()
-            && let Some((cached_digest, reps)) = reps_list.get(idx)
+            && let Some((reps_list, _)) = cached_reps.as_mut()
+            && let Some((cached_digest, reps)) = reps_list.get_mut(idx)
             && !cached_digest.is_empty()
             && cached_digest == current_digest
             && !reps.is_empty()
         {
-            ordered_reps[idx] = Some((reps.clone(), current_digest.clone()));
+            let taken = std::mem::take(reps);
+            matched_cached_bytes = matched_cached_bytes.saturating_add(vecs_retained_bytes(&taken));
+            ordered_reps[idx] = Some((taken, current_digest.clone()));
         } else {
             unmatched_indices.push(idx);
             if !matched_shards[idx] {
                 changed_count += 1;
             }
         }
+    }
+    if let Some((reps_list, mut cached_res)) = cached_reps {
+        drop(reps_list);
+        let mut held = cached_res.bytes();
+        adjust_reservation(wal_budget, &mut cached_res, &mut held, matched_cached_bytes)?;
+        retained_reps_res.absorb(cached_res);
     }
 
     let changed_indices = unmatched_indices.clone();
@@ -1307,13 +4144,21 @@ pub async fn build_and_publish_global_read_tree(
             let (snapshot, current_digest) = snapshots_ref[idx]
                 .as_ref()
                 .expect("every shard snapshot fetched");
-            let reps =
-                sample_shard_representatives_from_snapshot(blobs, shard_id, schema, snapshot)
-                    .await?;
-            Ok::<_, Error>((idx, reps, current_digest.clone()))
+            let (reps, shard_res) = sample_shard_representatives_from_snapshot(
+                blobs,
+                shard_id,
+                idx,
+                schema,
+                snapshot,
+                partition_map,
+                wal_budget,
+            )
+            .await?;
+            Ok::<_, Error>((idx, reps, shard_res, current_digest.clone()))
         }))
         .buffer_unordered(SHARD_SAMPLE_CONCURRENCY);
-    while let Some((idx, reps, digest)) = sampled_unmatched.try_next().await? {
+    while let Some((idx, reps, shard_res, digest)) = sampled_unmatched.try_next().await? {
+        retained_reps_res.absorb(shard_res);
         ordered_reps[idx] = Some((reps, digest));
     }
 
@@ -1337,6 +4182,7 @@ pub async fn build_and_publish_global_read_tree(
 
     if changed_count == 0
         && total_samples > 0
+        && same_partition_map
         && let Some(prior_head) = prior_state.head.as_ref()
         && let Some(pm) = prior_state.manifest.as_ref()
         && pm.shard_count == shard_ids.len()
@@ -1352,6 +4198,7 @@ pub async fn build_and_publish_global_read_tree(
         && (1..=shard_ids.len() / 4).contains(&changed_count)
         && changed_indices.len() <= shard_ids.len() / 4
         && total_samples > 0
+        && same_partition_map
         && let Some(prior_head) = prior_state.head.as_ref()
         && prior_head.multi_assign == Some(eff_multi)
         && let Some(pm) = prior_state.manifest.as_ref()
@@ -1359,59 +4206,142 @@ pub async fn build_and_publish_global_read_tree(
         && pm.shard_ids == shard_ids
         && pm.l0_count == eff_l0
         && pm.coarse_shard_routing.len() == eff_l0
-        && let Ok(prior_l0_centers) =
-            fetch_and_decode_global_centers(blobs, &pm.l0_centers, pm.l0_count).await
-        && prior_l0_centers.len() == eff_l0
-        && prior_l0_centers
-            .iter()
-            .all(|center| center.len() == schema.dimension)
     {
-        let delta_centers = prior_l0_centers.clone();
-        let prior_routing = pm.coarse_shard_routing.clone();
-        let delta_reps = per_shard_reps.clone();
-        let delta_changed = changed_indices.clone();
-        let routing_metric = schema.metric;
-        let updated_routing = tokio::task::spawn_blocking(move || {
-            apply_delta_routing_update(
-                routing_metric,
-                &delta_centers,
-                &prior_routing,
-                &delta_reps,
-                &delta_changed,
-                eff_multi,
-            )
-        })
+        let prior_l0 = match fetch_and_decode_global_centers_budgeted(
+            blobs,
+            &pm.l0_centers,
+            pm.l0_count,
+            Some(wal_budget),
+        )
         .await
-        .ok()
-        .flatten();
-        if let Some(coarse_shard_routing) = updated_routing {
-            return publish_global_read_tree(
-                blobs,
-                tenant,
-                logical_index,
-                schema,
-                shard_ids,
-                prior_l0_centers,
-                coarse_shard_routing,
-                per_shard_reps,
-                shard_manifest_digests,
+        {
+            Ok((centers, res)) => Some((centers, res)),
+            Err(err @ Error::Capacity(_)) => return Err(err),
+            Err(_) => None,
+        };
+        if let Some((prior_l0_centers, prior_l0_res)) = prior_l0
+            && prior_l0_centers.len() == eff_l0
+            && prior_l0_centers
+                .iter()
+                .all(|center| center.len() == schema.dimension)
+        {
+            let mut prior_manifest = prior_state
+                .manifest
+                .take()
+                .expect("checked prior_state.manifest");
+            let prior_routing = std::mem::take(&mut prior_manifest.coarse_shard_routing);
+            drop(prior_manifest);
+            let mut prior_routing_res = prior_state
+                .manifest_res
+                .take()
+                .expect("wal_budget produces manifest reservation");
+            prior_routing_res.shrink_to(coarse_routing_retained_bytes(&prior_routing));
+
+            let delta_ws_bytes = delta_routing_workspace_bytes(
+                &prior_routing,
+                &per_shard_reps,
+                &changed_indices,
+                eff_l0,
                 eff_multi,
-                prior_state.head_etag,
-            )
-            .await;
+                schema.dimension,
+                false,
+            );
+            let delta_extra_res = wal_budget
+                .try_reserve_bytes(delta_ws_bytes)
+                .map_err(Error::from)?;
+            let mut delta_routing_res = prior_routing_res;
+            delta_routing_res.absorb(delta_extra_res);
+            let delta_changed = changed_indices.clone();
+            let routing_metric = schema.metric;
+            #[cfg(test)]
+            let gate_index = logical_index.to_owned();
+            let (
+                prior_l0_centers,
+                prior_l0_res,
+                returned_reps,
+                returned_reps_res,
+                updated_routing,
+                delta_routing_res,
+            ) = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                let _exit_guard = blocking_worker_test_hooks::enter(
+                    &gate_index,
+                    blocking_worker_test_hooks::BlockingPhase::DeltaRouting,
+                );
+                let updated = apply_delta_routing_update(
+                    routing_metric,
+                    &prior_l0_centers,
+                    &prior_routing,
+                    &per_shard_reps,
+                    &delta_changed,
+                    eff_multi,
+                );
+                drop(prior_routing);
+                let kept_routing_res = if let Some(ref routing) = updated {
+                    delta_routing_res.shrink_to(coarse_routing_retained_bytes(routing));
+                    Some(delta_routing_res)
+                } else {
+                    drop(delta_routing_res);
+                    None
+                };
+                (
+                    prior_l0_centers,
+                    prior_l0_res,
+                    per_shard_reps,
+                    retained_reps_res,
+                    updated,
+                    kept_routing_res,
+                )
+            })
+            .await
+            .map_err(|_| Error::Dependency("global read tree delta routing failed".into()))?;
+            per_shard_reps = returned_reps;
+            retained_reps_res = returned_reps_res;
+            if let Some(coarse_shard_routing) = updated_routing {
+                return publish_global_read_tree(
+                    blobs,
+                    tenant,
+                    logical_index,
+                    schema,
+                    shard_ids,
+                    prior_l0_centers,
+                    coarse_shard_routing,
+                    per_shard_reps,
+                    shard_manifest_digests,
+                    eff_multi,
+                    prior_state.head_etag,
+                    partition_map,
+                    Some(wal_budget),
+                    prior_l0_res,
+                    Some(retained_reps_res),
+                    delta_routing_res,
+                )
+                .await;
+            }
         }
     }
 
-    let precomputed_l0_centers = if changed_count == 0
+    let (precomputed_l0_centers, precomputed_l0_res) = if changed_count == 0
         && let Some(pm) = prior_state.manifest.as_ref()
         && pm.l0_count == eff_l0
     {
-        fetch_and_decode_global_centers(blobs, &pm.l0_centers, pm.l0_count)
-            .await
-            .ok()
+        match fetch_and_decode_global_centers_budgeted(
+            blobs,
+            &pm.l0_centers,
+            pm.l0_count,
+            Some(wal_budget),
+        )
+        .await
+        {
+            Ok((centers, res)) => (Some(centers), res),
+            Err(err @ Error::Capacity(_)) => return Err(err),
+            Err(_) => (None, None),
+        }
     } else {
-        None
+        (None, None)
     };
+    drop(prior_state.manifest.take());
+    drop(prior_state.manifest_res.take());
 
     build_and_publish_global_read_tree_with_prior_centers(
         blobs,
@@ -1424,8 +4354,12 @@ pub async fn build_and_publish_global_read_tree(
         l0_clusters,
         multi_assign,
         precomputed_l0_centers,
+        precomputed_l0_res,
         prior_state.head_etag,
         prior_state.head_present,
+        partition_map,
+        Some(wal_budget),
+        Some(retained_reps_res),
     )
     .await
 }
@@ -1445,6 +4379,34 @@ pub async fn build_and_publish_global_read_tree_from_representatives(
     shard_manifest_digests: Vec<String>,
     l0_clusters: usize,
     multi_assign: usize,
+) -> Result<GlobalReadTreeHead> {
+    build_and_publish_global_read_tree_from_representatives_with_partition_map(
+        blobs,
+        tenant,
+        logical_index,
+        schema,
+        shard_ids,
+        per_shard_reps,
+        shard_manifest_digests,
+        l0_clusters,
+        multi_assign,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn build_and_publish_global_read_tree_from_representatives_with_partition_map(
+    blobs: &dyn BlobStore,
+    tenant: &str,
+    logical_index: &str,
+    schema: &IndexSchema,
+    shard_ids: &[IndexId],
+    per_shard_reps: Vec<Vec<Vec<f32>>>,
+    shard_manifest_digests: Vec<String>,
+    l0_clusters: usize,
+    multi_assign: usize,
+    partition_map: Option<&s3v_format::VirtualPartitionMap>,
 ) -> Result<GlobalReadTreeHead> {
     validate_global_tree_build_params(tenant, logical_index, shard_ids, l0_clusters, multi_assign)?;
     let head_key = format!("v1/tenants/{tenant}/global-trees/{logical_index}/head");
@@ -1467,60 +4429,57 @@ pub async fn build_and_publish_global_read_tree_from_representatives(
         l0_clusters,
         multi_assign,
         None,
+        None,
         prior_head_etag,
         prior_head_present,
+        partition_map,
+        None,
+        None,
     )
     .await
 }
 
-fn accumulate_shard_group_distances(
-    routing_metric: Metric,
-    centers: &[Vec<f64>],
-    eff_multi: usize,
-    shard_idx: usize,
-    reps: &[Vec<f32>],
-    group_dists: &mut [BTreeMap<usize, f64>],
-) {
-    for vec in reps {
-        let coords = s3v_index::coordinates(routing_metric, vec);
-        let top_groups = s3v_index::rank_centers(routing_metric, centers, vec, eff_multi);
-        for g in top_groups {
-            let dist = s3v_index::squared_distance(&centers[g], &coords);
-            group_dists[g]
-                .entry(shard_idx)
-                .and_modify(|prev| {
-                    if dist < *prev {
-                        *prev = dist;
-                    }
-                })
-                .or_insert(dist);
+struct ShardGroupScratch {
+    best: Vec<f64>,
+    visited: Vec<bool>,
+    touched: Vec<usize>,
+}
+
+impl ShardGroupScratch {
+    fn new(g_count: usize) -> Self {
+        Self {
+            best: vec![f64::INFINITY; g_count],
+            visited: vec![false; g_count],
+            touched: Vec::with_capacity(g_count),
         }
     }
 }
 
-fn score_single_shard_groups(
+fn collect_shard_group_dists(
     routing_metric: Metric,
     centers: &[Vec<f64>],
     eff_multi: usize,
     reps: &[Vec<f32>],
-) -> BTreeMap<usize, f64> {
-    let mut per_group = BTreeMap::new();
+    scratch: &mut ShardGroupScratch,
+    mut emit: impl FnMut(u16, f64),
+) {
     for vec in reps {
-        let coords = s3v_index::coordinates(routing_metric, vec);
-        let top_groups = s3v_index::rank_centers(routing_metric, centers, vec, eff_multi);
-        for g in top_groups {
-            let dist = s3v_index::squared_distance(&centers[g], &coords);
-            per_group
-                .entry(g)
-                .and_modify(|prev| {
-                    if dist < *prev {
-                        *prev = dist;
-                    }
-                })
-                .or_insert(dist);
+        for (g, dist) in
+            s3v_index::rank_centers_with_distances(routing_metric, centers, vec, eff_multi)
+        {
+            if !scratch.visited[g] {
+                scratch.visited[g] = true;
+                scratch.touched.push(g);
+                scratch.best[g] = dist;
+            } else if dist < scratch.best[g] {
+                scratch.best[g] = dist;
+            }
         }
     }
-    per_group
+    for g in scratch.touched.drain(..) {
+        emit(g as u16, scratch.best[g]);
+        scratch.visited[g] = false;
+    }
 }
 
 fn min_dist_to_center(routing_metric: Metric, center: &[f64], reps: &[Vec<f32>]) -> Option<f64> {
@@ -1546,7 +4505,11 @@ fn apply_delta_routing_update(
 ) -> Option<Vec<Vec<usize>>> {
     let g_count = centers.len();
     let shard_count = per_shard_reps.len();
-    if g_count == 0 || prior_routing.len() != g_count {
+    if g_count == 0
+        || prior_routing.len() != g_count
+        || u16::try_from(g_count.saturating_sub(1)).is_err()
+        || u32::try_from(shard_count.saturating_sub(1)).is_err()
+    {
         return None;
     }
     let mut is_changed = vec![false; shard_count];
@@ -1557,62 +4520,114 @@ fn apply_delta_routing_update(
         is_changed[idx] = true;
     }
 
-    let mut delta_group_dists: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); g_count];
+    let mut scratch = ShardGroupScratch::new(g_count);
+
+    let delta_cap: usize = changed_indices
+        .iter()
+        .map(|&idx| {
+            per_shard_reps[idx]
+                .len()
+                .saturating_mul(eff_multi)
+                .min(g_count)
+        })
+        .sum();
+    let mut delta_triples = Vec::with_capacity(delta_cap);
     for &shard_idx in changed_indices {
-        accumulate_shard_group_distances(
+        let shard_u32 = shard_idx as u32;
+        collect_shard_group_dists(
             routing_metric,
             centers,
             eff_multi,
-            shard_idx,
             &per_shard_reps[shard_idx],
-            &mut delta_group_dists,
+            &mut scratch,
+            |group, dist| {
+                delta_triples.push(GroupShardDist {
+                    dist,
+                    shard_idx: shard_u32,
+                    group,
+                });
+            },
         );
     }
+    delta_triples.sort_unstable_by(|a, b| {
+        a.group
+            .cmp(&b.group)
+            .then_with(|| a.dist.total_cmp(&b.dist))
+            .then_with(|| a.shard_idx.cmp(&b.shard_idx))
+    });
 
-    let mut unchanged_scores: BTreeMap<usize, BTreeMap<usize, f64>> = BTreeMap::new();
+    let mut unchanged_scores: Vec<Option<Vec<(u16, f64)>>> = vec![None; shard_count];
     let mut updated = Vec::with_capacity(g_count);
+    let mut delta_cursor = 0usize;
+    let mut entries: Vec<(usize, f64)> = Vec::with_capacity(shard_count);
+
     for (g, prior_group) in prior_routing.iter().enumerate() {
-        let remaining: Vec<usize> = prior_group
-            .iter()
-            .copied()
-            .filter(|&s| s < shard_count && !is_changed[s])
-            .collect();
-        if delta_group_dists[g].is_empty() {
+        let g_u16 = g as u16;
+        let start = delta_cursor;
+        while delta_cursor < delta_triples.len() && delta_triples[delta_cursor].group == g_u16 {
+            delta_cursor += 1;
+        }
+        let delta_slice = &delta_triples[start..delta_cursor];
+
+        if delta_slice.is_empty() {
+            let remaining_count = prior_group
+                .iter()
+                .filter(|&&s| s < shard_count && !is_changed[s])
+                .count();
+            let mut remaining = Vec::with_capacity(remaining_count);
+            remaining.extend(
+                prior_group
+                    .iter()
+                    .copied()
+                    .filter(|&s| s < shard_count && !is_changed[s]),
+            );
             updated.push(remaining);
             continue;
         }
-        if remaining.is_empty() {
-            let mut entries: Vec<(usize, f64)> =
-                delta_group_dists[g].iter().map(|(&s, &d)| (s, d)).collect();
-            entries.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-            updated.push(entries.into_iter().map(|(s, _)| s).collect());
+        if !prior_group
+            .iter()
+            .any(|&s| s < shard_count && !is_changed[s])
+        {
+            updated.push(delta_slice.iter().map(|e| e.shard_idx as usize).collect());
             continue;
         }
 
-        let mut entries: Vec<(usize, f64)> =
-            Vec::with_capacity(remaining.len() + delta_group_dists[g].len());
-        for shard_idx in remaining {
-            let shard_groups = unchanged_scores.entry(shard_idx).or_insert_with(|| {
-                score_single_shard_groups(
+        entries.clear();
+        for shard_idx in prior_group
+            .iter()
+            .copied()
+            .filter(|&s| s < shard_count && !is_changed[s])
+        {
+            let shard_groups = unchanged_scores[shard_idx].get_or_insert_with(|| {
+                let cap = per_shard_reps[shard_idx]
+                    .len()
+                    .saturating_mul(eff_multi)
+                    .min(g_count);
+                let mut pairs = Vec::with_capacity(cap);
+                collect_shard_group_dists(
                     routing_metric,
                     centers,
                     eff_multi,
                     &per_shard_reps[shard_idx],
-                )
+                    &mut scratch,
+                    |group, dist| pairs.push((group, dist)),
+                );
+                pairs.sort_unstable_by_key(|&(group, _)| group);
+                pairs
             });
-            let dist = match shard_groups.get(&g).copied() {
-                Some(d) => d,
-                None => {
+            let dist = match shard_groups.binary_search_by_key(&g_u16, |&(group, _)| group) {
+                Ok(pos) => shard_groups[pos].1,
+                Err(_) => {
                     min_dist_to_center(routing_metric, &centers[g], &per_shard_reps[shard_idx])?
                 }
             };
             entries.push((shard_idx, dist));
         }
-        for (&shard_idx, &dist) in &delta_group_dists[g] {
-            entries.push((shard_idx, dist));
+        for entry in delta_slice {
+            entries.push((entry.shard_idx as usize, entry.dist));
         }
-        entries.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        updated.push(entries.into_iter().map(|(s, _)| s).collect());
+        entries.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        updated.push(entries.iter().map(|&(s, _)| s).collect());
     }
     Some(updated)
 }
@@ -1630,6 +4645,11 @@ async fn publish_global_read_tree(
     shard_manifest_digests: Vec<String>,
     eff_multi: usize,
     prior_head_etag: Option<String>,
+    partition_map: Option<&s3v_format::VirtualPartitionMap>,
+    wal_budget: Option<&SharedWalBatchBudget>,
+    l0_centers_res: Option<WalBatchReservation>,
+    retained_reps_res: Option<WalBatchReservation>,
+    routing_res: Option<WalBatchReservation>,
 ) -> Result<GlobalReadTreeHead> {
     let g_count = global_l0_centers.len();
     let tree_uuid = uuid::Uuid::new_v4().to_string();
@@ -1640,8 +4660,11 @@ async fn publish_global_read_tree(
         &format!("{tree_prefix}/l0-centers"),
         &global_l0_centers,
         schema.dimension,
+        wal_budget,
     )
     .await?;
+    drop(global_l0_centers);
+    drop(l0_centers_res);
 
     let (cached_digests, shard_rep_counts, shard_rep_objects) =
         if !shard_manifest_digests.is_empty() {
@@ -1650,6 +4673,7 @@ async fn publish_global_read_tree(
                 &format!("{tree_prefix}/shard-reps"),
                 &raw_per_shard,
                 schema.dimension,
+                wal_budget,
             )
             .await?;
             if rep_refs.is_empty() {
@@ -1660,6 +4684,8 @@ async fn publish_global_read_tree(
         } else {
             (Vec::new(), Vec::new(), Vec::new())
         };
+    drop(raw_per_shard);
+    drop(retained_reps_res);
 
     let created_at_ms = now_epoch_ms()?;
     let manifest = GlobalReadTreeManifest {
@@ -1674,13 +4700,19 @@ async fn publish_global_read_tree(
         shard_manifest_digests: cached_digests,
         shard_rep_counts,
         shard_rep_objects,
+        partition_map_version: partition_map.map(s3v_format::VirtualPartitionMap::map_version),
+        partition_map_digest: partition_map.map(virtual_partition_map_digest),
         created_at_ms,
     };
     validate_tree_manifest(&manifest, tenant, logical_index, &tree_uuid)?;
     let manifest_key = format!("{tree_prefix}/manifest");
-    let manifest_bytes = encode_global_tree_manifest(&manifest)?;
+    let (manifest_bytes, manifest_res) =
+        encode_global_tree_manifest_budgeted(&manifest, wal_budget)?;
     let manifest_ref = blobs.put(&manifest_key, manifest_bytes).await?;
     checked_reference(&manifest_ref, &manifest_key)?;
+    drop(manifest);
+    drop(routing_res);
+    drop(manifest_res);
 
     let head = GlobalReadTreeHead {
         tree_uuid,
@@ -1690,14 +4722,11 @@ async fn publish_global_read_tree(
         multi_assign: Some(eff_multi),
     };
     let head_key = format!("{base_prefix}/head");
-    let head_bytes = serde_json::to_vec(&head)?;
+    let (head_bytes, head_res) = encode_global_tree_head_budgeted(&head, wal_budget)?;
     blobs
-        .cas_put_global_tree_head(
-            &head_key,
-            Bytes::from(head_bytes),
-            prior_head_etag.as_deref(),
-        )
+        .cas_put_global_tree_head(&head_key, head_bytes, prior_head_etag.as_deref())
         .await?;
+    drop(head_res);
     Ok(head)
 }
 
@@ -1713,8 +4742,12 @@ async fn build_and_publish_global_read_tree_with_prior_centers(
     l0_clusters: usize,
     multi_assign: usize,
     precomputed_l0_centers: Option<Vec<Vec<f64>>>,
+    precomputed_l0_res: Option<WalBatchReservation>,
     prior_head_etag: Option<String>,
     prior_head_present: bool,
+    partition_map: Option<&s3v_format::VirtualPartitionMap>,
+    wal_budget: Option<&SharedWalBatchBudget>,
+    retained_reps_res: Option<WalBatchReservation>,
 ) -> Result<GlobalReadTreeHead> {
     validate_global_tree_build_params(tenant, logical_index, shard_ids, l0_clusters, multi_assign)?;
     if per_shard_reps.len() != shard_ids.len()
@@ -1729,19 +4762,54 @@ async fn build_and_publish_global_read_tree_with_prior_centers(
     }
 
     let shard_reps: Vec<(usize, Vec<Vec<f32>>)> = per_shard_reps.into_iter().enumerate().collect();
-    let train_samples =
-        sample_global_training_representatives(&shard_reps, MAX_GLOBAL_TRAIN_SAMPLES);
-    if train_samples.is_empty() {
+    let total_reps: usize = shard_reps.iter().map(|(_, reps)| reps.len()).sum();
+    if total_reps == 0 {
         return Err(Error::Invalid(
             "global read tree requires at least one live vector or centroid".into(),
         ));
     }
+    let planned_train_count = total_reps.min(MAX_GLOBAL_TRAIN_SAMPLES);
     let eff_l0 = l0_clusters
         .clamp(1, MAX_GLOBAL_READ_TREE_L0_CLUSTERS)
-        .min(train_samples.len());
-    let global_l0_centers = match precomputed_l0_centers {
-        Some(centers) if centers.len() == eff_l0 => centers,
+        .min(planned_train_count);
+    let (global_l0_centers, l0_centers_res) = match precomputed_l0_centers {
+        Some(centers) if centers.len() == eff_l0 => (centers, precomputed_l0_res),
         _ => {
+            drop(precomputed_l0_res);
+            let f32_vec_bytes = (schema.dimension as u64)
+                .saturating_mul(size_of::<f32>() as u64)
+                .saturating_add(24);
+            let planned_train_bytes = (planned_train_count as u64).saturating_mul(f32_vec_bytes);
+            let workspace_bytes = s3v_index::HierarchicalCentroids::l0_only_workspace_bytes(
+                planned_train_count,
+                eff_l0,
+                schema.dimension,
+            );
+            let mut train_res = wal_budget
+                .map(|b| {
+                    b.try_reserve_bytes(planned_train_bytes.saturating_add(workspace_bytes))
+                        .map_err(Error::from)
+                })
+                .transpose()?;
+            let f64_vec_bytes = (schema.dimension as u64)
+                .saturating_mul(size_of::<f64>() as u64)
+                .saturating_add(24);
+            let centers_res = wal_budget
+                .map(|b| {
+                    b.try_reserve_bytes((eff_l0 as u64).saturating_mul(f64_vec_bytes))
+                        .map_err(Error::from)
+                })
+                .transpose()?;
+            let train_samples =
+                sample_global_training_representatives(&shard_reps, MAX_GLOBAL_TRAIN_SAMPLES);
+            if let Some(res) = train_res.as_mut() {
+                let actual_workspace = s3v_index::HierarchicalCentroids::l0_only_workspace_bytes(
+                    train_samples.len(),
+                    eff_l0,
+                    schema.dimension,
+                );
+                res.shrink_to(vecs_retained_bytes(&train_samples).saturating_add(actual_workspace));
+            }
             let train_options = s3v_index::HierarchicalTrainingOptions {
                 l0_clusters: eff_l0,
                 l1_per_l0: 1,
@@ -1749,16 +4817,26 @@ async fn build_and_publish_global_read_tree_with_prior_centers(
                 ..s3v_index::HierarchicalTrainingOptions::default()
             };
             let train_schema = schema.clone();
-            let trained = tokio::task::spawn_blocking(move || {
-                s3v_index::HierarchicalCentroids::train(
+            #[cfg(test)]
+            let gate_train_index = logical_index.to_owned();
+            tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                let _exit_guard = blocking_worker_test_hooks::enter(
+                    &gate_train_index,
+                    blocking_worker_test_hooks::BlockingPhase::CentroidTraining,
+                );
+                let _train_res = train_res;
+                let res = s3v_index::HierarchicalCentroids::train_l0_only(
                     &train_schema,
                     &train_samples,
                     train_options,
-                )
+                )?;
+                drop(train_samples);
+                drop(_train_res);
+                Ok::<_, Error>((res, centers_res))
             })
             .await
-            .map_err(|_| Error::Dependency("global read tree centroid training failed".into()))??;
-            trained.l0_centers().to_vec()
+            .map_err(|_| Error::Dependency("global read tree centroid training failed".into()))??
         }
     };
     let g_count = global_l0_centers.len();
@@ -1770,30 +4848,64 @@ async fn build_and_publish_global_read_tree_with_prior_centers(
     let eff_multi = multi_assign.clamp(1, g_count);
 
     let routing_metric = schema.metric;
-    let raw_per_shard: Vec<Vec<Vec<f32>>> = shard_reps.iter().map(|(_, r)| r.clone()).collect();
-    let (global_l0_centers, coarse_shard_routing) = tokio::task::spawn_blocking(move || {
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .clamp(1, 16)
+        .min(shard_reps.len().max(1));
+    let max_assoc: usize = shard_reps
+        .iter()
+        .map(|(_, reps)| reps.len().saturating_mul(eff_multi).min(g_count))
+        .sum();
+    let routing_ws_bytes =
+        coarse_routing_workspace_bytes(max_assoc, g_count, eff_multi, workers, schema.dimension);
+    let mut routing_res = wal_budget
+        .map(|b| b.try_reserve_bytes(routing_ws_bytes).map_err(Error::from))
+        .transpose()?;
+    #[cfg(test)]
+    let gate_coarse_index = logical_index.to_owned();
+    let (
+        global_l0_centers,
+        l0_centers_res,
+        coarse_shard_routing,
+        routing_res,
+        shard_reps,
+        retained_reps_res,
+    ) = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let _exit_guard = blocking_worker_test_hooks::enter(
+            &gate_coarse_index,
+            blocking_worker_test_hooks::BlockingPhase::CoarseRouting,
+        );
         // Track minimum squared distance from any representative in `shard_idx` to group `g`.
-        let workers = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            .clamp(1, 16)
-            .min(shard_reps.len().max(1));
         let chunk_size = shard_reps.len().div_ceil(workers).max(1);
-        let partial_maps: Vec<Vec<BTreeMap<usize, f64>>> = std::thread::scope(|scope| {
+        let partial_lists: Vec<Vec<GroupShardDist>> = std::thread::scope(|scope| {
             let handles: Vec<_> = shard_reps
                 .chunks(chunk_size)
                 .map(|chunk| {
                     let centers = &global_l0_centers;
                     scope.spawn(move || {
-                        let mut local: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); g_count];
-                        for (shard_idx, reps) in chunk {
-                            accumulate_shard_group_distances(
+                        let chunk_cap: usize = chunk
+                            .iter()
+                            .map(|(_, reps)| reps.len().saturating_mul(eff_multi).min(g_count))
+                            .sum();
+                        let mut local = Vec::with_capacity(chunk_cap);
+                        let mut scratch = ShardGroupScratch::new(g_count);
+                        for &(shard_idx, ref reps) in chunk {
+                            let shard_u32 = shard_idx as u32;
+                            collect_shard_group_dists(
                                 routing_metric,
                                 centers,
                                 eff_multi,
-                                *shard_idx,
                                 reps,
-                                &mut local,
+                                &mut scratch,
+                                |group, dist| {
+                                    local.push(GroupShardDist {
+                                        dist,
+                                        shard_idx: shard_u32,
+                                        group,
+                                    });
+                                },
                             );
                         }
                         local
@@ -1805,36 +4917,41 @@ async fn build_and_publish_global_read_tree_with_prior_centers(
                 .map(|h| h.join().expect("coarse shard routing worker"))
                 .collect()
         });
-        let mut group_shard_dists: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); g_count];
-        for worker_maps in partial_maps {
-            for (g, map) in worker_maps.into_iter().enumerate() {
-                for (shard_idx, dist) in map {
-                    group_shard_dists[g]
-                        .entry(shard_idx)
-                        .and_modify(|prev| {
-                            if dist < *prev {
-                                *prev = dist;
-                            }
-                        })
-                        .or_insert(dist);
-                }
-            }
+        let total_assoc: usize = partial_lists.iter().map(Vec::len).sum();
+        let mut all = Vec::with_capacity(total_assoc);
+        for part in partial_lists {
+            all.extend(part);
         }
-        let coarse_shard_routing: Vec<Vec<usize>> = group_shard_dists
-            .into_iter()
-            .map(|dist_map| {
-                let mut entries: Vec<(usize, f64)> = dist_map.into_iter().collect();
-                entries.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-                entries
-                    .into_iter()
-                    .map(|(shard_idx, _)| shard_idx)
-                    .collect()
-            })
-            .collect();
-        (global_l0_centers, coarse_shard_routing)
+        all.sort_unstable_by(|a, b| {
+            a.group
+                .cmp(&b.group)
+                .then_with(|| a.dist.total_cmp(&b.dist))
+                .then_with(|| a.shard_idx.cmp(&b.shard_idx))
+        });
+        let mut group_counts = vec![0usize; g_count];
+        for entry in &all {
+            group_counts[entry.group as usize] += 1;
+        }
+        let mut coarse_shard_routing: Vec<Vec<usize>> =
+            group_counts.into_iter().map(Vec::with_capacity).collect();
+        for entry in all {
+            coarse_shard_routing[entry.group as usize].push(entry.shard_idx as usize);
+        }
+        if let Some(reservation) = routing_res.as_mut() {
+            reservation.shrink_to(coarse_routing_retained_bytes(&coarse_shard_routing));
+        }
+        (
+            global_l0_centers,
+            l0_centers_res,
+            coarse_shard_routing,
+            routing_res,
+            shard_reps,
+            retained_reps_res,
+        )
     })
     .await
     .map_err(|_| Error::Dependency("global read tree coarse shard routing failed".into()))?;
+    let raw_per_shard: Vec<Vec<Vec<f32>>> = shard_reps.into_iter().map(|(_, r)| r).collect();
 
     publish_global_read_tree(
         blobs,
@@ -1848,6 +4965,11 @@ async fn build_and_publish_global_read_tree_with_prior_centers(
         shard_manifest_digests,
         eff_multi,
         prior_head_etag,
+        partition_map,
+        wal_budget,
+        l0_centers_res,
+        retained_reps_res,
+        routing_res,
     )
     .await
 }
@@ -1880,6 +5002,17 @@ fn validate_tree_manifest(
     let tree_prefix = format!("v1/tenants/{tenant}/global-trees/{logical_index}/{tree_uuid}");
     for (page, reference) in manifest.l0_centers.iter().enumerate() {
         checked_reference(reference, &format!("{tree_prefix}/l0-centers/{page}"))?;
+    }
+    match (
+        manifest.partition_map_version,
+        manifest.partition_map_digest.as_deref(),
+    ) {
+        (Some(version), Some(digest))
+            if version > 0
+                && digest.len() == 64
+                && digest.bytes().all(|b| b.is_ascii_hexdigit()) => {}
+        (None, None) => {}
+        _ => return Err(corrupt("global read tree partition map stamp invalid")),
     }
     for group_shards in &manifest.coarse_shard_routing {
         let mut seen = BTreeSet::new();
@@ -3028,6 +6161,8 @@ mod tests {
                 shard_manifest_digests: Vec::new(),
                 shard_rep_counts: Vec::new(),
                 shard_rep_objects: Vec::new(),
+                partition_map_version: None,
+                partition_map_digest: None,
                 created_at_ms: 1,
             },
             l0_centers_f32: s3v_index::FlatCentersF32::from_f64_rows(&centers),
@@ -3956,6 +7091,8 @@ mod tests {
                 shard_manifest_digests: Vec::new(),
                 shard_rep_counts: Vec::new(),
                 shard_rep_objects: Vec::new(),
+                partition_map_version: None,
+                partition_map_digest: None,
                 created_at_ms: 1,
             };
             let tree_f32 = LoadedGlobalReadTree {
@@ -4125,6 +7262,8 @@ mod tests {
                 shard_manifest_digests: Vec::new(),
                 shard_rep_counts: Vec::new(),
                 shard_rep_objects: Vec::new(),
+                partition_map_version: None,
+                partition_map_digest: None,
                 created_at_ms: 1,
             };
             let tree_f32 = LoadedGlobalReadTree {
@@ -4194,6 +7333,8 @@ mod tests {
             shard_manifest_digests: Vec::new(),
             shard_rep_counts: Vec::new(),
             shard_rep_objects: Vec::new(),
+            partition_map_version: None,
+            partition_map_digest: None,
             created_at_ms: 1,
         };
         let tree = LoadedGlobalReadTree {
@@ -4290,6 +7431,8 @@ mod tests {
             shard_manifest_digests: Vec::new(),
             shard_rep_counts: Vec::new(),
             shard_rep_objects: Vec::new(),
+            partition_map_version: None,
+            partition_map_digest: None,
             created_at_ms: 1,
         };
         LoadedGlobalReadTree {
@@ -4525,6 +7668,8 @@ mod tests {
             shard_manifest_digests: Vec::new(),
             shard_rep_counts: Vec::new(),
             shard_rep_objects: Vec::new(),
+            partition_map_version: None,
+            partition_map_digest: None,
             created_at_ms: 1,
         };
         let tree_f32 = LoadedGlobalReadTree {
@@ -5433,6 +8578,11 @@ mod tests {
             Vec::new(),
             1,
             None,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
         .await
         .unwrap();
@@ -5493,6 +8643,11 @@ mod tests {
             Vec::new(),
             Vec::new(),
             1,
+            None,
+            None,
+            None,
+            None,
+            None,
             None,
         )
         .await
@@ -5556,6 +8711,11 @@ mod tests {
             Vec::new(),
             Vec::new(),
             1,
+            None,
+            None,
+            None,
+            None,
+            None,
             None,
         )
         .await
@@ -5648,6 +8808,8 @@ mod tests {
             shard_manifest_digests,
             shard_rep_counts,
             shard_rep_objects,
+            partition_map_version: None,
+            partition_map_digest: None,
             created_at_ms: 1_700_000_000_000,
         };
         validate_tree_manifest(&manifest, tenant, logical_index, tree_uuid).unwrap();
@@ -5770,6 +8932,7 @@ mod tests {
             &format!("{tree_prefix}/shard-reps"),
             &raw_reps,
             dim,
+            None,
         )
         .await
         .unwrap();
@@ -5806,6 +8969,8 @@ mod tests {
             shard_manifest_digests: digests.clone(),
             shard_rep_counts: counts,
             shard_rep_objects: rep_refs,
+            partition_map_version: None,
+            partition_map_digest: None,
             created_at_ms: 1,
         };
         let decoded = fetch_and_decode_cached_shard_reps(blobs.as_ref(), &manifest, dim)
@@ -5844,6 +9009,7 @@ mod tests {
             &win_reps,
             win_dim,
             win_chunk_bytes,
+            None,
         )
         .await
         .unwrap();
@@ -5874,6 +9040,8 @@ mod tests {
             shard_manifest_digests: win_digests.clone(),
             shard_rep_counts: win_counts,
             shard_rep_objects: win_refs,
+            partition_map_version: None,
+            partition_map_digest: None,
             created_at_ms: 1,
         };
         let win_decoded = fetch_and_decode_cached_shard_reps_with_chunk_bytes(
@@ -6097,6 +9265,8 @@ mod tests {
             shard_manifest_digests: digests.clone(),
             shard_rep_counts: vec![MAX_SAMPLES_PER_SHARD as u32; shard_count],
             shard_rep_objects,
+            partition_map_version: None,
+            partition_map_digest: None,
             created_at_ms: 1_700_000_000_000,
         };
         validate_tree_manifest(&max_manifest, tenant, logical_index, tree_uuid).unwrap();
@@ -6175,7 +9345,11 @@ mod tests {
             2,
             Some(l0_centers_512),
             None,
+            None,
             false,
+            None,
+            None,
+            None,
         )
         .await
         .unwrap();
@@ -6200,7 +9374,7 @@ mod tests {
 
         // Delta rebuild from S3GM\x01 prior manifest via try_load_prior_manifest_body.
         let prior_state =
-            load_prior_tree_manifest(blobs.as_ref(), tenant, logical_index, &shard_ids)
+            load_prior_tree_manifest(blobs.as_ref(), tenant, logical_index, &shard_ids, None)
                 .await
                 .unwrap();
         let prior_manifest = prior_state
@@ -6240,6 +9414,11 @@ mod tests {
             updated_digests.clone(),
             2,
             prior_state.head_etag,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
         .await
         .unwrap();
@@ -6370,6 +9549,8 @@ mod tests {
             shard_manifest_digests: vec!["0".repeat(64); shard_count],
             shard_rep_counts: vec![0; shard_count],
             shard_rep_objects: Vec::new(),
+            partition_map_version: None,
+            partition_map_digest: None,
             created_at_ms: 1,
         };
         validate_tree_manifest(&base_manifest, tenant, logical_index, tree_uuid).unwrap();
@@ -6427,5 +9608,4380 @@ mod tests {
             fetch_and_decode_cached_shard_reps(blobs.as_ref(), &over_per_shard_cap, 4).await,
             Err(Error::Corrupt(_))
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m9_01_hierarchical_checkpoint_center_hydration_enforces_budget_and_recovers() {
+        let store = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store.clone()).with_conditional_blobs());
+        let metadata = Arc::new(MemoryMetadata::default());
+        let engine = Engine::new(metadata.clone(), blobs.clone());
+        let principal = Principal::local("tenant-m9-01".into()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 512,
+            metric: Metric::Cosine,
+        };
+        let shard_id = IndexId {
+            tenant: "tenant-m9-01".into(),
+            index: "idx-m9-01-s0".into(),
+        };
+        metadata.create_index(&shard_id, &schema).await.unwrap();
+
+        let l0_clusters = 32usize;
+        let doc_count = 128u64;
+        let writer = engine
+            .claim_writer(&principal, &shard_id, "m901-writer")
+            .await
+            .unwrap();
+        let mut docs = BTreeMap::new();
+        for j in 0..doc_count {
+            let mut vec = vec![0.0_f32; schema.dimension];
+            vec[(j as usize) % schema.dimension] = 1.0;
+            vec[((j as usize) * 7 + 1) % schema.dimension] += 0.25;
+            let key = format!("m901-doc-{j:03}");
+            let doc = Document {
+                key: key.clone(),
+                vector: vec,
+                metadata: BTreeMap::new(),
+                text: None,
+            };
+            engine
+                .apply(
+                    &principal,
+                    &shard_id,
+                    &writer,
+                    &format!("m901-wal-{j:03}"),
+                    vec![Mutation::Upsert {
+                        document: doc.clone(),
+                    }],
+                )
+                .await
+                .unwrap();
+            docs.insert(
+                key,
+                VersionedDocument {
+                    sequence: j + 1,
+                    document: doc,
+                },
+            );
+        }
+        let snap = metadata.snapshot(&shard_id).await.unwrap();
+        let page_budget =
+            BuildPageBudget::new(16 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let train_budget =
+            BuildCentroidTrainingBudget::new(16 * 1024 * 1024, Arc::new(Metrics::default()))
+                .unwrap();
+        let cp_obj = super::super::save_vector_checkpoint_with_options(
+            blobs.as_ref(),
+            &shard_id,
+            &snap,
+            &BTreeSet::new(),
+            docs,
+            &page_budget,
+            Some(CentroidBuild {
+                cpu: Arc::new(tokio::sync::Semaphore::new(2)),
+                training_budget: train_budget,
+                encoding: Some(CompactEncoding::RaBitQ),
+                local_rerank: false,
+                bundle_profile: None,
+                scaled: None,
+                hierarchical_ivf: Some(HierarchicalBuildConfig {
+                    options: s3v_index::HierarchicalTrainingOptions {
+                        target_posting_bytes: 1024,
+                        l0_clusters,
+                        l1_per_l0: 1,
+                        samples_per_centroid: 4,
+                        ..Default::default()
+                    },
+                    spill_dir: None,
+                    max_l1_delta_segments: 0,
+                    columnar_rerank: None,
+                }),
+            }),
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        metadata
+            .publish_manifest(crate::metadata::PublishManifestRequest {
+                id: &shard_id,
+                writer: &writer,
+                expected_generation: 0,
+                manifest: &crate::model::ManifestRef {
+                    format_version: FORMAT_VERSION,
+                    generation: 1,
+                    indexed_through: snap.cursor,
+                    object: cp_obj.clone(),
+                },
+            })
+            .await
+            .unwrap();
+
+        let cp = read_manifest(blobs.as_ref(), &shard_id, &schema, snap.cursor, &cp_obj)
+            .await
+            .unwrap();
+        let hier = cp
+            .hierarchical_ivf
+            .as_ref()
+            .expect("expected hierarchical IVF checkpoint");
+        assert!(hier.l0_count >= 4, "unexpected l0_count={}", hier.l0_count);
+        let final_reps_bytes = (hier.l0_count.min(MAX_SAMPLES_PER_SHARD) as u64)
+            * ((schema.dimension as u64) * 4 + 24);
+        let hydration_bytes = hier.l0_centers.iter().map(|r| r.bytes).sum::<u64>()
+            + (hier.l0_count as u64) * ((schema.dimension as u64) * 8 + 24);
+        assert!(hydration_bytes > final_reps_bytes);
+
+        // Final f32 representatives fit inside `small_budget`, while hierarchical f64 center
+        // hydration + encoded chunks exceed it.
+        let small_budget_bytes =
+            (final_reps_bytes + (hydration_bytes - final_reps_bytes) / 2) as usize;
+        let small_budget =
+            decoded_wal_batch_budget(small_budget_bytes as u64, Arc::new(Metrics::default()))
+                .unwrap();
+        let err = build_and_publish_global_read_tree_with_partition_map_and_budget(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            "tenant-m9-01",
+            "m901-tree",
+            &schema,
+            std::slice::from_ref(&shard_id),
+            4,
+            1,
+            None,
+            Some(&small_budget),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Capacity(_)),
+            "hierarchical center hydration must enforce budget before loading: {err:?}"
+        );
+        assert_eq!(small_budget.reserved_bytes(), 0);
+
+        let large_budget = decoded_wal_batch_budget(
+            (hydration_bytes * 4).max(1024 * 1024),
+            Arc::new(Metrics::default()),
+        )
+        .unwrap();
+        build_and_publish_global_read_tree_with_partition_map_and_budget(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            "tenant-m9-01",
+            "m901-tree",
+            &schema,
+            std::slice::from_ref(&shard_id),
+            4,
+            1,
+            None,
+            Some(&large_budget),
+        )
+        .await
+        .expect("hierarchical tree build must succeed when center hydration fits budget");
+        assert_eq!(large_budget.reserved_bytes(), 0);
+        assert!(
+            load_global_read_tree(blobs.as_ref(), "tenant-m9-01", "m901-tree")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m9_02_training_samples_reserve_before_allocation_and_skip_when_precomputed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let store = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store.clone()).with_conditional_blobs());
+        let metadata = Arc::new(MemoryMetadata::default());
+        let engine = Engine::new(metadata.clone(), blobs.clone());
+        let principal = Principal::local("tenant-m9-02".into()).unwrap();
+        let dim = 256;
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: dim,
+            metric: Metric::Cosine,
+        };
+        let shard_ids: Vec<IndexId> = (0..4)
+            .map(|s| IndexId {
+                tenant: "tenant-m9-02".into(),
+                index: format!("m902-s{s}"),
+            })
+            .collect();
+        for (s, shard_id) in shard_ids.iter().enumerate() {
+            metadata.create_index(shard_id, &schema).await.unwrap();
+            let writer = engine
+                .claim_writer(&principal, shard_id, "m902-w")
+                .await
+                .unwrap();
+            let mut mutations = Vec::with_capacity(32);
+            for i in 0..32usize {
+                let mut vec = vec![0.0_f32; dim];
+                vec[(s * 32 + i) % dim] = 1.0;
+                mutations.push(Mutation::Upsert {
+                    document: Document {
+                        key: format!("m902-k-{s}-{i:02}"),
+                        vector: vec,
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                });
+            }
+            engine
+                .apply(
+                    &principal,
+                    shard_id,
+                    &writer,
+                    &format!("m902-wal-{s}"),
+                    mutations,
+                )
+                .await
+                .unwrap();
+            engine
+                .checkpoint(&principal, shard_id, &writer, 0)
+                .await
+                .unwrap();
+        }
+
+        // 128 retained reps across 4 shards = 134,144 B (~131 KiB).
+        // A 200 KiB budget holds retained reps (~131 KiB) but cannot hold the 131 KiB training copy.
+        let tight_budget =
+            decoded_wal_batch_budget(200 * 1024, Arc::new(Metrics::default())).unwrap();
+        let tight_calls = Arc::new(AtomicUsize::new(0));
+        let err = blocking_worker_test_hooks::TASK_TRAIN_CALLS
+            .scope(tight_calls.clone(), async {
+                build_and_publish_global_read_tree_with_partition_map_and_budget(
+                    blobs.as_ref(),
+                    metadata.as_ref(),
+                    "tenant-m9-02",
+                    "m902-tree",
+                    &schema,
+                    &shard_ids,
+                    4,
+                    1,
+                    None,
+                    Some(&tight_budget),
+                )
+                .await
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Capacity(_)),
+            "expected Capacity when training copy exceeds budget, got {err:?}"
+        );
+        assert_eq!(
+            tight_calls.load(Ordering::SeqCst),
+            0,
+            "training sample vector clone must NOT allocate when admission rejects"
+        );
+        assert_eq!(tight_budget.reserved_bytes(), 0);
+
+        // Initial publish succeeds with sufficient capacity (1 MiB).
+        let ok_budget =
+            decoded_wal_batch_budget(1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let build_calls = Arc::new(AtomicUsize::new(0));
+        blocking_worker_test_hooks::TASK_TRAIN_CALLS
+            .scope(build_calls.clone(), async {
+                build_and_publish_global_read_tree_with_partition_map_and_budget(
+                    blobs.as_ref(),
+                    metadata.as_ref(),
+                    "tenant-m9-02",
+                    "m902-tree",
+                    &schema,
+                    &shard_ids,
+                    4,
+                    1,
+                    None,
+                    Some(&ok_budget),
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(build_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ok_budget.reserved_bytes(), 0);
+
+        // Rebuilding with changed_count == 0 and a different multi_assign uses precomputed L0 centers,
+        // skips training sample construction completely, and fits within a 266 KiB budget
+        // (~259 KiB cached reps decode peak), whereas a non-precomputed full training build at the
+        // same 266 KiB budget (~270 KiB with training copy) rejects before allocating training samples.
+        let precomputed_budget =
+            decoded_wal_batch_budget(266 * 1024, Arc::new(Metrics::default())).unwrap();
+        let precomputed_calls = Arc::new(AtomicUsize::new(0));
+        blocking_worker_test_hooks::TASK_TRAIN_CALLS
+            .scope(precomputed_calls.clone(), async {
+                build_and_publish_global_read_tree_with_partition_map_and_budget(
+                    blobs.as_ref(),
+                    metadata.as_ref(),
+                    "tenant-m9-02",
+                    "m902-tree",
+                    &schema,
+                    &shard_ids,
+                    4,
+                    2,
+                    None,
+                    Some(&precomputed_budget),
+                )
+                .await
+            })
+            .await
+            .expect("precomputed L0 centers path must skip training copy allocation");
+        assert_eq!(
+            precomputed_calls.load(Ordering::SeqCst),
+            0,
+            "precomputed L0 centers path must not construct training samples"
+        );
+        assert_eq!(precomputed_budget.reserved_bytes(), 0);
+
+        let non_precomputed_err = blocking_worker_test_hooks::TASK_TRAIN_CALLS
+            .scope(precomputed_calls.clone(), async {
+                build_and_publish_global_read_tree_with_partition_map_and_budget(
+                    blobs.as_ref(),
+                    metadata.as_ref(),
+                    "tenant-m9-02",
+                    "m902-tree",
+                    &schema,
+                    &shard_ids,
+                    8,
+                    2,
+                    None,
+                    Some(&precomputed_budget),
+                )
+                .await
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(non_precomputed_err, Error::Capacity(_)));
+        assert_eq!(precomputed_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(precomputed_budget.reserved_bytes(), 0);
+        assert_eq!(tight_budget.reserved_bytes(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn m9_03_cancellation_keeps_blocking_worker_reservations_until_exit() {
+        let store = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store.clone()).with_conditional_blobs());
+        let metadata = Arc::new(MemoryMetadata::default());
+        let engine = Engine::new(metadata.clone(), blobs.clone());
+        let principal = Principal::local("tenant-m9-03".into()).unwrap();
+        let dim = 256;
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: dim,
+            metric: Metric::Cosine,
+        };
+        let shard_ids: Vec<IndexId> = (0..4)
+            .map(|s| IndexId {
+                tenant: "tenant-m9-03".into(),
+                index: format!("m903-s{s}"),
+            })
+            .collect();
+        for (s, shard_id) in shard_ids.iter().enumerate() {
+            metadata.create_index(shard_id, &schema).await.unwrap();
+            let writer = engine
+                .claim_writer(&principal, shard_id, "m903-w")
+                .await
+                .unwrap();
+            let mut mutations = Vec::with_capacity(32);
+            for i in 0..32usize {
+                let mut vec = vec![0.0_f32; dim];
+                vec[(s * 32 + i) % dim] = 1.0;
+                mutations.push(Mutation::Upsert {
+                    document: Document {
+                        key: format!("m903-k-{s}-{i:02}"),
+                        vector: vec,
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                });
+            }
+            engine
+                .apply(
+                    &principal,
+                    shard_id,
+                    &writer,
+                    &format!("m903-wal-{s}"),
+                    mutations,
+                )
+                .await
+                .unwrap();
+            engine
+                .checkpoint(&principal, shard_id, &writer, 0)
+                .await
+                .unwrap();
+        }
+
+        let tree_name = "m903-tree";
+        let budget = decoded_wal_batch_budget(1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let retained_bytes = 128 * (dim * size_of::<f32>() + 24);
+        let centers_bytes = 4 * (dim * size_of::<f64>() + 24);
+        let train_workspace_bytes = retained_bytes
+            + s3v_index::HierarchicalCentroids::l0_only_workspace_bytes(128, 4, dim) as usize;
+        let coarse_routing_min_bytes = coarse_routing_workspace_bytes(128, 4, 1, 1, dim) as usize;
+
+        // Phases 1 & 2: cancel during CentroidTraining, then cancel during CoarseRouting.
+        for phase in [
+            blocking_worker_test_hooks::BlockingPhase::CentroidTraining,
+            blocking_worker_test_hooks::BlockingPhase::CoarseRouting,
+        ] {
+            let (entered_rx, release_tx, exited_rx) =
+                blocking_worker_test_hooks::arm_gate(tree_name, phase);
+            let mut fut = Box::pin(
+                build_and_publish_global_read_tree_with_partition_map_and_budget(
+                    blobs.as_ref(),
+                    metadata.as_ref(),
+                    "tenant-m9-03",
+                    tree_name,
+                    &schema,
+                    &shard_ids,
+                    4,
+                    1,
+                    None,
+                    Some(&budget),
+                ),
+            );
+            tokio::select! {
+                biased;
+                res = tokio::task::spawn_blocking(move || {
+                    entered_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap()
+                }) => {
+                    res.unwrap();
+                }
+                build_res = &mut fut => {
+                    panic!("build finished unexpectedly before {phase:?} gate: {build_res:?}");
+                }
+            }
+            drop(fut);
+
+            let held = budget.reserved_bytes();
+            let expected_min_held = match phase {
+                blocking_worker_test_hooks::BlockingPhase::CentroidTraining => {
+                    train_workspace_bytes + centers_bytes
+                }
+                blocking_worker_test_hooks::BlockingPhase::CoarseRouting => {
+                    retained_bytes + centers_bytes + coarse_routing_min_bytes
+                }
+                blocking_worker_test_hooks::BlockingPhase::DeltaRouting => unreachable!(),
+            };
+            assert!(
+                held >= expected_min_held,
+                "cancelling awaiting future must NOT release reservations while {phase:?} worker is live (held={held}, expected_min={expected_min_held})"
+            );
+            let compete_req = (budget.capacity_bytes() - held / 2) as u64;
+            assert!(
+                budget.try_reserve_bytes(compete_req).is_err(),
+                "competing reservation must stay blocked until {phase:?} blocking worker exits"
+            );
+
+            let _ = release_tx.send(());
+            tokio::task::spawn_blocking(move || {
+                exited_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while budget.reserved_bytes() > 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("budget reservations must drain to zero once blocking worker exits");
+            let reclaimed = budget.try_reserve_bytes(compete_req).unwrap();
+            drop(reclaimed);
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+
+        // Complete an initial build so DeltaRouting can run on a 1-shard update.
+        build_and_publish_global_read_tree_with_partition_map_and_budget(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            "tenant-m9-03",
+            tree_name,
+            &schema,
+            &shard_ids,
+            4,
+            1,
+            None,
+            Some(&budget),
+        )
+        .await
+        .unwrap();
+        assert_eq!(budget.reserved_bytes(), 0);
+
+        let w0 = engine
+            .claim_writer(&principal, &shard_ids[0], "m903-w0")
+            .await
+            .unwrap();
+        engine
+            .apply(
+                &principal,
+                &shard_ids[0],
+                &w0,
+                "m903-wal-extra",
+                vec![Mutation::Upsert {
+                    document: Document {
+                        key: "m903-extra".into(),
+                        vector: vec![0.5_f32; dim],
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        let snap0 = metadata.snapshot(&shard_ids[0]).await.unwrap();
+        engine
+            .checkpoint(
+                &principal,
+                &shard_ids[0],
+                &w0,
+                snap0.manifest.unwrap().generation,
+            )
+            .await
+            .unwrap();
+
+        let (entered_rx, release_tx, exited_rx) = blocking_worker_test_hooks::arm_gate(
+            tree_name,
+            blocking_worker_test_hooks::BlockingPhase::DeltaRouting,
+        );
+        let mut delta_fut = Box::pin(
+            build_and_publish_global_read_tree_with_partition_map_and_budget(
+                blobs.as_ref(),
+                metadata.as_ref(),
+                "tenant-m9-03",
+                tree_name,
+                &schema,
+                &shard_ids,
+                4,
+                1,
+                None,
+                Some(&budget),
+            ),
+        );
+        tokio::select! {
+            biased;
+            res = tokio::task::spawn_blocking(move || {
+                entered_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+            }) => {
+                res.unwrap();
+            }
+            build_res = &mut delta_fut => {
+                panic!("delta build finished unexpectedly before gate: {build_res:?}");
+            }
+        }
+        drop(delta_fut);
+        let held = budget.reserved_bytes();
+        let expected_delta_min = retained_bytes + centers_bytes;
+        assert!(
+            held >= expected_delta_min,
+            "cancelling awaiting future must NOT release reservations while DeltaRouting worker is live (held={held}, expected_min={expected_delta_min})"
+        );
+        let compete_req = (budget.capacity_bytes() - held / 2) as u64;
+        assert!(budget.try_reserve_bytes(compete_req).is_err());
+        let _ = release_tx.send(());
+        tokio::task::spawn_blocking(move || {
+            exited_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while budget.reserved_bytes() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("DeltaRouting reservations must drain to zero on exit");
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m10_02_training_workspace_enforces_budget_before_worker_and_recovers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let store = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store.clone()).with_conditional_blobs());
+        let metadata = Arc::new(MemoryMetadata::default());
+        let engine = Engine::new(metadata.clone(), blobs.clone());
+        let principal = Principal::local("tenant-m10-02".into()).unwrap();
+        let dim = 256;
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: dim,
+            metric: Metric::Cosine,
+        };
+        let shard_ids: Vec<IndexId> = (0..4)
+            .map(|s| IndexId {
+                tenant: "tenant-m10-02".into(),
+                index: format!("m1002-s{s}"),
+            })
+            .collect();
+        for (s, shard_id) in shard_ids.iter().enumerate() {
+            metadata.create_index(shard_id, &schema).await.unwrap();
+            let writer = engine
+                .claim_writer(&principal, shard_id, "m1002-w")
+                .await
+                .unwrap();
+            let mut mutations = Vec::with_capacity(32);
+            for i in 0..32usize {
+                let mut vec = vec![0.0_f32; dim];
+                vec[(s * 32 + i) % dim] = 1.0;
+                mutations.push(Mutation::Upsert {
+                    document: Document {
+                        key: format!("m1002-k-{s}-{i:02}"),
+                        vector: vec,
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                });
+            }
+            engine
+                .apply(
+                    &principal,
+                    shard_id,
+                    &writer,
+                    &format!("m1002-wal-{s}"),
+                    mutations,
+                )
+                .await
+                .unwrap();
+            engine
+                .checkpoint(&principal, shard_id, &writer, 0)
+                .await
+                .unwrap();
+        }
+
+        let retained_bytes = 128 * (dim * size_of::<f32>() + 24);
+        let train_samples_bytes = retained_bytes;
+        let centers_bytes = 4 * (dim * size_of::<f64>() + 24);
+        let workspace_bytes =
+            s3v_index::HierarchicalCentroids::l0_only_workspace_bytes(128, 4, dim) as usize;
+        // Budget admits retained reps + train_samples + L0 centers, but falls short of the
+        // HierarchicalCentroids::train_l0_only f64 workspace.
+        let no_workspace_cap =
+            retained_bytes + train_samples_bytes + centers_bytes + workspace_bytes / 2;
+        let no_workspace_budget =
+            decoded_wal_batch_budget(no_workspace_cap as u64, Arc::new(Metrics::default()))
+                .unwrap();
+        let train_calls = Arc::new(AtomicUsize::new(0));
+        let err = blocking_worker_test_hooks::TASK_TRAIN_CALLS
+            .scope(train_calls.clone(), async {
+                build_and_publish_global_read_tree_with_partition_map_and_budget(
+                    blobs.as_ref(),
+                    metadata.as_ref(),
+                    "tenant-m10-02",
+                    "m1002-tree",
+                    &schema,
+                    &shard_ids,
+                    4,
+                    1,
+                    None,
+                    Some(&no_workspace_budget),
+                )
+                .await
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Capacity(_)),
+            "training workspace must reject via Error::Capacity when budget omits workspace: {err:?}"
+        );
+        assert_eq!(
+            train_calls.load(Ordering::SeqCst),
+            0,
+            "training workspace admission failure must reject before sampling or entering spawn_blocking"
+        );
+        assert_eq!(no_workspace_budget.reserved_bytes(), 0);
+
+        let full_cap =
+            retained_bytes + train_samples_bytes + centers_bytes + workspace_bytes + 64 * 1024;
+        let full_budget =
+            decoded_wal_batch_budget(full_cap as u64, Arc::new(Metrics::default())).unwrap();
+        build_and_publish_global_read_tree_with_partition_map_and_budget(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            "tenant-m10-02",
+            "m1002-tree",
+            &schema,
+            &shard_ids,
+            4,
+            1,
+            None,
+            Some(&full_budget),
+        )
+        .await
+        .expect("build must succeed once training workspace fits budget");
+        assert_eq!(full_budget.reserved_bytes(), 0);
+        assert!(
+            load_global_read_tree(blobs.as_ref(), "tenant-m10-02", "m1002-tree")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn m10_03_checkpoint_and_wal_sampling_move_without_double_copy() {
+        let dim = 256usize;
+        let owned: Vec<Vec<f32>> = (0..96)
+            .map(|i| {
+                let mut v = vec![0.0_f32; dim];
+                v[i % dim] = (i + 1) as f32;
+                v
+            })
+            .collect();
+        let orig_ptrs: Vec<usize> = owned.iter().map(|v| v.as_ptr() as usize).collect();
+        let selected_idx = select_evenly_spaced_indices(owned.len(), MAX_SAMPLES_PER_SHARD);
+        let expected_ptrs: Vec<usize> = selected_idx.iter().map(|&idx| orig_ptrs[idx]).collect();
+        let moved = take_evenly_spaced(owned, MAX_SAMPLES_PER_SHARD);
+        let moved_ptrs: Vec<usize> = moved.iter().map(|v| v.as_ptr() as usize).collect();
+        assert_eq!(
+            moved_ptrs, expected_ptrs,
+            "take_evenly_spaced must move selected Vec<f32> allocations without cloning"
+        );
+
+        let store = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store.clone()).with_conditional_blobs());
+        let metadata = Arc::new(MemoryMetadata::default());
+        let engine = Engine::new(metadata.clone(), blobs.clone());
+        let principal = Principal::local("tenant-m10-03".into()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: dim,
+            metric: Metric::Cosine,
+        };
+        let shard_id = IndexId {
+            tenant: "tenant-m10-03".into(),
+            index: "m1003-s0".into(),
+        };
+        metadata.create_index(&shard_id, &schema).await.unwrap();
+        let writer = engine
+            .claim_writer(&principal, &shard_id, "m1003-w")
+            .await
+            .unwrap();
+        let ckpt_docs: Vec<Mutation> = (0..80usize)
+            .map(|i| {
+                let mut v = vec![0.0_f32; dim];
+                v[i % dim] = 1.0;
+                Mutation::Upsert {
+                    document: Document {
+                        key: format!("ckpt-{i:03}"),
+                        vector: v,
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                }
+            })
+            .collect();
+        engine
+            .apply(&principal, &shard_id, &writer, "m1003-wal-0", ckpt_docs)
+            .await
+            .unwrap();
+        engine
+            .checkpoint(&principal, &shard_id, &writer, 0)
+            .await
+            .unwrap();
+
+        let wal_docs: Vec<Mutation> = (0..80usize)
+            .map(|i| {
+                let mut v = vec![0.0_f32; dim];
+                v[(i + 80) % dim] = 1.0;
+                Mutation::Upsert {
+                    document: Document {
+                        key: format!("wal-{i:03}"),
+                        vector: v,
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                }
+            })
+            .collect();
+        engine
+            .apply(&principal, &shard_id, &writer, "m1003-wal-1", wal_docs)
+            .await
+            .unwrap();
+
+        let snapshot = metadata.snapshot(&shard_id).await.unwrap();
+        let budget = decoded_wal_batch_budget(512 * 1024, Arc::new(Metrics::default())).unwrap();
+        let (sampled, res) = sample_shard_representatives_from_snapshot(
+            blobs.as_ref(),
+            &shard_id,
+            0,
+            &schema,
+            &snapshot,
+            None,
+            &budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sampled.len(), MAX_SAMPLES_PER_SHARD);
+        assert!(sampled.iter().all(|v| v.len() == dim));
+        assert_eq!(res.bytes(), vecs_retained_bytes(&sampled));
+        drop(res);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m11_01_l0_training_workspace_accounts_for_all_four_emeans_center_arrays() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let store = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store.clone()).with_conditional_blobs());
+        let metadata = Arc::new(MemoryMetadata::default());
+        let engine = Engine::new(metadata.clone(), blobs.clone());
+        let principal = Principal::local("tenant-m11-01".into()).unwrap();
+        let dim = 512usize;
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: dim,
+            metric: Metric::Cosine,
+        };
+        let shard_ids: Vec<IndexId> = (0..4)
+            .map(|s| IndexId {
+                tenant: "tenant-m11-01".into(),
+                index: format!("m1101-s{s}"),
+            })
+            .collect();
+        for (s, shard_id) in shard_ids.iter().enumerate() {
+            metadata.create_index(shard_id, &schema).await.unwrap();
+            let writer = engine
+                .claim_writer(&principal, shard_id, "m1101-w")
+                .await
+                .unwrap();
+            let mut mutations = Vec::with_capacity(16);
+            for i in 0..16usize {
+                let mut vec = vec![0.0_f32; dim];
+                vec[(s * 16 + i) % dim] = 1.0;
+                mutations.push(Mutation::Upsert {
+                    document: Document {
+                        key: format!("m1101-k-{s}-{i:02}"),
+                        vector: vec,
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                });
+            }
+            engine
+                .apply(
+                    &principal,
+                    shard_id,
+                    &writer,
+                    &format!("m1101-wal-{s}"),
+                    mutations,
+                )
+                .await
+                .unwrap();
+            engine
+                .checkpoint(&principal, shard_id, &writer, 0)
+                .await
+                .unwrap();
+        }
+
+        // Independently computed budget between the old 2-center estimate (~923 KiB) and
+        // actual 4-center e-means multi-cluster training peak (~1,189 KiB).
+        let mid_budget = decoded_wal_batch_budget(1_050_000, Arc::new(Metrics::default())).unwrap();
+        let train_calls = Arc::new(AtomicUsize::new(0));
+        let err = blocking_worker_test_hooks::TASK_TRAIN_CALLS
+            .scope(train_calls.clone(), async {
+                build_and_publish_global_read_tree_with_partition_map_and_budget(
+                    blobs.as_ref(),
+                    metadata.as_ref(),
+                    "tenant-m11-01",
+                    "m1101-tree",
+                    &schema,
+                    &shard_ids,
+                    32,
+                    1,
+                    None,
+                    Some(&mid_budget),
+                )
+                .await
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Capacity(_)),
+            "expected Error::Capacity when 4-center training workspace exceeds mid_budget: {err:?}"
+        );
+        assert_eq!(
+            train_calls.load(Ordering::SeqCst),
+            0,
+            "workspace rejection must occur before training sample construction or worker launch"
+        );
+        assert_eq!(mid_budget.reserved_bytes(), 0);
+
+        let full_budget =
+            decoded_wal_batch_budget(1_400_000, Arc::new(Metrics::default())).unwrap();
+        build_and_publish_global_read_tree_with_partition_map_and_budget(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            "tenant-m11-01",
+            "m1101-tree",
+            &schema,
+            &shard_ids,
+            32,
+            1,
+            None,
+            Some(&full_budget),
+        )
+        .await
+        .expect("build must recover once full 4-center training workspace fits budget");
+        assert_eq!(full_budget.reserved_bytes(), 0);
+        assert!(
+            load_global_read_tree(blobs.as_ref(), "tenant-m11-01", "m1101-tree")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn m11_02_compressible_manifest_reserves_encoding_workspace_before_serialization() {
+        let store = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store.clone()).with_conditional_blobs());
+        let tenant = "tenant-m11-02";
+        let logical_index = "m1102-tree";
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+
+        let init_shards: Vec<IndexId> = (0..2)
+            .map(|i| IndexId {
+                tenant: tenant.into(),
+                index: format!("init-{i:02}"),
+            })
+            .collect();
+        let init_centers = vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]];
+        let head_v1 = publish_global_read_tree(
+            blobs.as_ref(),
+            tenant,
+            logical_index,
+            &schema,
+            &init_shards,
+            init_centers,
+            vec![vec![0], vec![1]],
+            Vec::new(),
+            Vec::new(),
+            1,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let head_key = format!("v1/tenants/{tenant}/global-trees/{logical_index}/head");
+        let (_, head_etag) = blobs
+            .read_global_tree_head(&head_key)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let large_shards: Vec<IndexId> = (0..MAX_LOGICAL_SHARDS)
+            .map(|i| IndexId {
+                tenant: tenant.into(),
+                index: format!("s-{i:04}"),
+            })
+            .collect();
+        let large_l0 = 64usize;
+        let large_centers: Vec<Vec<f64>> = (0..large_l0)
+            .map(|g| vec![g as f64, 1.0, 0.0, 0.0])
+            .collect();
+        let all_shards_row: Vec<usize> = (0..MAX_LOGICAL_SHARDS).collect();
+        let large_routing = vec![all_shards_row; large_l0];
+
+        // Budget admits the final compressed manifest (~60 KiB) but cannot cover the bounded
+        // zstd serialization + compression workspace (~5 MiB).
+        let tight_budget =
+            decoded_wal_batch_budget(512 * 1024, Arc::new(Metrics::default())).unwrap();
+        let err = publish_global_read_tree(
+            blobs.as_ref(),
+            tenant,
+            logical_index,
+            &schema,
+            &large_shards,
+            large_centers.clone(),
+            large_routing.clone(),
+            Vec::new(),
+            Vec::new(),
+            large_l0,
+            head_etag.clone(),
+            None,
+            Some(&tight_budget),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Capacity(_)),
+            "expected Error::Capacity when >1 MiB manifest encoding workspace exceeds budget: {err:?}"
+        );
+        assert_eq!(tight_budget.reserved_bytes(), 0);
+        let (cur_bytes, _) = blobs
+            .read_global_tree_head(&head_key)
+            .await
+            .unwrap()
+            .unwrap();
+        let current_head: GlobalReadTreeHead = serde_json::from_slice(&cur_bytes).unwrap();
+        assert_eq!(
+            current_head.tree_uuid, head_v1.tree_uuid,
+            "rejected manifest serialization must not advance head"
+        );
+
+        let ok_budget =
+            decoded_wal_batch_budget(8 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let head_v2 = publish_global_read_tree(
+            blobs.as_ref(),
+            tenant,
+            logical_index,
+            &schema,
+            &large_shards,
+            large_centers,
+            large_routing,
+            Vec::new(),
+            Vec::new(),
+            large_l0,
+            head_etag,
+            None,
+            Some(&ok_budget),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("large compressible manifest must succeed once encoding workspace fits budget");
+        assert_ne!(head_v2.tree_uuid, head_v1.tree_uuid);
+        assert_eq!(ok_budget.reserved_bytes(), 0);
+        let (upd_bytes, _) = blobs
+            .read_global_tree_head(&head_key)
+            .await
+            .unwrap()
+            .unwrap();
+        let updated_head: GlobalReadTreeHead = serde_json::from_slice(&upd_bytes).unwrap();
+        assert_eq!(updated_head.tree_uuid, head_v2.tree_uuid);
+        let updated = load_global_read_tree(blobs.as_ref(), tenant, logical_index)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.manifest.shard_count, MAX_LOGICAL_SHARDS);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m11_03_coarse_and_delta_routing_enforce_memory_budget_and_recover() {
+        let store = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store.clone()).with_conditional_blobs());
+        let tenant = "tenant-m11-03-coarse";
+        let dim = 2usize;
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: dim,
+            metric: Metric::Cosine,
+        };
+        let shard_count = 512usize;
+        let shard_ids: Vec<IndexId> = (0..shard_count)
+            .map(|s| IndexId {
+                tenant: tenant.into(),
+                index: format!("m1103-c-{s:03}"),
+            })
+            .collect();
+        let per_shard_reps: Vec<Vec<Vec<f32>>> = (0..shard_count)
+            .map(|s| {
+                let angle = (s as f32) * 0.012;
+                vec![
+                    vec![angle.cos(), angle.sin()],
+                    vec![(angle + 0.5).cos(), (angle + 0.5).sin()],
+                ]
+            })
+            .collect();
+
+        // 1. Full CoarseRouting: 256 KiB comfortably admits 2D reps + L0 training + centers (~92 KiB),
+        //    but rejects the 512-shard x 64-group x 64-multi-assign routing workspace (>1 MiB).
+        let tight_coarse_budget =
+            decoded_wal_batch_budget(256 * 1024, Arc::new(Metrics::default())).unwrap();
+        let coarse_err = build_and_publish_global_read_tree_with_prior_centers(
+            blobs.as_ref(),
+            tenant,
+            "m1103-coarse",
+            &schema,
+            &shard_ids,
+            per_shard_reps.clone(),
+            Vec::new(),
+            64,
+            64,
+            None,
+            None,
+            None,
+            false,
+            None,
+            Some(&tight_coarse_budget),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(coarse_err, Error::Capacity(_)),
+            "expected Error::Capacity from coarse routing workspace admission: {coarse_err:?}"
+        );
+        assert_eq!(tight_coarse_budget.reserved_bytes(), 0);
+        assert!(
+            load_global_read_tree(blobs.as_ref(), tenant, "m1103-coarse")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let full_coarse_budget =
+            decoded_wal_batch_budget(4 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        build_and_publish_global_read_tree_with_prior_centers(
+            blobs.as_ref(),
+            tenant,
+            "m1103-coarse",
+            &schema,
+            &shard_ids,
+            per_shard_reps,
+            Vec::new(),
+            64,
+            64,
+            None,
+            None,
+            None,
+            false,
+            None,
+            Some(&full_coarse_budget),
+            None,
+        )
+        .await
+        .expect("coarse routing must succeed with sufficient budget");
+        assert_eq!(full_coarse_budget.reserved_bytes(), 0);
+        assert!(
+            load_global_read_tree(blobs.as_ref(), tenant, "m1103-coarse")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // 2. Incremental DeltaRouting: 64 shards x 32 L0 x 32 multi-assign at dim=2.
+        let metadata = Arc::new(MemoryMetadata::default());
+        let engine = Engine::new(metadata.clone(), blobs.clone());
+        let delta_tenant = "tenant-m11-03-delta";
+        let principal = Principal::local(delta_tenant.into()).unwrap();
+        let delta_shards: Vec<IndexId> = (0..64)
+            .map(|s| IndexId {
+                tenant: delta_tenant.into(),
+                index: format!("m1103-d-{s:02}"),
+            })
+            .collect();
+        for (s, shard_id) in delta_shards.iter().enumerate() {
+            metadata.create_index(shard_id, &schema).await.unwrap();
+            let writer = engine
+                .claim_writer(&principal, shard_id, "m1103-dw")
+                .await
+                .unwrap();
+            let angle = (s as f32) * 0.09;
+            engine
+                .apply(
+                    &principal,
+                    shard_id,
+                    &writer,
+                    &format!("m1103-dwal-{s}"),
+                    vec![
+                        Mutation::Upsert {
+                            document: Document {
+                                key: format!("dk-{s}-0"),
+                                vector: vec![angle.cos(), angle.sin()],
+                                metadata: BTreeMap::new(),
+                                text: None,
+                            },
+                        },
+                        Mutation::Upsert {
+                            document: Document {
+                                key: format!("dk-{s}-1"),
+                                vector: vec![(angle + 0.3).cos(), (angle + 0.3).sin()],
+                                metadata: BTreeMap::new(),
+                                text: None,
+                            },
+                        },
+                    ],
+                )
+                .await
+                .unwrap();
+            engine
+                .checkpoint(&principal, shard_id, &writer, 0)
+                .await
+                .unwrap();
+        }
+        let head1 = build_and_publish_global_read_tree_with_partition_map_and_budget(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            delta_tenant,
+            "m1103-delta",
+            &schema,
+            &delta_shards,
+            32,
+            32,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let w0 = engine
+            .claim_writer(&principal, &delta_shards[0], "m1103-dw0")
+            .await
+            .unwrap();
+        engine
+            .apply(
+                &principal,
+                &delta_shards[0],
+                &w0,
+                "m1103-dwal-extra",
+                vec![Mutation::Upsert {
+                    document: Document {
+                        key: "dk-0-extra".into(),
+                        vector: vec![-1.0, 0.0],
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        let snap0 = metadata.snapshot(&delta_shards[0]).await.unwrap();
+        engine
+            .checkpoint(
+                &principal,
+                &delta_shards[0],
+                &w0,
+                snap0.manifest.unwrap().generation,
+            )
+            .await
+            .unwrap();
+
+        // 36 KiB fits cached 2D reps + prior L0 centers (<20 KiB), but rejects DeltaRouting (~70 KiB).
+        let tight_delta_budget =
+            decoded_wal_batch_budget(36 * 1024, Arc::new(Metrics::default())).unwrap();
+        let delta_err = build_and_publish_global_read_tree_with_partition_map_and_budget(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            delta_tenant,
+            "m1103-delta",
+            &schema,
+            &delta_shards,
+            32,
+            32,
+            None,
+            Some(&tight_delta_budget),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(delta_err, Error::Capacity(_)),
+            "expected Error::Capacity from delta routing workspace admission: {delta_err:?}"
+        );
+        assert_eq!(tight_delta_budget.reserved_bytes(), 0);
+        let delta_head_key = format!("v1/tenants/{delta_tenant}/global-trees/m1103-delta/head");
+        let (kept_bytes, _) = blobs
+            .read_global_tree_head(&delta_head_key)
+            .await
+            .unwrap()
+            .unwrap();
+        let kept_head: GlobalReadTreeHead = serde_json::from_slice(&kept_bytes).unwrap();
+        assert_eq!(kept_head.tree_uuid, head1.tree_uuid);
+
+        let full_delta_budget =
+            decoded_wal_batch_budget(512 * 1024, Arc::new(Metrics::default())).unwrap();
+        let head2 = build_and_publish_global_read_tree_with_partition_map_and_budget(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            delta_tenant,
+            "m1103-delta",
+            &schema,
+            &delta_shards,
+            32,
+            32,
+            None,
+            Some(&full_delta_budget),
+        )
+        .await
+        .expect("delta routing must succeed once routing workspace fits budget");
+        assert_ne!(head2.tree_uuid, head1.tree_uuid);
+        assert_eq!(full_delta_budget.reserved_bytes(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m12_01_incremental_routing_preallocates_exact_257_way_capacity_and_accounts_for_scratch()
+     {
+        let dim = 16usize;
+        let g_count = 257usize;
+        let eff_multi = 257usize;
+        let shard_count = 260usize;
+
+        let mut centers = Vec::with_capacity(g_count);
+        for g in 0..g_count {
+            let mut c = vec![0.0_f64; dim];
+            c[g % dim] = 1.0 + (g / dim) as f64 * 0.05;
+            centers.push(c);
+        }
+
+        let mut per_shard_reps = Vec::with_capacity(shard_count);
+        for s in 0..shard_count {
+            let mut v = vec![0.0_f32; dim];
+            v[s % dim] = 1.0;
+            per_shard_reps.push(vec![v]);
+        }
+
+        // Build prior routing where some rows hold excess capacity before delta update.
+        let mut prior_routing: Vec<Vec<usize>> = (0..g_count)
+            .map(|_| {
+                let mut row = Vec::with_capacity(shard_count + 32);
+                row.extend(0..shard_count);
+                row
+            })
+            .collect();
+        let retained_with_slack = coarse_routing_retained_bytes(&prior_routing);
+        prior_routing.iter_mut().for_each(Vec::shrink_to_fit);
+        assert!(
+            retained_with_slack > coarse_routing_retained_bytes(&prior_routing),
+            "coarse_routing_retained_bytes must charge backing Vec::capacity rather than len"
+        );
+
+        let updated = apply_delta_routing_update(
+            Metric::Euclidean,
+            &centers,
+            &prior_routing,
+            &per_shard_reps,
+            &[0],
+            eff_multi,
+        )
+        .expect("257-way delta update must succeed");
+        assert_eq!(updated.len(), g_count);
+        for (g, row) in updated.iter().enumerate() {
+            assert_eq!(
+                row.capacity(),
+                row.len(),
+                "updated routing group {g} must not retain unused slack capacity"
+            );
+            assert_eq!(row.len(), shard_count);
+        }
+
+        // Verify rank_centers_with_distances scratch & capacity accounting at 257 and 512 centers.
+        for check_centers in [257usize, 512usize] {
+            let mut probe_centers = Vec::with_capacity(check_centers);
+            for g in 0..check_centers {
+                let mut c = vec![0.0_f64; dim];
+                c[g % dim] = 1.0 + (g / dim) as f64 * 0.05;
+                probe_centers.push(c);
+            }
+            let ranked = s3v_index::rank_centers_with_distances(
+                Metric::Euclidean,
+                &probe_centers,
+                &per_shard_reps[0][0],
+                check_centers,
+            );
+            assert_eq!(ranked.capacity(), check_centers);
+            let scratch = ranking_scratch_bytes(check_centers, check_centers, dim);
+            let expected_scratch =
+                (check_centers * size_of::<(usize, f64)>() + dim * size_of::<f64>()) as u64;
+            assert_eq!(scratch, expected_scratch);
+        }
+        assert_eq!(ranking_scratch_bytes(g_count, 0, dim), 0);
+
+        let coarse_small_dim =
+            coarse_routing_workspace_bytes(shard_count, g_count, eff_multi, 2, 4);
+        let coarse_large_dim =
+            coarse_routing_workspace_bytes(shard_count, g_count, eff_multi, 2, 1024);
+        assert_eq!(
+            coarse_large_dim - coarse_small_dim,
+            2 * ((1024 - 4) * size_of::<f64>()) as u64
+        );
+
+        let delta_no_clone = delta_routing_workspace_bytes(
+            &prior_routing,
+            &per_shard_reps,
+            &[0],
+            g_count,
+            eff_multi,
+            dim,
+            false,
+        );
+        let delta_with_clone = delta_routing_workspace_bytes(
+            &prior_routing,
+            &per_shard_reps,
+            &[0],
+            g_count,
+            eff_multi,
+            dim,
+            true,
+        );
+        assert_eq!(
+            delta_with_clone - delta_no_clone,
+            coarse_routing_retained_bytes(&prior_routing)
+        );
+
+        // End-to-end 257-way incremental rebuild with overlapping reps across 260 shards:
+        // verify admission rejects BEFORE DeltaRouting worker execution under a tight budget
+        // derived from first principles, and succeeds when raised above the threshold.
+        let e2e_dim = 4usize;
+        let e2e_g = 257usize;
+        let e2e_multi = 257usize;
+        let e2e_shards = 260usize;
+        let tenant = "tenant-m12-01";
+        let logical_index = "m1201-e2e";
+        let store = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+        let metadata = Arc::new(MemoryMetadata::default());
+        let engine =
+            Engine::new(metadata.clone(), blobs.clone()).with_vector_only_checkpoints(true);
+        let principal = Principal::local(tenant.into()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: e2e_dim,
+            metric: Metric::Cosine,
+        };
+        let shard_ids: Vec<IndexId> = (0..e2e_shards)
+            .map(|s| IndexId {
+                tenant: tenant.into(),
+                index: format!("m1201-s{s:03}"),
+            })
+            .collect();
+        for shard_id in &shard_ids {
+            metadata.create_index(shard_id, &schema).await.unwrap();
+        }
+        let w0 = engine
+            .claim_writer(&principal, &shard_ids[0], "m1201-w0")
+            .await
+            .unwrap();
+        engine
+            .apply(
+                &principal,
+                &shard_ids[0],
+                &w0,
+                "m1201-wal-0",
+                vec![Mutation::Upsert {
+                    document: Document {
+                        key: "k-0".into(),
+                        vector: vec![1.0, 0.0, 0.0, 0.0],
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        engine
+            .checkpoint(&principal, &shard_ids[0], &w0, 0)
+            .await
+            .unwrap();
+        let snap0 = metadata.snapshot(&shard_ids[0]).await.unwrap();
+        let digest0 = snap0.manifest.as_ref().unwrap().object.sha256.clone();
+
+        let mut digests = Vec::with_capacity(e2e_shards);
+        digests.push(digest0);
+        for (s, shard_id) in shard_ids.iter().enumerate().skip(1) {
+            let w = metadata.claim_writer(shard_id, "m1201-seed").await.unwrap();
+            let digest = format!("{s:064x}");
+            let mref = crate::model::ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 1,
+                object: ObjectRef {
+                    key: format!(
+                        "v1/tenants/{tenant}/indexes/{}/checkpoints/00000000-0000-4000-8000-{s:012x}/manifest",
+                        shard_id.index
+                    ),
+                    sha256: digest.clone(),
+                    bytes: 128,
+                },
+            };
+            metadata
+                .seed_bulk_manifest(crate::metadata::SeedBulkManifestRequest {
+                    id: shard_id,
+                    writer: &w,
+                    manifest: &mref,
+                })
+                .await
+                .unwrap();
+            digests.push(digest);
+        }
+
+        let e2e_centers: Vec<Vec<f64>> = (0..e2e_g)
+            .map(|g| vec![1.0 + (g as f64) * 0.001, 0.0, 0.0, 0.0])
+            .collect();
+        let e2e_routing: Vec<Vec<usize>> = (0..e2e_g).map(|_| (0..e2e_shards).collect()).collect();
+        let e2e_reps: Vec<Vec<Vec<f32>>> = (0..e2e_shards)
+            .map(|_| vec![vec![1.0_f32, 0.0, 0.0, 0.0]])
+            .collect();
+        let head1 = publish_global_read_tree(
+            blobs.as_ref(),
+            tenant,
+            logical_index,
+            &schema,
+            &shard_ids,
+            e2e_centers,
+            e2e_routing,
+            e2e_reps,
+            digests,
+            e2e_multi,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Mutate shard 0 so the rebuild runs the 1-shard incremental DeltaRouting path.
+        engine
+            .apply(
+                &principal,
+                &shard_ids[0],
+                &w0,
+                "m1201-wal-1",
+                vec![Mutation::Upsert {
+                    document: Document {
+                        key: "k-0-extra".into(),
+                        vector: vec![0.0, 1.0, 0.0, 0.0],
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        engine
+            .checkpoint(
+                &principal,
+                &shard_ids[0],
+                &w0,
+                snap0.manifest.unwrap().generation,
+            )
+            .await
+            .unwrap();
+
+        // Independent first-principles lower bound for simultaneous live allocations at DeltaRouting:
+        // prior_routing + output_routing + unchanged_scores(259*257) + delta_triples(257) +
+        // scratch + retained_reps(260) + prior_l0_centers(257).
+        let retained_routing_bytes =
+            e2e_g * size_of::<Vec<usize>>() + (e2e_g * e2e_shards) * size_of::<usize>();
+        let unchanged_scores_bytes = e2e_shards * size_of::<Option<Vec<(u16, f64)>>>()
+            + ((e2e_shards - 1) * e2e_multi) * size_of::<(u16, f64)>();
+        let delta_triples_bytes = e2e_multi * size_of::<GroupShardDist>();
+        let output_routing_bytes = retained_routing_bytes + e2e_multi * size_of::<usize>();
+        let scratch_bytes = e2e_shards * (size_of::<bool>() + size_of::<(usize, f64)>())
+            + e2e_g * (size_of::<f64>() + size_of::<usize>() + size_of::<bool>())
+            + (e2e_g * size_of::<(usize, f64)>() + e2e_dim * size_of::<f64>());
+        let reps_retained = e2e_shards * (e2e_dim * size_of::<f32>() + 24);
+        let centers_retained = e2e_g * (e2e_dim * size_of::<f64>() + 24);
+        let independent_delta_threshold = retained_routing_bytes
+            + unchanged_scores_bytes
+            + delta_triples_bytes
+            + output_routing_bytes
+            + scratch_bytes
+            + reps_retained
+            + centers_retained;
+
+        let tight_budget = decoded_wal_batch_budget(
+            (independent_delta_threshold - 16 * 1024) as u64,
+            Arc::new(Metrics::default()),
+        )
+        .unwrap();
+        let (entered_rx, release_tx, exited_rx) = blocking_worker_test_hooks::arm_gate(
+            logical_index,
+            blocking_worker_test_hooks::BlockingPhase::DeltaRouting,
+        );
+        let err = build_and_publish_global_read_tree_with_partition_map_and_budget(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            tenant,
+            logical_index,
+            &schema,
+            &shard_ids,
+            e2e_g,
+            e2e_multi,
+            None,
+            Some(&tight_budget),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Capacity(_)),
+            "expected Error::Capacity before DeltaRouting worker under tight 257-way budget: {err:?}"
+        );
+        assert!(
+            matches!(
+                entered_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "DeltaRouting worker must NOT execute when admission rejects delta workspace"
+        );
+        let _ = release_tx.send(());
+        blocking_worker_test_hooks::disarm_gate(
+            logical_index,
+            blocking_worker_test_hooks::BlockingPhase::DeltaRouting,
+        );
+        drop(entered_rx);
+        drop(exited_rx);
+        assert_eq!(tight_budget.reserved_bytes(), 0);
+        let head_key = format!("v1/tenants/{tenant}/global-trees/{logical_index}/head");
+        let (kept_head_bytes, _) = blobs
+            .read_global_tree_head(&head_key)
+            .await
+            .unwrap()
+            .unwrap();
+        let kept_head: GlobalReadTreeHead = decode(&kept_head_bytes).unwrap();
+        assert_eq!(kept_head.tree_uuid, head1.tree_uuid);
+
+        let recovery_budget = decoded_wal_batch_budget(
+            (independent_delta_threshold + 4 * 1024 * 1024) as u64,
+            Arc::new(Metrics::default()),
+        )
+        .unwrap();
+        let head2 = build_and_publish_global_read_tree_with_partition_map_and_budget(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            tenant,
+            logical_index,
+            &schema,
+            &shard_ids,
+            e2e_g,
+            e2e_multi,
+            None,
+            Some(&recovery_budget),
+        )
+        .await
+        .expect("257-way incremental rebuild must succeed above independent threshold");
+        assert_ne!(head2.tree_uuid, head1.tree_uuid);
+        assert_eq!(recovery_budget.reserved_bytes(), 0);
+        let loaded = load_global_read_tree(blobs.as_ref(), tenant, logical_index)
+            .await
+            .unwrap()
+            .expect("rebuilt 257-way tree must reload");
+        assert_eq!(loaded.manifest.coarse_shard_routing.len(), e2e_g);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m12_02_prior_manifest_decoding_enforces_budget_on_unchanged_and_incremental_rebuilds()
+    {
+        let store = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+        let metadata = Arc::new(MemoryMetadata::default());
+        let engine =
+            Engine::new(metadata.clone(), blobs.clone()).with_vector_only_checkpoints(true);
+        let tenant = "tenant-m12-02";
+        let logical_index = "m1202-zstd-tree";
+        let principal = Principal::local(tenant.into()).unwrap();
+        let dim = 4usize;
+        let l0_count = 128usize;
+        let multi_assign = 2usize;
+        let shard_count = 2048usize;
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: dim,
+            metric: Metric::Cosine,
+        };
+        let shard_ids: Vec<IndexId> = (0..shard_count)
+            .map(|s| IndexId {
+                tenant: tenant.into(),
+                index: format!("m1202-s{s:04}"),
+            })
+            .collect();
+        for shard_id in &shard_ids {
+            metadata.create_index(shard_id, &schema).await.unwrap();
+        }
+        let w0 = engine
+            .claim_writer(&principal, &shard_ids[0], "m1202-w0")
+            .await
+            .unwrap();
+        engine
+            .apply(
+                &principal,
+                &shard_ids[0],
+                &w0,
+                "m1202-wal-0",
+                vec![Mutation::Upsert {
+                    document: Document {
+                        key: "k-0".into(),
+                        vector: vec![1.0, 0.0, 0.0, 0.0],
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        engine
+            .checkpoint(&principal, &shard_ids[0], &w0, 0)
+            .await
+            .unwrap();
+        let snap0 = metadata.snapshot(&shard_ids[0]).await.unwrap();
+        let digest0 = snap0.manifest.as_ref().unwrap().object.sha256.clone();
+
+        let mut digests = Vec::with_capacity(shard_count);
+        digests.push(digest0);
+        for (s, shard_id) in shard_ids.iter().enumerate().skip(1) {
+            let w = metadata.claim_writer(shard_id, "m1202-seed").await.unwrap();
+            let digest = format!("{s:064x}");
+            let mref = crate::model::ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 1,
+                object: ObjectRef {
+                    key: format!(
+                        "v1/tenants/{tenant}/indexes/{}/checkpoints/00000000-0000-4000-8000-{s:012x}/manifest",
+                        shard_id.index
+                    ),
+                    sha256: digest.clone(),
+                    bytes: 128,
+                },
+            };
+            metadata
+                .seed_bulk_manifest(crate::metadata::SeedBulkManifestRequest {
+                    id: shard_id,
+                    writer: &w,
+                    manifest: &mref,
+                })
+                .await
+                .unwrap();
+            digests.push(digest);
+        }
+
+        let l0_centers: Vec<Vec<f64>> = (0..l0_count)
+            .map(|g| {
+                let angle = (g as f64) * 0.04;
+                vec![angle.cos(), angle.sin(), 0.0, 0.0]
+            })
+            .collect();
+        let coarse_shard_routing: Vec<Vec<usize>> =
+            (0..l0_count).map(|_| (0..shard_count).collect()).collect();
+        let raw_per_shard: Vec<Vec<Vec<f32>>> = (0..shard_count)
+            .map(|s| {
+                let angle = (s as f32) * 0.003;
+                vec![vec![angle.cos(), angle.sin(), 0.0, 0.0]]
+            })
+            .collect();
+
+        // Publish a large real tree whose manifest > 1 MiB JSON and compresses to < 256 KiB S3GM\x01.
+        let head1 = publish_global_read_tree(
+            blobs.as_ref(),
+            tenant,
+            logical_index,
+            &schema,
+            &shard_ids,
+            l0_centers,
+            coarse_shard_routing,
+            raw_per_shard,
+            digests,
+            multi_assign,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let wire_manifest = blobs.get(&head1.manifest).await.unwrap();
+        assert!(wire_manifest.starts_with(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC));
+        assert!(
+            head1.manifest.bytes < 256 * 1024,
+            "compressed manifest bytes={} unexpectedly large",
+            head1.manifest.bytes
+        );
+
+        // Unchanged rebuild under a budget (1 MiB) larger than compressed wire size (<256 KiB)
+        // but smaller than decompression + JSON decode workspace (>6 MiB) must reject.
+        let tight_prior_budget =
+            decoded_wal_batch_budget(1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let noop_err = build_and_publish_global_read_tree_with_partition_map_and_budget(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            tenant,
+            logical_index,
+            &schema,
+            &shard_ids,
+            l0_count,
+            multi_assign,
+            None,
+            Some(&tight_prior_budget),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(noop_err, Error::Capacity(_)),
+            "expected Error::Capacity when prior S3GM\\x01 decode peak exceeds budget: {noop_err:?}"
+        );
+        assert_eq!(tight_prior_budget.reserved_bytes(), 0);
+
+        // Unchanged rebuild with ample budget succeeds with no-op and releases reservation.
+        let ample_noop_budget =
+            decoded_wal_batch_budget(16 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let head_noop = build_and_publish_global_read_tree_with_partition_map_and_budget(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            tenant,
+            logical_index,
+            &schema,
+            &shard_ids,
+            l0_count,
+            multi_assign,
+            None,
+            Some(&ample_noop_budget),
+        )
+        .await
+        .unwrap();
+        assert_eq!(head_noop.tree_uuid, head1.tree_uuid);
+        assert_eq!(ample_noop_budget.reserved_bytes(), 0);
+
+        // Mutate shard 0 and test 1-shard incremental rebuild under tight vs ample budget.
+        engine
+            .apply(
+                &principal,
+                &shard_ids[0],
+                &w0,
+                "m1202-wal-1",
+                vec![Mutation::Upsert {
+                    document: Document {
+                        key: "k-0-extra".into(),
+                        vector: vec![0.0, 0.0, 1.0, 0.0],
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        engine
+            .checkpoint(
+                &principal,
+                &shard_ids[0],
+                &w0,
+                snap0.manifest.unwrap().generation,
+            )
+            .await
+            .unwrap();
+
+        let delta_err = build_and_publish_global_read_tree_with_partition_map_and_budget(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            tenant,
+            logical_index,
+            &schema,
+            &shard_ids,
+            l0_count,
+            multi_assign,
+            None,
+            Some(&tight_prior_budget),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(delta_err, Error::Capacity(_)),
+            "expected Error::Capacity on 1-shard incremental rebuild under tight budget: {delta_err:?}"
+        );
+        assert_eq!(tight_prior_budget.reserved_bytes(), 0);
+
+        let full_delta_budget =
+            decoded_wal_batch_budget(32 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let head2 = build_and_publish_global_read_tree_with_partition_map_and_budget(
+            blobs.as_ref(),
+            metadata.as_ref(),
+            tenant,
+            logical_index,
+            &schema,
+            &shard_ids,
+            l0_count,
+            multi_assign,
+            None,
+            Some(&full_delta_budget),
+        )
+        .await
+        .expect("1-shard incremental rebuild must succeed with sufficient budget");
+        assert_ne!(head2.tree_uuid, head1.tree_uuid);
+        assert_eq!(full_delta_budget.reserved_bytes(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m12_04_compressed_manifest_put_retains_compacted_backing_capacity() {
+        use std::sync::Mutex;
+
+        struct ManifestPutBarrierStore {
+            inner: Arc<dyn BlobStore>,
+            entered_tx: Mutex<Option<tokio::sync::oneshot::Sender<usize>>>,
+            release_rx: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl BlobStore for ManifestPutBarrierStore {
+            async fn put(&self, key: &str, value: Bytes) -> Result<ObjectRef> {
+                if key.ends_with("/manifest") {
+                    let put_len = value.len();
+                    if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(put_len);
+                    }
+                    let rx = self.release_rx.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+                self.inner.put(key, value).await
+            }
+
+            async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
+                self.inner.get(reference).await
+            }
+
+            async fn read_global_tree_head(
+                &self,
+                key: &str,
+            ) -> Result<Option<(Bytes, Option<String>)>> {
+                self.inner.read_global_tree_head(key).await
+            }
+
+            async fn cas_put_global_tree_head(
+                &self,
+                key: &str,
+                bytes: Bytes,
+                expected_etag: Option<&str>,
+            ) -> Result<ObjectRef> {
+                self.inner
+                    .cas_put_global_tree_head(key, bytes, expected_etag)
+                    .await
+            }
+        }
+
+        let shard_count = 2048usize;
+        let tenant = "tenant-m12-04";
+        let logical_index = "m1204-zstd";
+        let dim = 4usize;
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: dim,
+            metric: Metric::Cosine,
+        };
+        let shard_ids: Vec<IndexId> = (0..shard_count)
+            .map(|s| IndexId {
+                tenant: tenant.into(),
+                index: format!("m1204-shard-{s:04}"),
+            })
+            .collect();
+        let l0_count = 128usize;
+        let l0_centers: Vec<Vec<f64>> = (0..l0_count)
+            .map(|g| vec![(g as f64) * 0.01, 1.0, 0.0, 0.0])
+            .collect();
+        let coarse_shard_routing: Vec<Vec<usize>> =
+            (0..l0_count).map(|_| (0..shard_count).collect()).collect();
+        let raw_per_shard: Vec<Vec<Vec<f32>>> = (0..shard_count)
+            .map(|_| vec![vec![1.0_f32, 0.0, 0.0, 0.0]])
+            .collect();
+        let shard_manifest_digests: Vec<String> =
+            (0..shard_count).map(|s| format!("{s:064x}")).collect();
+
+        // Direct encoder check: compressed output compacts from MAX_BATCH_BYTES buffer down to exact len.
+        let sample_manifest = GlobalReadTreeManifest {
+            format_version: GLOBAL_READ_TREE_FORMAT_VERSION,
+            tenant: tenant.into(),
+            logical_index: logical_index.into(),
+            shard_count,
+            shard_ids: shard_ids.clone(),
+            l0_count,
+            l0_centers: Vec::new(),
+            coarse_shard_routing: coarse_shard_routing.clone(),
+            shard_manifest_digests: shard_manifest_digests.clone(),
+            shard_rep_counts: vec![1; shard_count],
+            shard_rep_objects: Vec::new(),
+            partition_map_version: None,
+            partition_map_digest: None,
+            created_at_ms: 1,
+        };
+        let direct_budget =
+            decoded_wal_batch_budget(8 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let (encoded, direct_res) =
+            encode_global_tree_manifest_budgeted(&sample_manifest, Some(&direct_budget)).unwrap();
+        let direct_res = direct_res.unwrap();
+        assert!(encoded.starts_with(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC));
+        assert!(
+            encoded.len() < 256 * 1024,
+            "compressed manifest should stay well below MAX_BATCH_BYTES (len={})",
+            encoded.len()
+        );
+        assert_eq!(direct_res.bytes(), encoded.len() as u64);
+        assert_eq!(direct_budget.reserved_bytes(), encoded.len());
+        drop(direct_res);
+        assert_eq!(direct_budget.reserved_bytes(), 0);
+
+        // End-to-end publish barrier: while blobs.put("/manifest", bytes) is in flight, the held
+        // budget equals compacted encoded length rather than preallocated MAX_BATCH_BYTES.
+        let raw_blobs: Arc<dyn BlobStore> =
+            Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())).with_conditional_blobs());
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let barrier_blobs = Arc::new(ManifestPutBarrierStore {
+            inner: raw_blobs.clone(),
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+        });
+        let publish_budget =
+            decoded_wal_batch_budget(8 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let publish_budget_task = publish_budget.clone();
+        let publish_blobs = barrier_blobs.clone();
+        let handle = tokio::spawn(async move {
+            publish_global_read_tree(
+                publish_blobs.as_ref(),
+                tenant,
+                logical_index,
+                &schema,
+                &shard_ids,
+                l0_centers,
+                coarse_shard_routing,
+                raw_per_shard,
+                shard_manifest_digests,
+                2,
+                None,
+                None,
+                Some(&publish_budget_task),
+                None,
+                None,
+                None,
+            )
+            .await
+        });
+
+        let put_len = tokio::time::timeout(std::time::Duration::from_secs(10), entered_rx)
+            .await
+            .expect("manifest put must reach barrier within timeout")
+            .unwrap();
+        assert!(
+            put_len < 256 * 1024,
+            "published S3GM\\x01 manifest put length={put_len} must be compacted"
+        );
+        assert_eq!(
+            publish_budget.reserved_bytes(),
+            put_len,
+            "in-flight manifest PUT reservation must match compacted backing capacity"
+        );
+        let budget_cap = publish_budget.capacity_bytes();
+        assert!(
+            publish_budget
+                .try_reserve_bytes((budget_cap - put_len + 1) as u64)
+                .is_err(),
+            "compacted manifest PUT capacity must remain charged against competing admission"
+        );
+        let fit = publish_budget
+            .try_reserve_bytes((budget_cap - put_len) as u64)
+            .expect("budget above compacted manifest capacity must stay available at PUT barrier");
+        drop(fit);
+        let _ = release_tx.send(());
+
+        let published_head = handle.await.unwrap().unwrap();
+        let published_wire = raw_blobs.get(&published_head.manifest).await.unwrap();
+        assert_eq!(published_wire.len(), put_len);
+        assert!(published_wire.starts_with(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC));
+        assert_eq!(publish_budget.reserved_bytes(), 0);
+        let loaded = load_global_read_tree(raw_blobs.as_ref(), tenant, logical_index)
+            .await
+            .unwrap()
+            .expect("published S3GM\\x01 manifest must reload cleanly");
+        assert_eq!(loaded.manifest.shard_count, shard_count);
+    }
+
+    #[test]
+    fn m13_02_plaintext_non_power_of_two_manifest_enforces_exact_vec_growth_and_outer_capacity() {
+        let shard_count = 257usize;
+        let l0_count = 512usize;
+        let tenant = "tenant-m13-02";
+        let logical_index = "m1302-np2";
+
+        let mut outer_slack_routing: Vec<Vec<usize>> = Vec::with_capacity(l0_count);
+        for _ in 0..shard_count {
+            outer_slack_routing.push(vec![0, 1]);
+        }
+        let with_outer_slack = coarse_routing_retained_bytes(&outer_slack_routing);
+        outer_slack_routing.shrink_to_fit();
+        assert_eq!(outer_slack_routing.capacity(), shard_count);
+        assert!(
+            with_outer_slack > coarse_routing_retained_bytes(&outer_slack_routing),
+            "coarse_routing_retained_bytes must charge outer Vec::capacity()"
+        );
+
+        let shard_ids: Vec<IndexId> = (0..shard_count)
+            .map(|s| IndexId {
+                tenant: tenant.into(),
+                index: format!("s{s}"),
+            })
+            .collect();
+        let manifest = GlobalReadTreeManifest {
+            format_version: GLOBAL_READ_TREE_FORMAT_VERSION,
+            tenant: tenant.into(),
+            logical_index: logical_index.into(),
+            shard_count,
+            shard_ids,
+            l0_count,
+            l0_centers: vec![ObjectRef {
+                key: format!(
+                    "v1/tenants/{tenant}/global-trees/{logical_index}/uuid/l0-centers/chunk-00000"
+                ),
+                sha256: "a".repeat(64),
+                bytes: 64,
+            }],
+            coarse_shard_routing: (0..l0_count).map(|_| (0..shard_count).collect()).collect(),
+            shard_manifest_digests: Vec::new(),
+            shard_rep_counts: Vec::new(),
+            shard_rep_objects: Vec::new(),
+            partition_map_version: None,
+            partition_map_digest: None,
+            created_at_ms: 1,
+        };
+        let encoded = encode_global_tree_manifest(&manifest).unwrap();
+        assert!(
+            encoded.starts_with(b"{"),
+            "manifest must stay plaintext JSON"
+        );
+        assert!(encoded.len() < MAX_BATCH_BYTES);
+
+        let expected_decoded_row_cap = 512usize;
+        let min_routing_heap = l0_count * size_of::<Vec<usize>>()
+            + l0_count * expected_decoded_row_cap * size_of::<usize>();
+        let three_times_json = encoded.len() * 3;
+        assert!(
+            three_times_json < min_routing_heap,
+            "3x JSON ({three_times_json}) must be below non-power-of-two decoded routing heap ({min_routing_heap})"
+        );
+
+        // Under the old 3x JSON heuristic this budget would admit decode before blowing past capacity.
+        let mid_budget =
+            decoded_wal_batch_budget(three_times_json as u64, Arc::new(Metrics::default()))
+                .unwrap();
+        let err = decode_global_tree_manifest_budgeted(&encoded, Some(&mid_budget)).unwrap_err();
+        assert!(
+            matches!(err, Error::Capacity(_)),
+            "expected Error::Capacity during exact Vec growth reservation, got {err:?}"
+        );
+        assert_eq!(mid_budget.reserved_bytes(), 0);
+
+        let ample_budget =
+            decoded_wal_batch_budget(4 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let (decoded, res) =
+            decode_global_tree_manifest_budgeted(&encoded, Some(&ample_budget)).unwrap();
+        let res = res.unwrap();
+        assert_eq!(decoded, manifest);
+        assert_eq!(res.bytes(), global_tree_manifest_retained_bytes(&decoded));
+        assert!(res.bytes() > three_times_json as u64);
+        assert_eq!(ample_budget.reserved_bytes(), res.bytes() as usize);
+        drop(res);
+        assert_eq!(ample_budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn m14_01_manifest_json_string_scratch_is_bounded_and_admitted_on_plaintext_and_compressed() {
+        let tenant = "tenant-m14-01";
+        let logical_index = "m1401-scratch";
+        let manifest = GlobalReadTreeManifest {
+            format_version: GLOBAL_READ_TREE_FORMAT_VERSION,
+            tenant: "PLACEHOLDER".into(),
+            logical_index: logical_index.into(),
+            shard_count: 1,
+            shard_ids: vec![IndexId {
+                tenant: tenant.into(),
+                index: "s0".into(),
+            }],
+            l0_count: 1,
+            l0_centers: vec![ObjectRef {
+                key: format!(
+                    "v1/tenants/{tenant}/global-trees/{logical_index}/uuid/l0-centers/chunk-00000"
+                ),
+                sha256: "a".repeat(64),
+                bytes: 64,
+            }],
+            coarse_shard_routing: vec![vec![0]],
+            shard_manifest_digests: Vec::new(),
+            shard_rep_counts: Vec::new(),
+            shard_rep_objects: Vec::new(),
+            partition_map_version: None,
+            partition_map_digest: None,
+            created_at_ms: 1,
+        };
+        let raw = serde_json::to_string(&manifest).unwrap();
+
+        // 1. Escaped plaintext string (680 x \u0061 = 4,080 raw JSON bytes, 680 decoded bytes):
+        // scratch bound (8 KiB) must be admitted BEFORE serde_json unescapes into its scratch buffer.
+        let escaped_4k = "\\u0061".repeat(680);
+        let escaped_json = raw.replace("PLACEHOLDER", &escaped_4k).into_bytes();
+        assert!(escaped_json.len() < MAX_BATCH_BYTES);
+        let mut expected_manifest = manifest.clone();
+        expected_manifest.tenant = "a".repeat(680);
+        let retained_bytes = global_tree_manifest_retained_bytes(&expected_manifest);
+        let expected_scratch = json_token_scratch_bound(escaped_4k.len());
+        assert_eq!(expected_scratch, 8 * 1024);
+
+        let no_scratch_budget =
+            decoded_wal_batch_budget(retained_bytes + 2048, Arc::new(Metrics::default())).unwrap();
+        let err = decode_global_tree_manifest_budgeted(&escaped_json, Some(&no_scratch_budget))
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Capacity(_)),
+            "escaped string scratch exceeding budget must fail before deserialization: {err:?}"
+        );
+        assert_eq!(no_scratch_budget.reserved_bytes(), 0);
+
+        let ample_plain_budget = decoded_wal_batch_budget(
+            retained_bytes + expected_scratch + 4096,
+            Arc::new(Metrics::default()),
+        )
+        .unwrap();
+        let (decoded, res) =
+            decode_global_tree_manifest_budgeted(&escaped_json, Some(&ample_plain_budget)).unwrap();
+        let res = res.unwrap();
+        assert_eq!(decoded.tenant, expected_manifest.tenant);
+        assert_eq!(res.bytes(), global_tree_manifest_retained_bytes(&decoded));
+        assert_eq!(ample_plain_budget.reserved_bytes(), res.bytes() as usize);
+        drop(res);
+        assert_eq!(ample_plain_budget.reserved_bytes(), 0);
+
+        // 2. Oversized plaintext escaped string (> MAX_MANIFEST_JSON_STRING_BYTES) fails closed cleanly.
+        let oversized_escaped = "\\u0061".repeat(3000);
+        let oversized_plain = raw.replace("PLACEHOLDER", &oversized_escaped).into_bytes();
+        assert!(oversized_plain.len() < MAX_BATCH_BYTES);
+        let ample_reject_budget =
+            decoded_wal_batch_budget(4 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let err =
+            decode_global_tree_manifest_budgeted(&oversized_plain, Some(&ample_reject_budget))
+                .unwrap_err();
+        assert!(
+            matches!(err, Error::Corrupt(_)),
+            "oversized plaintext JSON string must fail with Corrupt, got {err:?}"
+        );
+        assert_eq!(ample_reject_budget.reserved_bytes(), 0);
+
+        // 3. Multi-MiB compressed string inside S3GM\x01:
+        //    - Tight budget (< decoder workspace) rejects with Capacity before allocating Decoder.
+        //    - Ample budget aborts mid-stream at MAX_MANIFEST_JSON_STRING_BYTES with Corrupt.
+        let multi_mib_json = format!(
+            "{{\"format_version\":1,\"tenant\":\"{}\"}}",
+            "a".repeat(2 * 1024 * 1024)
+        );
+        let compressed_big =
+            zstd::bulk::compress(multi_mib_json.as_bytes(), GLOBAL_TREE_MANIFEST_ZSTD_LEVEL)
+                .unwrap();
+        let mut framed_big = Vec::new();
+        framed_big.extend_from_slice(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC);
+        framed_big.extend_from_slice(&(multi_mib_json.len() as u32).to_le_bytes());
+        framed_big.extend_from_slice(&compressed_big);
+        assert!(framed_big.len() < 64 * 1024);
+
+        let sub_workspace_budget =
+            decoded_wal_batch_budget(2 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let cap_err =
+            decode_global_tree_manifest_budgeted(&framed_big, Some(&sub_workspace_budget))
+                .unwrap_err();
+        assert!(
+            matches!(cap_err, Error::Capacity(_)),
+            "compressed decode below workspace budget must return Capacity: {cap_err:?}"
+        );
+        assert_eq!(sub_workspace_budget.reserved_bytes(), 0);
+
+        let large_zstd_budget =
+            decoded_wal_batch_budget(8 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let corrupt_err =
+            decode_global_tree_manifest_budgeted(&framed_big, Some(&large_zstd_budget))
+                .unwrap_err();
+        assert!(
+            matches!(corrupt_err, Error::Corrupt(_)),
+            "streaming 2 MiB JSON string must be aborted mid-stream at 8 KiB limit: {corrupt_err:?}"
+        );
+        assert_eq!(large_zstd_budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn m14_02_zstd_manifest_decoder_enforces_window_log_max_and_full_streaming_workspace() {
+        let shard_count = 2048usize;
+        let l0_count = 256usize;
+        let tenant = "tenant-m14-02";
+        let logical_index = "m1402-zstd";
+        let shard_ids: Vec<IndexId> = (0..shard_count)
+            .map(|s| IndexId {
+                tenant: tenant.into(),
+                index: format!("m1402-shard-{s:04}"),
+            })
+            .collect();
+        let large_manifest = GlobalReadTreeManifest {
+            format_version: GLOBAL_READ_TREE_FORMAT_VERSION,
+            tenant: tenant.into(),
+            logical_index: logical_index.into(),
+            shard_count,
+            shard_ids,
+            l0_count,
+            l0_centers: vec![ObjectRef {
+                key: format!(
+                    "v1/tenants/{tenant}/global-trees/{logical_index}/uuid/l0-centers/chunk-00000"
+                ),
+                sha256: "a".repeat(64),
+                bytes: 64,
+            }],
+            coarse_shard_routing: (0..l0_count).map(|_| (0..shard_count).collect()).collect(),
+            shard_manifest_digests: (0..shard_count).map(|s| format!("{s:064x}")).collect(),
+            shard_rep_counts: vec![1; shard_count],
+            shard_rep_objects: vec![ObjectRef {
+                key: format!(
+                    "v1/tenants/{tenant}/global-trees/{logical_index}/uuid/shard-reps/chunk-00000"
+                ),
+                sha256: "b".repeat(64),
+                bytes: 64,
+            }],
+            partition_map_version: None,
+            partition_map_digest: None,
+            created_at_ms: 1,
+        };
+        let raw_json = serde_json::to_vec(&large_manifest).unwrap();
+        assert!(
+            raw_json.len() > (1usize << GLOBAL_TREE_MANIFEST_ZSTD_WINDOW_LOG),
+            "test manifest JSON ({}) must exceed 2 MiB to trigger larger zstd window when unlocked",
+            raw_json.len()
+        );
+
+        // 1. Compress with window_log = 22 (4 MiB > 21): decoder.window_log_max(21) must reject cleanly.
+        let mut oversized_win_framed = Vec::new();
+        oversized_win_framed.extend_from_slice(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC);
+        oversized_win_framed.extend_from_slice(&(raw_json.len() as u32).to_le_bytes());
+        let mut big_win_enc = zstd::stream::write::Encoder::new(
+            oversized_win_framed,
+            GLOBAL_TREE_MANIFEST_ZSTD_LEVEL,
+        )
+        .unwrap();
+        big_win_enc
+            .set_pledged_src_size(Some(raw_json.len() as u64))
+            .unwrap();
+        big_win_enc
+            .window_log(GLOBAL_TREE_MANIFEST_ZSTD_WINDOW_LOG + 1)
+            .unwrap();
+        std::io::Write::write_all(&mut big_win_enc, &raw_json).unwrap();
+        let oversized_win_bytes = big_win_enc.finish().unwrap();
+        assert!(oversized_win_bytes.len() < MAX_BATCH_BYTES);
+
+        let check_budget =
+            decoded_wal_batch_budget(32 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let win_err =
+            decode_global_tree_manifest_budgeted(&oversized_win_bytes, Some(&check_budget))
+                .unwrap_err();
+        assert!(
+            matches!(win_err, Error::Corrupt(_)),
+            "window_log > 21 must fail closed with Corrupt, got {win_err:?}"
+        );
+        assert_eq!(check_budget.reserved_bytes(), 0);
+
+        // 2. Encode with production encoder (window_log = 21) and verify full streaming workspace peak:
+        //    retained + 2 MiB (too small for 3 MiB+ streaming workspace) must fail with Capacity,
+        //    while retained + 4 MiB succeeds and releases streaming workspace down to exact retained.
+        let (encoded, _) = encode_global_tree_manifest_budgeted(&large_manifest, None).unwrap();
+        assert!(encoded.starts_with(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC));
+
+        let unbudgeted = decode_global_tree_manifest(&encoded).unwrap();
+        let retained_bytes = global_tree_manifest_retained_bytes(&unbudgeted);
+
+        let sub_3mib_budget =
+            decoded_wal_batch_budget(2_500_000, Arc::new(Metrics::default())).unwrap();
+        let err_initial =
+            decode_global_tree_manifest_budgeted(&encoded, Some(&sub_3mib_budget)).unwrap_err();
+        assert!(
+            matches!(err_initial, Error::Capacity(_)),
+            "2.5 MiB budget below ZSTD_MANIFEST_DECOMPRESS_WORKSPACE_BYTES must fail: {err_initial:?}"
+        );
+        assert_eq!(sub_3mib_budget.reserved_bytes(), 0);
+
+        let sub_peak_budget = decoded_wal_batch_budget(
+            retained_bytes + (2 * 1024 * 1024),
+            Arc::new(Metrics::default()),
+        )
+        .unwrap();
+        let err_peak =
+            decode_global_tree_manifest_budgeted(&encoded, Some(&sub_peak_budget)).unwrap_err();
+        assert!(
+            matches!(err_peak, Error::Capacity(_)),
+            "retained + 2 MiB budget must reject full 3 MiB+ streaming workspace peak: {err_peak:?}"
+        );
+        assert_eq!(sub_peak_budget.reserved_bytes(), 0);
+
+        let ample_budget = decoded_wal_batch_budget(
+            retained_bytes + ZSTD_MANIFEST_DECOMPRESS_WORKSPACE_BYTES + 1024 * 1024,
+            Arc::new(Metrics::default()),
+        )
+        .unwrap();
+        let (decoded, res) =
+            decode_global_tree_manifest_budgeted(&encoded, Some(&ample_budget)).unwrap();
+        let res = res.unwrap();
+        assert_eq!(decoded, large_manifest);
+        assert_eq!(res.bytes(), retained_bytes);
+        assert_eq!(ample_budget.reserved_bytes(), retained_bytes as usize);
+        drop(res);
+        assert_eq!(ample_budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn m15_01_manifest_json_numeric_tokens_are_bounded_on_plaintext_and_compressed() {
+        let oversized_num = "9".repeat(128);
+        let plain_num_json = format!(
+            "{{\"format_version\":1,\"tenant\":\"t\",\"logical_index\":\"i\",\"shard_count\":{oversized_num}}}"
+        );
+        assert!(plain_num_json.len() < MAX_BATCH_BYTES);
+        let plain_budget =
+            decoded_wal_batch_budget(4 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let err =
+            decode_global_tree_manifest_budgeted(plain_num_json.as_bytes(), Some(&plain_budget))
+                .unwrap_err();
+        assert!(
+            matches!(err, Error::Corrupt(_)),
+            "128-digit plaintext JSON number must fail with Corrupt, got {err:?}"
+        );
+        assert_eq!(plain_budget.reserved_bytes(), 0);
+
+        let multi_mib_num = "9".repeat(2 * 1024 * 1024);
+        let compressed_num_json =
+            format!("{{\"shard_count\":{multi_mib_num},\"format_version\":1}}");
+        let compressed = zstd::bulk::compress(
+            compressed_num_json.as_bytes(),
+            GLOBAL_TREE_MANIFEST_ZSTD_LEVEL,
+        )
+        .unwrap();
+        let mut framed = Vec::new();
+        framed.extend_from_slice(GLOBAL_TREE_MANIFEST_ZSTD_MAGIC);
+        framed.extend_from_slice(&(compressed_num_json.len() as u32).to_le_bytes());
+        framed.extend_from_slice(&compressed);
+        assert!(framed.len() < 64 * 1024);
+
+        let sub_workspace_budget =
+            decoded_wal_batch_budget(2 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let cap_err =
+            decode_global_tree_manifest_budgeted(&framed, Some(&sub_workspace_budget)).unwrap_err();
+        assert!(
+            matches!(cap_err, Error::Capacity(_)),
+            "expected Capacity before Decoder under 2 MiB budget, got {cap_err:?}"
+        );
+        assert_eq!(sub_workspace_budget.reserved_bytes(), 0);
+
+        let ample_budget =
+            decoded_wal_batch_budget(8 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let corrupt_err =
+            decode_global_tree_manifest_budgeted(&framed, Some(&ample_budget)).unwrap_err();
+        assert!(
+            matches!(corrupt_err, Error::Corrupt(_)),
+            "2 MiB compressed JSON number must abort mid-stream at 64 digits with Corrupt: {corrupt_err:?}"
+        );
+        assert_eq!(ample_budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn m15_02_unterminated_plaintext_escaped_string_rejected_before_scratch_allocation() {
+        let escaped_4k = "\\u0061".repeat(680);
+        let truncated_plain = format!("{{\"format_version\":1,\"tenant\":\"{escaped_4k}");
+        assert!(truncated_plain.len() < MAX_BATCH_BYTES);
+
+        for budget_bytes in [256u64, 1024 * 1024u64] {
+            let budget =
+                decoded_wal_batch_budget(budget_bytes, Arc::new(Metrics::default())).unwrap();
+            let err =
+                decode_global_tree_manifest_budgeted(truncated_plain.as_bytes(), Some(&budget))
+                    .unwrap_err();
+            assert!(
+                matches!(err, Error::Corrupt(_)),
+                "unterminated escaped string under budget={budget_bytes} must reject with Corrupt, got {err:?}"
+            );
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m15_03_wal_sampling_decode_enforces_budget_on_metadata_heavy_batches() {
+        let store = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+        let metadata = Arc::new(MemoryMetadata::default());
+        let engine = Engine::new(metadata.clone(), blobs.clone());
+        let tenant = "tenant-m15-03";
+        let principal = Principal::local(tenant.into()).unwrap();
+        let dim = 4usize;
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: dim,
+            metric: Metric::Cosine,
+        };
+        let shard_id = IndexId {
+            tenant: tenant.into(),
+            index: "m1503-s0".into(),
+        };
+        metadata.create_index(&shard_id, &schema).await.unwrap();
+        let writer = engine
+            .claim_writer(&principal, &shard_id, "m1503-w")
+            .await
+            .unwrap();
+
+        let mut docs_mutations = Vec::with_capacity(128);
+        for i in 0..128usize {
+            let mut meta = BTreeMap::new();
+            for m in 0..s3v_format::MAX_METADATA_FIELDS {
+                meta.insert(format!("f{m:02}"), serde_json::json!(i as i64));
+            }
+            let mut vec = vec![0.0_f32; dim];
+            vec[i % dim] = 1.0;
+            docs_mutations.push(Mutation::Upsert {
+                document: Document {
+                    key: format!("k-{i:03}"),
+                    vector: vec,
+                    metadata: meta,
+                    text: Some("t".into()),
+                },
+            });
+        }
+        engine
+            .apply(
+                &principal,
+                &shard_id,
+                &writer,
+                "m1503-wal-0",
+                docs_mutations,
+            )
+            .await
+            .unwrap();
+
+        let snapshot = metadata.snapshot(&shard_id).await.unwrap();
+        assert_eq!(snapshot.wal.len(), 1);
+        let wire_bytes = snapshot.wal[0].object.bytes;
+
+        // Wire payload + 1x decode allocation (the old budget) fits comfortably inside
+        // `wire_bytes * 2 + 4096`, whereas full BTreeMap + serde_json::Value + Document graph
+        // allocations far exceed it and must fail with Error::Capacity.
+        let tight_budget = decoded_wal_batch_budget(
+            wire_bytes.saturating_mul(2).saturating_add(4096),
+            Arc::new(Metrics::default()),
+        )
+        .unwrap();
+        let err = sample_shard_representatives_from_snapshot(
+            blobs.as_ref(),
+            &shard_id,
+            0,
+            &schema,
+            &snapshot,
+            None,
+            &tight_budget,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Capacity(_)),
+            "metadata-heavy WAL batch must reject under wire-only decode budget: {err:?}"
+        );
+        assert_eq!(tight_budget.reserved_bytes(), 0);
+
+        let ample_budget =
+            decoded_wal_batch_budget(8 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let (reps, res) = sample_shard_representatives_from_snapshot(
+            blobs.as_ref(),
+            &shard_id,
+            0,
+            &schema,
+            &snapshot,
+            None,
+            &ample_budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reps.len(), MAX_SAMPLES_PER_SHARD);
+        assert_eq!(res.bytes(), vecs_retained_bytes(&reps));
+        assert_eq!(ample_budget.reserved_bytes(), res.bytes() as usize);
+        drop(res);
+        assert_eq!(ample_budget.reserved_bytes(), 0);
+
+        // Slot-framed SlotRecord::Data and fence rejection parity check.
+        let raw_payload = blobs.get(&snapshot.wal[0].object).await.unwrap();
+        let orig_batch =
+            s3v_query::decode_wal_payload(&shard_id, &schema, &snapshot.wal[0], &raw_payload)
+                .unwrap();
+        let slot_key = s3v_format::layout::slot_key(&shard_id, 1).unwrap();
+        let mut slot_ref = snapshot.wal[0].clone();
+        slot_ref.slot = Some(1);
+        slot_ref.object.key = slot_key.clone();
+        slot_ref.token.first_sequence = 1;
+        slot_ref.token.last_sequence = orig_batch.mutations.len() as u64;
+        let slot_record = s3v_proto::SlotRecord::Data(s3v_proto::SlotData {
+            plan: s3v_proto::SlotPlan {
+                header: s3v_proto::SlotHeader {
+                    slot_format_version: s3v_proto::SLOT_FORMAT_VERSION,
+                    index: shard_id.clone(),
+                    slot: 1,
+                    kind: s3v_proto::SlotKind::Data,
+                    epoch: 1,
+                    owner: "m1503-w".into(),
+                    attempt_id: uuid::Uuid::new_v4().to_string(),
+                },
+                schema_version: schema.version,
+                request_id: slot_ref.request_id.clone(),
+                batch_digest: slot_ref.digest.clone(),
+                token: slot_ref.token.clone(),
+            },
+            batch: orig_batch.clone(),
+        });
+        let slot_wire = s3v_format::slot::encode_slot(&slot_record, &shard_id, &schema).unwrap();
+
+        let tight_slot_budget = decoded_wal_batch_budget(
+            (slot_wire.len() as u64) * 2 + 4096,
+            Arc::new(Metrics::default()),
+        )
+        .unwrap();
+        let slot_err = decode_wal_payload_budgeted(
+            &shard_id,
+            &schema,
+            &slot_ref,
+            &slot_wire,
+            &tight_slot_budget,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(slot_err, Error::Capacity(_)),
+            "metadata-heavy slot WAL batch must reject under wire-only budget: {slot_err:?}"
+        );
+        assert_eq!(tight_slot_budget.reserved_bytes(), 0);
+
+        let (decoded_slot_batch, slot_res) =
+            decode_wal_payload_budgeted(&shard_id, &schema, &slot_ref, &slot_wire, &ample_budget)
+                .unwrap();
+        assert_eq!(decoded_slot_batch, orig_batch);
+        drop(slot_res);
+        assert_eq!(ample_budget.reserved_bytes(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m16_01_wal_vector_capacity_and_outer_collection_capacity_are_charged_consistently() {
+        let dim = 2049usize;
+        let logical_vec_bytes = (dim * size_of::<f32>()) as u64;
+        let mut slack_vec = Vec::with_capacity(4096);
+        slack_vec.resize(dim, 1.0_f32);
+        let mut slack_key = String::with_capacity(128);
+        slack_key.push('k');
+        assert!(sampled_vector_bytes(&slack_vec) >= 4096 * size_of::<f32>() as u64);
+        assert!(sampled_vector_bytes(&slack_vec) > logical_vec_bytes);
+        assert!(wal_upsert_entry_bytes(&slack_key, &slack_vec) > logical_vec_bytes + 128);
+        assert!(wal_delete_entry_bytes(&slack_key) >= 128);
+
+        let mut slack_outer: Vec<Vec<f32>> = Vec::with_capacity(64);
+        slack_outer.push(vec![1.0_f32; dim]);
+        let with_outer_slack = vecs_retained_bytes(&slack_outer);
+        slack_outer.shrink_to_fit();
+        assert!(
+            with_outer_slack > vecs_retained_bytes(&slack_outer),
+            "vecs_retained_bytes must charge outer Vec::capacity()"
+        );
+
+        // End-to-end 2049-dim WAL batches across both original and slot-framed formats:
+        // BudgetedVecSeed doubles capacity from 2048 -> 4096 floats (16,384 B vs 8,196 B logical).
+        let store = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+        let metadata = Arc::new(MemoryMetadata::default());
+        let engine = Engine::new(metadata.clone(), blobs.clone());
+        let tenant = "tenant-m16-01";
+        let principal = Principal::local(tenant.into()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: dim,
+            metric: Metric::Cosine,
+        };
+        let shard_id = IndexId {
+            tenant: tenant.into(),
+            index: "m1601-s0".into(),
+        };
+        metadata.create_index(&shard_id, &schema).await.unwrap();
+        let writer = engine
+            .claim_writer(&principal, &shard_id, "m1601-w")
+            .await
+            .unwrap();
+
+        let doc_count = 16usize;
+        let mut mutations = Vec::with_capacity(doc_count);
+        for i in 0..doc_count {
+            let mut vec = vec![0.0_f32; dim];
+            vec[i % dim] = 1.0;
+            mutations.push(Mutation::Upsert {
+                document: Document {
+                    key: format!("k-{i:02}"),
+                    vector: vec,
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            });
+        }
+        engine
+            .apply(&principal, &shard_id, &writer, "m1601-wal-0", mutations)
+            .await
+            .unwrap();
+
+        let snapshot = metadata.snapshot(&shard_id).await.unwrap();
+        let logical_total = (doc_count as u64) * logical_vec_bytes; // ~131 KiB
+        let allocated_total = (doc_count as u64) * (4096 * size_of::<f32>() as u64); // 262 KiB
+        assert!(logical_total < allocated_total);
+
+        let wire_payload = blobs.get(&snapshot.wal[0].object).await.unwrap();
+        // Budget sits between logical vector bytes and geometric allocated vector capacity.
+        let mid_budget_bytes = logical_total + 64 * 1024;
+        assert!(mid_budget_bytes < allocated_total);
+
+        let tight_orig_budget =
+            decoded_wal_batch_budget(mid_budget_bytes, Arc::new(Metrics::default())).unwrap();
+        let orig_err = sample_shard_representatives_from_snapshot(
+            blobs.as_ref(),
+            &shard_id,
+            0,
+            &schema,
+            &snapshot,
+            None,
+            &tight_orig_budget,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(orig_err, Error::Capacity(_)),
+            "expected Error::Capacity between logical len and allocated Vec::capacity: {orig_err:?}"
+        );
+        assert_eq!(tight_orig_budget.reserved_bytes(), 0);
+
+        let ample_budget =
+            decoded_wal_batch_budget(4 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let (reps, res) = sample_shard_representatives_from_snapshot(
+            blobs.as_ref(),
+            &shard_id,
+            0,
+            &schema,
+            &snapshot,
+            None,
+            &ample_budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reps.len(), doc_count);
+        assert_eq!(res.bytes(), vecs_retained_bytes(&reps));
+        assert!(
+            res.bytes() >= allocated_total,
+            "retained reservation ({}) must reflect geometric capacity (>= {allocated_total})",
+            res.bytes()
+        );
+        drop(res);
+        assert_eq!(ample_budget.reserved_bytes(), 0);
+
+        // Repeat on slot-framed WAL format.
+        let orig_batch =
+            s3v_query::decode_wal_payload(&shard_id, &schema, &snapshot.wal[0], &wire_payload)
+                .unwrap();
+        let slot_key = s3v_format::layout::slot_key(&shard_id, 1).unwrap();
+        let mut slot_ref = snapshot.wal[0].clone();
+        slot_ref.slot = Some(1);
+        slot_ref.object.key = slot_key;
+        slot_ref.token.first_sequence = 1;
+        slot_ref.token.last_sequence = orig_batch.mutations.len() as u64;
+        let slot_record = s3v_proto::SlotRecord::Data(s3v_proto::SlotData {
+            plan: s3v_proto::SlotPlan {
+                header: s3v_proto::SlotHeader {
+                    slot_format_version: s3v_proto::SLOT_FORMAT_VERSION,
+                    index: shard_id.clone(),
+                    slot: 1,
+                    kind: s3v_proto::SlotKind::Data,
+                    epoch: 1,
+                    owner: "m1601-w".into(),
+                    attempt_id: uuid::Uuid::new_v4().to_string(),
+                },
+                schema_version: schema.version,
+                request_id: slot_ref.request_id.clone(),
+                batch_digest: slot_ref.digest.clone(),
+                token: slot_ref.token.clone(),
+            },
+            batch: orig_batch,
+        });
+        let slot_wire = s3v_format::slot::encode_slot(&slot_record, &shard_id, &schema).unwrap();
+        let stored_slot_ref = blobs.put(&slot_ref.object.key, slot_wire).await.unwrap();
+        slot_ref.object = stored_slot_ref;
+
+        let tight_slot_budget =
+            decoded_wal_batch_budget(mid_budget_bytes, Arc::new(Metrics::default())).unwrap();
+        let slot_err = replay_wal_sampling_overlay(
+            blobs.as_ref(),
+            &shard_id,
+            0,
+            &schema,
+            &[&slot_ref],
+            None,
+            false,
+            &tight_slot_budget,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(slot_err, Error::Capacity(_)),
+            "expected Error::Capacity on slot WAL between logical len and allocated capacity: {slot_err:?}"
+        );
+        assert_eq!(tight_slot_budget.reserved_bytes(), 0);
+
+        let (slot_upserts, _, slot_overlay_res) = replay_wal_sampling_overlay(
+            blobs.as_ref(),
+            &shard_id,
+            0,
+            &schema,
+            &[&slot_ref],
+            None,
+            false,
+            &ample_budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(slot_upserts.len(), doc_count);
+        assert!(slot_overlay_res.bytes() >= allocated_total);
+        drop(slot_overlay_res);
+        assert_eq!(ample_budget.reserved_bytes(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m16_02_tree_manifest_directory_hydration_enforces_shared_budget() {
+        let store = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+        let metadata = Arc::new(MemoryMetadata::default());
+        let tenant = "tenant-m16-02";
+        let dim = 4usize;
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: dim,
+            metric: Metric::Cosine,
+        };
+        let shard_id = IndexId {
+            tenant: tenant.into(),
+            index: "m1602-s0".into(),
+        };
+        metadata.create_index(&shard_id, &schema).await.unwrap();
+        let writer = metadata.claim_writer(&shard_id, "m1602-w").await.unwrap();
+
+        let ckpt_id = "00000000-0000-4000-8000-000000000162";
+        let prefix = format!(
+            "v1/tenants/{tenant}/indexes/{}/checkpoints/{ckpt_id}",
+            shard_id.index
+        );
+
+        let mut record_dir = Vec::new();
+        let mut key_seq = 0usize;
+        for dir_idx in 0..4usize {
+            let mut pages = Vec::new();
+            let mut ranges = Vec::new();
+            let mut watermarks = Vec::new();
+            for page_idx in 0..16usize {
+                let first_k = format!("k-{key_seq:05}");
+                key_seq += 1;
+                let last_k = format!("k-{key_seq:05}");
+                key_seq += 1;
+                let page_key = format!("{prefix}/packed-records/{}", dir_idx * 16 + page_idx);
+                let page_ref = ObjectRef {
+                    key: page_key,
+                    sha256: "a".repeat(64),
+                    bytes: 1024,
+                };
+                pages.push(page_ref);
+                ranges.push(s3v_format::checkpoint::RecordPageRange::new(
+                    first_k, last_k, 1024,
+                ));
+                watermarks.push(1);
+            }
+            let first_key = ranges.first().unwrap().first().to_string();
+            let last_key = ranges.last().unwrap().last().to_string();
+            let chunk = crate::checkpoint::tree_manifest::RecordDirChunk {
+                pages,
+                ranges,
+                watermarks,
+            };
+            let chunk_bytes = Bytes::from(serde_json::to_vec(&chunk).unwrap());
+            let chunk_ref = blobs
+                .put(&format!("{prefix}/record-dir/{dir_idx}"), chunk_bytes)
+                .await
+                .unwrap();
+            record_dir.push(crate::checkpoint::tree_manifest::RecordDirChunkRef {
+                object: chunk_ref,
+                page_count: 16,
+                first_key,
+                last_key,
+                plaintext_bytes: 16 * 1024,
+            });
+        }
+
+        let mut centroid_dir = Vec::new();
+        for cdir_idx in 0..2usize {
+            let mut clusters = Vec::new();
+            for c_idx in 0..32usize {
+                let mut page_refs = Vec::new();
+                for p in 0..4usize {
+                    let post_ref = ObjectRef {
+                        key: format!("{prefix}/packed-centroids/{}/{p}", cdir_idx * 32 + c_idx),
+                        sha256: "b".repeat(64),
+                        bytes: 256,
+                    };
+                    page_refs.push(post_ref);
+                }
+                clusters.push(crate::checkpoint::centroid_blocks::Cluster {
+                    center: vec![1.0, (c_idx as f64) * 0.01, 0.0, 0.0],
+                    pages: page_refs,
+                    encoding: None,
+                    rerank_pages: Vec::new(),
+                    filter_terms: None,
+                    filter_hints: None,
+                    colocated_rerank: false,
+                    columnar_rerank_meta: Vec::new(),
+                    posting_row_offsets: Vec::new(),
+                    rerank_range_descriptors: Vec::new(),
+                });
+            }
+            let cchunk = crate::checkpoint::tree_manifest::CentroidDirChunk { clusters };
+            let cchunk_bytes = Bytes::from(serde_json::to_vec(&cchunk).unwrap());
+            let cchunk_ref = blobs
+                .put(&format!("{prefix}/centroid-dir/{cdir_idx}"), cchunk_bytes)
+                .await
+                .unwrap();
+            centroid_dir.push(cchunk_ref);
+        }
+
+        let root = Checkpoint {
+            format_version: crate::checkpoint::TREE_MANIFEST_VERSION,
+            index: shard_id.clone(),
+            schema: schema.clone(),
+            indexed_through: 1,
+            records_pages: Vec::new(),
+            record_page_ranges: None,
+            text_files: Vec::new(),
+            centroids: None,
+            scaled_flat: None,
+            page_watermarks: None,
+            lexical_pack: None,
+            record_directory: Some(record_dir),
+            centroid_directory: Some(centroid_dir),
+            lexical_packs: None,
+            hierarchical_ivf: None,
+            delta_segments: None,
+            l0_centers_cache: None,
+        };
+        let root_bytes = Bytes::from(serde_json::to_vec(&root).unwrap());
+        assert!(
+            root_bytes.len() < 4 * 1024,
+            "root manifest should be small (<4 KiB)"
+        );
+        let root_ref = blobs
+            .put(&format!("{prefix}/manifest"), root_bytes.clone())
+            .await
+            .unwrap();
+
+        let manifest_ref = crate::model::ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 1,
+            object: root_ref.clone(),
+        };
+        metadata
+            .seed_bulk_manifest(crate::metadata::SeedBulkManifestRequest {
+                id: &shard_id,
+                writer: &writer,
+                manifest: &manifest_ref,
+            })
+            .await
+            .unwrap();
+        let snapshot = metadata.snapshot(&shard_id).await.unwrap();
+
+        // 16 KiB comfortably fits the <4 KiB root manifest (even 4x), but rejects aggregate
+        // record+centroid directory chunk hydration (>50 KiB).
+        let tight_dir_budget = decoded_wal_batch_budget(
+            (root_bytes.len() as u64).saturating_mul(10).max(16 * 1024),
+            Arc::new(Metrics::default()),
+        )
+        .unwrap();
+        let err = match read_manifest_budgeted(
+            blobs.as_ref(),
+            &shard_id,
+            &schema,
+            1,
+            &root_ref,
+            true,
+            &tight_dir_budget,
+        )
+        .await
+        {
+            Ok(_) => {
+                panic!("expected Error::Capacity when tree directory hydration exceeds budget")
+            }
+            Err(err) => err,
+        };
+        assert!(matches!(err, Error::Capacity(_)), "got {err:?}");
+        assert_eq!(tight_dir_budget.reserved_bytes(), 0);
+
+        let snap_err = sample_shard_representatives_from_snapshot(
+            blobs.as_ref(),
+            &shard_id,
+            0,
+            &schema,
+            &snapshot,
+            None,
+            &tight_dir_budget,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(snap_err, Error::Capacity(_)), "got {snap_err:?}");
+        assert_eq!(tight_dir_budget.reserved_bytes(), 0);
+
+        let ample_budget =
+            decoded_wal_batch_budget(4 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let (hydrated, res) = read_manifest_budgeted(
+            blobs.as_ref(),
+            &shard_id,
+            &schema,
+            1,
+            &root_ref,
+            true,
+            &ample_budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hydrated.records_pages.len(), 64);
+        assert_eq!(hydrated.centroids.as_ref().unwrap().len(), 64);
+        assert!(res.bytes() > 16 * 1024);
+        drop(res);
+        assert_eq!(ample_budget.reserved_bytes(), 0);
+
+        let (reps, snap_res) = sample_shard_representatives_from_snapshot(
+            blobs.as_ref(),
+            &shard_id,
+            0,
+            &schema,
+            &snapshot,
+            None,
+            &ample_budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reps.len(), MAX_SAMPLES_PER_SHARD);
+        assert_eq!(snap_res.bytes(), vecs_retained_bytes(&reps));
+        drop(snap_res);
+        assert_eq!(ample_budget.reserved_bytes(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m16_03_record_page_sampling_enforces_decoded_workspace_for_canonical_and_packed_pages()
+    {
+        let store = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+        let metadata = Arc::new(MemoryMetadata::default());
+        let engine = Engine::new(metadata.clone(), blobs.clone());
+        let tenant = "tenant-m16-03";
+        let principal = Principal::local(tenant.into()).unwrap();
+        let dim = 4usize;
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: dim,
+            metric: Metric::Cosine,
+        };
+        let canon_shard = IndexId {
+            tenant: tenant.into(),
+            index: "m1603-canon".into(),
+        };
+        metadata.create_index(&canon_shard, &schema).await.unwrap();
+        let w_canon = engine
+            .claim_writer(&principal, &canon_shard, "m1603-w")
+            .await
+            .unwrap();
+
+        let doc_count = 128usize;
+        let mut mutations = Vec::with_capacity(doc_count);
+        let mut versioned_docs = Vec::with_capacity(doc_count);
+        for i in 0..doc_count {
+            let mut meta = BTreeMap::new();
+            for m in 0..s3v_format::MAX_METADATA_FIELDS {
+                meta.insert(format!("m{m:02}"), serde_json::json!(i as i64));
+            }
+            let mut vec = vec![0.0_f32; dim];
+            vec[i % dim] = 1.0;
+            let doc = Document {
+                key: format!("doc-{i:03}"),
+                vector: vec,
+                metadata: meta,
+                text: Some("x".into()),
+            };
+            versioned_docs.push(crate::model::VersionedDocument {
+                sequence: (i + 1) as u64,
+                document: doc.clone(),
+            });
+            mutations.push(Mutation::Upsert { document: doc });
+        }
+        engine
+            .apply(&principal, &canon_shard, &w_canon, "m1603-wal", mutations)
+            .await
+            .unwrap();
+        engine
+            .checkpoint(&principal, &canon_shard, &w_canon, 0)
+            .await
+            .unwrap();
+        let canon_snap = metadata.snapshot(&canon_shard).await.unwrap();
+        let canon_manifest_ref = canon_snap.manifest.as_ref().unwrap();
+        let canon_cp = read_manifest(
+            blobs.as_ref(),
+            &canon_shard,
+            &schema,
+            canon_manifest_ref.indexed_through,
+            &canon_manifest_ref.object,
+        )
+        .await
+        .unwrap();
+        assert_eq!(canon_cp.records_pages.len(), 1);
+        let canon_page_bytes = canon_cp.records_pages[0].bytes;
+
+        // Wire-only budget fits manifest + page wire payload x 2, but rejects full decoded BTreeMap
+        // + VersionedDocument record workspace.
+        let tight_canon_budget = decoded_wal_batch_budget(
+            canon_manifest_ref.object.bytes * 4 + canon_page_bytes * 2 + 4096,
+            Arc::new(Metrics::default()),
+        )
+        .unwrap();
+        let canon_err = sample_shard_representatives_from_snapshot(
+            blobs.as_ref(),
+            &canon_shard,
+            0,
+            &schema,
+            &canon_snap,
+            None,
+            &tight_canon_budget,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(canon_err, Error::Capacity(_)),
+            "canonical record page sampling must reject under wire-only budget: {canon_err:?}"
+        );
+        assert_eq!(tight_canon_budget.reserved_bytes(), 0);
+
+        let ample_budget =
+            decoded_wal_batch_budget(8 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let (canon_reps, canon_res) = sample_shard_representatives_from_snapshot(
+            blobs.as_ref(),
+            &canon_shard,
+            0,
+            &schema,
+            &canon_snap,
+            None,
+            &ample_budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(canon_reps.len(), MAX_SAMPLES_PER_SHARD);
+        assert_eq!(canon_res.bytes(), vecs_retained_bytes(&canon_reps));
+        drop(canon_res);
+        assert_eq!(ample_budget.reserved_bytes(), 0);
+
+        // Packed record-page fixture with identical metadata-heavy documents.
+        let packed_shard = IndexId {
+            tenant: tenant.into(),
+            index: "m1603-packed".into(),
+        };
+        metadata.create_index(&packed_shard, &schema).await.unwrap();
+        let w_packed = metadata
+            .claim_writer(&packed_shard, "m1603-pw")
+            .await
+            .unwrap();
+        let packed_ckpt_id = "00000000-0000-4000-8000-000000000163";
+        let packed_prefix = format!(
+            "v1/tenants/{tenant}/indexes/{}/checkpoints/{packed_ckpt_id}",
+            packed_shard.index
+        );
+        let encoded_packed = crate::checkpoint::packed_vectors::encode_pages_with_limit(
+            &packed_shard,
+            &schema,
+            doc_count as u64,
+            &versioned_docs,
+            MAX_BATCH_BYTES,
+        )
+        .unwrap();
+        assert_eq!(encoded_packed.len(), 1);
+        let (packed_body, packed_range) = encoded_packed.into_iter().next().unwrap();
+        let packed_page_ref = blobs
+            .put(&format!("{packed_prefix}/packed-records/0"), packed_body)
+            .await
+            .unwrap();
+        let packed_cp = Checkpoint {
+            format_version: crate::checkpoint::FILTERED_PACKED_MANIFEST_VERSION,
+            index: packed_shard.clone(),
+            schema: schema.clone(),
+            indexed_through: doc_count as u64,
+            records_pages: vec![packed_page_ref.clone()],
+            record_page_ranges: Some(vec![packed_range]),
+            text_files: Vec::new(),
+            centroids: None,
+            scaled_flat: None,
+            page_watermarks: Some(vec![doc_count as u64]),
+            lexical_pack: None,
+            record_directory: None,
+            centroid_directory: None,
+            lexical_packs: None,
+            hierarchical_ivf: None,
+            delta_segments: None,
+            l0_centers_cache: None,
+        };
+        let packed_cp_ref = blobs
+            .put(
+                &format!("{packed_prefix}/manifest"),
+                Bytes::from(serde_json::to_vec(&packed_cp).unwrap()),
+            )
+            .await
+            .unwrap();
+        metadata
+            .seed_bulk_manifest(crate::metadata::SeedBulkManifestRequest {
+                id: &packed_shard,
+                writer: &w_packed,
+                manifest: &crate::model::ManifestRef {
+                    format_version: FORMAT_VERSION,
+                    generation: 1,
+                    indexed_through: doc_count as u64,
+                    object: packed_cp_ref.clone(),
+                },
+            })
+            .await
+            .unwrap();
+        let packed_snap = metadata.snapshot(&packed_shard).await.unwrap();
+
+        let tight_packed_budget = decoded_wal_batch_budget(
+            packed_cp_ref.bytes * 4 + packed_page_ref.bytes * 2 + 4096,
+            Arc::new(Metrics::default()),
+        )
+        .unwrap();
+        let packed_err = sample_shard_representatives_from_snapshot(
+            blobs.as_ref(),
+            &packed_shard,
+            0,
+            &schema,
+            &packed_snap,
+            None,
+            &tight_packed_budget,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(packed_err, Error::Capacity(_)),
+            "packed record page sampling must reject under wire-only budget: {packed_err:?}"
+        );
+        assert_eq!(tight_packed_budget.reserved_bytes(), 0);
+
+        let (packed_reps, packed_res) = sample_shard_representatives_from_snapshot(
+            blobs.as_ref(),
+            &packed_shard,
+            0,
+            &schema,
+            &packed_snap,
+            None,
+            &ample_budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(packed_reps.len(), MAX_SAMPLES_PER_SHARD);
+        assert_eq!(packed_res.bytes(), vecs_retained_bytes(&packed_reps));
+        drop(packed_res);
+        assert_eq!(ample_budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn l16_01_json_token_limiter_and_frame_reader_enforce_numeric_and_string_boundaries() {
+        struct ChunkedBytesReader<'a> {
+            bytes: &'a [u8],
+            pos: usize,
+            chunk_size: usize,
+        }
+
+        impl Read for ChunkedBytesReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos >= self.bytes.len() {
+                    return Ok(0);
+                }
+                let take = (self.bytes.len() - self.pos)
+                    .min(self.chunk_size)
+                    .min(buf.len());
+                buf[..take].copy_from_slice(&self.bytes[self.pos..self.pos + take]);
+                self.pos += take;
+                Ok(take)
+            }
+        }
+
+        // 1. Exact 64-byte numeric token accepted; 65-byte rejected.
+        let num_64 = "9".repeat(64);
+        let ok_64 = format!("{{\"a\":{num_64}}}");
+        assert_eq!(scan_max_json_token_bytes(ok_64.as_bytes()).unwrap(), 64);
+
+        let num_65 = "9".repeat(65);
+        let err_65 = format!("{{\"a\":{num_65}}}");
+        assert!(matches!(
+            scan_max_json_token_bytes(err_65.as_bytes()),
+            Err(Error::Corrupt(_))
+        ));
+
+        // 2. Decimal & exponent characters (-, +, ., e, E) at 64 accepted, 65 rejected.
+        let dec_exp_64 = format!("-1.{}e+0", "2".repeat(58));
+        assert_eq!(dec_exp_64.len(), 64);
+        assert_eq!(
+            scan_max_json_token_bytes(format!("{{\"n\":{dec_exp_64}}}").as_bytes()).unwrap(),
+            64
+        );
+        let dec_exp_65 = format!("-1.{}e+0", "2".repeat(59));
+        assert_eq!(dec_exp_65.len(), 65);
+        assert!(matches!(
+            scan_max_json_token_bytes(format!("{{\"n\":{dec_exp_65}}}").as_bytes()),
+            Err(Error::Corrupt(_))
+        ));
+
+        // 3. Numeric-looking content inside quoted strings uses the 8 KiB string bound, not 64.
+        let quoted_digits = "9".repeat(100);
+        let quoted_json = format!("{{\"s\":\"{quoted_digits}\"}}");
+        assert_eq!(
+            scan_max_json_token_bytes(quoted_json.as_bytes()).unwrap(),
+            100
+        );
+
+        // 4. Numeric run split across ManifestFrameReader::read chunks (17 B per read).
+        let mut reader_64 = ManifestFrameReader::new(
+            ChunkedBytesReader {
+                bytes: ok_64.as_bytes(),
+                pos: 0,
+                chunk_size: 17,
+            },
+            ok_64.len(),
+        );
+        let mut drained = Vec::new();
+        reader_64.read_to_end(&mut drained).unwrap();
+        assert_eq!(drained, ok_64.as_bytes());
+
+        let mut reader_65 = ManifestFrameReader::new(
+            ChunkedBytesReader {
+                bytes: err_65.as_bytes(),
+                pos: 0,
+                chunk_size: 17,
+            },
+            err_65.len(),
+        );
+        let mut tmp = Vec::new();
+        let split_err = reader_65.read_to_end(&mut tmp).unwrap_err();
+        assert_eq!(split_err.kind(), io::ErrorKind::InvalidData);
+
+        // 5. Numeric scratch accounting with no longer string token present.
+        let small_num_json = br#"{"a":12345678901234567890}"#;
+        let max_tok = scan_max_json_token_bytes(small_num_json).unwrap();
+        assert_eq!(max_tok, 20);
+        assert_eq!(json_token_scratch_bound(max_tok), 64);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m17_01_rebalanced_scaled_flat_tree_checkpoint_hydrates_and_validates() {
+        let store = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+        let metadata = Arc::new(MemoryMetadata::default());
+        let tenant = "tenant-m17-01";
+        let dim = 4usize;
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: dim,
+            metric: Metric::Cosine,
+        };
+        let shard_id = IndexId {
+            tenant: tenant.into(),
+            index: "m1701-s0".into(),
+        };
+        metadata.create_index(&shard_id, &schema).await.unwrap();
+        let writer = metadata.claim_writer(&shard_id, "m1701-w").await.unwrap();
+
+        let ckpt_id = "00000000-0000-4000-8000-000000000171";
+        let prefix = format!(
+            "v1/tenants/{tenant}/indexes/{}/checkpoints/{ckpt_id}",
+            shard_id.index
+        );
+
+        let docs: Vec<crate::model::VersionedDocument> = (0..8usize)
+            .map(|i| {
+                let mut vec = vec![0.0_f32; dim];
+                vec[i % dim] = 1.0;
+                crate::model::VersionedDocument {
+                    sequence: (i + 1) as u64,
+                    document: Document {
+                        key: format!("doc-{i:03}"),
+                        vector: vec,
+                        metadata: BTreeMap::new(),
+                        text: Some("x".into()),
+                    },
+                }
+            })
+            .collect();
+        let encoded_pages = crate::checkpoint::packed_vectors::encode_pages_with_limit(
+            &shard_id,
+            &schema,
+            docs.len() as u64,
+            &docs,
+            MAX_BATCH_BYTES,
+        )
+        .unwrap();
+        assert_eq!(encoded_pages.len(), 1);
+        let (page_body, page_range) = encoded_pages.into_iter().next().unwrap();
+        let page_ref = blobs
+            .put(&format!("{prefix}/packed-records/0"), page_body)
+            .await
+            .unwrap();
+        let rec_first = page_range.first().to_string();
+        let rec_last = page_range.last().to_string();
+        let rec_plain = page_range.plaintext_bytes();
+        let rec_chunk = crate::checkpoint::tree_manifest::RecordDirChunk {
+            pages: vec![page_ref],
+            ranges: vec![page_range],
+            watermarks: vec![docs.len() as u64],
+        };
+        let rec_chunk_ref = blobs
+            .put(
+                &format!("{prefix}/record-dir/0"),
+                Bytes::from(serde_json::to_vec(&rec_chunk).unwrap()),
+            )
+            .await
+            .unwrap();
+
+        let center_bytes: Vec<u8> = [1.0_f32, 0.0, 0.0, 0.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let center_ref = blobs
+            .put(
+                &format!("{prefix}/scaled-centers/0"),
+                Bytes::from(center_bytes),
+            )
+            .await
+            .unwrap();
+        let posting_ref = blobs
+            .put(
+                &format!("{prefix}/scaled-postings/0/0"),
+                Bytes::from_static(b"posting-payload"),
+            )
+            .await
+            .unwrap();
+        let cchunk = crate::checkpoint::tree_manifest::CentroidDirChunk {
+            clusters: vec![crate::checkpoint::centroid_blocks::Cluster {
+                center: Vec::new(),
+                pages: vec![posting_ref],
+                encoding: None,
+                rerank_pages: Vec::new(),
+                filter_terms: None,
+                filter_hints: None,
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
+                rerank_range_descriptors: Vec::new(),
+            }],
+        };
+        let cchunk_ref = blobs
+            .put(
+                &format!("{prefix}/centroid-dir/0"),
+                Bytes::from(serde_json::to_vec(&cchunk).unwrap()),
+            )
+            .await
+            .unwrap();
+
+        let scaled_flat_json = serde_json::json!({
+            "recipe": 1,
+            "training": {
+                "target_posting_bytes": 1024,
+                "samples_per_centroid": 4,
+                "max_distance_coordinates": 1024,
+                "seed": 1
+            },
+            "centers": [center_ref],
+            "center_f32": true
+        });
+        let scaled_flat = serde_json::from_value(scaled_flat_json).unwrap();
+
+        let root = Checkpoint {
+            format_version: crate::checkpoint::TREE_MANIFEST_VERSION,
+            index: shard_id.clone(),
+            schema: schema.clone(),
+            indexed_through: docs.len() as u64,
+            records_pages: Vec::new(),
+            record_page_ranges: None,
+            text_files: Vec::new(),
+            centroids: None,
+            scaled_flat: Some(scaled_flat),
+            page_watermarks: None,
+            lexical_pack: None,
+            record_directory: Some(vec![crate::checkpoint::tree_manifest::RecordDirChunkRef {
+                object: rec_chunk_ref,
+                page_count: 1,
+                first_key: rec_first,
+                last_key: rec_last,
+                plaintext_bytes: rec_plain,
+            }]),
+            centroid_directory: Some(vec![cchunk_ref]),
+            lexical_packs: None,
+            hierarchical_ivf: None,
+            delta_segments: None,
+            l0_centers_cache: None,
+        };
+        let root_ref = blobs
+            .put(
+                &format!("{prefix}/manifest"),
+                Bytes::from(serde_json::to_vec(&root).unwrap()),
+            )
+            .await
+            .unwrap();
+        metadata
+            .seed_bulk_manifest(crate::metadata::SeedBulkManifestRequest {
+                id: &shard_id,
+                writer: &writer,
+                manifest: &crate::model::ManifestRef {
+                    format_version: FORMAT_VERSION,
+                    generation: 1,
+                    indexed_through: docs.len() as u64,
+                    object: root_ref.clone(),
+                },
+            })
+            .await
+            .unwrap();
+        let snapshot = metadata.snapshot(&shard_id).await.unwrap();
+
+        let v1_map =
+            s3v_format::VirtualPartitionMap::uniform(2, 4, s3v_format::ShardRouting::default())
+                .unwrap();
+        let v2_map = v1_map.plan_expand(4).unwrap().next_map().clone();
+        assert_eq!(v2_map.map_version(), 2);
+
+        let budget =
+            decoded_wal_batch_budget(8 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+
+        // Even when the caller requests hydrate_centroids = false, a scaled-flat tree
+        // manifest must hydrate its centroid directory before full validation.
+        let (hydrated, res) = read_manifest_budgeted(
+            blobs.as_ref(),
+            &shard_id,
+            &schema,
+            docs.len() as u64,
+            &root_ref,
+            false,
+            &budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hydrated.centroids.as_ref().unwrap().len(), 1);
+        drop(res);
+        assert_eq!(budget.reserved_bytes(), 0);
+
+        let (reps, sample_res) = sample_shard_representatives_from_snapshot(
+            blobs.as_ref(),
+            &shard_id,
+            0,
+            &schema,
+            &snapshot,
+            Some(&v2_map),
+            &budget,
+        )
+        .await
+        .unwrap();
+        assert!(!reps.is_empty());
+        assert_eq!(sample_res.bytes(), vecs_retained_bytes(&reps));
+        drop(sample_res);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m17_02_manifest_validation_reserves_page_uniqueness_workspace() {
+        let store = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+        let tenant = "tenant-m17-02";
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let shard_id = IndexId {
+            tenant: tenant.into(),
+            index: "m1702-s0".into(),
+        };
+        let ckpt_id = "00000000-0000-4000-8000-000000000172";
+        let prefix = format!(
+            "v1/tenants/{tenant}/indexes/{}/checkpoints/{ckpt_id}",
+            shard_id.index
+        );
+
+        let chunk_count = 128usize;
+        let pages_per_chunk = 16usize;
+        let total_pages = chunk_count * pages_per_chunk;
+        let mut record_dir = Vec::with_capacity(chunk_count);
+        let mut key_seq = 0usize;
+        for dir_idx in 0..chunk_count {
+            let mut pages = Vec::with_capacity(pages_per_chunk);
+            let mut ranges = Vec::with_capacity(pages_per_chunk);
+            let mut watermarks = Vec::with_capacity(pages_per_chunk);
+            for page_idx in 0..pages_per_chunk {
+                let first_k = format!("k-{key_seq:06}");
+                key_seq += 1;
+                let last_k = format!("k-{key_seq:06}");
+                key_seq += 1;
+                pages.push(ObjectRef {
+                    key: format!(
+                        "{prefix}/packed-records/{}",
+                        dir_idx * pages_per_chunk + page_idx
+                    ),
+                    sha256: "a".repeat(64),
+                    bytes: 1024,
+                });
+                ranges.push(s3v_format::checkpoint::RecordPageRange::new(
+                    first_k, last_k, 1024,
+                ));
+                watermarks.push(1);
+            }
+            let first_key = ranges.first().unwrap().first().to_string();
+            let last_key = ranges.last().unwrap().last().to_string();
+            let chunk = crate::checkpoint::tree_manifest::RecordDirChunk {
+                pages,
+                ranges,
+                watermarks,
+            };
+            let chunk_ref = blobs
+                .put(
+                    &format!("{prefix}/record-dir/{dir_idx}"),
+                    Bytes::from(serde_json::to_vec(&chunk).unwrap()),
+                )
+                .await
+                .unwrap();
+            record_dir.push(crate::checkpoint::tree_manifest::RecordDirChunkRef {
+                object: chunk_ref,
+                page_count: pages_per_chunk,
+                first_key,
+                last_key,
+                plaintext_bytes: (pages_per_chunk as u64) * 1024,
+            });
+        }
+
+        let root = Checkpoint {
+            format_version: crate::checkpoint::TREE_MANIFEST_VERSION,
+            index: shard_id.clone(),
+            schema: schema.clone(),
+            indexed_through: 1,
+            records_pages: Vec::new(),
+            record_page_ranges: None,
+            text_files: Vec::new(),
+            centroids: None,
+            scaled_flat: None,
+            page_watermarks: None,
+            lexical_pack: None,
+            record_directory: Some(record_dir),
+            centroid_directory: None,
+            lexical_packs: None,
+            hierarchical_ivf: None,
+            delta_segments: None,
+            l0_centers_cache: None,
+        };
+        let root_ref = blobs
+            .put(
+                &format!("{prefix}/manifest"),
+                Bytes::from(serde_json::to_vec(&root).unwrap()),
+            )
+            .await
+            .unwrap();
+
+        let ample_budget =
+            decoded_wal_batch_budget(16 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let (hydrated, ample_res) = read_manifest_budgeted(
+            blobs.as_ref(),
+            &shard_id,
+            &schema,
+            1,
+            &root_ref,
+            false,
+            &ample_budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hydrated.records_pages.len(), total_pages);
+        let retained_bytes = ample_res.bytes();
+        drop(ample_res);
+        assert_eq!(ample_budget.reserved_bytes(), 0);
+
+        let validation_workspace = (total_pages as u64) * 64;
+        // Headroom fits retained directory and per-chunk decode window, but not retained + BTreeSet workspace.
+        let tight_budget = decoded_wal_batch_budget(
+            retained_bytes + validation_workspace / 2,
+            Arc::new(Metrics::default()),
+        )
+        .unwrap();
+        let mut hydration_probe: Checkpoint = decode(&blobs.get(&root_ref).await.unwrap()).unwrap();
+        let dir_probe_res = crate::checkpoint::tree_manifest::hydrate_checkpoint_budgeted(
+            blobs.as_ref(),
+            &mut hydration_probe,
+            false,
+            &tight_budget,
+        )
+        .await
+        .unwrap();
+        drop(dir_probe_res);
+        assert_eq!(tight_budget.reserved_bytes(), 0);
+
+        let err = match read_manifest_budgeted(
+            blobs.as_ref(),
+            &shard_id,
+            &schema,
+            1,
+            &root_ref,
+            false,
+            &tight_budget,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected Error::Capacity when validation workspace exceeds budget"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, Error::Capacity(_)), "got {err:?}");
+        assert_eq!(tight_budget.reserved_bytes(), 0);
+
+        let exact_budget = decoded_wal_batch_budget(
+            retained_bytes + validation_workspace,
+            Arc::new(Metrics::default()),
+        )
+        .unwrap();
+        let (ok_hydrated, ok_res) = read_manifest_budgeted(
+            blobs.as_ref(),
+            &shard_id,
+            &schema,
+            1,
+            &root_ref,
+            false,
+            &exact_budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_hydrated.records_pages.len(), total_pages);
+        assert_eq!(ok_res.bytes(), retained_bytes);
+        drop(ok_res);
+        assert_eq!(exact_budget.reserved_bytes(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m17_03_canonical_late_escape_long_string_reserves_scratch_and_owned() {
+        let store = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+        let metadata = Arc::new(MemoryMetadata::default());
+        let engine = Engine::new(metadata.clone(), blobs.clone());
+        let tenant = "tenant-m17-03";
+        let principal = Principal::local(tenant.into()).unwrap();
+        let dim = 4usize;
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: dim,
+            metric: Metric::Cosine,
+        };
+        let shard_id = IndexId {
+            tenant: tenant.into(),
+            index: "m1703-canon".into(),
+        };
+        metadata.create_index(&shard_id, &schema).await.unwrap();
+        let writer = engine
+            .claim_writer(&principal, &shard_id, "m1703-w")
+            .await
+            .unwrap();
+
+        let mut text = "a".repeat(s3v_format::MAX_TEXT_BYTES - 1);
+        text.push('\n');
+        assert_eq!(text.len(), s3v_format::MAX_TEXT_BYTES);
+        let doc = Document {
+            key: "late-escape-doc".into(),
+            vector: vec![1.0, 0.0, 0.0, 0.0],
+            metadata: BTreeMap::new(),
+            text: Some(text),
+        };
+        engine
+            .apply(
+                &principal,
+                &shard_id,
+                &writer,
+                "m1703-wal",
+                vec![Mutation::Upsert { document: doc }],
+            )
+            .await
+            .unwrap();
+        engine
+            .checkpoint(&principal, &shard_id, &writer, 0)
+            .await
+            .unwrap();
+        let snapshot = metadata.snapshot(&shard_id).await.unwrap();
+        let manifest_ref = snapshot.manifest.as_ref().unwrap();
+        let cp = read_manifest(
+            blobs.as_ref(),
+            &shard_id,
+            &schema,
+            manifest_ref.indexed_through,
+            &manifest_ref.object,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cp.records_pages.len(), 1);
+        let page_ref = &cp.records_pages[0];
+        let page_bytes = blobs.get(page_ref).await.unwrap();
+
+        let (colons, commas, quoted_bytes, max_quoted_len) =
+            crate::checkpoint::scan_json_structural_and_quoted_bytes(&page_bytes);
+        assert!(
+            max_quoted_len > s3v_format::MAX_TEXT_BYTES,
+            "expected escaped text raw JSON length > MAX_TEXT_BYTES, got {max_quoted_len}"
+        );
+        let scratch_bytes = (max_quoted_len as u64).checked_next_power_of_two().unwrap();
+        assert_eq!(scratch_bytes, 128 * 1024);
+
+        let record_count = 1usize;
+        let structs = (record_count as u64).saturating_mul(
+            (size_of::<crate::model::VersionedDocument>()
+                + size_of::<String>()
+                + size_of::<u64>()
+                + 96) as u64,
+        );
+        let vectors = (record_count as u64)
+            .saturating_mul(dim.max(4).next_power_of_two() as u64)
+            .saturating_mul(size_of::<f32>() as u64);
+        let max_meta_entries = record_count
+            .saturating_mul(s3v_format::MAX_METADATA_FIELDS)
+            .min(colons);
+        let meta_overhead = (max_meta_entries as u64)
+            .saturating_mul((size_of::<String>() + size_of::<serde_json::Value>() + 64) as u64);
+        let extra_array_elements = (commas.saturating_sub(record_count.saturating_mul(dim)) as u64)
+            .saturating_mul((size_of::<serde_json::Value>() + 16) as u64);
+        let prior_decode_estimate = structs
+            .saturating_add(vectors)
+            .saturating_add(meta_overhead)
+            .saturating_add(extra_array_elements)
+            .saturating_add((quoted_bytes as u64).saturating_mul(2))
+            .saturating_add((record_count as u64).saturating_mul(64));
+
+        // Exceeds wire payload + prior estimate, but sits below the scratch-inclusive reservation.
+        let retained_manifest_approx = manifest_ref.object.bytes * 4 + 4096;
+        let tight_budget = decoded_wal_batch_budget(
+            retained_manifest_approx + page_ref.bytes + prior_decode_estimate + 32 * 1024,
+            Arc::new(Metrics::default()),
+        )
+        .unwrap();
+        let err = sample_shard_representatives_from_snapshot(
+            blobs.as_ref(),
+            &shard_id,
+            0,
+            &schema,
+            &snapshot,
+            None,
+            &tight_budget,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Capacity(_)),
+            "expected Error::Capacity when canonical late-escape scratch exceeds budget: {err:?}"
+        );
+        assert_eq!(tight_budget.reserved_bytes(), 0);
+
+        let ample_budget =
+            decoded_wal_batch_budget(4 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let (reps, res) = sample_shard_representatives_from_snapshot(
+            blobs.as_ref(),
+            &shard_id,
+            0,
+            &schema,
+            &snapshot,
+            None,
+            &ample_budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reps.len(), 1);
+        assert_eq!(res.bytes(), vecs_retained_bytes(&reps));
+        drop(res);
+        assert_eq!(ample_budget.reserved_bytes(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m18_01_rebalanced_sampling_applies_checkpoint_delta_segments_under_wal_precedence() {
+        let store = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+        let tenant = "tenant-m18-01";
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let shard_id = IndexId {
+            tenant: tenant.into(),
+            index: "m1801-s0".into(),
+        };
+
+        let v1_map =
+            s3v_format::VirtualPartitionMap::uniform(2, 4, s3v_format::ShardRouting::default())
+                .unwrap();
+        let v2_map = v1_map.plan_expand(4).unwrap().next_map().clone();
+        assert_eq!(v2_map.map_version(), 2);
+
+        // Select keys owned by shard 0 under the rebalanced v2 map.
+        let mut owned_keys = Vec::new();
+        for i in 0..500usize {
+            let key = format!("k-{i:04}");
+            if v2_map.shard_for_key(&key) == 0 {
+                owned_keys.push(key);
+                if owned_keys.len() == 6 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(owned_keys.len(), 6);
+        let k_keep = owned_keys[0].clone();
+        let k_delta_replace = owned_keys[1].clone();
+        let k_delta_delete = owned_keys[2].clone();
+        let k_wal_overrides_delta_del = owned_keys[3].clone();
+        let k_wal_overrides_delta_ups = owned_keys[4].clone();
+        let k_delta_insert = owned_keys[5].clone();
+
+        let mut other_key = None;
+        for i in 0..500usize {
+            let key = format!("x-{i:04}");
+            if v2_map.shard_for_key(&key) != 0 {
+                other_key = Some(key);
+                break;
+            }
+        }
+        let k_other_shard = other_key.expect("key owned by another shard");
+
+        // Distinct marker vectors so assertions verify exact sampled set.
+        let v_keep = vec![1.0, 0.0, 0.0, 0.0];
+        let v_old_replace = vec![2.0, 0.0, 0.0, 0.0];
+        let v_new_replace = vec![3.0, 0.0, 0.0, 0.0];
+        let v_old_del = vec![4.0, 0.0, 0.0, 0.0];
+        let v_old_wal_del = vec![5.0, 0.0, 0.0, 0.0];
+        let v_wal_revived = vec![6.0, 0.0, 0.0, 0.0];
+        let v_old_wal_ups = vec![7.0, 0.0, 0.0, 0.0];
+        let v_delta_wal_ups = vec![8.0, 0.0, 0.0, 0.0];
+        let v_wal_final_ups = vec![9.0, 0.0, 0.0, 0.0];
+        let v_delta_insert = vec![10.0, 0.0, 0.0, 0.0];
+        let v_other_delta = vec![99.0, 0.0, 0.0, 0.0];
+
+        let mut base_records = BTreeMap::new();
+        for (i, (key, vec)) in [
+            (&k_keep, &v_keep),
+            (&k_delta_replace, &v_old_replace),
+            (&k_delta_delete, &v_old_del),
+            (&k_wal_overrides_delta_del, &v_old_wal_del),
+            (&k_wal_overrides_delta_ups, &v_old_wal_ups),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            base_records.insert(
+                key.clone(),
+                crate::model::VersionedDocument {
+                    sequence: (i + 1) as u64,
+                    document: Document {
+                        key: key.clone(),
+                        vector: vec.clone(),
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+            );
+        }
+
+        // Add filler keys so hierarchical L2 training has enough vectors.
+        for i in 0..48usize {
+            let key = format!("z-fill-{i:03}");
+            if v2_map.shard_for_key(&key) == 0 {
+                continue;
+            }
+            base_records.insert(
+                key.clone(),
+                crate::model::VersionedDocument {
+                    sequence: 10 + i as u64,
+                    document: Document {
+                        key,
+                        vector: vec![0.0, 1.0, (i as f32) * 0.01, 0.0],
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+            );
+        }
+
+        let page_budget =
+            BuildPageBudget::new(64 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let train_budget =
+            BuildCentroidTrainingBudget::new(64 * 1024 * 1024, Arc::new(Metrics::default()))
+                .unwrap();
+        let make_centroids = || CentroidBuild {
+            cpu: Arc::new(tokio::sync::Semaphore::new(2)),
+            training_budget: train_budget.clone(),
+            encoding: Some(CompactEncoding::RaBitQ),
+            local_rerank: true,
+            bundle_profile: None,
+            scaled: None,
+            hierarchical_ivf: Some(HierarchicalBuildConfig {
+                options: s3v_index::HierarchicalTrainingOptions {
+                    l0_clusters: 2,
+                    l1_per_l0: 2,
+                    samples_per_centroid: 4,
+                    ..Default::default()
+                },
+                spill_dir: None,
+                max_l1_delta_segments: 2,
+                columnar_rerank: None,
+            }),
+        };
+
+        let cp1_ref = crate::checkpoint::save_vector_checkpoint_with_options(
+            blobs.as_ref(),
+            &shard_id,
+            &Snapshot {
+                cursor: 100,
+                schema: schema.clone(),
+                wal_floor: 0,
+                slot_cut: None,
+                manifest: None,
+                wal: Vec::new(),
+            },
+            &BTreeSet::new(),
+            base_records,
+            &page_budget,
+            Some(make_centroids()),
+            true,
+        )
+        .await
+        .unwrap()
+        .expect("base hierarchical checkpoint");
+
+        let d0_changed = BTreeSet::from([
+            k_delta_replace.clone(),
+            k_delta_delete.clone(),
+            k_wal_overrides_delta_del.clone(),
+            k_wal_overrides_delta_ups.clone(),
+            k_delta_insert.clone(),
+            k_other_shard.clone(),
+        ]);
+        let d0_upserts = BTreeMap::from([
+            (
+                k_delta_replace.clone(),
+                crate::model::VersionedDocument {
+                    sequence: 101,
+                    document: Document {
+                        key: k_delta_replace.clone(),
+                        vector: v_new_replace.clone(),
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+            ),
+            (
+                k_wal_overrides_delta_ups.clone(),
+                crate::model::VersionedDocument {
+                    sequence: 102,
+                    document: Document {
+                        key: k_wal_overrides_delta_ups.clone(),
+                        vector: v_delta_wal_ups.clone(),
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+            ),
+            (
+                k_delta_insert.clone(),
+                crate::model::VersionedDocument {
+                    sequence: 103,
+                    document: Document {
+                        key: k_delta_insert.clone(),
+                        vector: v_delta_insert.clone(),
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+            ),
+            (
+                k_other_shard.clone(),
+                crate::model::VersionedDocument {
+                    sequence: 104,
+                    document: Document {
+                        key: k_other_shard.clone(),
+                        vector: v_other_delta.clone(),
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+            ),
+        ]);
+        let cp2_ref = crate::checkpoint::save_vector_checkpoint_with_options(
+            blobs.as_ref(),
+            &shard_id,
+            &Snapshot {
+                cursor: 110,
+                schema: schema.clone(),
+                wal_floor: 0,
+                slot_cut: None,
+                manifest: Some(crate::model::ManifestRef {
+                    format_version: crate::checkpoint::TREE_MANIFEST_VERSION,
+                    generation: 1,
+                    indexed_through: 100,
+                    object: cp1_ref,
+                }),
+                wal: Vec::new(),
+            },
+            &d0_changed,
+            d0_upserts,
+            &page_budget,
+            Some(make_centroids()),
+            true,
+        )
+        .await
+        .unwrap()
+        .expect("delta hierarchical checkpoint");
+
+        let cp2_raw: Checkpoint = decode(&blobs.get(&cp2_ref).await.unwrap()).unwrap();
+        assert_eq!(cp2_raw.delta_segments.as_ref().unwrap().len(), 1);
+
+        let manifest_ref = crate::model::ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 2,
+            indexed_through: 110,
+            object: cp2_ref.clone(),
+        };
+
+        // Append newer WAL mutations overriding both a delta delete and a delta upsert.
+        let wal_batch = crate::model::WalBatch {
+            format_version: FORMAT_VERSION,
+            index: shard_id.clone(),
+            schema_version: schema.version,
+            request_id: "m1801-wal".into(),
+            mutations: vec![
+                Mutation::Upsert {
+                    document: Document {
+                        key: k_wal_overrides_delta_del.clone(),
+                        vector: v_wal_revived.clone(),
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+                Mutation::Upsert {
+                    document: Document {
+                        key: k_wal_overrides_delta_ups.clone(),
+                        vector: v_wal_final_ups.clone(),
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+            ],
+        };
+        let wal_payload = Bytes::from(serde_json::to_vec(&wal_batch).unwrap());
+        let wal_digest = crate::storage::checksum(&wal_payload);
+        let wal_obj = blobs
+            .put(
+                &format!("v1/tenants/{tenant}/indexes/{}/wal/111-112", shard_id.index),
+                wal_payload,
+            )
+            .await
+            .unwrap();
+        let snapshot = Snapshot {
+            cursor: 112,
+            schema: schema.clone(),
+            wal_floor: 0,
+            slot_cut: None,
+            manifest: Some(manifest_ref),
+            wal: vec![WalRef {
+                token: crate::model::CommitToken {
+                    first_sequence: 111,
+                    last_sequence: 112,
+                },
+                object: wal_obj,
+                request_id: "m1801-wal".into(),
+                digest: wal_digest,
+                slot: None,
+            }],
+        };
+
+        let ample_budget =
+            decoded_wal_batch_budget(16 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let (reps, res) = sample_shard_representatives_from_snapshot(
+            blobs.as_ref(),
+            &shard_id,
+            0,
+            &schema,
+            &snapshot,
+            Some(&v2_map),
+            &ample_budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.bytes(), vecs_retained_bytes(&reps));
+        drop(res);
+        assert_eq!(ample_budget.reserved_bytes(), 0);
+
+        let mut got_x: Vec<i32> = reps.iter().map(|v| v[0].round() as i32).collect();
+        got_x.sort();
+        // Expect: keep (1), delta replace (3), wal overrides delta del (6),
+        // wal overrides delta ups (9), delta insert (10).
+        // Must exclude: old replace (2), delta delete (4), old wal del (5),
+        // old wal ups (7), delta wal ups (8), other shard (99).
+        assert_eq!(got_x, vec![1, 3, 6, 9, 10]);
+
+        // Verify tight budget fails with Error::Capacity when delta decode exceeds budget.
+        let delta_seg = &cp2_raw.delta_segments.as_ref().unwrap()[0];
+        let delta_page_ref = &delta_seg.records_pages[0];
+        let delta_payload = blobs.get(delta_page_ref).await.unwrap();
+        let delta_stats = crate::checkpoint::packed_vectors::inspect_packed_records(
+            &delta_payload,
+            &shard_id,
+            &schema,
+            delta_seg.through,
+        )
+        .unwrap();
+        let delta_decode_bytes = crate::checkpoint::record_page_decode_workspace_bytes(
+            &delta_payload,
+            delta_stats.record_count,
+            schema.dimension,
+            Some(delta_stats.header_bytes),
+        );
+        let tight_budget =
+            decoded_wal_batch_budget(delta_decode_bytes / 2, Arc::new(Metrics::default())).unwrap();
+        let err = match load_delta_vectors_budgeted(
+            blobs.as_ref(),
+            &shard_id,
+            &schema,
+            0,
+            cp2_raw.delta_segments.as_deref().unwrap(),
+            Some(&v2_map),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &tight_budget,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected Error::Capacity when delta decode exceeds budget"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, Error::Capacity(_)), "got {err:?}");
+        assert_eq!(tight_budget.reserved_bytes(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m19_01_delta_tombstone_short_keys_reserve_vec_capacity_and_strings() {
+        let store = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+        let shard_id = IndexId {
+            tenant: "t".into(),
+            index: "i".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let key_count = 2049usize;
+        let mut keys = Vec::with_capacity(key_count);
+        for idx in 0..key_count {
+            let hi_idx = idx / 62;
+            let hi = if hi_idx < 26 {
+                char::from_u32(u32::from(b'a') + (hi_idx as u32)).unwrap()
+            } else {
+                char::from_u32(u32::from(b'A') + ((hi_idx - 26) as u32)).unwrap()
+            };
+            let lo_idx = idx % 62;
+            let lo = if lo_idx < 10 {
+                char::from_u32(u32::from(b'0') + (lo_idx as u32)).unwrap()
+            } else if lo_idx < 36 {
+                char::from_u32(u32::from(b'a') + ((lo_idx - 10) as u32)).unwrap()
+            } else {
+                char::from_u32(u32::from(b'A') + ((lo_idx - 36) as u32)).unwrap()
+            };
+            keys.push(format!("{hi}{lo}"));
+        }
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), key_count);
+        assert!(keys.iter().all(|k| k.len() == 2));
+
+        let payload_json = serde_json::json!({
+            "index": shard_id,
+            "segment": 0,
+            "base_through": 1,
+            "through": 2,
+            "keys": keys,
+        });
+        let tomb_bytes = Bytes::from(serde_json::to_vec(&payload_json).unwrap());
+        let actual_len = tomb_bytes.len() as u64;
+        // 2,049 2-char keys fit under ~10.4 KiB JSON, so 8x payload is smaller than Vec<String> cap=4096.
+        assert!(actual_len * 8 < 4096 * (size_of::<String>() as u64));
+
+        let tomb_ref = blobs
+            .put(
+                "v1/tenants/t/indexes/i/checkpoints/c1/l1-deltas/0/tombstones",
+                tomb_bytes,
+            )
+            .await
+            .unwrap();
+        let seg = crate::checkpoint::delta_segments::DeltaSegmentRef {
+            segment: 0,
+            base_through: 1,
+            through: 2,
+            records_pages: Vec::new(),
+            record_page_ranges: Vec::new(),
+            tombstones: Some(tomb_ref),
+            record_count: 0,
+            tombstone_count: key_count as u64,
+        };
+
+        let skip_all_deletes: BTreeSet<String> = keys.into_iter().collect();
+        let tight_budget =
+            decoded_wal_batch_budget(actual_len * 8, Arc::new(Metrics::default())).unwrap();
+        let err = match load_delta_vectors_budgeted(
+            blobs.as_ref(),
+            &shard_id,
+            &schema,
+            0,
+            std::slice::from_ref(&seg),
+            None,
+            &BTreeMap::new(),
+            &skip_all_deletes,
+            &tight_budget,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected Error::Capacity when tombstone Vec<String> exceeds budget"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, Error::Capacity(_)), "got {err:?}");
+        assert_eq!(tight_budget.reserved_bytes(), 0);
+
+        let ample_budget =
+            decoded_wal_batch_budget(16 * 1024 * 1024, Arc::new(Metrics::default())).unwrap();
+        let (delta_upserts, delta_deletes, delta_res) = load_delta_vectors_budgeted(
+            blobs.as_ref(),
+            &shard_id,
+            &schema,
+            0,
+            std::slice::from_ref(&seg),
+            None,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &ample_budget,
+        )
+        .await
+        .unwrap();
+        assert!(delta_upserts.is_empty());
+        assert_eq!(delta_deletes.len(), key_count);
+        assert_eq!(
+            delta_res.bytes(),
+            overlay_retained_bytes(&delta_upserts, &delta_deletes)
+        );
+        drop(delta_res);
+        assert_eq!(ample_budget.reserved_bytes(), 0);
     }
 }

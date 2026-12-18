@@ -1364,6 +1364,9 @@ mod tests {
             }],
             shard_buckets: vec!["tenant-pool-3".into()],
             shard_routing: Default::default(),
+            virtual_partition_map: None,
+            write_fence_epoch: 0,
+            last_committed_rebalance: None,
             schema: crate::model::IndexSchema {
                 version: crate::model::FORMAT_VERSION,
                 dimension: 4,
@@ -1621,6 +1624,9 @@ mod tests {
             }],
             shard_buckets: vec!["reload-pool-1".into()],
             shard_routing: Default::default(),
+            virtual_partition_map: None,
+            write_fence_epoch: 0,
+            last_committed_rebalance: None,
             schema: crate::model::IndexSchema {
                 version: crate::model::FORMAT_VERSION,
                 dimension: 4,

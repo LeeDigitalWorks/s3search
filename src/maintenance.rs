@@ -779,7 +779,7 @@ impl MaintenanceScheduler {
                 report.visited += 1;
                 self.retired = Some(index.id.clone());
                 report.attempted += 1;
-                let cleanup = match self
+                let cleanup_ready = match self
                     .bounded(
                         deadline,
                         context.engine.retired_worker_cycle_with_stop(
@@ -795,8 +795,9 @@ impl MaintenanceScheduler {
                         context
                             .engine
                             .observe_maintenance_item_success(MaintenanceKind::Retirement);
-                        cleanup
+                        cleanup.completed
                     }
+                    Some(Err(Error::Invalid(_) | Error::NotFound)) => true,
                     Some(Err(error)) => {
                         report.failed += 1;
                         crate::observability::emit_operational_log(
@@ -812,7 +813,7 @@ impl MaintenanceScheduler {
                         continue;
                     }
                 };
-                if !cleanup.completed {
+                if !cleanup_ready {
                     continue;
                 }
                 // Finish this resource before advancing to an independent

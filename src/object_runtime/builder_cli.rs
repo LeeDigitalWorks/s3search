@@ -9,7 +9,7 @@ use crate::{
     catalog::{Catalog, ObjectCatalog},
     checkpoint::{
         DEFAULT_GLOBAL_TREE_L0_CLUSTERS, DEFAULT_GLOBAL_TREE_MULTI_ASSIGN,
-        MAX_GLOBAL_READ_TREE_L0_CLUSTERS, build_and_publish_global_read_tree,
+        MAX_GLOBAL_READ_TREE_L0_CLUSTERS,
     },
     crypto::EnvelopeCodec,
     key_config::KeyProfile,
@@ -190,7 +190,7 @@ pub(super) async fn execute_build_global_tree(cmd: BuildGlobalTreeArgs) -> Resul
         .get_index(&cmd.tenant, &cmd.bucket, &cmd.index)
         .await
         .map_err(|err| Error::Invalid(format!("global tree target index lookup failed: {err}")))?;
-    let head = build_and_publish_global_read_tree(
+    let head = crate::checkpoint::build_and_publish_global_read_tree_with_partition_map(
         &store,
         metadata.as_ref(),
         &record.id.tenant,
@@ -199,6 +199,7 @@ pub(super) async fn execute_build_global_tree(cmd: BuildGlobalTreeArgs) -> Resul
         record.effective_shards(),
         cmd.l0_clusters,
         cmd.multi_assign,
+        record.virtual_partition_map.as_ref(),
     )
     .await?;
     Ok(serde_json::to_string_pretty(&head)?)

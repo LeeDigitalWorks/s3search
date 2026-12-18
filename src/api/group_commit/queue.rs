@@ -1,7 +1,7 @@
-use super::{Write, commit_mutations_fresh};
+use super::{Write, WriteError, commit_mutations_fresh};
 use crate::{
     Error,
-    api::{Api, ApiResult, Failure, fifo_put_trace, write_admission::WriteLane, write_rejection},
+    api::{Api, fifo_put_trace, write_admission::WriteLane},
     engine::{Engine, Principal},
     model::{IndexId, MAX_MUTATIONS},
 };
@@ -69,7 +69,7 @@ struct Entry {
     queued_at: Instant,
     collection_wait: Duration,
     expires: Instant,
-    complete: oneshot::Sender<ApiResult<()>>,
+    complete: oneshot::Sender<Result<(), WriteError>>,
     _slot: OwnedSemaphorePermit,
     _pod_bytes: OwnedSemaphorePermit,
     _index_bytes: OwnedSemaphorePermit,
@@ -104,24 +104,24 @@ impl Drop for Cancellation {
 
 struct Ticket {
     cancellation: Cancellation,
-    receipt: oneshot::Receiver<ApiResult<()>>,
+    receipt: oneshot::Receiver<Result<(), WriteError>>,
     queued_at: Instant,
     expires: Instant,
     start_publisher: bool,
 }
 
 impl Ticket {
-    async fn wait(mut self, engine: &Engine) -> ApiResult<()> {
+    async fn wait(mut self, engine: &Engine) -> Result<(), WriteError> {
         let result = match tokio::time::timeout_at(self.expires, &mut self.receipt).await {
             Ok(result) => result,
             Err(_) if self.cancellation.remove() => {
-                return Err(write_rejection(engine, "wait_timeout"));
+                return Err(WriteError::from_rejection(engine, "wait_timeout"));
             }
             // The publisher already took ownership. Keep waiting for durable
             // publication even when the queue admission deadline has passed.
             Err(_) => (&mut self.receipt).await,
         };
-        result.unwrap_or_else(|_| Err(Failure::from(Error::UnknownOutcome)))
+        result.unwrap_or_else(|_| Err(WriteError::from_error(Error::UnknownOutcome)))
     }
 }
 
@@ -190,21 +190,22 @@ impl GroupQueue {
         principal: &Principal,
         id: &IndexId,
         write: Write,
-    ) -> ApiResult<()> {
+    ) -> Result<(), WriteError> {
         if principal.tenant() != id.tenant {
-            return Err(Error::Unauthorized.into());
+            return Err(WriteError::from_error(Error::Unauthorized));
         }
         let bytes = match write.put_bytes {
             Some(bytes) => bytes,
-            None => s3v_format::json_encoded_len(&write.mutations)
-                .map_err(|_| Error::Invalid("cannot encode write mutations".into()))?,
+            None => s3v_format::json_encoded_len(&write.mutations).map_err(|_| {
+                WriteError::from_error(Error::Invalid("cannot encode write mutations".into()))
+            })?,
         };
         let trace = (fifo_put_trace::enabled() || crate::read_trace::enabled())
             .then(|| (write.id.clone(), Instant::now()));
         fifo_put_trace::mark("fifo_enqueue_started");
         let ticket = self
             .enqueue(&lane, write, bytes)
-            .map_err(|reason| write_rejection(&api.engine, reason))?;
+            .map_err(|reason| WriteError::from_rejection(&api.engine, reason))?;
         fifo_put_trace::mark_enqueued(ticket.queued_at.into_std());
         #[cfg(test)]
         if let Ok(pair) = super::ENQUEUED_PAIR.try_with(Arc::clone) {
@@ -225,13 +226,13 @@ impl GroupQueue {
             tokio::spawn(async move { publisher.run(lane, limits).await });
         }
         let result = ticket.wait(&api.engine).await;
-        if let (Some((request_id, started)), Err(failure)) = (trace, &result)
-            && should_emit_queue_trace(failure.status, &QUEUED_WRITE_FAILURE_LOG_COUNT)
+        if let (Some((request_id, started)), Err(err)) = (trace, &result)
+            && should_emit_queue_trace(err.failure.status, &QUEUED_WRITE_FAILURE_LOG_COUNT)
         {
             let line = serde_json::json!({
-                "event": "queued_write_failure",
+                "event": "queued_put_failure",
                 "request_id": request_id,
-                "status": failure.status,
+                "status": err.failure.status,
                 "unix_time_ms": crate::read_trace::unix_time_ms(),
                 "elapsed_us": started.elapsed().as_micros(),
             })
@@ -325,7 +326,7 @@ impl IndexQueue {
             let expired = pending.writes.pop_front().expect("expired queue head");
             let _ = expired
                 .complete
-                .send(Err(write_rejection(engine, "wait_timeout")));
+                .send(Err(WriteError::from_rejection(engine, "wait_timeout")));
         }
         let Some(first) = pending.writes.front() else {
             pending.publishing = false;
@@ -344,6 +345,7 @@ impl IndexQueue {
             let next_bytes = bytes + entry.bytes - 1;
             let next_mutations = mutations + entry.write.mutations.len();
             if entry.write.predecessor != first.write.predecessor
+                || entry.write.min_fence_epoch != first.write.min_fence_epoch
                 || entry.write.put_bytes.is_none()
                 || next_bytes > limits.bytes
                 || next_mutations > MAX_MUTATIONS
@@ -446,6 +448,7 @@ impl Publisher {
                     .collect();
                 self.commit_grouped(
                     group[0].write.predecessor.as_ref(),
+                    group[0].write.min_fence_epoch,
                     &id,
                     mutations,
                     &members,
@@ -455,6 +458,7 @@ impl Publisher {
             } else {
                 self.commit(
                     group[0].write.predecessor.as_ref(),
+                    group[0].write.min_fence_epoch,
                     &id,
                     mutations,
                     fresh_members,
@@ -480,7 +484,7 @@ impl Publisher {
             }
             // A definite validation or quota failure can be retried in order
             // as individual writes. An ambiguous write is never split.
-            if !matches!(&result, Err(error) if error.status == 400) {
+            if !matches!(&result, Err(err) if err.failure.status == 400) {
                 let published_members = if result.is_ok() { group.len() } else { 0 };
                 for entry in group {
                     let _ = entry.complete.send(result.clone());
@@ -501,6 +505,7 @@ impl Publisher {
             let (result, publication_scope_id) = self
                 .commit(
                     entry.write.predecessor.as_ref(),
+                    entry.write.min_fence_epoch,
                     &entry.write.id,
                     entry.write.mutations,
                     entry.write.fresh_server_id,
@@ -529,24 +534,34 @@ impl Publisher {
     async fn commit(
         &self,
         predecessor: Option<&crate::model::WriterToken>,
+        min_fence_epoch: Option<u64>,
         request_id: &str,
         mutations: Vec<crate::model::Mutation>,
         fresh_request: bool,
-    ) -> (ApiResult<()>, Option<u64>) {
-        self.commit_inner(predecessor, request_id, mutations, fresh_request, None)
-            .await
+    ) -> (Result<(), WriteError>, Option<u64>) {
+        self.commit_inner(
+            predecessor,
+            min_fence_epoch,
+            request_id,
+            mutations,
+            fresh_request,
+            None,
+        )
+        .await
     }
 
     async fn commit_grouped(
         &self,
         predecessor: Option<&crate::model::WriterToken>,
+        min_fence_epoch: Option<u64>,
         request_id: &str,
         mutations: Vec<crate::model::Mutation>,
         members: &[(&str, usize)],
         fresh_members: bool,
-    ) -> (ApiResult<()>, Option<u64>) {
+    ) -> (Result<(), WriteError>, Option<u64>) {
         self.commit_inner(
             predecessor,
+            min_fence_epoch,
             request_id,
             mutations,
             fresh_members,
@@ -558,11 +573,12 @@ impl Publisher {
     async fn commit_inner(
         &self,
         predecessor: Option<&crate::model::WriterToken>,
+        min_fence_epoch: Option<u64>,
         request_id: &str,
         mutations: Vec<crate::model::Mutation>,
         fresh_solo: bool,
         members: Option<(&[(&str, usize)], bool)>,
-    ) -> (ApiResult<()>, Option<u64>) {
+    ) -> (Result<(), WriteError>, Option<u64>) {
         let started = Instant::now();
         let (result, publication_scope_id) = match members {
             Some((members, fresh_members)) => {
@@ -570,6 +586,7 @@ impl Publisher {
                     &self.engine,
                     &self.owner,
                     predecessor,
+                    min_fence_epoch,
                     &self.principal,
                     &self.id,
                     request_id,
@@ -584,6 +601,7 @@ impl Publisher {
                     &self.engine,
                     &self.owner,
                     predecessor,
+                    min_fence_epoch,
                     &self.principal,
                     &self.id,
                     request_id,
@@ -631,9 +649,9 @@ fn publication_trace<'a>(
     encoded_bytes: usize,
     started: Instant,
     entries: impl IntoIterator<Item = (&'a str, Instant, Duration)>,
-    result: &ApiResult<()>,
+    result: &Result<(), WriteError>,
 ) {
-    let status = result.as_ref().err().map_or(200, |failure| failure.status);
+    let status = result.as_ref().err().map_or(200, |err| err.failure.status);
     if !should_emit_queue_trace(status, &PUBLICATION_TRACE_LOG_COUNT) {
         return;
     }
@@ -680,6 +698,8 @@ mod tests {
 
     fn write(id: usize, mutations: usize) -> Write {
         Write {
+            _rebalance_guard: None,
+            min_fence_epoch: None,
             _route_permit: None,
             predecessor: None,
             id: id.to_string(),
@@ -927,7 +947,12 @@ mod tests {
         assert_eq!(publisher.publish(group).await, 0);
         first.wait(&publisher.engine).await.unwrap();
         assert_eq!(
-            second.wait(&publisher.engine).await.unwrap_err().status,
+            second
+                .wait(&publisher.engine)
+                .await
+                .unwrap_err()
+                .failure
+                .status,
             400
         );
     }
@@ -1113,7 +1138,7 @@ mod tests {
         let waiter = queue.enqueue(&lane, write(2, 1), 100).unwrap();
         assert!(!waiter.start_publisher);
         queue.drain(expires).await.unwrap_err();
-        assert_eq!(waiter.wait(&engine).await.unwrap_err().status, 429);
+        assert_eq!(waiter.wait(&engine).await.unwrap_err().failure.status, 429);
         assert!(matches!(
             lane.queue.ready(queue.limits, &engine),
             Next::Idle

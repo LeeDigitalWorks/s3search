@@ -6935,11 +6935,18 @@ async fn conditional_fence_claim_recovers_after_partial_admission_before_finish_
     // a timeout/failure before finish_claim activates the local attempt.
     let before = runtime.load(&id).await.unwrap();
     let claim = ApiClaim::new(before.selected.control.allocation.clone());
-    runtime
-        .fenced_claims
-        .lock()
-        .await
-        .insert((id.clone(), "cf2__api".into(), 2, 0), claim.clone());
+    runtime.fenced_claims.lock().await.insert(
+        (
+            id.clone(),
+            "cf2__api".into(),
+            crate::WriterFenceEpochs {
+                cell: 2,
+                rebalance: 0,
+            },
+            0,
+        ),
+        claim.clone(),
+    );
     let admitted = runtime
         .admit_writer(before, "cf2__api", &claim)
         .await
@@ -6956,7 +6963,10 @@ async fn conditional_fence_claim_recovers_after_partial_admission_before_finish_
     assert!(runtime.fenced_claims.lock().await.contains_key(&(
         id.clone(),
         "cf2__api".into(),
-        2,
+        crate::WriterFenceEpochs {
+            cell: 2,
+            rebalance: 0,
+        },
         0
     )));
 
@@ -6987,7 +6997,15 @@ async fn conditional_fence_claim_recovers_after_partial_admission_before_finish_
     assert_eq!(peer_w2.epoch, 4);
 
     runtime.fenced_claims.lock().await.insert(
-        (id.clone(), "cf3__api".into(), 3, 0),
+        (
+            id.clone(),
+            "cf3__api".into(),
+            crate::WriterFenceEpochs {
+                cell: 3,
+                rebalance: 0,
+            },
+            0,
+        ),
         ApiClaim {
             predecessor: SlotAllocation::Vacant {},
             attempt_id: uuid::Uuid::new_v4().to_string(),
@@ -7009,7 +7027,15 @@ async fn conditional_fence_claim_recovers_after_partial_admission_before_finish_
         .unwrap();
     assert_eq!(peer_w3.epoch, 6);
     third_runtime.fenced_claims.lock().await.insert(
-        (id.clone(), "cf3__api".into(), 3, 0),
+        (
+            id.clone(),
+            "cf3__api".into(),
+            crate::WriterFenceEpochs {
+                cell: 3,
+                rebalance: 0,
+            },
+            0,
+        ),
         ApiClaim {
             predecessor: SlotAllocation::Vacant {},
             attempt_id: uuid::Uuid::new_v4().to_string(),
@@ -7029,7 +7055,10 @@ async fn conditional_fence_claim_recovers_after_partial_admission_before_finish_
             third_runtime.fenced_claims.lock().await.contains_key(&(
                 id.clone(),
                 "cf3__api".into(),
-                3,
+                crate::WriterFenceEpochs {
+                    cell: 3,
+                    rebalance: 0,
+                },
                 0
             )),
             "retry {retry} must retain rejected predecessor binding"
@@ -7048,7 +7077,15 @@ async fn conditional_fence_claim_recovers_after_partial_admission_before_finish_
         let mut claims = third_runtime.fenced_claims.lock().await;
         for epoch in 4..=(super::MAX_FENCED_CLAIMS_PER_INDEX as u64 + 2) {
             claims.insert(
-                (id.clone(), format!("cf{epoch}__api"), epoch, 0),
+                (
+                    id.clone(),
+                    format!("cf{epoch}__api"),
+                    crate::WriterFenceEpochs {
+                        cell: epoch,
+                        rebalance: 0,
+                    },
+                    0,
+                ),
                 ApiClaim::new(SlotAllocation::Vacant {}),
             );
         }
@@ -7069,7 +7106,10 @@ async fn conditional_fence_claim_recovers_after_partial_admission_before_finish_
     assert!(third_runtime.fenced_claims.lock().await.contains_key(&(
         id.clone(),
         "cf3__api".into(),
-        3,
+        crate::WriterFenceEpochs {
+            cell: 3,
+            rebalance: 0,
+        },
         0
     )));
     let durable_still = other_runtime.load(&id).await.unwrap();
@@ -7507,5 +7547,94 @@ async fn returning_lease_holder_mints_new_fence_blocking_paused_stale_admit() {
         &final_loaded.selected.control.allocation,
         SlotAllocation::Allocated { writer }
             if writer.owner == "cf1__writer-b" && writer.epoch == tok_b2.epoch
+    ));
+}
+
+#[tokio::test]
+async fn unscoped_claim_and_transfer_and_unplaced_lease_preserve_durable_fences() {
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let rt_a = crate::ObjectMetadata::new(store.clone(), "fence-preserve", None).unwrap();
+    let rt_b = crate::ObjectMetadata::new(store, "fence-preserve", None).unwrap();
+    let id = IndexId {
+        tenant: "t".into(),
+        index: "idx".into(),
+    };
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 2,
+        metric: Metric::Euclidean,
+    };
+    rt_a.create_index(&id, &schema).await.unwrap();
+
+    // Advance durable rebalance fence to 3 and cell fence to 2.
+    let cf2_rf0 = crate::format_scoped_writer_owner("writer-a", Some(2), None).unwrap();
+    let _t0 = rt_a
+        .claim_writer_for_fence_epoch(&id, &cf2_rf0, 2)
+        .await
+        .unwrap();
+    let t_fenced = rt_a
+        .fence_rebalance_epoch(&id, "writer-a", 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::parse_writer_fence_epochs(&t_fenced.owner),
+        crate::WriterFenceEpochs {
+            cell: 2,
+            rebalance: 3,
+        }
+    );
+
+    // Ordinary unscoped claim_writer, ensure_api_writer, and transfer_writer must fail closed.
+    assert!(matches!(
+        rt_b.claim_writer(&id, "unscoped-claimer").await,
+        Err(CommitError::Fenced)
+    ));
+    assert!(matches!(
+        rt_b.ensure_api_writer(&id, "unscoped-api").await,
+        Err(CommitError::Fenced)
+    ));
+    assert!(matches!(
+        rt_b.writer_transfer(&id, &t_fenced, "unscoped-transfer")
+            .unwrap()
+            .execute()
+            .await,
+        Err(CommitError::Fenced)
+    ));
+
+    // Unplaced lease takeover (`cell_epoch = None`) preserves both durable epochs (cell=2, rebal=3).
+    let lease = rt_b
+        .acquire_writer_lease(
+            &id,
+            "lease-holder",
+            "http://127.0.0.1:9000",
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+    let lease_tok = rt_b
+        .claim_writer_for_lease_preserve_fences(&id, None, &lease.owner, lease.epoch)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::parse_writer_fence_epochs(&lease_tok.owner),
+        crate::WriterFenceEpochs {
+            cell: 2,
+            rebalance: 3,
+        }
+    );
+
+    // Stale lower rebalance generation (cell=2, rebal=1) remains fenced after lease takeover.
+    let stale_owner = crate::format_scoped_writer_owner("stale", Some(2), Some(1)).unwrap();
+    assert!(matches!(
+        rt_a.claim_writer_for_fence_epochs(
+            &id,
+            &stale_owner,
+            crate::WriterFenceEpochs {
+                cell: 2,
+                rebalance: 1,
+            },
+        )
+        .await,
+        Err(CommitError::Fenced)
     ));
 }

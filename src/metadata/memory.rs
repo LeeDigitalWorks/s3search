@@ -1165,6 +1165,36 @@ impl Metadata for MemoryMetadata {
         states.insert((id).clone(), candidate);
         Ok(writer)
     }
+    async fn claim_writer_for_fence_epochs(
+        &self,
+        id: &IndexId,
+        owner: &str,
+        required: s3v_commit::WriterFenceEpochs,
+    ) -> Result<WriterToken> {
+        s3v_commit::index(id)?;
+        s3v_commit::identifier(owner)?;
+        let mut states = self.state.lock().await;
+        let mut candidate = states
+            .get(id)
+            .ok_or(Error::NotFound)
+            .and_then(|s| {
+                s.check_encryption(self.encryption_required)?;
+                Ok(s)
+            })?
+            .clone();
+        let state = &mut candidate;
+        state.ensure_open()?;
+        if self.quota_policy.is_some() && !state.quota_enrolled() {
+            return Err(Error::Invalid(
+                "existing tenant requires complete offline quota migration".into(),
+            ));
+        }
+        let writer = state.claim_writer_for_fence_epochs(id, owner, required)?;
+        self.publish_candidate(id, &mut candidate, HistoryClass::Main)
+            .await?;
+        states.insert((id).clone(), candidate);
+        Ok(writer)
+    }
     async fn claim_writer_for_fence_epoch(
         &self,
         id: &IndexId,
@@ -1190,6 +1220,35 @@ impl Metadata for MemoryMetadata {
             ));
         }
         let writer = state.claim_writer_for_fence_epoch(id, owner, fence_epoch)?;
+        self.publish_candidate(id, &mut candidate, HistoryClass::Main)
+            .await?;
+        states.insert((id).clone(), candidate);
+        Ok(writer)
+    }
+    async fn fence_rebalance_epoch(
+        &self,
+        id: &IndexId,
+        base_owner: &str,
+        rebalance_epoch: u64,
+    ) -> Result<WriterToken> {
+        s3v_commit::index(id)?;
+        let mut states = self.state.lock().await;
+        let mut candidate = states
+            .get(id)
+            .ok_or(Error::NotFound)
+            .and_then(|s| {
+                s.check_encryption(self.encryption_required)?;
+                Ok(s)
+            })?
+            .clone();
+        let state = &mut candidate;
+        state.ensure_open()?;
+        if self.quota_policy.is_some() && !state.quota_enrolled() {
+            return Err(Error::Invalid(
+                "existing tenant requires complete offline quota migration".into(),
+            ));
+        }
+        let writer = state.fence_rebalance_epoch(id, base_owner, rebalance_epoch)?;
         self.publish_candidate(id, &mut candidate, HistoryClass::Main)
             .await?;
         states.insert((id).clone(), candidate);

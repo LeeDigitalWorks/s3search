@@ -379,8 +379,8 @@ impl Api {
         keys: &[String],
         stage: &mut VectorReadStage,
     ) -> crate::Result<BTreeMap<String, crate::model::VersionedDocument>> {
-        if record.is_sharded() {
-            super::sharded::get_vectors_sharded(&self.engine, principal, record, keys, stage).await
+        if record.uses_sharded_routing() {
+            super::sharded::get_vectors_sharded(self, principal, record, keys, stage).await
         } else {
             let snapshot = self
                 .engine
@@ -405,7 +405,7 @@ impl Api {
         BTreeMap<String, crate::model::VersionedDocument>,
         u64,
     )> {
-        if record.is_sharded() {
+        if record.uses_sharded_routing() {
             s3v_query::snapshot::with_skip_matched_records(
                 skip_matched_records,
                 super::sharded::query_vectors_sharded(
@@ -571,7 +571,7 @@ impl Api {
         super::fifo_put_trace::mark("catalog_resolved");
         let (write_id, fresh_server_id) =
             write_request_identity(&record.id, operation, caller_token, request_id);
-        if record.is_sharded() {
+        if record.uses_sharded_routing() {
             let (written_bytes, written_vectors) = super::sharded::write_mutations_sharded(
                 self,
                 principal,
@@ -581,7 +581,8 @@ impl Api {
                 fresh_server_id,
                 true,
             )
-            .await?;
+            .await
+            .map_err(|err| err.failure)?;
             self.record_usage(UsageEvent {
                 event_id: deterministic_event_id(
                     &format!("{}:{}:{}", record.id.tenant, record.id.index, write_id),
@@ -704,7 +705,7 @@ impl Api {
         let record = self.write_index(tenant, &bucket, &name).await?;
         let (write_id, fresh_server_id) =
             write_request_identity(&record.id, operation, caller_token, request_id);
-        if record.is_sharded() {
+        if record.uses_sharded_routing() {
             let delete_mutations = keys
                 .into_iter()
                 .map(|key| Mutation::Delete { key })
@@ -718,7 +719,8 @@ impl Api {
                 fresh_server_id,
                 false,
             )
-            .await?;
+            .await
+            .map_err(|err| err.failure)?;
             self.record_usage(UsageEvent {
                 event_id: deterministic_event_id(
                     &format!("{}:{}:{}", record.id.tenant, record.id.index, write_id),
@@ -1319,7 +1321,7 @@ impl Api {
                 || payload.d != data
                 || payload.m != meta
                 || payload.r != max_results
-                || payload.sharded != record.is_sharded()
+                || payload.sharded != record.uses_sharded_routing()
                 || payload.segment_count != segment_count
                 || payload.segment_index != segment_index
             {
@@ -1433,7 +1435,7 @@ impl Api {
         let expires_ms = self
             .now_ms()
             .saturating_add(u64::try_from(PAGE_TTL.as_millis()).unwrap_or(u64::MAX));
-        if record.is_sharded() {
+        if record.uses_sharded_routing() {
             let response = self
                 .sharded_vector_page(
                     principal,
@@ -1491,7 +1493,7 @@ impl Api {
             query::validate_key(after_key)?;
         }
         let (matched, has_more) = super::sharded::list_vectors_sharded(
-            &self.engine,
+            self,
             principal,
             record,
             after_key,
@@ -1563,22 +1565,20 @@ impl Api {
                     .saturating_mul(count as usize)
                     .clamp(max_results + 1, 512);
                 let mut scan_cursor = cursor.to_owned();
-                let mut collected = Vec::with_capacity(max_results + 1);
+                let mut collected = query::snapshot::MaterializedVectorPage::empty();
                 loop {
-                    let batch = self
+                    let mut batch = self
                         .engine
                         .read_vector_page(principal, id, cut, &scan_cursor, batch_limit)
                         .await?;
                     let batch_len = batch.len();
                     let next_cursor = batch.last().map(|r| r.document.key.clone());
-                    for record in batch {
-                        if key_in_segment(&record.document.key, count, index) {
-                            collected.push(record);
-                            if collected.len() > max_results {
-                                break;
-                            }
-                        }
-                    }
+                    let remaining = (max_results + 1).saturating_sub(collected.len());
+                    batch.filter_and_truncate(
+                        |record| key_in_segment(&record.document.key, count, index),
+                        remaining,
+                    );
+                    collected.merge_sorted(batch, max_results + 1);
                     if collected.len() > max_results || batch_len < batch_limit {
                         break;
                     }

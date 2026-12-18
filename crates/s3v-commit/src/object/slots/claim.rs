@@ -17,6 +17,23 @@ fn retry_full_jitter_backoff(attempt: usize, max_shift: usize) -> Duration {
     s3v_proto::jitter::full_jitter_duration(retry_backoff_cap(attempt, max_shift))
 }
 
+enum FenceClaimTarget<'a> {
+    Explicit {
+        owner: &'a str,
+        required: crate::WriterFenceEpochs,
+        lease_auth: Option<(&'a str, u64)>,
+    },
+    LeasePreserveRebalance {
+        lease_owner: &'a str,
+        cell_epoch: Option<u64>,
+        lease_epoch: u64,
+    },
+    RebalancePreserveCell {
+        base_owner: &'a str,
+        rebalance_epoch: u64,
+    },
+}
+
 impl SlotRuntime {
     pub(super) async fn prepare_slot_data(
         &self,
@@ -724,23 +741,117 @@ impl SlotRuntime {
         .map_err(|_| CommitError::UnknownOutcome)?
     }
 
-    /// Claim ownership for an authoritative placement `fence_epoch`, failing closed if durable
-    /// metadata already records a strictly newer placement generation, and preserving attempt
-    /// identity per `(index, owner, fence_epoch)` across partial admission so interrupted claims
-    /// resume safely even under intervening stale requests or lower-generation advances.
+    /// Claim ownership for authoritative independent `(cell, rebalance)` fence epochs, failing
+    /// closed if durable metadata already records a strictly newer generation in either dimension,
+    /// and preserving attempt identity across partial admission so interrupted claims resume safely.
+    pub(in super::super) async fn claim_writer_for_fence_epochs(
+        &self,
+        id: &IndexId,
+        owner: &str,
+        required: crate::WriterFenceEpochs,
+    ) -> Result<WriterToken> {
+        crate::index(id)?;
+        crate::identifier(owner)?;
+        if !required.is_fenced() || crate::parse_writer_fence_epochs(owner) != required {
+            return Err(CommitError::Invalid(
+                "fenced writer owner must encode matching fence epochs".into(),
+            ));
+        }
+        if let Some((writer, _)) = self.reusable_writer(id, owner).await?
+            && !required.regresses_below(crate::parse_writer_fence_epochs(&writer.owner))
+        {
+            return Ok(writer);
+        }
+        self.claim_writer_for_fence_inner(
+            id,
+            FenceClaimTarget::Explicit {
+                owner,
+                required,
+                lease_auth: None,
+            },
+        )
+        .await
+    }
+
     pub(in super::super) async fn claim_writer_for_fence_epoch(
         &self,
         id: &IndexId,
         owner: &str,
         fence_epoch: u64,
     ) -> Result<WriterToken> {
-        self.claim_writer_for_fence_epoch_inner(id, owner, fence_epoch, None)
-            .await
+        if fence_epoch == 0 {
+            return Err(CommitError::Invalid(
+                "fenced writer owner must encode positive fence_epoch".into(),
+            ));
+        }
+        self.claim_writer_for_fence_epochs(
+            id,
+            owner,
+            crate::WriterFenceEpochs {
+                cell: fence_epoch,
+                rebalance: 0,
+            },
+        )
+        .await
+    }
+
+    /// Advance the durable writer fence epoch for virtual-partition rebalance coordination while
+    /// preserving any active cell-placement fence generation under tenure.
+    pub(in super::super) async fn fence_rebalance_epoch(
+        &self,
+        id: &IndexId,
+        base_owner: &str,
+        rebalance_epoch: u64,
+    ) -> Result<WriterToken> {
+        crate::index(id)?;
+        crate::validate_base_writer_owner(base_owner)?;
+        if rebalance_epoch == 0 {
+            return Err(CommitError::Invalid(
+                "rebalance fence epoch must be positive".into(),
+            ));
+        }
+        self.claim_writer_for_fence_inner(
+            id,
+            FenceClaimTarget::RebalancePreserveCell {
+                base_owner,
+                rebalance_epoch,
+            },
+        )
+        .await
+    }
+
+    /// Claim ownership for an active non-expired [`WriterLease`], enforcing optional
+    /// placement `cell_epoch` while preserving all durable `(cell, rebalance)` fence epochs.
+    pub(in super::super) async fn claim_writer_for_lease_preserve_fences(
+        &self,
+        id: &IndexId,
+        cell_epoch: Option<u64>,
+        lease_owner: &str,
+        lease_epoch: u64,
+    ) -> Result<WriterToken> {
+        crate::index(id)?;
+        crate::validate_base_writer_owner(lease_owner)?;
+        if let Some(0) = cell_epoch {
+            return Err(CommitError::Invalid(
+                "cell placement fence epoch must be positive".into(),
+            ));
+        }
+        if lease_epoch == 0 {
+            return Err(CommitError::Fenced);
+        }
+        self.claim_writer_for_fence_inner(
+            id,
+            FenceClaimTarget::LeasePreserveRebalance {
+                lease_owner,
+                cell_epoch,
+                lease_epoch,
+            },
+        )
+        .await
     }
 
     /// Claim ownership within the active placement `fence_epoch` on behalf of the holder of an
-    /// active non-expired [`WriterLease`], deriving the scoped writer identity from `lease_owner`
-    /// and binding takeover authorization to both the observed predecessor and durable lease tenure.
+    /// active non-expired [`WriterLease`], preserving any active durable rebalance fence generation.
     pub(in super::super) async fn claim_writer_for_lease_fence(
         &self,
         id: &IndexId,
@@ -748,18 +859,13 @@ impl SlotRuntime {
         lease_owner: &str,
         lease_epoch: u64,
     ) -> Result<WriterToken> {
-        crate::validate_base_writer_owner(lease_owner)?;
-        if lease_epoch == 0 {
-            return Err(CommitError::Fenced);
+        if fence_epoch == 0 {
+            return Err(CommitError::Invalid(
+                "cell placement fence epoch must be positive".into(),
+            ));
         }
-        let scoped_owner = crate::format_cell_fence_owner(lease_owner, fence_epoch)?;
-        self.claim_writer_for_fence_epoch_inner(
-            id,
-            &scoped_owner,
-            fence_epoch,
-            Some((lease_owner, lease_epoch)),
-        )
-        .await
+        self.claim_writer_for_lease_preserve_fences(id, Some(fence_epoch), lease_owner, lease_epoch)
+            .await
     }
 
     async fn verify_active_lease(
@@ -784,16 +890,16 @@ impl SlotRuntime {
     }
 
     pub(super) fn ensure_fenced_claim_capacity(
-        claims: &mut BTreeMap<(IndexId, String, u64, u64), ApiClaim>,
+        claims: &mut BTreeMap<(IndexId, String, crate::WriterFenceEpochs, u64), ApiClaim>,
         id: &IndexId,
-        durable_fence_epoch: u64,
+        durable: crate::WriterFenceEpochs,
         durable_attempt_id: Option<&str>,
     ) -> Result<()> {
-        let obsolete: Vec<(IndexId, String, u64, u64)> = claims
+        let obsolete: Vec<(IndexId, String, crate::WriterFenceEpochs, u64)> = claims
             .iter()
-            .filter(|((idx, _, epoch, _), claim)| {
+            .filter(|((idx, _, epochs, _), claim)| {
                 idx == id
-                    && *epoch < durable_fence_epoch
+                    && epochs.regresses_below(durable)
                     && durable_attempt_id != Some(claim.attempt_id.as_str())
             })
             .map(|(key, _)| key.clone())
@@ -809,50 +915,126 @@ impl SlotRuntime {
         Ok(())
     }
 
-    async fn claim_writer_for_fence_epoch_inner(
+    fn durable_fence_epochs_and_attempt(
+        before: &Loaded,
+    ) -> (crate::WriterFenceEpochs, Option<&str>) {
+        match &before.selected.control.allocation {
+            SlotAllocation::Vacant {} => (crate::WriterFenceEpochs::default(), None),
+            SlotAllocation::Allocated { writer }
+                if before.state.writer.is_none()
+                    && before.state.claims == 0
+                    && writer.epoch >= 1
+                    && writer.owner == "index_initializer" =>
+            {
+                (
+                    crate::WriterFenceEpochs::default(),
+                    Some(writer.attempt_id.as_str()),
+                )
+            }
+            SlotAllocation::Allocated { writer } => (
+                crate::parse_writer_fence_epochs(&writer.owner),
+                Some(writer.attempt_id.as_str()),
+            ),
+        }
+    }
+
+    async fn claim_writer_for_fence_inner(
         &self,
         id: &IndexId,
-        owner: &str,
-        fence_epoch: u64,
-        lease_auth: Option<(&str, u64)>,
+        target: FenceClaimTarget<'_>,
     ) -> Result<WriterToken> {
-        crate::index(id)?;
-        crate::identifier(owner)?;
-        if fence_epoch == 0 || crate::parse_cell_fence_epoch(owner) != Some(fence_epoch) {
-            return Err(CommitError::Invalid(
-                "fenced writer owner must encode positive fence_epoch".into(),
-            ));
-        }
-        if lease_auth.is_none()
-            && let Some((writer, _)) = self.reusable_writer(id, owner).await?
-        {
-            return Ok(writer);
-        }
         let guard = self.tenure(id).await;
         tokio::time::timeout(Duration::from_secs(30), async {
             if self.collapsed_direct_wal {
                 self.flush_collapsed_tail_guarded(id, &guard).await?;
             }
-            // Load durable slot control FIRST so `claim.predecessor` is fixed before checking
-            // lease tenure, preventing a paused stale-lease check from binding to a successor.
+            // Load durable slot control FIRST so `claim.predecessor` and durable epochs are fixed
+            // before checking lease tenure, preventing paused checks from binding to a successor.
             let before = self.load(id).await?;
             if before.state.resource_retirement.is_some() {
                 self.clear_closed_runtime(id, &guard).await;
             }
             before.state.ensure_open()?;
+
+            let allocation = &before.selected.control.allocation;
+            let (durable, durable_attempt_id) = Self::durable_fence_epochs_and_attempt(&before);
+
+            let (owner, required, lease_auth): (std::borrow::Cow<'_, str>, _, _) = match target {
+                FenceClaimTarget::Explicit {
+                    owner,
+                    required,
+                    lease_auth,
+                } => (std::borrow::Cow::Borrowed(owner), required, lease_auth),
+                FenceClaimTarget::RebalancePreserveCell {
+                    base_owner,
+                    rebalance_epoch,
+                } => {
+                    let required = crate::WriterFenceEpochs {
+                        cell: durable.cell,
+                        rebalance: rebalance_epoch,
+                    };
+                    let scoped = crate::format_scoped_writer_owner(
+                        base_owner,
+                        (durable.cell > 0).then_some(durable.cell),
+                        Some(rebalance_epoch),
+                    )?;
+                    (std::borrow::Cow::Owned(scoped), required, None)
+                }
+                FenceClaimTarget::LeasePreserveRebalance {
+                    lease_owner,
+                    cell_epoch,
+                    lease_epoch,
+                } => match cell_epoch {
+                    Some(cell_epoch) => {
+                        let required = crate::WriterFenceEpochs {
+                            cell: cell_epoch,
+                            rebalance: durable.rebalance,
+                        };
+                        let scoped = crate::format_scoped_writer_owner(
+                            lease_owner,
+                            Some(cell_epoch),
+                            (durable.rebalance > 0).then_some(durable.rebalance),
+                        )?;
+                        (
+                            std::borrow::Cow::Owned(scoped),
+                            required,
+                            Some((lease_owner, lease_epoch)),
+                        )
+                    }
+                    None => {
+                        let required = durable;
+                        let scoped = if durable.is_fenced() {
+                            std::borrow::Cow::Owned(crate::format_scoped_writer_owner(
+                                lease_owner,
+                                (durable.cell > 0).then_some(durable.cell),
+                                (durable.rebalance > 0).then_some(durable.rebalance),
+                            )?)
+                        } else {
+                            std::borrow::Cow::Borrowed(lease_owner)
+                        };
+                        (scoped, required, Some((lease_owner, lease_epoch)))
+                    }
+                },
+            };
+
             if let Some((lease_owner, lease_epoch)) = lease_auth {
                 self.verify_active_lease(id, lease_owner, lease_epoch)
                     .await?;
             }
             if lease_auth.is_none()
-                && let Some((writer, _)) = self.reusable_writer(id, owner).await?
+                && let Some((writer, _)) = self.reusable_writer(id, &owner).await?
+                && !required.regresses_below(crate::parse_writer_fence_epochs(&writer.owner))
             {
                 return Ok(writer);
             }
 
-            let allocation = &before.selected.control.allocation;
             let lease_epoch_key = lease_auth.map_or(0, |(_, epoch)| epoch);
-            let claim_key = (id.clone(), owner.to_owned(), fence_epoch, lease_epoch_key);
+            let claim_key = (
+                id.clone(),
+                owner.as_ref().to_owned(),
+                required,
+                lease_epoch_key,
+            );
 
             // Recover an in-flight admission from this runtime that succeeded durably before
             // `finish_claim` could publish the active attempt locally.
@@ -860,48 +1042,33 @@ impl SlotRuntime {
             if let Some(saved) = &saved
                 && let SlotAllocation::Allocated { writer } = allocation
                 && writer.attempt_id == saved.attempt_id
-                && writer.owner == owner
+                && writer.owner == owner.as_ref()
             {
                 let claimed = Self::resume_admission(&before, writer);
                 let token = self.finish_claim(id, &claimed).await?;
                 self.fenced_claims
                     .lock()
                     .await
-                    .retain(|(idx, _, epoch, le), _| {
-                        !(idx == id && (*epoch, *le) <= (fence_epoch, lease_epoch_key))
+                    .retain(|(idx, _, epochs, le), _| {
+                        !(idx == id && !required.regresses_below(*epochs) && *le <= lease_epoch_key)
                     });
                 return Ok(token);
             }
 
-            let (durable_fence_epoch, durable_attempt_id) = match allocation {
-                SlotAllocation::Vacant {} => (0, None),
-                SlotAllocation::Allocated { writer }
-                    if before.state.writer.is_none()
-                        && before.state.claims == 0
-                        && writer.epoch >= 1
-                        && writer.owner == "index_initializer" =>
-                {
-                    (0, Some(writer.attempt_id.as_str()))
-                }
-                SlotAllocation::Allocated { writer } => (
-                    crate::parse_cell_fence_epoch(&writer.owner).unwrap_or(0),
-                    Some(writer.attempt_id.as_str()),
-                ),
-            };
-            if durable_fence_epoch > fence_epoch {
+            if required.regresses_below(durable) {
                 self.fenced_claims.lock().await.remove(&claim_key);
                 return Err(CommitError::Fenced);
             }
-            if durable_fence_epoch == fence_epoch && lease_auth.is_none() {
+            if required == durable && lease_auth.is_none() {
                 let lost_same_owner_attempt = self
                     .active_attempts
                     .lock()
                     .await
                     .get(id)
-                    .is_some_and(|local| local.owner == owner);
+                    .is_some_and(|local| local.owner == owner.as_ref());
                 let different_owner_holds_slot = matches!(
                     allocation,
-                    SlotAllocation::Allocated { writer } if writer.owner != owner
+                    SlotAllocation::Allocated { writer } if writer.owner != owner.as_ref()
                 );
                 if lost_same_owner_attempt || different_owner_holds_slot {
                     self.fenced_claims.lock().await.remove(&claim_key);
@@ -914,7 +1081,7 @@ impl SlotRuntime {
                 if let Some(existing) = claims.get(&claim_key).cloned() {
                     if &existing.predecessor == allocation {
                         existing
-                    } else if durable_fence_epoch < fence_epoch || lease_auth.is_some() {
+                    } else if durable != required || lease_auth.is_some() {
                         // Prior predecessor advanced within an older generation or superseded by
                         // an authorized lease takeover: rebind the claim to the current control state.
                         let refreshed = ApiClaim::new(allocation.clone());
@@ -929,7 +1096,7 @@ impl SlotRuntime {
                     Self::ensure_fenced_claim_capacity(
                         &mut claims,
                         id,
-                        durable_fence_epoch,
+                        durable,
                         durable_attempt_id,
                     )?;
                     let fresh = ApiClaim::new(allocation.clone());
@@ -938,14 +1105,14 @@ impl SlotRuntime {
                 }
             };
             let admitted = self
-                .admit_writer_checked(before, owner, &claim, lease_auth)
+                .admit_writer_checked(before, owner.as_ref(), &claim, lease_auth)
                 .await?;
             let token = self.finish_claim(id, &admitted).await?;
             self.fenced_claims
                 .lock()
                 .await
-                .retain(|(idx, _, epoch, le), _| {
-                    !(idx == id && (*epoch, *le) <= (fence_epoch, lease_epoch_key))
+                .retain(|(idx, _, epochs, le), _| {
+                    !(idx == id && !required.regresses_below(*epochs) && *le <= lease_epoch_key)
                 });
             Ok(token)
         })
@@ -1084,6 +1251,12 @@ impl SlotRuntime {
             {
                 return Err(CommitError::Fenced);
             }
+            if !initializing {
+                let durable = crate::parse_writer_fence_epochs(&writer.owner);
+                if crate::parse_writer_fence_epochs(successor).regresses_below(durable) {
+                    return Err(CommitError::Fenced);
+                }
+            }
             let claim = ApiClaim {
                 predecessor: allocation.clone(),
                 attempt_id: attempt_id.to_string(),
@@ -1132,6 +1305,10 @@ impl SlotRuntime {
             self.clear_closed_runtime(id, guard).await;
         }
         before.state.ensure_open()?;
+        let (durable, _) = Self::durable_fence_epochs_and_attempt(&before);
+        if crate::parse_writer_fence_epochs(owner).regresses_below(durable) {
+            return Err(CommitError::Fenced);
+        }
         let allocation = &before.selected.control.allocation;
         let claim = if api {
             if self.active_attempts.lock().await.contains_key(id)

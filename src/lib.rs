@@ -4,6 +4,7 @@ extern crate self as s3search;
 pub mod admission;
 pub mod api;
 pub use api::auth;
+pub use api::rebalance;
 pub use api::{
     CachedTenantResolver, LookupError, LookupResult, PlacementAssignment, PlacementSnapshot,
     PlacementSource, PlacementUpdate, RouteAuthority, TenantContext, TenantDirectoryCursor,

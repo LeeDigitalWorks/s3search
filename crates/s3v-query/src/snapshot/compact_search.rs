@@ -1250,14 +1250,17 @@ pub(super) async fn search_centroid_pages_overlay(
     mut timing: Option<&mut MaterializationTiming>,
 ) -> Result<(Vec<crate::SearchHit>, Arc<Records>)> {
     let overlay = overlay.into();
-    let overlay_eligible = match request.filter {
-        Some(filter) => overlay
-            .records
-            .values()
-            .filter(|record| s3v_filter::matches(filter, &record.document.metadata))
-            .count(),
-        None => overlay.records.len(),
-    };
+    let ownership = super::prepared_query::current_shard_key_ownership();
+    let overlay_eligible = overlay
+        .records
+        .iter()
+        .filter(|(doc_key, record)| {
+            ownership.as_ref().is_none_or(|o| o.owns_key(doc_key))
+                && request
+                    .filter
+                    .is_none_or(|f| s3v_filter::matches(f, &record.document.metadata))
+        })
+        .count();
     let schema = Arc::new(key.schema.clone());
     let vector: Arc<[f32]> = request.vector.into();
     let filter = request.filter.cloned().map(Arc::new);
@@ -1349,46 +1352,49 @@ pub(super) async fn search_centroid_pages_overlay(
             #[cfg(test)]
             let mut scoring_gate = cache.centroid_scoring_gate.clone();
             let worker_fetched = std::mem::take(&mut fetched);
+            let ownership_worker = ownership.clone();
             let (reply, receive) = tokio::sync::oneshot::channel();
             let worker = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let mut scores = scores;
-                let mut worker_fetched = worker_fetched;
-                let result = (|| {
-                    let mut counts = Vec::with_capacity(worker_fetched.len());
-                    for (last, page) in worker_fetched.drain(..) {
-                        let page = RetainedCentroidPage::new(page, &scratch)?;
-                        #[cfg(test)]
-                        if let Some(gate) = scoring_gate.take() {
-                            gate.wait();
+                super::prepared_query::with_shard_key_ownership_sync(ownership_worker, || {
+                    let _permit = permit;
+                    let mut scores = scores;
+                    let mut worker_fetched = worker_fetched;
+                    let result = (|| {
+                        let mut counts = Vec::with_capacity(worker_fetched.len());
+                        for (last, page) in worker_fetched.drain(..) {
+                            let page = RetainedCentroidPage::new(page, &scratch)?;
+                            #[cfg(test)]
+                            if let Some(gate) = scoring_gate.take() {
+                                gate.wait();
+                            }
+                            scores.verify_identities(&page, &scratch)?;
+                            let (count, ranked) = crate::rank_prevalidated_centroid_page(
+                                &schema,
+                                &page.records,
+                                page.precomputed_norms(&schema),
+                                &overlay_ref.changed,
+                                &vector,
+                                top_k,
+                                filter.as_deref(),
+                            )?;
+                            scores.merge(ranked, top_k);
+                            counts.push((last, count));
                         }
-                        scores.verify_identities(&page, &scratch)?;
-                        let (count, ranked) = crate::rank_prevalidated_centroid_page(
-                            &schema,
-                            &page.records,
-                            page.precomputed_norms(&schema),
-                            &overlay_ref.changed,
-                            &vector,
-                            top_k,
-                            filter.as_deref(),
-                        )?;
-                        scores.merge(ranked, top_k);
-                        counts.push((last, count));
+                        Ok::<_, Error>(counts)
+                    })();
+                    // A cancelled or failing waiter owns `scores` exclusively here;
+                    // ensure its pages and identity scratch drop before releasing CPU.
+                    match result {
+                        Ok(counts) => {
+                            let _ = reply.send(Ok((scores, worker_fetched, counts)));
+                        }
+                        Err(err) => {
+                            drop(worker_fetched);
+                            drop(scores);
+                            let _ = reply.send(Err(err));
+                        }
                     }
-                    Ok::<_, Error>(counts)
-                })();
-                // A cancelled or failing waiter owns `scores` exclusively here;
-                // ensure its pages and identity scratch drop before releasing CPU.
-                match result {
-                    Ok(counts) => {
-                        let _ = reply.send(Ok((scores, worker_fetched, counts)));
-                    }
-                    Err(err) => {
-                        drop(worker_fetched);
-                        drop(scores);
-                        let _ = reply.send(Err(err));
-                    }
-                }
+                });
             });
             let worker_result = receive
                 .await
@@ -1427,12 +1433,20 @@ pub(super) async fn search_centroid_pages_overlay(
         )
         .await?;
         let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
+        let ownership_overlay = ownership.clone();
         scores = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let (_, ranked) =
-                crate::rank_records(&schema, &overlay.records, &vector, top_k, filter.as_deref())?;
-            scores.merge(ranked, top_k);
-            Ok::<_, Error>(scores)
+            super::prepared_query::with_shard_key_ownership_sync(ownership_overlay, || {
+                let (_, ranked) = crate::rank_records(
+                    &schema,
+                    &overlay.records,
+                    &vector,
+                    top_k,
+                    filter.as_deref(),
+                )?;
+                scores.merge(ranked, top_k);
+                Ok::<_, Error>(scores)
+            })
         })
         .await
         .map_err(|_| Error::Dependency("centroid overlay scoring failed".into()))??;
@@ -2693,6 +2707,7 @@ struct CompactScoreContext<'a> {
     cursor: u64,
     has_changed: bool,
     changed: &'a BTreeSet<String>,
+    ownership: Option<&'a super::prepared_query::ShardKeyOwnership>,
     has_filter: bool,
     limit: usize,
     top_k: usize,
@@ -3173,7 +3188,7 @@ fn score_compact_frame(
         ctx.cursor,
         cutoff,
         ctx.has_changed,
-        |key| ctx.changed.contains(key),
+        |key| ctx.changed.contains(key) || ctx.ownership.is_some_and(|owner| !owner.owns_key(key)),
         eligible_mask,
         |row_in_page, ordinal, sequence, key, distance, cutoff_ref| {
             let decoded_row = target
@@ -3412,12 +3427,13 @@ fn spawn_compact_scoring_worker(
     cursor: u64,
     has_filter: bool,
     overlay_ref: TrackedArc<replay_cache::ReplayOverlay>,
+    ownership: Option<super::prepared_query::ShardKeyOwnership>,
     #[cfg(test)] workspace: SharedCompactWorkspaceBudget,
 ) -> (
     tokio::sync::oneshot::Receiver<CompactScoringWorkerOutput>,
     tokio::task::JoinHandle<()>,
 ) {
-    let has_changed = !overlay_ref.changed.is_empty();
+    let has_changed = !overlay_ref.changed.is_empty() || ownership.is_some();
     let (reply, receive) = tokio::sync::oneshot::channel();
     let worker = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -3454,6 +3470,7 @@ fn spawn_compact_scoring_worker(
                 cursor,
                 has_changed,
                 changed: &overlay_ref.changed,
+                ownership: ownership.as_ref(),
                 has_filter,
                 limit,
                 top_k,
@@ -3889,15 +3906,18 @@ async fn search_compact_pages_core(
 ) -> Result<(SearchOutput, bool, bool)> {
     use s3v_index::{coordinates, squared_distance};
     let overlay = overlay.into();
+    let ownership = super::prepared_query::current_shard_key_ownership();
 
-    let overlay_eligible = match request.filter {
-        Some(filter) => overlay
-            .records
-            .values()
-            .filter(|record| s3v_filter::matches(filter, &record.document.metadata))
-            .count(),
-        None => overlay.records.len(),
-    };
+    let overlay_eligible = overlay
+        .records
+        .iter()
+        .filter(|(doc_key, record)| {
+            ownership.as_ref().is_none_or(|o| o.owns_key(doc_key))
+                && request
+                    .filter
+                    .is_none_or(|f| s3v_filter::matches(f, &record.document.metadata))
+        })
+        .count();
     let prepared = active_prepared_query(key.schema.metric, key.schema.dimension, request.vector);
     let vector: Arc<[f32]> = prepared.as_deref().map_or_else(
         || Arc::from(request.vector),
@@ -4297,6 +4317,7 @@ async fn search_compact_pages_core(
                     cursor,
                     request.filter.is_some(),
                     overlay.clone(),
+                    ownership.clone(),
                     #[cfg(test)]
                     workspace.clone(),
                 );
@@ -4442,6 +4463,7 @@ async fn search_compact_pages_core(
                     cursor,
                     request.filter.is_some(),
                     overlay.clone(),
+                    ownership.clone(),
                     #[cfg(test)]
                     workspace.clone(),
                 );
@@ -5571,7 +5593,10 @@ fn search_centroids_overlay(
         candidates.extend(
             centroids.keys()[i]
                 .iter()
-                .filter(|key| !changed.contains(key.as_str()))
+                .filter(|key| {
+                    !changed.contains(key.as_str())
+                        && super::prepared_query::shard_owns_key(key.as_str())
+                })
                 .map(|key| (key, &base[key])),
         );
         nonempty += usize::from(candidates.len() != before);
@@ -5911,31 +5936,34 @@ pub async fn search_centroid_snapshot_observed_deferred(
     let existing = cache.centroids.get(&key);
     let build_base = base.clone();
     let schema = snapshot.schema.clone();
+    let ownership = super::prepared_query::current_shard_key_ownership();
     let (built, hits, candidates) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let built = existing
-            .is_none()
-            .then(|| s3v_index::Centroids::build(&schema, &build_base))
-            .transpose()?;
-        let index = existing
-            .as_deref()
-            .or(built.as_ref())
-            .expect("derived centroid index");
-        let (hits, candidates) = search_centroids_overlay(
-            index,
-            &schema,
-            &base,
-            &overlay.records,
-            &overlay.changed,
-            crate::CentroidQuery {
-                vector: &vector,
-                top_k,
-                probes,
-                filter: None,
-            },
-            prepared.as_deref(),
-        )?;
-        Ok::<_, Error>((built, hits, candidates))
+        super::prepared_query::with_shard_key_ownership_sync(ownership, || {
+            let built = existing
+                .is_none()
+                .then(|| s3v_index::Centroids::build(&schema, &build_base))
+                .transpose()?;
+            let index = existing
+                .as_deref()
+                .or(built.as_ref())
+                .expect("derived centroid index");
+            let (hits, candidates) = search_centroids_overlay(
+                index,
+                &schema,
+                &base,
+                &overlay.records,
+                &overlay.changed,
+                crate::CentroidQuery {
+                    vector: &vector,
+                    top_k,
+                    probes,
+                    filter: None,
+                },
+                prepared.as_deref(),
+            )?;
+            Ok::<_, Error>((built, hits, candidates))
+        })
     })
     .await
     .map_err(|_| Error::Dependency("centroid worker failed".into()))??;
@@ -7556,6 +7584,7 @@ mod global_rerank_tests {
             overlay_eligible: 0,
             has_changed: false,
             changed: &changed,
+            ownership: None,
             has_filter: false,
         };
         let target0 = SelectedClusterTarget {
@@ -7703,6 +7732,7 @@ mod global_rerank_tests {
             overlay_eligible: 0,
             has_changed: false,
             changed: &changed,
+            ownership: None,
             has_filter: true,
         };
         let target = SelectedClusterTarget {
@@ -13120,6 +13150,7 @@ mod persistent_posting_filter_tests {
                 has_changed: false,
                 changed: &changed,
                 has_filter: true,
+                ownership: None,
             };
             let words = page_mask.row_count.div_ceil(64);
             let target = SelectedClusterTarget {

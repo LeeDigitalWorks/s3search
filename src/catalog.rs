@@ -9,11 +9,12 @@ use async_trait::async_trait;
 use hmac::{Hmac, KeyInit, Mac};
 pub use object::ObjectCatalog;
 pub use s3v_catalog::{
-    BucketRecord, BucketScopeFilter, Catalog, CatalogError, CatalogResult, IndexRecord,
-    LISTING_TTL_MS, ListRequest, MAX_BUCKET_POLICY_BYTES, MAX_CATALOG_ITEMS,
-    MAX_NON_FILTERABLE_METADATA_KEYS, MAX_PAGE_SIZE, MAX_RESOURCE_TAGS, MAX_RETIRED_PENDING,
-    MAX_TAG_KEY_CHARS, MAX_TAG_VALUE_CHARS, Page, ShardRouting, TagTarget, validate_bucket_name,
-    validate_index_name, validate_tenant,
+    BucketRecord, BucketScopeFilter, Catalog, CatalogError, CatalogResult,
+    CommittedRebalanceReceipt, IndexRecord, LISTING_TTL_MS, ListRequest, MAX_BUCKET_POLICY_BYTES,
+    MAX_CATALOG_ITEMS, MAX_NON_FILTERABLE_METADATA_KEYS, MAX_PAGE_SIZE, MAX_RESOURCE_TAGS,
+    MAX_RETIRED_PENDING, MAX_TAG_KEY_CHARS, MAX_TAG_VALUE_CHARS, Page, PartitionMove,
+    PendingRebalance, PendingRebalancePhase, RebalancePlan, RebalanceStaging, ShardRouting,
+    TagTarget, VirtualPartitionMap, validate_bucket_name, validate_index_name, validate_tenant,
 };
 use s3v_catalog::{
     apply_tags, check_drained, expected_id, list_valid, next_revision, remove_tags, resume,
@@ -168,6 +169,9 @@ impl MemoryCatalog {
                     shard_ids,
                     shard_buckets: Vec::new(),
                     shard_routing,
+                    virtual_partition_map: None,
+                    write_fence_epoch: 0,
+                    last_committed_rebalance: None,
                     schema: schema.clone(),
                     created_at_ms: clock_now(self.clock.as_ref())?,
                     non_filterable_metadata_keys,

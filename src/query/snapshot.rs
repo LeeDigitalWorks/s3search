@@ -13,7 +13,8 @@ use crate::{
 use s3v_query::snapshot::{self, TextArchiveData};
 pub(crate) use s3v_query::snapshot::{
     DeferredCentroidSearch, ProtectedCheckpointView, ProtectedView, RerankedHit, SearchOutput,
-    StageBPageStats, skip_matched_records,
+    StageBPageStats, current_shard_key_ownership, skip_matched_records,
+    with_shard_key_ownership_sync,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -31,7 +32,7 @@ pub use s3v_query::snapshot::{
     MAX_COMPACT_WORKSPACE_BYTES, MAX_DECODED_CENTROID_PAGE_BYTES, MAX_DECODED_VALUE_BYTES,
     MAX_WAL_BATCH_BUDGET_BYTES, SharedAnnQueryWorkspaceBudget, SharedCentroidPageScratchBudget,
     SharedCompactWorkspaceBudget, SharedDecodedCentroidPageBudget, SharedDecodedValueBudget,
-    SharedWalBatchBudget, SnapshotCacheStats, SnapshotRecords,
+    SharedWalBatchBudget, SnapshotCacheStats, SnapshotRecords, WalBatchReservation,
 };
 
 pub fn compact_workspace_budget(
@@ -621,6 +622,8 @@ pub(crate) async fn checkpoint_tail(
         .map_err(Error::from)
 }
 
+pub(crate) use s3v_query::snapshot::MaterializedVectorPage;
+
 pub(crate) async fn materialize_vector_page(
     blobs: &dyn BlobStore,
     id: &IndexId,
@@ -629,7 +632,7 @@ pub(crate) async fn materialize_vector_page(
     budget: &SharedWalBatchBudget,
     after: &str,
     limit: usize,
-) -> Result<Vec<VersionedDocument>> {
+) -> Result<MaterializedVectorPage> {
     snapshot::materialize_vector_page(
         &RootQueryStore::new(blobs),
         &crate::checkpoint::protected_view::RootCheckpointFactory,

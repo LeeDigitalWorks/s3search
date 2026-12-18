@@ -1218,6 +1218,98 @@ pub async fn checkpoint_tail(
     Ok((changed, records))
 }
 
+/// Materialized page of versioned documents that retains its `SharedWalBatchBudget`
+/// reservation for as long as the caller keeps the page (or derived records) alive.
+#[derive(Debug)]
+pub struct MaterializedVectorPage {
+    documents: Vec<VersionedDocument>,
+    reservation: Option<super::wal_batch_budget::WalBatchReservation>,
+}
+
+impl MaterializedVectorPage {
+    pub fn empty() -> Self {
+        Self {
+            documents: Vec::new(),
+            reservation: None,
+        }
+    }
+
+    pub fn documents(&self) -> &[VersionedDocument] {
+        &self.documents
+    }
+
+    /// Filter kept records in place, truncate to `max_len`, and immediately shrink the held
+    /// budget reservation to the retained subset without ever leaving records unbudgeted.
+    pub fn filter_and_truncate<F>(&mut self, mut keep: F, max_len: usize)
+    where
+        F: FnMut(&VersionedDocument) -> bool,
+    {
+        self.documents.retain(|doc| keep(doc));
+        self.documents.truncate(max_len);
+        self.recompute_reservation();
+    }
+
+    /// Sort, deduplicate by document key, and truncate a merged vector page buffer in place.
+    pub fn merge_sorted_vec(
+        dst: &mut Vec<VersionedDocument>,
+        other: Vec<VersionedDocument>,
+        max_len: usize,
+    ) {
+        dst.extend(other);
+        dst.sort_by(|a, b| a.document.key.cmp(&b.document.key));
+        dst.dedup_by(|a, b| a.document.key == b.document.key);
+        dst.truncate(max_len);
+    }
+
+    /// Merge another budgeted vector page in sorted key order, deduplicate, truncate to
+    /// `max_len`, and combine+shrink both pages' budget reservations atomically so no live
+    /// returned record becomes unbudgeted during the merge.
+    pub fn merge_sorted(&mut self, mut other: Self, max_len: usize) {
+        let incoming = std::mem::take(&mut other.documents);
+        Self::merge_sorted_vec(&mut self.documents, incoming, max_len);
+        match (&mut self.reservation, other.reservation.take()) {
+            (Some(left), Some(right)) => left.absorb(right),
+            (None, Some(right)) => self.reservation = Some(right),
+            (_, None) => {}
+        }
+        self.recompute_reservation();
+    }
+
+    fn recompute_reservation(&mut self) {
+        let kept_bytes = self.documents.iter().fold(0u64, |acc, doc| {
+            acc.saturating_add(super::cache::document_charge(&doc.document) as u64)
+        });
+        if let Some(res) = self.reservation.as_mut() {
+            res.shrink_to(kept_bytes);
+        }
+        if kept_bytes == 0 {
+            self.reservation = None;
+        }
+    }
+}
+
+impl std::ops::Deref for MaterializedVectorPage {
+    type Target = [VersionedDocument];
+
+    fn deref(&self) -> &Self::Target {
+        &self.documents
+    }
+}
+
+impl<'a> IntoIterator for &'a MaterializedVectorPage {
+    type Item = &'a VersionedDocument;
+    type IntoIter = std::slice::Iter<'a, VersionedDocument>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.documents.iter()
+    }
+}
+
+enum SelectedPageItem<'a> {
+    Checkpoint(VersionedDocument),
+    Wal(u64, &'a s3v_proto::Document),
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn materialize_vector_page(
     blobs: SnapshotReadRef<'_>,
@@ -1228,7 +1320,7 @@ pub async fn materialize_vector_page(
     budget: &SharedWalBatchBudget,
     after: &str,
     limit: usize,
-) -> Result<Vec<VersionedDocument>> {
+) -> Result<MaterializedVectorPage> {
     crate::validate_id(id)?;
     crate::validate_snapshot_membership(&snapshot)?;
     let indexed_through = snapshot
@@ -1239,22 +1331,38 @@ pub async fn materialize_vector_page(
         .wal
         .retain(|wal| wal.token.last_sequence > indexed_through);
     let batches = load_wal(blobs, id, &snapshot, cache, budget, None).await?;
-    let overlay = crate::replay_borrowed(
+    let per_key_overhead = if snapshot.manifest.is_some() {
+        128u64
+    } else {
+        64u64
+    };
+    let mut transient_reservations = Vec::new();
+    let mut pending_index_bytes = 0u64;
+    let mut tracked_keys = 0usize;
+    let latest = crate::replay_borrowed_page_overlay(
         &snapshot,
         batches.iter().map(|batch| batch.batch()),
         indexed_through,
-        BTreeMap::new(),
+        after,
+        |key| {
+            tracked_keys += 1;
+            pending_index_bytes = pending_index_bytes
+                .saturating_add(per_key_overhead)
+                .saturating_add(key.len() as u64);
+            if tracked_keys.is_multiple_of(64) {
+                let bytes = std::mem::take(&mut pending_index_bytes);
+                transient_reservations.push(budget.reserve_transient_bytes(bytes)?);
+            }
+            Ok(())
+        },
     )?;
-    let changed = batches
-        .iter()
-        .flat_map(|batch| batch.mutations.iter())
-        .map(|mutation| match mutation {
-            Mutation::Upsert { document } => document.key.as_str(),
-            Mutation::Delete { key } => key.as_str(),
-        })
-        .collect();
-    let mut records = match &snapshot.manifest {
+    if pending_index_bytes > 0 {
+        transient_reservations.push(budget.reserve_transient_bytes(pending_index_bytes)?);
+    }
+
+    let records = match &snapshot.manifest {
         Some(manifest) => {
+            let changed: BTreeSet<&str> = latest.keys().copied().collect();
             factory
                 .page(
                     blobs,
@@ -1269,17 +1377,69 @@ pub async fn materialize_vector_page(
         }
         None => BTreeMap::new(),
     };
-    // The factory returns owned records before page selection finishes, so
-    // borrowed changed keys and their source batches need no longer be held.
-    drop(changed);
+    let mut ckpt_iter = records.into_values().peekable();
+    let mut wal_iter = latest.into_values().flatten().peekable();
+    let mut selected = Vec::with_capacity(limit.min(1024));
+    while selected.len() < limit {
+        match (ckpt_iter.peek(), wal_iter.peek()) {
+            (Some(ckpt), Some((_, wal))) => {
+                let take_wal = wal.key.as_str() <= ckpt.document.key.as_str();
+                let equal = wal.key == ckpt.document.key;
+                if take_wal {
+                    let (seq, doc) = wal_iter.next().expect("peeked WAL entry");
+                    if equal {
+                        ckpt_iter.next();
+                    }
+                    selected.push(SelectedPageItem::Wal(seq, doc));
+                } else {
+                    let doc = ckpt_iter.next().expect("peeked checkpoint entry");
+                    selected.push(SelectedPageItem::Checkpoint(doc));
+                }
+            }
+            (Some(_), None) => {
+                selected.push(SelectedPageItem::Checkpoint(
+                    ckpt_iter.next().expect("peeked checkpoint entry"),
+                ));
+            }
+            (None, Some(_)) => {
+                let (seq, doc) = wal_iter.next().expect("peeked WAL entry");
+                selected.push(SelectedPageItem::Wal(seq, doc));
+            }
+            (None, None) => break,
+        }
+    }
+    drop(ckpt_iter);
+    drop(wal_iter);
+
+    let retained_bytes = selected.iter().fold(0u64, |acc, item| match item {
+        SelectedPageItem::Checkpoint(doc) => {
+            acc.saturating_add(super::cache::document_charge(&doc.document) as u64)
+        }
+        SelectedPageItem::Wal(_, doc) => {
+            acc.saturating_add(super::cache::document_charge(doc) as u64)
+        }
+    });
+    let retained_reservation = if retained_bytes > 0 {
+        Some(budget.reserve_transient_bytes(retained_bytes)?)
+    } else {
+        None
+    };
+    let documents = selected
+        .into_iter()
+        .map(|item| match item {
+            SelectedPageItem::Checkpoint(doc) => doc,
+            SelectedPageItem::Wal(sequence, doc) => VersionedDocument {
+                sequence,
+                document: doc.clone(),
+            },
+        })
+        .collect();
     drop(batches);
-    records.extend(
-        overlay
-            .into_iter()
-            .filter(|(key, _)| key.as_str() > after)
-            .take(limit),
-    );
-    Ok(records.into_values().take(limit).collect())
+    drop(transient_reservations);
+    Ok(MaterializedVectorPage {
+        documents,
+        reservation: retained_reservation,
+    })
 }
 
 #[cfg(test)]
@@ -1853,5 +2013,435 @@ mod slice2_wal_replay_tests {
         assert!(live_key.is_none());
         assert!(matches!(live_read, WalRead::Live(_, None)));
         assert!(store.fetched.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn materialize_vector_page_avoids_full_wal_clone_and_enforces_budget() {
+        let id = IndexId {
+            tenant: "t".into(),
+            index: "wal-page".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 128,
+            metric: Metric::Cosine,
+        };
+        let doc_count = 200usize;
+        let mutations: Vec<Mutation> = (0..doc_count)
+            .map(|i| Mutation::Upsert {
+                document: Document {
+                    key: format!("k-{i:04}"),
+                    vector: vec![0.1; 128],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            })
+            .collect();
+        let batch = WalBatch {
+            format_version: FORMAT_VERSION,
+            index: id.clone(),
+            schema_version: FORMAT_VERSION,
+            request_id: "req-wal-page".into(),
+            mutations,
+        };
+        let batch_digest = s3v_format::layout::checksum(&serde_json::to_vec(&batch).unwrap());
+        let token = CommitToken {
+            first_sequence: 1,
+            last_sequence: doc_count as u64,
+        };
+        let slot1_key = s3v_format::layout::slot_key(&id, 1).unwrap();
+        let slot_record = s3v_proto::slot::SlotRecord::Data(s3v_proto::slot::SlotData {
+            plan: s3v_proto::slot::SlotPlan {
+                header: s3v_proto::slot::SlotHeader {
+                    slot_format_version: s3v_proto::slot::SLOT_FORMAT_VERSION,
+                    index: id.clone(),
+                    slot: 1,
+                    kind: s3v_proto::slot::SlotKind::Data,
+                    epoch: 1,
+                    owner: "w".into(),
+                    attempt_id: "00000000-0000-4000-8000-000000000001".into(),
+                },
+                schema_version: schema.version,
+                request_id: "req-wal-page".into(),
+                batch_digest: batch_digest.clone(),
+                token: token.clone(),
+            },
+            batch,
+        });
+        let slot_bytes = s3v_format::slot::encode_slot(&slot_record, &id, &schema).unwrap();
+        let slot_len = slot_bytes.len() as u64;
+        let wal_ref = WalRef {
+            request_id: "req-wal-page".into(),
+            digest: batch_digest,
+            object: ObjectRef {
+                key: slot1_key.clone(),
+                sha256: s3v_format::layout::checksum(&slot_bytes),
+                bytes: slot_len,
+            },
+            slot: Some(1),
+            token,
+        };
+        let snapshot = Snapshot {
+            schema,
+            cursor: doc_count as u64,
+            wal_floor: 0,
+            manifest: None,
+            slot_cut: None,
+            wal: vec![wal_ref],
+        };
+        let store = MapWalStore {
+            blobs: Mutex::new(HashMap::from([(slot1_key, slot_bytes)])),
+            fetched: Mutex::new(Vec::new()),
+        };
+        let factory = RecordFactory {
+            view: Arc::new(OverlapKeyView {
+                page: (
+                    ObjectRef {
+                        key: "unused".into(),
+                        sha256: "1".repeat(64),
+                        bytes: 1,
+                    },
+                    BTreeMap::new(),
+                ),
+                delta_entered: Arc::new(Notify::new()),
+                page_entered: Arc::new(Notify::new()),
+                delta_release: Arc::new(Notify::new()),
+                page_release: Arc::new(Notify::new()),
+                page_key_reads: AtomicUsize::new(0),
+                delta_key_reads: AtomicUsize::new(0),
+            }),
+            record_view_opens: AtomicUsize::new(0),
+        };
+
+        // Full 200-doc clone (~200 * 646 bytes = 129 KiB) would blow this budget, whereas
+        // decoded slot bytes + 200 index entries (~14 KiB) + 5 cloned docs (~3.3 KiB) fits cleanly.
+        let index_bytes = doc_count * (64 + 6);
+        let selected_clone_bytes = 5 * (6 + 128 * 4 + 128);
+        let tight_capacity = (slot_len as usize) + index_bytes + selected_clone_bytes + 512;
+        assert!(
+            tight_capacity < (slot_len as usize) + doc_count * (128 * 4 + 128),
+            "tight budget ({tight_capacity}) must be strictly smaller than full-WAL clone footprint"
+        );
+        let tight_budget =
+            SharedWalBatchBudget::with_capacity(tight_capacity, Arc::new(UnitObserver)).unwrap();
+        let page = materialize_vector_page(
+            &store,
+            &factory,
+            &id,
+            snapshot.clone(),
+            None,
+            &tight_budget,
+            "",
+            5,
+        )
+        .await
+        .expect("bounded WAL page materialization should succeed without full-WAL clone");
+        assert_eq!(page.len(), 5);
+        assert_eq!(
+            page.iter()
+                .map(|r| r.document.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["k-0000", "k-0001", "k-0002", "k-0003", "k-0004"]
+        );
+        // Retained page documents hold their budget reservation until the page itself is dropped.
+        assert!(tight_budget.reserved_bytes() > 0);
+        drop(page);
+        assert_eq!(tight_budget.reserved_bytes(), 0);
+
+        // A budget large enough for decoded slot_len but too small for transient index reservation fails with Capacity.
+        let too_tight =
+            SharedWalBatchBudget::with_capacity((slot_len as usize) + 64, Arc::new(UnitObserver))
+                .unwrap();
+        let err = materialize_vector_page(&store, &factory, &id, snapshot, None, &too_tight, "", 5)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Capacity(_)),
+            "expected Error::Capacity when transient overlay budget is exhausted, got {err:?}"
+        );
+        assert_eq!(too_tight.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn materialize_vector_page_accounts_for_large_metadata_values() {
+        let id = IndexId {
+            tenant: "t".into(),
+            index: "wal-page-meta".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Cosine,
+        };
+        let doc_count = 8usize;
+        let large_value = "m".repeat(14 * 1024);
+        let mutations: Vec<Mutation> = (0..doc_count)
+            .map(|i| Mutation::Upsert {
+                document: Document {
+                    key: format!("meta-{i:04}"),
+                    vector: vec![1.0, 0.0],
+                    metadata: BTreeMap::from([(
+                        "payload".into(),
+                        serde_json::Value::String(large_value.clone()),
+                    )]),
+                    text: None,
+                },
+            })
+            .collect();
+        let batch = WalBatch {
+            format_version: FORMAT_VERSION,
+            index: id.clone(),
+            schema_version: FORMAT_VERSION,
+            request_id: "req-wal-page-meta".into(),
+            mutations,
+        };
+        let batch_digest = s3v_format::layout::checksum(&serde_json::to_vec(&batch).unwrap());
+        let token = CommitToken {
+            first_sequence: 1,
+            last_sequence: doc_count as u64,
+        };
+        let slot1_key = s3v_format::layout::slot_key(&id, 1).unwrap();
+        let slot_record = s3v_proto::slot::SlotRecord::Data(s3v_proto::slot::SlotData {
+            plan: s3v_proto::slot::SlotPlan {
+                header: s3v_proto::slot::SlotHeader {
+                    slot_format_version: s3v_proto::slot::SLOT_FORMAT_VERSION,
+                    index: id.clone(),
+                    slot: 1,
+                    kind: s3v_proto::slot::SlotKind::Data,
+                    epoch: 1,
+                    owner: "w".into(),
+                    attempt_id: "00000000-0000-4000-8000-000000000001".into(),
+                },
+                schema_version: schema.version,
+                request_id: "req-wal-page-meta".into(),
+                batch_digest: batch_digest.clone(),
+                token: token.clone(),
+            },
+            batch,
+        });
+        let slot_bytes = s3v_format::slot::encode_slot(&slot_record, &id, &schema).unwrap();
+        let slot_len = slot_bytes.len() as u64;
+        let wal_ref = WalRef {
+            request_id: "req-wal-page-meta".into(),
+            digest: batch_digest,
+            object: ObjectRef {
+                key: slot1_key.clone(),
+                sha256: s3v_format::layout::checksum(&slot_bytes),
+                bytes: slot_len,
+            },
+            slot: Some(1),
+            token,
+        };
+        let snapshot = Snapshot {
+            schema,
+            cursor: doc_count as u64,
+            wal_floor: 0,
+            manifest: None,
+            slot_cut: None,
+            wal: vec![wal_ref],
+        };
+        let store = MapWalStore {
+            blobs: Mutex::new(HashMap::from([(slot1_key, slot_bytes)])),
+            fetched: Mutex::new(Vec::new()),
+        };
+        let factory = RecordFactory {
+            view: Arc::new(OverlapKeyView {
+                page: (
+                    ObjectRef {
+                        key: "unused".into(),
+                        sha256: "1".repeat(64),
+                        bytes: 1,
+                    },
+                    BTreeMap::new(),
+                ),
+                delta_entered: Arc::new(Notify::new()),
+                page_entered: Arc::new(Notify::new()),
+                delta_release: Arc::new(Notify::new()),
+                page_release: Arc::new(Notify::new()),
+                page_key_reads: AtomicUsize::new(0),
+                delta_key_reads: AtomicUsize::new(0),
+            }),
+            record_view_opens: AtomicUsize::new(0),
+        };
+
+        // Compressed WAL slot is tiny compared to 5 x 14 KiB decompressed metadata values.
+        // Budget fits slot + index entries + metadata-blind header overhead,
+        // but MUST fail with Capacity once full materialized metadata values are charged.
+        let index_bytes = doc_count * (64 + 9);
+        let budget_without_meta_values = (slot_len as usize) + index_bytes + 5 * 512;
+        let tight =
+            SharedWalBatchBudget::with_capacity(budget_without_meta_values, Arc::new(UnitObserver))
+                .unwrap();
+        let err = materialize_vector_page(&store, &factory, &id, snapshot, None, &tight, "", 5)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Capacity(_)),
+            "expected Error::Capacity when selected clone metadata values exceed budget, got {err:?}"
+        );
+        assert_eq!(tight.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn materialize_vector_page_retains_budget_while_page_is_live_and_releases_on_drop() {
+        let id = IndexId {
+            tenant: "t".into(),
+            index: "wal-page-retain".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Cosine,
+        };
+        let large_value = "r".repeat(12 * 1024);
+        let mutations: Vec<Mutation> = (0..4usize)
+            .map(|i| Mutation::Upsert {
+                document: Document {
+                    key: format!("ret-{i:04}"),
+                    vector: vec![1.0, 0.0],
+                    metadata: BTreeMap::from([(
+                        "payload".into(),
+                        serde_json::Value::String(large_value.clone()),
+                    )]),
+                    text: None,
+                },
+            })
+            .collect();
+        let batch = WalBatch {
+            format_version: FORMAT_VERSION,
+            index: id.clone(),
+            schema_version: FORMAT_VERSION,
+            request_id: "req-wal-page-retain".into(),
+            mutations,
+        };
+        let batch_digest = s3v_format::layout::checksum(&serde_json::to_vec(&batch).unwrap());
+        let token = CommitToken {
+            first_sequence: 1,
+            last_sequence: 4,
+        };
+        let slot1_key = s3v_format::layout::slot_key(&id, 1).unwrap();
+        let slot_record = s3v_proto::slot::SlotRecord::Data(s3v_proto::slot::SlotData {
+            plan: s3v_proto::slot::SlotPlan {
+                header: s3v_proto::slot::SlotHeader {
+                    slot_format_version: s3v_proto::slot::SLOT_FORMAT_VERSION,
+                    index: id.clone(),
+                    slot: 1,
+                    kind: s3v_proto::slot::SlotKind::Data,
+                    epoch: 1,
+                    owner: "w".into(),
+                    attempt_id: "00000000-0000-4000-8000-000000000002".into(),
+                },
+                schema_version: schema.version,
+                request_id: "req-wal-page-retain".into(),
+                batch_digest: batch_digest.clone(),
+                token: token.clone(),
+            },
+            batch,
+        });
+        let slot_bytes = s3v_format::slot::encode_slot(&slot_record, &id, &schema).unwrap();
+        let slot_len = slot_bytes.len() as u64;
+        let expected_page_bytes = 2 * crate::snapshot::cache::document_charge(
+            match &match s3v_format::slot::decode_slot(&slot_bytes, &id, &schema, &slot1_key)
+                .unwrap()
+            {
+                s3v_proto::slot::SlotRecord::Data(d) => d.batch.mutations[0].clone(),
+                _ => unreachable!(),
+            } {
+                Mutation::Upsert { document } => document,
+                _ => unreachable!(),
+            },
+        );
+        let wal_ref = WalRef {
+            request_id: "req-wal-page-retain".into(),
+            digest: batch_digest,
+            object: ObjectRef {
+                key: slot1_key.clone(),
+                sha256: s3v_format::layout::checksum(&slot_bytes),
+                bytes: slot_len,
+            },
+            slot: Some(1),
+            token,
+        };
+        let snapshot = Snapshot {
+            schema,
+            cursor: 4,
+            wal_floor: 0,
+            manifest: None,
+            slot_cut: None,
+            wal: vec![wal_ref],
+        };
+        let store = MapWalStore {
+            blobs: Mutex::new(HashMap::from([(slot1_key, slot_bytes)])),
+            fetched: Mutex::new(Vec::new()),
+        };
+        let factory = RecordFactory {
+            view: Arc::new(OverlapKeyView {
+                page: (
+                    ObjectRef {
+                        key: "unused".into(),
+                        sha256: "1".repeat(64),
+                        bytes: 1,
+                    },
+                    BTreeMap::new(),
+                ),
+                delta_entered: Arc::new(Notify::new()),
+                page_entered: Arc::new(Notify::new()),
+                delta_release: Arc::new(Notify::new()),
+                page_release: Arc::new(Notify::new()),
+                page_key_reads: AtomicUsize::new(0),
+                delta_key_reads: AtomicUsize::new(0),
+            }),
+            record_view_opens: AtomicUsize::new(0),
+        };
+
+        // Capacity fits one full page plus transient slot/index overhead, NOT two live retained pages.
+        let single_page_budget = (slot_len as usize) + 4 * 128 + expected_page_bytes + 4096;
+        assert!(single_page_budget < expected_page_bytes * 2);
+        let budget =
+            SharedWalBatchBudget::with_capacity(single_page_budget, Arc::new(UnitObserver))
+                .unwrap();
+
+        let page1 = materialize_vector_page(
+            &store,
+            &factory,
+            &id,
+            snapshot.clone(),
+            None,
+            &budget,
+            "",
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(page1.len(), 2);
+        assert_eq!(budget.reserved_bytes(), expected_page_bytes);
+
+        let err2 = materialize_vector_page(
+            &store,
+            &factory,
+            &id,
+            snapshot.clone(),
+            None,
+            &budget,
+            "",
+            2,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err2, Error::Capacity(_)),
+            "second page must fail with Capacity while page1 remains live: {err2:?}"
+        );
+
+        drop(page1);
+        assert_eq!(budget.reserved_bytes(), 0);
+
+        let page2 = materialize_vector_page(&store, &factory, &id, snapshot, None, &budget, "", 2)
+            .await
+            .unwrap();
+        assert_eq!(page2.len(), 2);
+        assert_eq!(budget.reserved_bytes(), expected_page_bytes);
+        drop(page2);
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 }

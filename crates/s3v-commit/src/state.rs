@@ -135,8 +135,9 @@ pub struct IndexState {
     pub lifecycle: LifecycleState,
 }
 pub const MAX_CLAIMS: usize = 1024;
-/// Maximum byte length of an un-scoped base writer owner (`128 - "cf<u64::MAX>__".len()`).
-pub const MAX_BASE_WRITER_OWNER_LEN: usize = 104;
+/// Maximum byte length of an un-scoped base writer owner (`128 - "cf<u64::MAX>__rf<u64::MAX>__".len()`).
+pub const MAX_BASE_WRITER_OWNER_LEN: usize = 80;
+const _: () = assert!(MAX_BASE_WRITER_OWNER_LEN + 24 + 24 == 128);
 
 pub fn identifier(value: &str) -> Result<()> {
     if value.is_empty()
@@ -152,22 +153,73 @@ pub fn identifier(value: &str) -> Result<()> {
     Ok(())
 }
 
-/// Extract a canonical placement fence epoch (`cf<E>__<base_owner>`) from a writer owner name.
-pub fn parse_cell_fence_epoch(owner: &str) -> Option<u64> {
-    let rest = owner.strip_prefix("cf")?;
-    let (digits, base_owner) = rest.split_once("__")?;
-    if digits.is_empty()
-        || base_owner.is_empty()
-        || digits.starts_with('0')
-        || !digits.bytes().all(|b| b.is_ascii_digit())
-    {
+fn parse_positive_fence_digits(digits: &str) -> Option<u64> {
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     digits.parse::<u64>().ok().filter(|&epoch| epoch > 0)
 }
 
-/// Validate a configured base writer owner so `cf<u64::MAX>__<owner>` fits within 128 bytes
-/// and cannot collide with the reserved canonical placement fence prefix.
+/// Independent monotonic fence generations encoded in canonical writer owners.
+///
+/// Cell-placement (`cf<cell>__`) and virtual-partition rebalance (`rf<rebalance>__`)
+/// generations are stored and compared component-wise so advancing one dimension can
+/// never override a newer generation in the other dimension.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WriterFenceEpochs {
+    pub cell: u64,
+    pub rebalance: u64,
+}
+
+impl WriterFenceEpochs {
+    /// Returns `true` when at least one fence dimension is active.
+    pub const fn is_fenced(self) -> bool {
+        self.cell > 0 || self.rebalance > 0
+    }
+
+    /// Returns `true` when either dimension is strictly below `durable`.
+    pub const fn regresses_below(self, durable: Self) -> bool {
+        self.cell < durable.cell || self.rebalance < durable.rebalance
+    }
+}
+
+/// Parse independent `(cell, rebalance)` fence epochs from a scoped writer owner.
+pub fn parse_writer_fence_epochs(owner: &str) -> WriterFenceEpochs {
+    let mut cell = 0;
+    let mut rest = owner;
+    if let Some(after_cf) = rest.strip_prefix("cf")
+        && let Some((digits, tail)) = after_cf.split_once("__")
+        && !tail.is_empty()
+        && let Some(parsed) = parse_positive_fence_digits(digits)
+    {
+        cell = parsed;
+        rest = tail;
+    }
+    let mut rebalance = 0;
+    if let Some(after_rf) = rest.strip_prefix("rf")
+        && let Some((digits, tail)) = after_rf.split_once("__")
+        && !tail.is_empty()
+        && let Some(parsed) = parse_positive_fence_digits(digits)
+    {
+        rebalance = parsed;
+    }
+    WriterFenceEpochs { cell, rebalance }
+}
+
+/// Extract a canonical placement fence epoch (`cf<E>__...`) from a writer owner name.
+pub fn parse_cell_fence_epoch(owner: &str) -> Option<u64> {
+    let epoch = parse_writer_fence_epochs(owner).cell;
+    (epoch > 0).then_some(epoch)
+}
+
+/// Extract a canonical rebalance fence epoch (`rf<R>__...`) from a writer owner name.
+pub fn parse_rebalance_fence_epoch(owner: &str) -> Option<u64> {
+    let epoch = parse_writer_fence_epochs(owner).rebalance;
+    (epoch > 0).then_some(epoch)
+}
+
+/// Validate a configured base writer owner so scoped owners fit within 128 bytes and cannot
+/// collide with reserved canonical fence prefixes (`cf<E>__` or `rf<R>__`).
 pub fn validate_base_writer_owner(owner: &str) -> Result<()> {
     identifier(owner)?;
     if owner.len() > MAX_BASE_WRITER_OWNER_LEN {
@@ -175,12 +227,57 @@ pub fn validate_base_writer_owner(owner: &str) -> Result<()> {
             "writer owner must be at most {MAX_BASE_WRITER_OWNER_LEN} bytes"
         )));
     }
-    if parse_cell_fence_epoch(owner).is_some() {
+    let has_cf = owner
+        .strip_prefix("cf")
+        .and_then(|rest| rest.split_once("__"))
+        .is_some_and(|(digits, tail)| {
+            !tail.is_empty() && parse_positive_fence_digits(digits).is_some()
+        });
+    let has_rf = owner
+        .strip_prefix("rf")
+        .and_then(|rest| rest.split_once("__"))
+        .is_some_and(|(digits, tail)| {
+            !tail.is_empty() && parse_positive_fence_digits(digits).is_some()
+        });
+    if has_cf || has_rf {
         return Err(CommitError::Invalid(
-            "writer owner must not use reserved 'cf<epoch>__' placement fence prefix".into(),
+            "writer owner must not use reserved 'cf<epoch>__' or 'rf<epoch>__' fence prefix".into(),
         ));
     }
     Ok(())
+}
+
+/// Format a writer owner scoped with independent cell-placement (`cf<C>__`) and
+/// virtual-partition rebalance (`rf<R>__`) fence epochs.
+pub fn format_scoped_writer_owner(
+    owner: &str,
+    cell_epoch: Option<u64>,
+    rebalance_epoch: Option<u64>,
+) -> Result<String> {
+    let cell = cell_epoch.filter(|&e| e > 0);
+    let rebal = rebalance_epoch.filter(|&e| e > 0);
+    let existing = parse_writer_fence_epochs(owner);
+    if existing.is_fenced() {
+        identifier(owner)?;
+        let expected = WriterFenceEpochs {
+            cell: cell.unwrap_or(0),
+            rebalance: rebal.unwrap_or(0),
+        };
+        return if existing == expected {
+            Ok(owner.to_owned())
+        } else {
+            Err(CommitError::Fenced)
+        };
+    }
+    validate_base_writer_owner(owner)?;
+    let scoped = match (cell, rebal) {
+        (Some(c), Some(r)) => format!("cf{c}__rf{r}__{owner}"),
+        (Some(c), None) => format!("cf{c}__{owner}"),
+        (None, Some(r)) => format!("rf{r}__{owner}"),
+        (None, None) => owner.to_owned(),
+    };
+    identifier(&scoped)?;
+    Ok(scoped)
 }
 
 /// Scope a writer owner name with its authoritative placement fence epoch (`cf<E>__<base_owner>`).
@@ -190,18 +287,7 @@ pub fn format_cell_fence_owner(owner: &str, fence_epoch: u64) -> Result<String> 
             "cell placement fence epoch must be positive".into(),
         ));
     }
-    if let Some(existing) = parse_cell_fence_epoch(owner) {
-        identifier(owner)?;
-        return if existing == fence_epoch {
-            Ok(owner.to_owned())
-        } else {
-            Err(CommitError::Fenced)
-        };
-    }
-    validate_base_writer_owner(owner)?;
-    let scoped = format!("cf{fence_epoch}__{owner}");
-    identifier(&scoped)?;
-    Ok(scoped)
+    format_scoped_writer_owner(owner, Some(fence_epoch), None)
 }
 pub fn index(id: &IndexId) -> Result<()> {
     identifier(&id.tenant)?;
@@ -385,6 +471,14 @@ impl IndexState {
     pub fn claim(&mut self, owner: &str) -> Result<WriterToken> {
         if self.claims >= MAX_CLAIMS {
             return Err(CommitError::Capacity("writer claims".into()));
+        }
+        let durable = self
+            .writer
+            .as_ref()
+            .map(|w| parse_writer_fence_epochs(&w.owner))
+            .unwrap_or_default();
+        if parse_writer_fence_epochs(owner).regresses_below(durable) {
+            return Err(CommitError::Fenced);
         }
         let epoch = self.writer.as_ref().map_or(Ok(1), |w| {
             w.epoch
@@ -1751,29 +1845,29 @@ impl IndexState {
         Ok(token)
     }
 
-    pub fn claim_writer_for_fence_epoch(
+    pub fn claim_writer_for_fence_epochs(
         &mut self,
         id: &IndexId,
         owner: &str,
-        fence_epoch: u64,
+        required: WriterFenceEpochs,
     ) -> Result<WriterToken> {
         index(id)?;
         identifier(owner)?;
-        if fence_epoch == 0 || parse_cell_fence_epoch(owner) != Some(fence_epoch) {
+        if !required.is_fenced() || parse_writer_fence_epochs(owner) != required {
             return Err(CommitError::Invalid(
-                "fenced writer owner must encode positive fence_epoch".into(),
+                "fenced writer owner must match positive fence epochs".into(),
             ));
         }
         self.ensure_open()?;
-        let durable_fence_epoch = self
+        let durable = self
             .writer
             .as_ref()
-            .and_then(|w| parse_cell_fence_epoch(&w.owner))
-            .unwrap_or(0);
-        if durable_fence_epoch > fence_epoch {
+            .map(|w| parse_writer_fence_epochs(&w.owner))
+            .unwrap_or_default();
+        if required.regresses_below(durable) {
             return Err(CommitError::Fenced);
         }
-        if durable_fence_epoch == fence_epoch
+        if required == durable
             && let Some(current) = &self.writer
         {
             return if current.owner == owner {
@@ -1785,6 +1879,59 @@ impl IndexState {
         let token = self.claim(owner)?;
         self.bump()?;
         Ok(token)
+    }
+
+    pub fn claim_writer_for_fence_epoch(
+        &mut self,
+        id: &IndexId,
+        owner: &str,
+        fence_epoch: u64,
+    ) -> Result<WriterToken> {
+        if fence_epoch == 0 {
+            return Err(CommitError::Invalid(
+                "fenced writer owner must encode positive fence_epoch".into(),
+            ));
+        }
+        self.claim_writer_for_fence_epochs(
+            id,
+            owner,
+            WriterFenceEpochs {
+                cell: fence_epoch,
+                rebalance: 0,
+            },
+        )
+    }
+
+    pub fn fence_rebalance_epoch(
+        &mut self,
+        id: &IndexId,
+        base_owner: &str,
+        rebalance_epoch: u64,
+    ) -> Result<WriterToken> {
+        index(id)?;
+        validate_base_writer_owner(base_owner)?;
+        if rebalance_epoch == 0 {
+            return Err(CommitError::Invalid(
+                "rebalance fence epoch must be positive".into(),
+            ));
+        }
+        self.ensure_open()?;
+        let durable = self
+            .writer
+            .as_ref()
+            .map(|w| parse_writer_fence_epochs(&w.owner))
+            .unwrap_or_default();
+        if rebalance_epoch < durable.rebalance {
+            return Err(CommitError::Fenced);
+        }
+        let cell_epoch = (durable.cell > 0).then_some(durable.cell);
+        let required = WriterFenceEpochs {
+            cell: durable.cell,
+            rebalance: rebalance_epoch,
+        };
+        let scoped_owner =
+            format_scoped_writer_owner(base_owner, cell_epoch, Some(rebalance_epoch))?;
+        self.claim_writer_for_fence_epochs(id, &scoped_owner, required)
     }
 
     pub fn publish_manifest(&mut self, request: PublishManifestRequest<'_>) -> Result<ManifestRef> {

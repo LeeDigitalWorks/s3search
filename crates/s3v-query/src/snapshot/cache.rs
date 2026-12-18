@@ -4495,16 +4495,25 @@ pub(super) fn centroid_page_scratch_charge(records: &[VersionedDocument]) -> usi
         .unwrap_or(usize::MAX)
 }
 
+pub(super) fn document_charge(doc: &s3v_proto::Document) -> usize {
+    128usize
+        .saturating_add(doc.vector.capacity().saturating_mul(size_of::<f32>()))
+        .saturating_add(2usize.saturating_mul(doc.key.capacity()))
+        .saturating_add(doc.text.as_ref().map_or(0, String::capacity))
+        .saturating_add(
+            doc.metadata
+                .iter()
+                .map(|(field, value)| {
+                    256usize
+                        .saturating_add(field.capacity())
+                        .saturating_add(8usize.saturating_mul(super::json_value_charge(value)))
+                })
+                .fold(0usize, usize::saturating_add),
+        )
+}
+
 pub(super) fn record_charge(record: &VersionedDocument) -> usize {
-    let doc = &record.document;
-    128 + doc.vector.capacity() * size_of::<f32>()
-        + 2 * doc.key.capacity()
-        + doc.text.as_ref().map_or(0, String::capacity)
-        + doc
-            .metadata
-            .iter()
-            .map(|(field, value)| 256 + field.capacity() + 8 * super::json_value_charge(value))
-            .sum::<usize>()
+    document_charge(&record.document)
 }
 
 #[cfg(test)]

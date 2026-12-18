@@ -2,7 +2,7 @@
 use crate::{
     Error, Result,
     api::writer_routes::{PlacementAssignment, PlacementSource, PlacementUpdate, WriterRoutes},
-    metadata::{Metadata, object::ObjectMetadata},
+    metadata::object::ObjectMetadata,
     model::IndexId,
     query,
 };
@@ -127,16 +127,14 @@ impl WriterLeaseSupervisor {
         lease: &WriterLease,
         required_fence_epoch: Option<u64>,
     ) -> Result<()> {
-        match required_fence_epoch {
-            Some(fence_epoch) => {
-                self.metadata
-                    .claim_writer_for_lease_fence(id, fence_epoch, &lease.owner, lease.epoch)
-                    .await?;
-            }
-            None => {
-                self.metadata.claim_writer(id, &self.owner).await?;
-            }
-        }
+        self.metadata
+            .claim_writer_for_lease_preserve_fences(
+                id,
+                required_fence_epoch,
+                &lease.owner,
+                lease.epoch,
+            )
+            .await?;
         Ok(())
     }
 
@@ -490,6 +488,7 @@ impl PlacementSource for WriterLeaseSupervisor {
 mod tests {
     use super::*;
     use crate::{
+        metadata::Metadata,
         model::{IndexSchema, Metric},
         object_coordinator::TestStore,
     };

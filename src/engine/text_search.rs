@@ -291,18 +291,21 @@ impl Engine {
         if let Some(index) = cached {
             let lexical_stats = index.corpus_stats();
             let cpu = self.acquire_cpu_permit().await?;
+            let ownership = crate::query::snapshot::current_shard_key_ownership();
             let hits = tokio::task::spawn_blocking(move || {
                 let _permit = cpu;
-                match text_fields_owned.as_ref() {
-                    Some(fields) => index.search_weighted_fields_multi(
-                        &query,
-                        fields,
-                        top_k,
-                        filter_owned.as_ref(),
-                        &EMPTY_EXCLUDED,
-                    ),
-                    None => index.search_multi(&query, top_k, filter_owned.as_ref()),
-                }
+                crate::query::snapshot::with_shard_key_ownership_sync(ownership, || {
+                    match text_fields_owned.as_ref() {
+                        Some(fields) => index.search_weighted_fields_multi(
+                            &query,
+                            fields,
+                            top_k,
+                            filter_owned.as_ref(),
+                            &EMPTY_EXCLUDED,
+                        ),
+                        None => index.search_multi(&query, top_k, filter_owned.as_ref()),
+                    }
+                })
             })
             .await
             .map_err(|_| Error::Dependency("lexical worker failed".into()))??;
@@ -318,18 +321,21 @@ impl Engine {
             }
             let lexical_stats = base_index.corpus_stats();
             let cpu = self.acquire_cpu_permit().await?;
+            let ownership = crate::query::snapshot::current_shard_key_ownership();
             let hits = tokio::task::spawn_blocking(move || {
                 let _permit = cpu;
-                match text_fields_owned.as_ref() {
-                    Some(fields) => base_index.search_weighted_fields_multi(
-                        &query,
-                        fields,
-                        top_k,
-                        filter_owned.as_ref(),
-                        &EMPTY_EXCLUDED,
-                    ),
-                    None => base_index.search_multi(&query, top_k, filter_owned.as_ref()),
-                }
+                crate::query::snapshot::with_shard_key_ownership_sync(ownership, || {
+                    match text_fields_owned.as_ref() {
+                        Some(fields) => base_index.search_weighted_fields_multi(
+                            &query,
+                            fields,
+                            top_k,
+                            filter_owned.as_ref(),
+                            &EMPTY_EXCLUDED,
+                        ),
+                        None => base_index.search_multi(&query, top_k, filter_owned.as_ref()),
+                    }
+                })
             })
             .await
             .map_err(|_| Error::Dependency("lexical worker failed".into()))??;
@@ -343,19 +349,22 @@ impl Engine {
         let tail_for_score = Arc::new(live_tail);
         let tail_for_docs = tail_for_score.clone();
         let cpu = self.acquire_cpu_permit().await?;
+        let ownership = crate::query::snapshot::current_shard_key_ownership();
         let (hits, lexical_stats) = tokio::task::spawn_blocking(move || {
             let _permit = cpu;
-            let hits = score_incremental_lexical(
-                &base_index,
-                &superseded,
-                &tail_for_score,
-                &query,
-                top_k,
-                filter_owned.as_ref(),
-                text_fields_owned.as_ref(),
-            )?;
-            let lexical_stats = base_index.live_corpus_stats(&superseded, &tail_for_score);
-            Ok::<_, Error>((hits, lexical_stats))
+            crate::query::snapshot::with_shard_key_ownership_sync(ownership, || {
+                let hits = score_incremental_lexical(
+                    &base_index,
+                    &superseded,
+                    &tail_for_score,
+                    &query,
+                    top_k,
+                    filter_owned.as_ref(),
+                    text_fields_owned.as_ref(),
+                )?;
+                let lexical_stats = base_index.live_corpus_stats(&superseded, &tail_for_score);
+                Ok::<_, Error>((hits, lexical_stats))
+            })
         })
         .await
         .map_err(|_| Error::Dependency("lexical worker failed".into()))??;
@@ -480,19 +489,22 @@ impl Engine {
             let cursor = snapshot.cursor;
             let lexical_stats = index.corpus_stats();
             let cpu = self.acquire_cpu_permit().await?;
+            let ownership = crate::query::snapshot::current_shard_key_ownership();
             let hits = tokio::task::spawn_blocking(move || {
                 let _permit = cpu;
                 static EMPTY: BTreeSet<String> = BTreeSet::new();
-                match text_fields_owned.as_ref() {
-                    Some(fields) => index.search_weighted_fields_multi(
-                        &query,
-                        fields,
-                        top_k,
-                        filter_owned.as_ref(),
-                        &EMPTY,
-                    ),
-                    None => index.search_multi(&query, top_k, filter_owned.as_ref()),
-                }
+                crate::query::snapshot::with_shard_key_ownership_sync(ownership, || {
+                    match text_fields_owned.as_ref() {
+                        Some(fields) => index.search_weighted_fields_multi(
+                            &query,
+                            fields,
+                            top_k,
+                            filter_owned.as_ref(),
+                            &EMPTY,
+                        ),
+                        None => index.search_multi(&query, top_k, filter_owned.as_ref()),
+                    }
+                })
             })
             .await
             .map_err(|_| Error::Dependency("lexical worker failed".into()))??;
@@ -517,30 +529,33 @@ impl Engine {
         let (result, archive) = self.load_snapshot_with_text(id, snapshot).await?;
         let cursor = result.cursor;
         let cpu = self.acquire_cpu_permit().await?;
+        let ownership = crate::query::snapshot::current_shard_key_ownership();
         let (index, hits, lexical_stats, docs) = tokio::task::spawn_blocking(move || {
             let _permit = cpu;
             static EMPTY: BTreeSet<String> = BTreeSet::new();
-            let index = Arc::new(match archive {
-                Some(archive) => TextIndex::open(&schema, &result.records, &archive)?,
-                None => TextIndex::build(&schema, &result.records)?,
-            });
-            let lexical_stats = text::records_corpus_stats(&result.records);
-            let hits = match text_fields_owned.as_ref() {
-                Some(fields) => index.search_weighted_fields(
-                    &query,
-                    fields,
-                    top_k,
-                    filter_owned.as_ref(),
-                    &EMPTY,
-                )?,
-                None => index.search(&query, top_k, filter_owned.as_ref())?,
-            };
-            let docs = if want_docs {
-                select_documents(&result.records, hits.iter().map(|hit| hit.key.clone()))
-            } else {
-                BTreeMap::new()
-            };
-            Ok::<_, Error>((index, hits, lexical_stats, docs))
+            crate::query::snapshot::with_shard_key_ownership_sync(ownership, || {
+                let index = Arc::new(match archive {
+                    Some(archive) => TextIndex::open(&schema, &result.records, &archive)?,
+                    None => TextIndex::build(&schema, &result.records)?,
+                });
+                let lexical_stats = text::records_corpus_stats(&result.records);
+                let hits = match text_fields_owned.as_ref() {
+                    Some(fields) => index.search_weighted_fields(
+                        &query,
+                        fields,
+                        top_k,
+                        filter_owned.as_ref(),
+                        &EMPTY,
+                    )?,
+                    None => index.search(&query, top_k, filter_owned.as_ref())?,
+                };
+                let docs = if want_docs {
+                    select_documents(&result.records, hits.iter().map(|hit| hit.key.clone()))
+                } else {
+                    BTreeMap::new()
+                };
+                Ok::<_, Error>((index, hits, lexical_stats, docs))
+            })
         })
         .await
         .map_err(|_| Error::Dependency("lexical worker failed".into()))??;
@@ -743,43 +758,46 @@ impl Engine {
         let (result, archive) = self.load_snapshot_with_text(id, snapshot).await?;
         let cursor = result.cursor;
         let cpu = self.acquire_cpu_permit().await?;
+        let ownership = crate::query::snapshot::current_shard_key_ownership();
         let (built_index, hits, docs) = tokio::task::spawn_blocking(move || {
             let _permit = cpu;
             static EMPTY: BTreeSet<String> = BTreeSet::new();
-            let (built_index, index) = match cached_fallback {
-                Some(index) => (None, index),
-                None => {
-                    let index = Arc::new(match archive {
-                        Some(archive) => TextIndex::open(&schema, &result.records, &archive)?,
-                        None => TextIndex::build(&schema, &result.records)?,
-                    });
-                    (Some(index.clone()), index)
-                }
-            };
-            let lexical = match text_fields_owned.as_ref() {
-                Some(fields) => index.search_weighted_fields_multi(
-                    &query,
-                    fields,
+            crate::query::snapshot::with_shard_key_ownership_sync(ownership, || {
+                let (built_index, index) = match cached_fallback {
+                    Some(index) => (None, index),
+                    None => {
+                        let index = Arc::new(match archive {
+                            Some(archive) => TextIndex::open(&schema, &result.records, &archive)?,
+                            None => TextIndex::build(&schema, &result.records)?,
+                        });
+                        (Some(index.clone()), index)
+                    }
+                };
+                let lexical = match text_fields_owned.as_ref() {
+                    Some(fields) => index.search_weighted_fields_multi(
+                        &query,
+                        fields,
+                        BRANCH_CANDIDATES,
+                        filter_owned.as_ref(),
+                        &EMPTY,
+                    )?,
+                    None => index.search_multi(&query, BRANCH_CANDIDATES, filter_owned.as_ref())?,
+                };
+                let vectors = query::exact_search(
+                    &schema,
+                    &result.records,
+                    &vector,
                     BRANCH_CANDIDATES,
                     filter_owned.as_ref(),
-                    &EMPTY,
-                )?,
-                None => index.search_multi(&query, BRANCH_CANDIDATES, filter_owned.as_ref())?,
-            };
-            let vectors = query::exact_search(
-                &schema,
-                &result.records,
-                &vector,
-                BRANCH_CANDIDATES,
-                filter_owned.as_ref(),
-            )?;
-            let hits = text::fuse_with_strategy(&lexical, &vectors, top_k, fusion)?;
-            let docs = if want_docs {
-                select_documents(&result.records, hits.iter().map(|hit| hit.key.clone()))
-            } else {
-                BTreeMap::new()
-            };
-            Ok::<_, Error>((built_index, hits, docs))
+                )?;
+                let hits = text::fuse_with_strategy(&lexical, &vectors, top_k, fusion)?;
+                let docs = if want_docs {
+                    select_documents(&result.records, hits.iter().map(|hit| hit.key.clone()))
+                } else {
+                    BTreeMap::new()
+                };
+                Ok::<_, Error>((built_index, hits, docs))
+            })
         })
         .await
         .map_err(|_| Error::Dependency("hybrid worker failed".into()))??;

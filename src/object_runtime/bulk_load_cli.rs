@@ -10,8 +10,7 @@ use crate::{
         BulkEncoding, BulkInputSource, BulkLoadConfig, BulkPlacement, DEFAULT_BULK_BATCH_SIZE,
         DEFAULT_BULK_RESERVOIR_CAP, DEFAULT_BULK_SORT_RUN_BYTES, DEFAULT_BULK_WRITER_OWNER,
         DEFAULT_GLOBAL_TREE_L0_CLUSTERS, DEFAULT_GLOBAL_TREE_MULTI_ASSIGN,
-        MAX_GLOBAL_READ_TREE_L0_CLUSTERS, build_and_publish_global_read_tree,
-        build_and_publish_global_read_tree_from_representatives, bulk_load_shards,
+        MAX_GLOBAL_READ_TREE_L0_CLUSTERS, bulk_load_shards,
     },
     config::server::{ConfigResolver, EnvLookup, ProcessEnv, ServerConfig},
     metadata::Metadata,
@@ -723,7 +722,7 @@ pub(super) async fn execute_bulk_load(action: BulkLoadAction) -> Result<String> 
         };
 
         let head = if let Some((per_shard_reps, shard_manifest_digests)) = in_memory_reps {
-            build_and_publish_global_read_tree_from_representatives(
+            crate::checkpoint::build_and_publish_global_read_tree_from_representatives_with_partition_map(
                 &store,
                 &record.id.tenant,
                 &record.id.index,
@@ -733,10 +732,11 @@ pub(super) async fn execute_bulk_load(action: BulkLoadAction) -> Result<String> 
                 shard_manifest_digests,
                 cmd.global_tree_l0_clusters,
                 cmd.global_tree_multi_assign,
+                record.virtual_partition_map.as_ref(),
             )
             .await?
         } else {
-            build_and_publish_global_read_tree(
+            crate::checkpoint::build_and_publish_global_read_tree_with_partition_map(
                 &store,
                 metadata.as_ref(),
                 &record.id.tenant,
@@ -745,6 +745,7 @@ pub(super) async fn execute_bulk_load(action: BulkLoadAction) -> Result<String> 
                 record.effective_shards(),
                 cmd.global_tree_l0_clusters,
                 cmd.global_tree_multi_assign,
+                record.virtual_partition_map.as_ref(),
             )
             .await?
         };

@@ -150,7 +150,11 @@ impl TextIndex {
         validate_query(query_text, top_k, filter)?;
         let terms = analyzed_terms(query_text)?;
         let searcher = self.reader.searcher();
-        if allow_pushdown && self.single_sorted_segment && excluded_keys.is_empty() {
+        if allow_pushdown
+            && self.single_sorted_segment
+            && excluded_keys.is_empty()
+            && s3v_query::snapshot::current_shard_key_ownership().is_none()
+        {
             let exact_pushed = filter.and_then(|f| {
                 self.metadata
                     .and_then(|mf| build_pushdown_filter_query(mf, f, true))
@@ -239,6 +243,7 @@ impl TextIndex {
                         return;
                     }
                     if (!skip_empty && excluded_keys.contains(&member.key))
+                        || !s3v_query::snapshot::shard_owns_key(&member.key)
                         || filter.is_some_and(|f| !query::matches(f, &member.metadata))
                     {
                         return;
@@ -369,7 +374,8 @@ impl TextIndex {
 
         let mut hits = Vec::with_capacity(parsed_tail.len().min(top_k));
         for doc in parsed_tail {
-            if !doc.passes_filter {
+            if !doc.passes_filter || !s3v_query::snapshot::shard_owns_key(&doc.record.document.key)
+            {
                 continue;
             }
             let mut score = 0.0_f64;
@@ -620,7 +626,7 @@ impl TextIndex {
         if score_tail {
             let mut tail_hits = Vec::new();
             for doc in tail_docs {
-                if !doc.passes_filter {
+                if !doc.passes_filter || !s3v_query::snapshot::shard_owns_key(doc.key) {
                     continue;
                 }
                 let mut total_score = 0.0_f64;
@@ -685,7 +691,9 @@ impl TextIndex {
         let mut heap: BinaryHeap<MinHeapHit> = BinaryHeap::with_capacity(top_k);
         for (doc_idx, matches) in per_doc {
             let member = &self.members[doc_idx as usize];
-            if filter.is_some_and(|f| !query::matches(f, &member.metadata)) {
+            if !s3v_query::snapshot::shard_owns_key(&member.key)
+                || filter.is_some_and(|f| !query::matches(f, &member.metadata))
+            {
                 continue;
             }
             let mut total_score = 0.0_f64;

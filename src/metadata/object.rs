@@ -531,6 +531,19 @@ impl ObjectMetadata {
             .await
             .map_err(Into::into)
     }
+
+    pub async fn claim_writer_for_lease_preserve_fences(
+        &self,
+        id: &IndexId,
+        cell_epoch: Option<u64>,
+        lease_owner: &str,
+        lease_epoch: u64,
+    ) -> Result<WriterToken> {
+        self.inner
+            .claim_writer_for_lease_preserve_fences(id, cell_epoch, lease_owner, lease_epoch)
+            .await
+            .map_err(Into::into)
+    }
 }
 
 #[async_trait]
@@ -589,6 +602,18 @@ impl Metadata for ObjectMetadata {
         self.inner.claim_writer(id, owner).await.map_err(Into::into)
     }
 
+    async fn claim_writer_for_fence_epochs(
+        &self,
+        id: &IndexId,
+        owner: &str,
+        required: s3v_commit::WriterFenceEpochs,
+    ) -> Result<WriterToken> {
+        self.inner
+            .claim_writer_for_fence_epochs(id, owner, required)
+            .await
+            .map_err(Into::into)
+    }
+
     async fn claim_writer_for_fence_epoch(
         &self,
         id: &IndexId,
@@ -597,6 +622,18 @@ impl Metadata for ObjectMetadata {
     ) -> Result<WriterToken> {
         self.inner
             .claim_writer_for_fence_epoch(id, owner, fence_epoch)
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn fence_rebalance_epoch(
+        &self,
+        id: &IndexId,
+        base_owner: &str,
+        rebalance_epoch: u64,
+    ) -> Result<WriterToken> {
+        self.inner
+            .fence_rebalance_epoch(id, base_owner, rebalance_epoch)
             .await
             .map_err(Into::into)
     }

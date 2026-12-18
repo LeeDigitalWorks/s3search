@@ -8,6 +8,7 @@ pub mod memory;
 pub mod native;
 pub mod native_http;
 pub mod reader_affinity;
+pub mod rebalance;
 pub use directory::{TenantDirectoryCursor, TenantDirectoryPage, TenantRoster};
 pub use memory::MemoryApi;
 pub use native::{CacheWarmHintResult, CacheWarmStatus, NativeApi};
@@ -133,7 +134,10 @@ impl<'a> Borrow<dyn IndexKeyRef + 'a> for IndexCacheKey {
 }
 
 fn same_physical_record(a: &IndexRecord, b: &IndexRecord) -> bool {
-    a.id == b.id && a.shard_ids == b.shard_ids
+    a.id == b.id
+        && a.shard_ids == b.shard_ids
+        && a.shard_buckets == b.shard_buckets
+        && a.virtual_partition_map == b.virtual_partition_map
 }
 
 struct IndexRecordCache {
@@ -1222,6 +1226,8 @@ pub struct Api {
     // before `{ index_cache_inflight, global_tree_cache -> global_tree_inflight, Engine }`.
     index_cache: Arc<RwLock<IndexRecordCache>>,
     index_cache_epoch: Arc<AtomicU64>,
+    rebalance_fences:
+        std::sync::Mutex<HashMap<IndexCacheKey, std::sync::Weak<RebalanceFenceState>>>,
     // Lock ordering: always acquire `index_cache` before `index_cache_inflight`.
     index_cache_inflight:
         Arc<std::sync::Mutex<HashMap<IndexCacheKey, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
@@ -1240,6 +1246,7 @@ pub struct Api {
     warm_hint_cooldown: Duration,
     pub(super) config: ApiConfig,
     operations: Semaphore,
+    rebalance_ops: Semaphore,
     writes: write_admission::WriteAdmission,
     group_queue: Option<group_commit::GroupQueue>,
     usage_meter: Option<Arc<crate::metering::UsageMeter>>,
@@ -1346,10 +1353,13 @@ pub(super) fn read_catalog_failure(
     failure
 }
 
-fn write_failure(engine: &Engine, stage: &'static str, error: Error) -> Failure {
+fn write_failure_ref(engine: &Engine, stage: &'static str, error: &Error) -> Failure {
+    if matches!(error, Error::Capacity(_)) {
+        return write_rejection(engine, "engine_capacity");
+    }
     // Capture the first integrity failure per process without logging
     // request data or turning error strings into metric labels.
-    if let Error::Corrupt(reason) = &error {
+    if let Error::Corrupt(reason) = error {
         static FIRST_INTEGRITY_ERROR: std::sync::Once = std::sync::Once::new();
         FIRST_INTEGRITY_ERROR.call_once(|| {
             crate::observability::emit_operational_log(
@@ -1365,22 +1375,19 @@ fn write_failure(engine: &Engine, stage: &'static str, error: Error) -> Failure 
     }
     if matches!(
         error,
-        Error::Capacity(_)
-            | Error::LeaseExpired
-            | Error::Dependency(_)
-            | Error::ObjectStorage { .. }
+        Error::LeaseExpired | Error::Dependency(_) | Error::ObjectStorage { .. }
     ) {
         engine
             .metrics()
-            .observe_api_write_unavailable(stage, Some(&error));
+            .observe_api_write_unavailable(stage, Some(error));
     }
     #[cfg(feature = "lexical-search")]
     if matches!(error, Error::TextIndex { .. }) {
         engine
             .metrics()
-            .observe_api_write_unavailable(stage, Some(&error));
+            .observe_api_write_unavailable(stage, Some(error));
     }
-    error.into()
+    failure_from_error_ref(error)
 }
 
 fn write_rejection(engine: &Engine, reason: &'static str) -> Failure {
@@ -1391,67 +1398,70 @@ fn write_rejection(engine: &Engine, reason: &'static str) -> Failure {
         message: "Too many concurrent writes to this index",
     }
 }
+fn failure_from_error_ref(error: &Error) -> Failure {
+    match error {
+        Error::Invalid(_) => invalid("Invalid vector request"),
+        Error::Unsupported(message) => Failure {
+            status: 501,
+            code: "NotImplementedException",
+            message,
+        },
+        Error::QuotaExceeded(_) => Failure {
+            status: 400,
+            code: "ServiceQuotaExceededException",
+            message: "Durable quota exceeded",
+        },
+        Error::PolicyDenied => Failure {
+            status: 403,
+            code: "AccessDeniedException",
+            message: "Tenant policy denies this mutation",
+        },
+        Error::RecoveryProtected => Failure {
+            status: 409,
+            code: "ConflictException",
+            message: "Resource is retained by a recovery point",
+        },
+        Error::Unauthorized => Failure {
+            status: 403,
+            code: "AccessDeniedException",
+            message: "Access denied",
+        },
+        Error::NotFound => Failure {
+            status: 404,
+            code: "NotFoundException",
+            message: "Resource not found",
+        },
+        Error::AlreadyExists
+        | Error::IdempotencyConflict
+        | Error::GenerationConflict
+        | Error::Fenced => Failure {
+            status: 409,
+            code: "ConflictException",
+            message: "Resource or writer conflict",
+        },
+        Error::UnknownOutcome => Failure {
+            status: 408,
+            code: "RequestTimeoutException",
+            message: "Request outcome unknown; reconcile current state before retrying",
+        },
+        Error::Capacity(_) => Failure {
+            status: 429,
+            code: "TooManyRequestsException",
+            message: "Local capacity exhausted",
+        },
+        Error::LeaseExpired | Error::Dependency(_) | Error::ObjectStorage { .. } => unavailable(),
+        #[cfg(feature = "lexical-search")]
+        Error::TextIndex { .. } => unavailable(),
+        Error::Corrupt(_) | Error::Json(_) => Failure {
+            status: 500,
+            code: "InternalServerException",
+            message: "Committed state could not be verified",
+        },
+    }
+}
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
-        match error {
-            Error::Invalid(_) => invalid("Invalid vector request"),
-            Error::Unsupported(message) => Self {
-                status: 501,
-                code: "NotImplementedException",
-                message,
-            },
-            Error::QuotaExceeded(_) => Self {
-                status: 400,
-                code: "ServiceQuotaExceededException",
-                message: "Durable quota exceeded",
-            },
-            Error::PolicyDenied => Self {
-                status: 403,
-                code: "AccessDeniedException",
-                message: "Tenant policy denies this mutation",
-            },
-            Error::RecoveryProtected => Self {
-                status: 409,
-                code: "ConflictException",
-                message: "Resource is retained by a recovery point",
-            },
-            Error::Unauthorized => Self {
-                status: 403,
-                code: "AccessDeniedException",
-                message: "Access denied",
-            },
-            Error::NotFound => Self {
-                status: 404,
-                code: "NotFoundException",
-                message: "Resource not found",
-            },
-            Error::AlreadyExists
-            | Error::IdempotencyConflict
-            | Error::GenerationConflict
-            | Error::Fenced => Self {
-                status: 409,
-                code: "ConflictException",
-                message: "Resource or writer conflict",
-            },
-            Error::UnknownOutcome => Self {
-                status: 408,
-                code: "RequestTimeoutException",
-                message: "Request outcome unknown; reconcile current state before retrying",
-            },
-            // S3 Vectors intentionally surfaces internal capacity exhaustion as 503
-            // ServiceUnavailableException; native endpoints use `Error::Capacity` directly (429).
-            Error::LeaseExpired
-            | Error::Dependency(_)
-            | Error::ObjectStorage { .. }
-            | Error::Capacity(_) => unavailable(),
-            #[cfg(feature = "lexical-search")]
-            Error::TextIndex { .. } => unavailable(),
-            Error::Corrupt(_) | Error::Json(_) => Self {
-                status: 500,
-                code: "InternalServerException",
-                message: "Committed state could not be verified",
-            },
-        }
+        failure_from_error_ref(&error)
     }
 }
 impl From<CatalogError> for Failure {
@@ -1490,7 +1500,17 @@ impl From<CatalogError> for Failure {
                 code: "RequestTimeoutException",
                 message: "Catalog write outcome unknown; reconcile resource incarnation",
             },
-            CatalogError::Dependency(_) => unavailable(),
+            CatalogError::Dependency(cause) => {
+                if local_admission_capacity_message(cause.as_ref()).is_some() {
+                    Self {
+                        status: 429,
+                        code: "TooManyRequestsException",
+                        message: "Local capacity exhausted",
+                    }
+                } else {
+                    unavailable()
+                }
+            }
             CatalogError::Corrupt => Self {
                 status: 500,
                 code: "InternalServerException",
@@ -1523,8 +1543,9 @@ fn local_admission_capacity_message(err: &(dyn std::error::Error + 'static)) -> 
 }
 
 /// Converts [`CatalogError`] to internal [`Error`], preserving nested local admission
-/// capacity signals as [`Error::Capacity`] (HTTP 429 on native routes; mapped via [`Failure`]
-/// to 503 on S3 Vectors routes) while durable catalog quotas map to [`Error::QuotaExceeded`].
+/// capacity signals as [`Error::Capacity`] (HTTP 429 `TooManyRequestsException` across both
+/// native and S3 Vectors routes), genuine storage outages as 503 `ServiceUnavailableException`,
+/// and durable catalog quotas as [`Error::QuotaExceeded`].
 pub(super) fn catalog_error_to_engine_error(error: CatalogError) -> Error {
     match error {
         CatalogError::Invalid(message) => Error::Invalid(message),
@@ -1548,7 +1569,6 @@ pub(super) fn catalog_error_to_engine_error(error: CatalogError) -> Error {
     }
 }
 
-#[cfg(test)]
 fn retire_global_tree_entry(
     global_tree_cache: &RwLock<GlobalTreeCache>,
     global_tree_inflight: &GlobalTreeInflightMap,
@@ -1709,6 +1729,66 @@ fn retire_physical_index_caches_for_key(
         stale,
         &preserved,
     );
+}
+
+const DEFAULT_MAX_CONCURRENT_REBALANCES: usize = 2;
+
+pub(crate) struct HeldRebalanceFenceGuard {
+    _state: Arc<RebalanceFenceState>,
+    _guard: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+pub(crate) struct RebalanceFenceState {
+    pub(crate) lock: Arc<tokio::sync::RwLock<()>>,
+    authoritative: RwLock<Option<Arc<IndexRecord>>>,
+}
+
+impl RebalanceFenceState {
+    pub(crate) async fn read_owned(self: &Arc<Self>) -> Arc<HeldRebalanceFenceGuard> {
+        let guard = Arc::clone(&self.lock).read_owned().await;
+        Arc::new(HeldRebalanceFenceGuard {
+            _state: Arc::clone(self),
+            _guard: guard,
+        })
+    }
+}
+
+fn record_freshness_key(record: &IndexRecord) -> (u64, usize, u64) {
+    (
+        record
+            .virtual_partition_map
+            .as_ref()
+            .map_or(0, |m| m.map_version()),
+        record.effective_shards().len(),
+        record.write_fence_epoch,
+    )
+}
+
+fn pick_freshest_index_record(
+    passed: &IndexRecord,
+    auth: Option<Arc<IndexRecord>>,
+    cached: Option<Arc<IndexRecord>>,
+) -> Option<Arc<IndexRecord>> {
+    let mut best: Option<Arc<IndexRecord>> = None;
+    for candidate in [auth, cached].into_iter().flatten() {
+        if candidate.id != passed.id {
+            continue;
+        }
+        let cand_key = record_freshness_key(&candidate);
+        let replace = match &best {
+            None => true,
+            Some(prev) => cand_key > record_freshness_key(prev),
+        };
+        if replace {
+            best = Some(candidate);
+        }
+    }
+    let best = best?;
+    if record_freshness_key(&best) >= record_freshness_key(passed) {
+        Some(best)
+    } else {
+        Some(Arc::new(passed.clone()))
+    }
 }
 
 impl Api {
@@ -2067,6 +2147,7 @@ impl Api {
             catalog,
             index_cache: Arc::default(),
             index_cache_epoch: Arc::new(AtomicU64::new(0)),
+            rebalance_fences: std::sync::Mutex::new(HashMap::new()),
             index_cache_inflight: Arc::default(),
             index_cache_bg_inflight: Arc::default(),
             index_cache_bg_sem: Arc::new(Semaphore::new(BG_REFRESH_CONCURRENCY)),
@@ -2081,6 +2162,7 @@ impl Api {
             warm_hint_cooldown: WARM_HINT_COOLDOWN,
             config,
             operations: Semaphore::new(http::DEFAULT_REQUESTS),
+            rebalance_ops: Semaphore::new(DEFAULT_MAX_CONCURRENT_REBALANCES),
             writes: write_admission::WriteAdmission::default(),
             group_queue: None,
             usage_meter: None,
@@ -2107,6 +2189,17 @@ impl Api {
             )));
         }
         self.default_index_shards = shards;
+        Ok(self)
+    }
+
+    /// Configures maximum concurrent online rebalance or reclamation operations (`1..=64`).
+    pub fn with_max_concurrent_rebalances(mut self, max: usize) -> crate::Result<Self> {
+        if !(1..=64).contains(&max) {
+            return Err(Error::Invalid(
+                "max concurrent rebalances must be 1..=64".into(),
+            ));
+        }
+        self.rebalance_ops = Semaphore::new(max);
         Ok(self)
     }
 
@@ -2650,6 +2743,237 @@ impl Api {
 
     fn evict_replaced_index(&self, stale: &IndexRecord, tenant: &str, bucket: &str, name: &str) {
         self.evict_replaced_index_preserving(stale, &[], tenant, bucket, name);
+    }
+
+    pub(crate) fn rebalance_fence(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) -> Arc<RebalanceFenceState> {
+        let mut guard = self
+            .rebalance_fences
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let lookup = (tenant, bucket, name);
+        let key_ref: &dyn IndexKeyRef = &lookup;
+        if let Some(existing) = guard.get(key_ref).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        if guard.len() > 128 {
+            guard.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let key = IndexCacheKey(tenant.to_owned(), bucket.to_owned(), name.to_owned());
+        let state = Arc::new(RebalanceFenceState {
+            lock: Arc::new(tokio::sync::RwLock::new(())),
+            authoritative: RwLock::new(None),
+        });
+        guard.insert(key, Arc::downgrade(&state));
+        state
+    }
+
+    pub(crate) fn cached_index_record(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) -> Option<Arc<IndexRecord>> {
+        let now = tokio::time::Instant::now();
+        let guard = self.index_cache.read().expect("index cache lock");
+        let lookup = (tenant, bucket, name);
+        let key_ref: &dyn IndexKeyRef = &lookup;
+        guard
+            .records
+            .get(key_ref)
+            .filter(|(cached_at, _)| {
+                now.saturating_duration_since(*cached_at) < INDEX_RECORD_CACHE_TTL
+            })
+            .map(|(_, rec)| Arc::clone(rec))
+    }
+
+    pub(crate) async fn resolve_fenced_record(
+        &self,
+        fence: &RebalanceFenceState,
+        passed: &IndexRecord,
+    ) -> crate::Result<Arc<IndexRecord>> {
+        let auth = {
+            fence
+                .authoritative
+                .read()
+                .expect("fence authoritative lock")
+                .as_ref()
+                .filter(|rec| rec.id == passed.id)
+                .cloned()
+        };
+        let cached = self.cached_index_record(&passed.id.tenant, &passed.bucket, &passed.name);
+        if let Some(chosen) = pick_freshest_index_record(passed, auth, cached) {
+            return Ok(chosen);
+        }
+        // Cache expired/evicted before acquiring the fence: reload the authoritative catalog
+        // state while fenced so stale passed-in snapshots cannot survive cache misses.
+        let fresh = self
+            .catalog
+            .get_index(&passed.id.tenant, &passed.bucket, &passed.name)
+            .await
+            .map_err(catalog_error_to_engine_error)?;
+        if fresh.id != passed.id {
+            return Err(Error::NotFound);
+        }
+        let fresh_arc = Arc::new(fresh);
+        {
+            let mut guard = self.index_cache.write().expect("index cache lock");
+            let key_owned = IndexCacheKey(
+                passed.id.tenant.clone(),
+                passed.bucket.clone(),
+                passed.name.clone(),
+            );
+            guard.insert(
+                key_owned,
+                Arc::clone(&fresh_arc),
+                tokio::time::Instant::now(),
+            );
+        }
+        *fence
+            .authoritative
+            .write()
+            .expect("fence authoritative lock") = Some(Arc::clone(&fresh_arc));
+        if !same_physical_record(passed, &fresh_arc) {
+            self.evict_replaced_index_preserving(
+                passed,
+                &[fresh_arc.as_ref()],
+                &passed.id.tenant,
+                &passed.bucket,
+                &passed.name,
+            );
+        }
+        Ok(pick_freshest_index_record(passed, Some(fresh_arc), None)
+            .unwrap_or_else(|| Arc::new(passed.clone())))
+    }
+
+    #[doc(hidden)]
+    pub fn is_rebalance_fence_write_contended(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) -> bool {
+        let guard = self
+            .rebalance_fences
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let lookup = (tenant, bucket, name);
+        let key_ref: &dyn IndexKeyRef = &lookup;
+        guard
+            .get(key_ref)
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|state| state.lock.try_read().is_err())
+    }
+
+    #[doc(hidden)]
+    pub fn touch_rebalance_fence_for_test(&self, tenant: &str, bucket: &str, name: &str) {
+        let _ = self.rebalance_fence(tenant, bucket, name);
+    }
+
+    pub(crate) async fn revalidate_sharded_read_routing(
+        &self,
+        active: &IndexRecord,
+    ) -> crate::Result<Option<Arc<IndexRecord>>> {
+        if active.virtual_partition_map.is_none() {
+            return Ok(None);
+        }
+        let fresh = self
+            .catalog
+            .get_index(&active.id.tenant, &active.bucket, &active.name)
+            .await
+            .map_err(catalog_error_to_engine_error)?;
+        if fresh.id != active.id {
+            return Err(Error::NotFound);
+        }
+        if fresh.virtual_partition_map != active.virtual_partition_map
+            || fresh.effective_shards() != active.effective_shards()
+        {
+            let fresh_arc = Arc::new(fresh);
+            self.refresh_index_after_rebalance(
+                &active.id.tenant,
+                &active.bucket,
+                &active.name,
+                Arc::clone(&fresh_arc),
+            );
+            return Ok(Some(fresh_arc));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn clear_rebalance_fence_key(&self, tenant: &str, bucket: &str, name: &str) {
+        let mut guard = self
+            .rebalance_fences
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let lookup = (tenant, bucket, name);
+        let key_ref: &dyn IndexKeyRef = &lookup;
+        if let Some(weak) = guard.get(key_ref) {
+            if let Some(state) = weak.upgrade() {
+                *state
+                    .authoritative
+                    .write()
+                    .expect("fence authoritative lock") = None;
+            } else {
+                guard.remove(key_ref);
+            }
+        }
+    }
+
+    pub(crate) fn invalidate_index_after_uncertain_rebalance(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) {
+        self.invalidate_cached_index(tenant, bucket, name);
+        self.clear_rebalance_fence_key(tenant, bucket, name);
+    }
+
+    pub(crate) fn refresh_index_after_rebalance(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+        updated: Arc<IndexRecord>,
+    ) {
+        let key_owned = IndexCacheKey(tenant.to_owned(), bucket.to_owned(), name.to_owned());
+        let stale = {
+            let mut guard = self.index_cache.write().expect("index cache lock");
+            let prev = guard
+                .records
+                .get(&key_owned)
+                .map(|(_, rec)| Arc::clone(rec));
+            self.index_cache_epoch.fetch_add(1, Ordering::AcqRel);
+            guard.insert(
+                key_owned.clone(),
+                Arc::clone(&updated),
+                tokio::time::Instant::now(),
+            );
+            prev
+        };
+        if let Some(stale) = stale {
+            self.evict_replaced_index_preserving(&stale, &[updated.as_ref()], tenant, bucket, name);
+        }
+        retire_global_tree_entry(
+            &self.global_tree_cache,
+            &self.global_tree_inflight,
+            &updated.id.tenant,
+            &updated.id.index,
+        );
+        let guard = self
+            .rebalance_fences
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.get(&key_owned).and_then(std::sync::Weak::upgrade) {
+            *state
+                .authoritative
+                .write()
+                .expect("fence authoritative lock") = Some(updated);
+        }
     }
 
     fn retire_matching_warm_state(
@@ -3331,6 +3655,7 @@ impl Api {
                 .expect("global tree cache lock");
             self.global_tree_epoch.fetch_add(1, Ordering::AcqRel);
         }
+        self.clear_rebalance_fence_key(tenant, bucket, name);
     }
 
     #[cfg(test)]
@@ -4126,7 +4451,64 @@ impl Api {
         put_bytes: Option<usize>,
         fresh_server_id: bool,
     ) -> ApiResult<()> {
-        let predecessor = self.writer_predecessor(id)?;
+        self.write_raw(
+            principal,
+            id,
+            request_id,
+            mutations,
+            put_bytes,
+            fresh_server_id,
+            None,
+            None,
+        )
+        .await
+        .map_err(|err| err.failure)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn write_fenced_engine(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        request_id: &str,
+        mutations: Vec<Mutation>,
+        put_bytes: Option<usize>,
+        fresh_server_id: bool,
+        min_fence_epoch: Option<u64>,
+        rebalance_guard: Option<Arc<HeldRebalanceFenceGuard>>,
+    ) -> crate::Result<()> {
+        self.write_raw(
+            principal,
+            id,
+            request_id,
+            mutations,
+            put_bytes,
+            fresh_server_id,
+            min_fence_epoch,
+            rebalance_guard,
+        )
+        .await
+        .map_err(group_commit::WriteError::into_engine_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_raw(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        request_id: &str,
+        mutations: Vec<Mutation>,
+        put_bytes: Option<usize>,
+        fresh_server_id: bool,
+        min_fence_epoch: Option<u64>,
+        rebalance_guard: Option<Arc<HeldRebalanceFenceGuard>>,
+    ) -> std::result::Result<(), group_commit::WriteError> {
+        let predecessor =
+            self.writer_predecessor(id)
+                .map_err(|failure| group_commit::WriteError {
+                    failure,
+                    error: Arc::new(Error::Dependency("writer routing unavailable".into())),
+                })?;
         let lane = self.writes.lane(id);
         let arrived = std::time::Instant::now();
         if let Some(queue) = &self.group_queue {
@@ -4137,6 +4519,8 @@ impl Api {
                     principal,
                     id,
                     group_commit::Write {
+                        _rebalance_guard: rebalance_guard,
+                        min_fence_epoch,
                         _route_permit: writer_routes::WRITE_TARGET
                             .try_with(|(_, _, permit)| permit.clone())
                             .ok(),
@@ -4153,9 +4537,10 @@ impl Api {
         let _admission = lane
             .enter()
             .await
-            .map_err(|reason| write_rejection(&self.engine, reason))?;
+            .map_err(|reason| group_commit::WriteError::from_rejection(&self.engine, reason))?;
         group_commit::FOREGROUND_WRITE
             .scope(self.metrics(), async {
+                let _guard = rebalance_guard;
                 if put_bytes.is_some() {
                     self.metrics().observe_commit_wait(arrived.elapsed());
                     self.metrics().observe_put_group(1);
@@ -4164,6 +4549,7 @@ impl Api {
                     principal,
                     id,
                     predecessor.as_ref(),
+                    min_fence_epoch,
                     request_id,
                     mutations,
                     fresh_server_id,
@@ -4173,19 +4559,22 @@ impl Api {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn commit_mutations(
         &self,
         principal: &Principal,
         id: &IndexId,
         predecessor: Option<&WriterToken>,
+        min_fence_epoch: Option<u64>,
         request_id: &str,
         mutations: Vec<Mutation>,
         fresh_server_id: bool,
-    ) -> ApiResult<()> {
+    ) -> std::result::Result<(), group_commit::WriteError> {
         group_commit::commit_mutations_fresh(
             &self.engine,
             &self.config.writer_owner,
             predecessor,
+            min_fence_epoch,
             principal,
             id,
             request_id,
@@ -4801,19 +5190,29 @@ mod query_capacity_tests {
     use super::*;
 
     #[test]
-    fn centroid_page_scratch_capacity_is_service_unavailable() {
+    fn centroid_page_scratch_capacity_is_too_many_requests() {
         let failure = Failure::from(Error::Capacity(
             "query failed: centroid page scratch".into(),
         ));
-        assert_eq!(failure.status, 503);
-        assert_eq!(failure.code, "ServiceUnavailableException");
-        assert_eq!(failure.message, "Service temporarily unavailable");
+        assert_eq!(failure.status, 429);
+        assert_eq!(failure.code, "TooManyRequestsException");
+        assert_eq!(failure.message, "Local capacity exhausted");
+
+        let dep_failure = Failure::from(Error::Dependency("storage unavailable".into()));
+        assert_eq!(dep_failure.status, 503);
+        assert_eq!(dep_failure.code, "ServiceUnavailableException");
     }
 
     #[test]
-    fn catalog_dependency_capacity_is_503_while_catalog_capacity_is_400() {
-        let dependency = Failure::from(CatalogError::Dependency(Box::new(
+    fn catalog_local_capacity_is_429_dependency_is_503_and_quota_is_400() {
+        let local_capacity = Failure::from(CatalogError::Dependency(Box::new(
             s3v_objstore::Error::Capacity("decryption operations".into()),
+        )));
+        assert_eq!(local_capacity.status, 429);
+        assert_eq!(local_capacity.code, "TooManyRequestsException");
+
+        let dependency = Failure::from(CatalogError::Dependency(Box::new(
+            s3v_objstore::Error::Dependency("s3 unavailable".into()),
         )));
         assert_eq!(dependency.status, 503);
         assert_eq!(dependency.code, "ServiceUnavailableException");
@@ -13153,6 +13552,8 @@ mod tests {
                     shard_manifest_digests: vec![],
                     shard_rep_counts: vec![],
                     shard_rep_objects: vec![],
+                    partition_map_version: None,
+                    partition_map_digest: None,
                     created_at_ms: 1,
                 },
                 l0_centers_f32: None,
@@ -14616,6 +15017,9 @@ mod tests {
                     shard_ids: shards,
                     shard_buckets: Vec::new(),
                     shard_routing: crate::catalog::ShardRouting::KeyHash,
+                    virtual_partition_map: None,
+                    write_fence_epoch: 0,
+                    last_committed_rebalance: None,
                     tags: Default::default(),
                     created_at_ms: 0,
                 })
@@ -14752,6 +15156,9 @@ mod tests {
                     shard_ids: shards,
                     shard_buckets: Vec::new(),
                     shard_routing: crate::catalog::ShardRouting::KeyHash,
+                    virtual_partition_map: None,
+                    write_fence_epoch: 0,
+                    last_committed_rebalance: None,
                     tags: Default::default(),
                     created_at_ms: 0,
                 })

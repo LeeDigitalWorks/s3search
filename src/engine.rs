@@ -1159,6 +1159,23 @@ impl Engine {
         Ok(permit)
     }
 
+    pub(crate) fn blob_store(&self) -> &dyn crate::storage::BlobStore {
+        self.blobs.as_ref()
+    }
+
+    pub(crate) async fn lookup_request_committed(
+        &self,
+        id: &IndexId,
+        request_id: &str,
+        digest: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .metadata
+            .lookup_request(id, request_id, digest)
+            .await?
+            .is_some())
+    }
+
     pub(crate) fn record_permit_wait(&self, wait: Duration) {
         self.queue_delay_ewma.record_wait(wait);
         if !wait.is_zero() {

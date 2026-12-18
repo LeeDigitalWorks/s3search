@@ -3,15 +3,81 @@ mod queue;
 pub(crate) use queue::{DEFAULT_QUEUE_GROUP_BYTES, MAX_QUEUE_GROUP_BYTES};
 pub(super) use queue::{GroupQueue, IndexQueue};
 
-use super::{ApiResult, Principal};
+use super::{Failure, Principal};
 use crate::{
+    Error,
     engine::Engine,
     model::{IndexId, Mutation, WriterToken},
 };
 use s3v_objstore::provider_timing::{PublicationStage, publication_phase};
 use std::{sync::Arc, time::Instant};
 
+#[derive(Clone, Debug)]
+pub(super) struct WriteError {
+    pub(super) failure: Failure,
+    pub(super) error: Arc<Error>,
+}
+
+impl WriteError {
+    pub(super) fn from_error(error: Error) -> Self {
+        let failure = super::failure_from_error_ref(&error);
+        Self {
+            failure,
+            error: Arc::new(error),
+        }
+    }
+
+    pub(super) fn from_engine(engine: &Engine, stage: &'static str, error: Error) -> Self {
+        let failure = super::write_failure_ref(engine, stage, &error);
+        Self {
+            failure,
+            error: Arc::new(error),
+        }
+    }
+
+    pub(super) fn from_rejection(engine: &Engine, reason: &'static str) -> Self {
+        Self {
+            failure: super::write_rejection(engine, reason),
+            error: Arc::new(Error::Capacity(reason.into())),
+        }
+    }
+
+    pub(super) fn into_engine_error(self) -> Error {
+        match Arc::try_unwrap(self.error) {
+            Ok(err) => err,
+            Err(shared) => clone_engine_error(shared.as_ref()),
+        }
+    }
+}
+
+fn clone_engine_error(error: &Error) -> Error {
+    match error {
+        Error::Invalid(msg) => Error::Invalid(msg.clone()),
+        Error::NotFound => Error::NotFound,
+        Error::AlreadyExists => Error::AlreadyExists,
+        Error::Unauthorized => Error::Unauthorized,
+        Error::Unsupported(msg) => Error::Unsupported(msg),
+        Error::Fenced => Error::Fenced,
+        Error::IdempotencyConflict => Error::IdempotencyConflict,
+        Error::GenerationConflict => Error::GenerationConflict,
+        Error::LeaseExpired => Error::LeaseExpired,
+        Error::QuotaExceeded(kind) => Error::QuotaExceeded(kind),
+        Error::PolicyDenied => Error::PolicyDenied,
+        Error::RecoveryProtected => Error::RecoveryProtected,
+        Error::Capacity(msg) => Error::Capacity(msg.clone()),
+        Error::Corrupt(msg) => Error::Corrupt(msg.clone()),
+        Error::Dependency(msg) => Error::Dependency(msg.clone()),
+        #[cfg(feature = "lexical-search")]
+        Error::TextIndex { .. } => Error::Dependency(error.to_string()),
+        Error::ObjectStorage { .. } => Error::Dependency(error.to_string()),
+        Error::UnknownOutcome => Error::UnknownOutcome,
+        Error::Json(_) => Error::Invalid(error.to_string()),
+    }
+}
+
 pub(super) struct Write {
+    pub(super) _rebalance_guard: Option<Arc<super::HeldRebalanceFenceGuard>>,
+    pub(super) min_fence_epoch: Option<u64>,
     pub(super) _route_permit: Option<super::writer_routes::RoutePermit>,
     pub(super) predecessor: Option<WriterToken>,
     pub(super) id: String,
@@ -26,16 +92,18 @@ pub(super) async fn commit_mutations_fresh(
     engine: &Engine,
     owner: &str,
     predecessor: Option<&WriterToken>,
+    min_fence_epoch: Option<u64>,
     principal: &Principal,
     id: &IndexId,
     request_id: &str,
     mutations: Vec<Mutation>,
     fresh_request: bool,
-) -> (ApiResult<()>, Option<u64>) {
+) -> (Result<(), WriteError>, Option<u64>) {
     commit_mutations_inner(
         engine,
         owner,
         predecessor,
+        min_fence_epoch,
         principal,
         id,
         request_id,
@@ -51,17 +119,19 @@ pub(super) async fn commit_mutations_grouped_fresh(
     engine: &Engine,
     owner: &str,
     predecessor: Option<&WriterToken>,
+    min_fence_epoch: Option<u64>,
     principal: &Principal,
     id: &IndexId,
     request_id: &str,
     mutations: Vec<Mutation>,
     members: &[(&str, usize)],
     fresh_members: bool,
-) -> (ApiResult<()>, Option<u64>) {
+) -> (Result<(), WriteError>, Option<u64>) {
     commit_mutations_inner(
         engine,
         owner,
         predecessor,
+        min_fence_epoch,
         principal,
         id,
         request_id,
@@ -77,22 +147,29 @@ async fn commit_mutations_inner(
     engine: &Engine,
     owner: &str,
     predecessor: Option<&WriterToken>,
+    min_fence_epoch: Option<u64>,
     principal: &Principal,
     id: &IndexId,
     request_id: &str,
     mutations: Vec<Mutation>,
     fresh_solo: bool,
     members: Option<(&[(&str, usize)], bool)>,
-) -> (ApiResult<()>, Option<u64>) {
+) -> (Result<(), WriteError>, Option<u64>) {
     let publishing =
         s3v_commit::trace_publication(s3v_commit::publication_trace_enabled(), request_id, async {
-            let result: super::ApiResult<()> = async {
+            let result: Result<(), WriteError> = async {
                 let writer = publication_phase(
                     PublicationStage::WriterResolution,
-                    engine.resolve_publication_writer(principal, id, owner, predecessor),
+                    engine.resolve_publication_writer_with_fence(
+                        principal,
+                        id,
+                        owner,
+                        predecessor,
+                        min_fence_epoch,
+                    ),
                 )
                 .await
-                .map_err(|error| super::write_failure(engine, "claim_writer", error))?;
+                .map_err(|error| WriteError::from_engine(engine, "claim_writer", error))?;
                 match members {
                     Some((members, true)) => {
                         writer
@@ -111,11 +188,11 @@ async fn commit_mutations_inner(
                     }
                     None => writer.apply(principal, request_id, mutations).await,
                 }
-                .map_err(|error| super::write_failure(engine, "apply", error))?;
+                .map_err(|error| WriteError::from_engine(engine, "apply", error))?;
                 Ok(())
             }
             .await;
-            let status = result.as_ref().err().map_or(200, |failure| failure.status);
+            let status = result.as_ref().err().map_or(200, |err| err.failure.status);
             let scope_id =
                 s3v_objstore::provider_timing::current_transport_context().publication_scope_id;
             s3v_objstore::provider_timing::complete_publication(status);
