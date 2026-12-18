@@ -10,7 +10,7 @@ async-trait = "0.1"
 bytes = "1"
 futures = "0.3"
 lru = "=0.19.2"
-object_store = { version = "=0.14.2", features = ["aws"] }
+object_store = { version = "=0.14.3", features = ["aws"] }
 parking_lot = "0.12"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.151", features = ["float_roundtrip"] }

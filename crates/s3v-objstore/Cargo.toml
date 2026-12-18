@@ -11,7 +11,7 @@ bytes = "1"
 fs2 = "=0.4.3"
 futures = "0.3"
 lru = "=0.19.2"
-object_store = { version = "=0.14.2", features = ["aws"] }
+object_store = { version = "=0.14.3", features = ["aws"] }
 s3v-format = { path = "../s3v-format" }
 s3v-proto = { path = "../s3v-proto" }
 serde = { version = "1", features = ["derive"] }
