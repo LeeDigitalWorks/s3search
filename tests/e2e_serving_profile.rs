@@ -32,7 +32,7 @@ use fixture::{
     run_timed_http_load_with_encoding, seed_encrypted_16_shard_corpus, send_sigv4_http1_query,
     summarize_latencies_us, warm_cluster_cache,
 };
-use futures::{TryStreamExt, future::join_all, stream::BoxStream};
+use futures::{TryStreamExt, stream::BoxStream};
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory,
@@ -1078,6 +1078,8 @@ struct BatchTelemetry {
     shard_lt_boundary_rerank_gets: AtomicU64,
     shard_ge_boundary_rerank_gets: AtomicU64,
     rerank_range_segments: AtomicU64,
+    inflight_rerank_gets: AtomicUsize,
+    max_rerank_gets_inflight: AtomicUsize,
 }
 
 impl BatchTelemetry {
@@ -1086,6 +1088,8 @@ impl BatchTelemetry {
             shard_lt_boundary_rerank_gets: AtomicU64::new(0),
             shard_ge_boundary_rerank_gets: AtomicU64::new(0),
             rerank_range_segments: AtomicU64::new(0),
+            inflight_rerank_gets: AtomicUsize::new(0),
+            max_rerank_gets_inflight: AtomicUsize::new(0),
         }
     }
 
@@ -1095,6 +1099,8 @@ impl BatchTelemetry {
         self.shard_ge_boundary_rerank_gets
             .store(0, Ordering::SeqCst);
         self.rerank_range_segments.store(0, Ordering::SeqCst);
+        self.inflight_rerank_gets.store(0, Ordering::SeqCst);
+        self.max_rerank_gets_inflight.store(0, Ordering::SeqCst);
     }
 
     fn snapshot(&self) -> BatchTelemetrySnapshot {
@@ -1107,6 +1113,14 @@ impl BatchTelemetry {
                 .load(Ordering::SeqCst),
             rerank_range_segments: self.rerank_range_segments.load(Ordering::SeqCst),
         }
+    }
+}
+
+struct AtomicInflightGuard<'a>(&'a AtomicUsize);
+
+impl Drop for AtomicInflightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -1135,15 +1149,15 @@ impl fmt::Display for BatchCountingStore {
 }
 
 impl BatchCountingStore {
-    fn record_read(&self, path: &Path, range_segments: u64) {
-        let Some(index_id) = spaces_store::index_id_for_path(path) else {
-            return;
-        };
-        let Some(&shard_ord) = self.shard_ordinals.get(index_id) else {
-            return;
-        };
+    fn is_rerank_path(path: &Path) -> bool {
         let key = path.as_ref();
-        if key.contains("/l1-rerank/") || key.contains("/rerank/") {
+        key.contains("/l1-rerank/") || key.contains("/rerank/")
+    }
+
+    fn record_read(&self, path: &Path, range_segments: u64) -> Option<AtomicInflightGuard<'_>> {
+        let index_id = spaces_store::index_id_for_path(path)?;
+        let &shard_ord = self.shard_ordinals.get(index_id)?;
+        if Self::is_rerank_path(path) {
             self.telemetry
                 .rerank_range_segments
                 .fetch_add(range_segments, Ordering::Relaxed);
@@ -1156,6 +1170,17 @@ impl BatchCountingStore {
                     .shard_ge_boundary_rerank_gets
                     .fetch_add(1, Ordering::Relaxed);
             }
+            let active = self
+                .telemetry
+                .inflight_rerank_gets
+                .fetch_add(1, Ordering::AcqRel)
+                + 1;
+            self.telemetry
+                .max_rerank_gets_inflight
+                .fetch_max(active, Ordering::AcqRel);
+            Some(AtomicInflightGuard(&self.telemetry.inflight_rerank_gets))
+        } else {
+            None
         }
     }
 }
@@ -1184,9 +1209,11 @@ impl ObjectStore for BatchCountingStore {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        if !options.head {
-            self.record_read(location, 1);
-        }
+        let _guard = if !options.head {
+            self.record_read(location, 1)
+        } else {
+            None
+        };
         self.inner.get_opts(location, options).await
     }
 
@@ -1195,7 +1222,7 @@ impl ObjectStore for BatchCountingStore {
         location: &Path,
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
-        self.record_read(location, ranges.len() as u64);
+        let _guard = self.record_read(location, ranges.len() as u64);
         self.inner.get_ranges(location, ranges).await
     }
 
@@ -1832,33 +1859,112 @@ fn prometheus_cache_bytes_parser_rejects_fractional_overflow_and_missing() {
     );
 }
 
-struct DelayedShardStore {
-    inner: Arc<dyn ObjectStore>,
+#[derive(Clone)]
+struct DelayedShardReplayConfig {
     shard_token: String,
     delay: Duration,
     enabled: Arc<AtomicBool>,
+    primary_only_stall: bool,
+    delayed_primary_count: Arc<AtomicUsize>,
+    bypassed_dup_count: Arc<AtomicUsize>,
+}
+
+impl DelayedShardReplayConfig {
+    fn new(
+        shard_token: String,
+        delay: Duration,
+        enabled: Arc<AtomicBool>,
+        primary_only_stall: bool,
+    ) -> Self {
+        Self {
+            shard_token,
+            delay,
+            enabled,
+            primary_only_stall,
+            delayed_primary_count: Arc::new(AtomicUsize::new(0)),
+            bypassed_dup_count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+type StallOpKey = (String, Option<Vec<(u64, u64)>>);
+
+struct StallOpGuard<'a> {
+    stalls: &'a std::sync::Mutex<BTreeMap<StallOpKey, usize>>,
+    key: StallOpKey,
+}
+
+impl Drop for StallOpGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.stalls.lock().unwrap();
+        if let Some(cnt) = guard.get_mut(&self.key) {
+            if *cnt <= 1 {
+                guard.remove(&self.key);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+}
+
+struct DelayedShardStore {
+    inner: Arc<dyn ObjectStore>,
+    cfg: DelayedShardReplayConfig,
+    active_stalls: Arc<std::sync::Mutex<BTreeMap<StallOpKey, usize>>>,
 }
 
 impl DelayedShardStore {
-    async fn maybe_delay(&self, location: &Path) {
-        if self.enabled.load(Ordering::Relaxed)
-            && location.as_ref().contains(&self.shard_token)
+    async fn maybe_delay(&self, location: &Path, ranges: Option<&[Range<u64>]>) {
+        if self.cfg.enabled.load(Ordering::Relaxed)
+            && location.as_ref().contains(&self.cfg.shard_token)
             && location.as_ref().contains("l1-rerank")
         {
-            tokio::time::sleep(self.delay).await;
+            if !self.cfg.primary_only_stall {
+                self.cfg
+                    .delayed_primary_count
+                    .fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(self.cfg.delay).await;
+                return;
+            }
+            let op_key: StallOpKey = (
+                location.to_string(),
+                ranges.map(|rs| rs.iter().map(|r| (r.start, r.end)).collect()),
+            );
+            let is_primary = {
+                let mut stalls = self.active_stalls.lock().unwrap();
+                let entry = stalls.entry(op_key.clone()).or_insert(0);
+                if *entry == 0 {
+                    *entry = 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if is_primary {
+                let _guard = StallOpGuard {
+                    stalls: &self.active_stalls,
+                    key: op_key,
+                };
+                self.cfg
+                    .delayed_primary_count
+                    .fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(self.cfg.delay).await;
+            } else {
+                self.cfg.bypassed_dup_count.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
 
 impl fmt::Display for DelayedShardStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "DelayedShardStore({})", self.shard_token)
+        write!(f, "DelayedShardStore({})", self.cfg.shard_token)
     }
 }
 
 impl fmt::Debug for DelayedShardStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "DelayedShardStore({})", self.shard_token)
+        write!(f, "DelayedShardStore({})", self.cfg.shard_token)
     }
 }
 
@@ -1887,7 +1993,12 @@ impl ObjectStore for DelayedShardStore {
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
         if !options.head {
-            self.maybe_delay(location).await;
+            let single = options.range.as_ref().and_then(|r| match r {
+                object_store::GetRange::Bounded(range) => Some([range.clone()]),
+                _ => None,
+            });
+            self.maybe_delay(location, single.as_ref().map(|r| r.as_slice()))
+                .await;
         }
         self.inner.get_opts(location, options).await
     }
@@ -1897,7 +2008,7 @@ impl ObjectStore for DelayedShardStore {
         location: &Path,
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
-        self.maybe_delay(location).await;
+        self.maybe_delay(location, Some(ranges)).await;
         self.inner.get_ranges(location, ranges).await
     }
 
@@ -1938,7 +2049,8 @@ struct ReplayClusterOptions {
     engine_operations: usize,
     bounded_wave_overlap: bool,
     filtered_plan_override: Option<FilteredPlanOverride>,
-    delayed_shard: Option<(String, Duration, Arc<AtomicBool>)>,
+    delayed_shard: Option<DelayedShardReplayConfig>,
+    straggler_hedge: Option<s3search::engine::StragglerHedgeConfig>,
 }
 
 impl Default for ReplayClusterOptions {
@@ -1948,6 +2060,7 @@ impl Default for ReplayClusterOptions {
             bounded_wave_overlap: true,
             filtered_plan_override: None,
             delayed_shard: None,
+            straggler_hedge: None,
         }
     }
 }
@@ -2089,17 +2202,15 @@ impl BenchCluster {
             batch_boundary,
             telemetry: Arc::clone(&batch_telemetry),
         });
-        let backend: Arc<dyn ObjectStore> =
-            if let Some((shard_token, delay, enabled)) = replay.delayed_shard {
-                Arc::new(DelayedShardStore {
-                    inner: counting_backend,
-                    shard_token,
-                    delay,
-                    enabled,
-                })
-            } else {
-                counting_backend
-            };
+        let backend: Arc<dyn ObjectStore> = if let Some(cfg) = replay.delayed_shard {
+            Arc::new(DelayedShardStore {
+                inner: counting_backend,
+                cfg,
+                active_stalls: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            })
+        } else {
+            counting_backend
+        };
         let codec = if opts.dek_cache {
             make_test_codec(true)
         } else {
@@ -2159,6 +2270,9 @@ impl BenchCluster {
         .with_global_approx_cutoff_enabled(global_approx_cutoff_enabled)
         .with_bounded_wave_overlap(replay.bounded_wave_overlap)
         .with_filtered_plan_override(replay.filtered_plan_override);
+        if let Some(hedge_cfg) = replay.straggler_hedge {
+            engine = engine.with_straggler_hedge_config(hedge_cfg);
+        }
         if let Some(route) = filtered_query_route {
             engine = engine.with_filtered_query_route(route);
         }
@@ -2276,10 +2390,11 @@ impl BenchCluster {
     }
 }
 
-fn build_filtered_query_payload(
+fn build_filtered_query_payload_with_options(
     vector: &[f32],
     top_k: usize,
     consistency: ReadConsistency,
+    include_metadata: bool,
     filter: Option<&Value>,
 ) -> Bytes {
     let mut body = match consistency {
@@ -2288,7 +2403,7 @@ fn build_filtered_query_payload(
             "vector": vector,
             "top_k": top_k,
             "consistency": "strong",
-            "include_metadata": false,
+            "include_metadata": include_metadata,
             "include_vector": false
         }),
         ReadConsistency::Eventual { max_staleness_ms } => json!({
@@ -2297,7 +2412,7 @@ fn build_filtered_query_payload(
             "top_k": top_k,
             "consistency": "eventual",
             "max_staleness_ms": max_staleness_ms,
-            "include_metadata": false,
+            "include_metadata": include_metadata,
             "include_vector": false
         }),
     };
@@ -2309,22 +2424,262 @@ fn build_filtered_query_payload(
     Bytes::from(serde_json::to_vec(&body).unwrap())
 }
 
-async fn run_http1_bench_queries(
+fn build_filtered_query_payload(
+    vector: &[f32],
+    top_k: usize,
+    consistency: ReadConsistency,
+    filter: Option<&Value>,
+) -> Bytes {
+    build_filtered_query_payload_with_options(vector, top_k, consistency, false, filter)
+}
+
+struct Http1LoadOptions<'a> {
+    filter: Option<&'a Value>,
+    consistency: ReadConsistency,
+    top_k: usize,
+    include_metadata: bool,
+    concurrency: usize,
+    iters_per_worker: usize,
+    total_requests: Option<usize>,
+    synchronized_per_iter: bool,
+    strip_shard_prefix: bool,
+    require_exact_top_k: bool,
+}
+
+impl Default for Http1LoadOptions<'_> {
+    fn default() -> Self {
+        Self {
+            filter: None,
+            consistency: ReadConsistency::Eventual {
+                max_staleness_ms: 30_000,
+            },
+            top_k: 10,
+            include_metadata: false,
+            concurrency: 1,
+            iters_per_worker: 1,
+            total_requests: None,
+            synchronized_per_iter: false,
+            strip_shard_prefix: true,
+            require_exact_top_k: false,
+        }
+    }
+}
+
+type HitWithMeta = (String, Option<Value>);
+
+struct Http1DetailedResult {
+    result: QueryLoadResult,
+    batch: BatchTelemetrySnapshot,
+    per_query_recall: Vec<f64>,
+    hits: Vec<Vec<HitWithMeta>>,
+}
+
+fn parse_prom_metric_value(text: &str, metric_and_labels: &str) -> f64 {
+    let prefix = format!("{metric_and_labels} ");
+    match text.lines().find_map(|line| line.strip_prefix(&prefix)) {
+        Some(raw) => raw.trim().parse::<f64>().unwrap_or_else(|e| {
+            panic!("malformed prometheus metric {metric_and_labels}: {raw:?} ({e})")
+        }),
+        None => 0.0,
+    }
+}
+
+fn require_prom_metric_value(text: &str, metric_and_labels: &str) -> f64 {
+    let prefix = format!("{metric_and_labels} ");
+    let raw = text
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("missing expected prometheus series {metric_and_labels}"));
+    raw.trim().parse::<f64>().unwrap_or_else(|e| {
+        panic!("malformed prometheus metric {metric_and_labels}: {raw:?} ({e})")
+    })
+}
+
+fn prom_delta(before: &str, after: &str, metric_and_labels: &str) -> f64 {
+    let before_val = require_prom_metric_value(before, metric_and_labels);
+    let after_val = require_prom_metric_value(after, metric_and_labels);
+    assert!(
+        after_val >= before_val,
+        "prometheus counter {metric_and_labels} decreased: {before_val} -> {after_val}"
+    );
+    after_val - before_val
+}
+
+fn parse_validated_hit_list(
+    resp_bytes: &[u8],
+    include_metadata: bool,
+    expected_top_k: Option<usize>,
+    strip_shard_prefix: bool,
+) -> (Vec<String>, Vec<HitWithMeta>) {
+    let parsed: Value = serde_json::from_slice(resp_bytes).unwrap();
+    let arr = parsed["hits"].as_array().expect("response hits array");
+    if let Some(top_k) = expected_top_k {
+        assert_eq!(arr.len(), top_k, "expected {top_k} hits");
+    }
+    let mut recall_keys = Vec::with_capacity(arr.len());
+    let mut hit_details = Vec::with_capacity(arr.len());
+    let mut unique_raw_keys = BTreeSet::new();
+    let mut unique_norm_keys = BTreeSet::new();
+    for item in arr {
+        let raw_key = item["key"].as_str().expect("each hit must have string key");
+        assert!(!raw_key.is_empty(), "hit key must be non-empty");
+        assert!(
+            unique_raw_keys.insert(raw_key.to_owned()),
+            "duplicate raw hit key in single response: {raw_key}"
+        );
+        let meta = if include_metadata {
+            let meta_val = item["metadata"].clone();
+            assert!(
+                meta_val.is_object(),
+                "expected metadata object on hit {raw_key}"
+            );
+            Some(meta_val)
+        } else {
+            None
+        };
+        if strip_shard_prefix {
+            let norm_key = normalize_doc_key(raw_key).to_owned();
+            assert!(
+                unique_norm_keys.insert(norm_key.clone()),
+                "duplicate normalized hit key in single response: {norm_key}"
+            );
+            recall_keys.push(norm_key);
+        } else {
+            recall_keys.push(raw_key.to_owned());
+        }
+        hit_details.push((raw_key.to_owned(), meta));
+    }
+    (recall_keys, hit_details)
+}
+
+fn expected_doc_metadata_map(corpus: &BenchCorpus) -> BTreeMap<String, Value> {
+    corpus
+        .synthetic_docs
+        .iter()
+        .map(|doc| (normalize_doc_key(&doc.key).to_owned(), doc.metadata.clone()))
+        .collect()
+}
+
+fn assert_hits_metadata_parity(
+    hits: &[HitWithMeta],
+    baseline: &[HitWithMeta],
+    seeded_meta: &BTreeMap<String, Value>,
+    label: &str,
+) {
+    assert_eq!(hits.len(), baseline.len(), "{label}: hit count mismatch");
+    for (idx, ((key, meta), (base_key, base_meta))) in hits.iter().zip(baseline.iter()).enumerate()
+    {
+        assert_eq!(key, base_key, "{label}: hit {idx} raw key mismatch");
+        assert_eq!(
+            meta, base_meta,
+            "{label}: hit {idx} metadata baseline mismatch"
+        );
+        if let Some(returned_meta) = meta {
+            let norm_key = normalize_doc_key(key);
+            let expected = seeded_meta.get(norm_key).unwrap_or_else(|| {
+                panic!("{label}: missing seeded metadata for key {key} ({norm_key})")
+            });
+            assert_eq!(
+                returned_meta, expected,
+                "{label}: hit {idx} ({key}) metadata mismatch against seeded corpus"
+            );
+        }
+    }
+}
+
+fn assert_seeded_metadata_matches(
+    hits: &[HitWithMeta],
+    seeded_meta: &BTreeMap<String, Value>,
+    label: &str,
+) {
+    for (idx, (key, meta)) in hits.iter().enumerate() {
+        let returned_meta = meta
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label}: missing metadata on hit {idx} ({key})"));
+        let norm_key = normalize_doc_key(key);
+        let expected = seeded_meta.get(norm_key).unwrap_or_else(|| {
+            panic!("{label}: missing seeded metadata for key {key} ({norm_key})")
+        });
+        assert_eq!(
+            returned_meta, expected,
+            "{label}: hit {idx} ({key}) metadata mismatch against seeded corpus"
+        );
+    }
+}
+
+async fn collect_shard0_top1_queries(
+    corpus: &BenchCorpus,
+    spaces_cfg: CalibratedSpacesConfig,
+    opts: &ServingOptions,
+    count: usize,
+) -> (String, Vec<QueryCase>, Vec<String>) {
+    let shards = corpus.record.effective_shards();
+    let late_shard_token = shards[0].index.clone();
+    let setup_cluster = BenchCluster::start(corpus, spaces_cfg, opts, 8).await;
+    let principal = Principal::local(TENANT.into()).unwrap();
+    let synthetic_gt_docs: Vec<(String, Vec<f32>)> = corpus
+        .synthetic_docs
+        .iter()
+        .map(|d| (d.key.clone(), d.vector.clone()))
+        .collect();
+    let mut best_queries = Vec::with_capacity(count);
+    let mut best_expected_keys = Vec::with_capacity(count);
+    for doc in &corpus.synthetic_docs {
+        if best_queries.len() == count {
+            break;
+        }
+        let probe_body = serde_json::to_vec(&json!({
+            "vectorBucketName": NAMESPACE,
+            "indexName": DEFAULT_INDEX_NAME,
+            "queryVector": { "float32": doc.vector },
+            "topK": 1,
+            "returnDistance": true,
+            "returnMetadata": false
+        }))
+        .unwrap();
+        let probe_resp = setup_cluster
+            .api
+            .dispatch(&principal, "QueryVectors", &probe_body)
+            .await;
+        assert_eq!(probe_resp.status, 200);
+        let raw_key = probe_resp.body["vectors"][0]["key"].as_str().unwrap();
+        if raw_key.starts_with("s0__") {
+            let norm_key = normalize_doc_key(raw_key).to_owned();
+            let gt = brute_force_top_k(&synthetic_gt_docs, &doc.vector, 10);
+            best_queries.push(QueryCase {
+                vector: doc.vector.clone(),
+                ground_truth_top10: gt,
+            });
+            best_expected_keys.push(norm_key);
+        }
+    }
+    assert_eq!(
+        best_queries.len(),
+        count,
+        "expected {count} documents routed to shard 0"
+    );
+    setup_cluster.shutdown().await;
+    (late_shard_token, best_queries, best_expected_keys)
+}
+
+async fn run_http1_load_with_details(
     cluster: &BenchCluster,
     queries: &[QueryCase],
-    filter: Option<&Value>,
-    consistency: ReadConsistency,
-    concurrency: usize,
-    total_requests: usize,
-    strip_shard_prefix: bool,
-) -> (QueryLoadResult, BatchTelemetrySnapshot) {
-    let concurrency = concurrency.max(1);
+    opts: &Http1LoadOptions<'_>,
+) -> Http1DetailedResult {
+    let concurrency = opts.concurrency.max(1);
     let payloads: Arc<Vec<(Bytes, Vec<String>)>> = Arc::new(
         queries
             .iter()
             .map(|q| {
                 (
-                    build_filtered_query_payload(&q.vector, 10, consistency, filter),
+                    build_filtered_query_payload_with_options(
+                        &q.vector,
+                        opts.top_k,
+                        opts.consistency,
+                        opts.include_metadata,
+                        opts.filter,
+                    ),
                     q.ground_truth_top10.clone(),
                 )
             })
@@ -2335,34 +2690,69 @@ async fn run_http1_bench_queries(
         cluster.addr
     ));
     let auth_header = Arc::new(format!("Bearer {BEARER_TOKEN}"));
-    let counter = Arc::new(AtomicUsize::new(0));
     let client = build_http1_client(concurrency);
+    let shared_counter = opts.total_requests.map(|_| Arc::new(AtomicUsize::new(0)));
+    let sync_barriers = if opts.synchronized_per_iter && opts.total_requests.is_none() {
+        Some(Arc::new(
+            (0..opts.iters_per_worker)
+                .map(|_| tokio::sync::Barrier::new(concurrency))
+                .collect::<Vec<_>>(),
+        ))
+    } else {
+        None
+    };
 
     cluster.telemetry.reset();
     cluster.batch_telemetry.reset();
     let start = Instant::now();
 
-    let mut handles = Vec::with_capacity(concurrency);
-    for _ in 0..concurrency {
+    let top_k = opts.top_k;
+    let include_metadata = opts.include_metadata;
+    let iters_per_worker = opts.iters_per_worker;
+    let total_requests = opts.total_requests;
+    let strip_shard_prefix = opts.strip_shard_prefix;
+    let expected_top_k = opts.require_exact_top_k.then_some(top_k);
+
+    let mut join_set = tokio::task::JoinSet::new();
+    for worker_id in 0..concurrency {
         let client = client.clone();
         let payloads = Arc::clone(&payloads);
         let url = Arc::clone(&url);
         let auth_header = Arc::clone(&auth_header);
-        let counter = Arc::clone(&counter);
-        handles.push(tokio::spawn(async move {
-            let mut latencies_us = Vec::new();
+        let shared_counter = shared_counter.clone();
+        let sync_barriers = sync_barriers.clone();
+        join_set.spawn(async move {
+            let mut lats = Vec::new();
+            let mut hit_lists = Vec::new();
+            let mut per_query_recall = Vec::new();
             let mut ok_count = 0usize;
             let mut status_429_count = 0usize;
             let mut status_503_count = 0usize;
             let mut other_err_count = 0usize;
             let mut recall_sum = 0.0_f64;
             let mut recall_samples = 0usize;
+
+            let mut iter = 0usize;
             loop {
-                let idx = counter.fetch_add(1, Ordering::Relaxed);
-                if idx >= total_requests {
-                    break;
-                }
-                let (ref body, ref gt) = payloads[idx % payloads.len()];
+                let query_idx =
+                    if let (Some(counter), Some(limit)) = (&shared_counter, total_requests) {
+                        let idx = counter.fetch_add(1, Ordering::Relaxed);
+                        if idx >= limit {
+                            break;
+                        }
+                        idx % payloads.len()
+                    } else {
+                        if iter >= iters_per_worker {
+                            break;
+                        }
+                        if let Some(barriers) = &sync_barriers {
+                            barriers[iter].wait().await;
+                        }
+                        (worker_id + iter) % payloads.len()
+                    };
+                iter += 1;
+
+                let (ref body, ref gt) = payloads[query_idx];
                 let t0 = Instant::now();
                 let resp = client
                     .post(url.as_str())
@@ -2378,24 +2768,27 @@ async fn run_http1_bench_queries(
                 match status {
                     200 => {
                         ok_count += 1;
-                        latencies_us.push(elapsed_us);
-                        let raw_hits = extract_hit_keys(&resp_bytes);
-                        if gt.is_empty() {
+                        lats.push(elapsed_us);
+                        let (recall_keys, details) = parse_validated_hit_list(
+                            &resp_bytes,
+                            include_metadata,
+                            expected_top_k,
+                            strip_shard_prefix,
+                        );
+                        let q_recall = if gt.is_empty() {
                             assert!(
-                                raw_hits.is_empty(),
-                                "expected 0 hits for empty filter selectivity, got {raw_hits:?}"
+                                recall_keys.is_empty(),
+                                "expected 0 hits for empty filter selectivity, got {recall_keys:?}"
                             );
-                            recall_sum += 1.0;
-                        } else if strip_shard_prefix {
-                            let norm_hits: Vec<String> = raw_hits
-                                .iter()
-                                .map(|k| normalize_doc_key(k).to_owned())
-                                .collect();
-                            recall_sum += recall_at_k(&norm_hits, gt);
+                            1.0
                         } else {
-                            recall_sum += recall_at_k(&raw_hits, gt);
-                        }
+                            let top10_window = &recall_keys[..recall_keys.len().min(10)];
+                            recall_at_k(top10_window, gt)
+                        };
+                        recall_sum += q_recall;
                         recall_samples += 1;
+                        per_query_recall.push(q_recall);
+                        hit_lists.push(details);
                     }
                     429 => status_429_count += 1,
                     503 => status_503_count += 1,
@@ -2403,7 +2796,9 @@ async fn run_http1_bench_queries(
                 }
             }
             (
-                latencies_us,
+                lats,
+                hit_lists,
+                per_query_recall,
                 ok_count,
                 status_429_count,
                 status_503_count,
@@ -2411,24 +2806,46 @@ async fn run_http1_bench_queries(
                 recall_sum,
                 recall_samples,
             )
-        }));
+        });
     }
 
-    let outcomes = join_all(handles).await;
+    let mut outcomes = Vec::with_capacity(concurrency);
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok(outcome) => outcomes.push(outcome),
+                Err(join_err) => {
+                    join_set.abort_all();
+                    panic!("run_http1_load_with_details worker failed/panicked: {join_err}");
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        join_set.abort_all();
+        panic!(
+            "run_http1_load_with_details timed out after 120s (possible barrier deadlock after worker failure)"
+        );
+    });
     let elapsed = start.elapsed();
     let telemetry = cluster.telemetry.snapshot();
-    let batch_snap = cluster.batch_telemetry.snapshot();
+    let batch = cluster.batch_telemetry.snapshot();
 
-    let mut latencies_us = Vec::new();
+    let mut all_lats = Vec::new();
+    let mut all_hits = Vec::new();
+    let mut all_recalls = Vec::new();
     let mut ok_count = 0usize;
     let mut status_429_count = 0usize;
     let mut status_503_count = 0usize;
     let mut other_err_count = 0usize;
     let mut recall_sum = 0.0_f64;
     let mut recall_samples = 0usize;
-    for res in outcomes {
-        let (lats, ok, r429, r503, other, r_sum, r_cnt) = res.unwrap();
-        latencies_us.extend(lats);
+    for outcome in outcomes {
+        let (lats, hits, recalls, ok, r429, r503, other, r_sum, r_cnt) = outcome;
+        all_lats.extend(lats);
+        all_hits.extend(hits);
+        all_recalls.extend(recalls);
         ok_count += ok;
         status_429_count += r429;
         status_503_count += r503;
@@ -2436,7 +2853,6 @@ async fn run_http1_bench_queries(
         recall_sum += r_sum;
         recall_samples += r_cnt;
     }
-    let secs = elapsed.as_secs_f64().max(1e-6);
     let result = QueryLoadResult {
         protocol: HttpProtocol::Http1,
         ok_count,
@@ -2444,8 +2860,8 @@ async fn run_http1_bench_queries(
         status_503_count,
         other_err_count,
         elapsed,
-        qps: ok_count as f64 / secs,
-        latency: summarize_latencies_us(latencies_us),
+        qps: ok_count as f64 / elapsed.as_secs_f64().max(1e-6),
+        latency: summarize_latencies_us(all_lats),
         mean_recall_at_10: if recall_samples > 0 {
             recall_sum / recall_samples as f64
         } else {
@@ -2453,7 +2869,33 @@ async fn run_http1_bench_queries(
         },
         telemetry,
     };
-    (result, batch_snap)
+    Http1DetailedResult {
+        result,
+        batch,
+        per_query_recall: all_recalls,
+        hits: all_hits,
+    }
+}
+
+async fn run_http1_bench_queries(
+    cluster: &BenchCluster,
+    queries: &[QueryCase],
+    filter: Option<&Value>,
+    consistency: ReadConsistency,
+    concurrency: usize,
+    total_requests: usize,
+    strip_shard_prefix: bool,
+) -> (QueryLoadResult, BatchTelemetrySnapshot) {
+    let opts = Http1LoadOptions {
+        filter,
+        consistency,
+        concurrency,
+        total_requests: Some(total_requests),
+        strip_shard_prefix,
+        ..Http1LoadOptions::default()
+    };
+    let detailed = run_http1_load_with_details(cluster, queries, &opts).await;
+    (detailed.result, detailed.batch)
 }
 
 /// Sharded filtered selectivity recall/latency benchmark (`10%`, `1%`, `0.1%`, `0%`) and
@@ -5942,95 +6384,32 @@ async fn e2e_planner_wal_tail_and_clustered_vs_scattered_parity() {
     );
 }
 
-fn parse_prom_metric_value(text: &str, metric_and_labels: &str) -> f64 {
-    let prefix = format!("{metric_and_labels} ");
-    text.lines()
-        .find_map(|line| line.strip_prefix(&prefix))
-        .and_then(|raw| raw.trim().parse::<f64>().ok())
-        .unwrap_or(0.0)
-}
-
 async fn run_delayed_shard_query_pass(
-    client: &reqwest::Client,
     cluster: &BenchCluster,
     queries: &[QueryCase],
     include_metadata: bool,
     consistency: ReadConsistency,
-) -> (QueryLoadResult, Vec<Vec<String>>) {
-    let url = format!("http://{}/v1/namespaces/{NAMESPACE}/query", cluster.addr);
-    let auth = format!("Bearer {BEARER_TOKEN}");
-    cluster.telemetry.reset();
-    cluster.batch_telemetry.reset();
-    let start = Instant::now();
-    let mut latencies_us = Vec::with_capacity(queries.len());
-    let mut hit_lists = Vec::with_capacity(queries.len());
-    let mut ok_count = 0usize;
-    let mut recall_sum = 0.0_f64;
-
-    for q in queries {
-        let body = match consistency {
-            ReadConsistency::Strong => json!({
-                "mode": "vector",
-                "vector": q.vector,
-                "top_k": 10,
-                "consistency": "strong",
-                "include_metadata": include_metadata,
-                "include_vector": false
-            }),
-            ReadConsistency::Eventual { max_staleness_ms } => json!({
-                "mode": "vector",
-                "vector": q.vector,
-                "top_k": 10,
-                "consistency": "eventual",
-                "max_staleness_ms": max_staleness_ms,
-                "include_metadata": include_metadata,
-                "include_vector": false
-            }),
-        };
-        let t0 = Instant::now();
-        let resp = client
-            .post(&url)
-            .header("authorization", auth.as_str())
-            .header("content-type", "application/json")
-            .body(serde_json::to_vec(&body).unwrap())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status().as_u16(), 200);
-        let resp_bytes = resp.bytes().await.unwrap();
-        latencies_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
-        let parsed: Value = serde_json::from_slice(&resp_bytes).unwrap();
-        let hits = extract_hit_keys(&resp_bytes);
-        if include_metadata {
-            let arr = parsed["hits"].as_array().unwrap();
-            assert!(!arr.is_empty());
-            assert!(arr.iter().all(|h| h["metadata"].is_object()));
-        }
-        let norm_hits: Vec<String> = hits
-            .iter()
-            .map(|k| normalize_doc_key(k).to_owned())
-            .collect();
-        recall_sum += recall_at_k(&norm_hits, &q.ground_truth_top10);
-        hit_lists.push(hits);
-        ok_count += 1;
-    }
-
-    let elapsed = start.elapsed();
-    let telemetry = cluster.telemetry.snapshot();
-    let _ = cluster.batch_telemetry.snapshot();
-    let result = QueryLoadResult {
-        protocol: HttpProtocol::Http1,
-        ok_count,
-        status_429_count: 0,
-        status_503_count: 0,
-        other_err_count: 0,
-        elapsed,
-        qps: ok_count as f64 / elapsed.as_secs_f64().max(1e-6),
-        latency: summarize_latencies_us(latencies_us),
-        mean_recall_at_10: recall_sum / ok_count.max(1) as f64,
-        telemetry,
+) -> (QueryLoadResult, Vec<Vec<HitWithMeta>>) {
+    let opts = Http1LoadOptions {
+        consistency,
+        top_k: 10,
+        include_metadata,
+        concurrency: 1,
+        iters_per_worker: queries.len(),
+        synchronized_per_iter: false,
+        strip_shard_prefix: true,
+        require_exact_top_k: false,
+        ..Http1LoadOptions::default()
     };
-    (result, hit_lists)
+    let detailed = run_http1_load_with_details(cluster, queries, &opts).await;
+    assert_eq!(detailed.result.ok_count, queries.len());
+    assert_eq!(
+        detailed.result.status_429_count
+            + detailed.result.status_503_count
+            + detailed.result.other_err_count,
+        0
+    );
+    (detailed.result, detailed.hits)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -6083,55 +6462,10 @@ async fn e2e_delayed_shard_wave_gap_replay() {
     };
 
     // Pick 8 corpus documents living on shard 0 ("s0__...") so the delayed shard holds the #1 best hit.
-    let shards = corpus.record.effective_shards();
-    let late_shard_id = &shards[0];
-    let late_shard_token = late_shard_id.index.clone();
-    let setup_cluster = BenchCluster::start(&corpus, spaces_cfg.clone(), &opts, 8).await;
+    let (late_shard_token, best_queries, best_expected_keys) =
+        collect_shard0_top1_queries(&corpus, spaces_cfg.clone(), &opts, 8).await;
     let principal = Principal::local(TENANT.into()).unwrap();
-    let synthetic_gt_docs: Vec<(String, Vec<f32>)> = corpus
-        .synthetic_docs
-        .iter()
-        .map(|d| (d.key.clone(), d.vector.clone()))
-        .collect();
-    let mut best_queries: Vec<QueryCase> = Vec::with_capacity(8);
-    let mut best_expected_keys: Vec<String> = Vec::with_capacity(8);
-    for doc in &corpus.synthetic_docs {
-        if best_queries.len() == 8 {
-            break;
-        }
-        let probe_body = serde_json::to_vec(&json!({
-            "vectorBucketName": NAMESPACE,
-            "indexName": DEFAULT_INDEX_NAME,
-            "queryVector": { "float32": doc.vector },
-            "topK": 1,
-            "returnDistance": true,
-            "returnMetadata": false
-        }))
-        .unwrap();
-        let probe_resp = setup_cluster
-            .api
-            .dispatch(&principal, "QueryVectors", &probe_body)
-            .await;
-        assert_eq!(probe_resp.status, 200);
-        let raw_key = probe_resp.body["vectors"][0]["key"].as_str().unwrap();
-        if raw_key.starts_with("s0__") {
-            let norm_key = normalize_doc_key(raw_key).to_owned();
-            let gt = brute_force_top_k(&synthetic_gt_docs, &doc.vector, 10);
-            best_queries.push(QueryCase {
-                vector: doc.vector.clone(),
-                ground_truth_top10: gt,
-            });
-            best_expected_keys.push(norm_key);
-        }
-    }
-    assert_eq!(
-        best_queries.len(),
-        8,
-        "expected 8 documents routed to shard 0"
-    );
-    setup_cluster.shutdown().await;
 
-    let client = build_http1_client(1);
     let delay = Duration::from_millis(65);
     let modes = [
         ("single_wave", 64usize, false),
@@ -6163,11 +6497,13 @@ async fn e2e_delayed_shard_wave_gap_replay() {
                     engine_operations: op_limit,
                     bounded_wave_overlap: overlap_enabled,
                     filtered_plan_override: None,
-                    delayed_shard: Some((
+                    delayed_shard: Some(DelayedShardReplayConfig::new(
                         late_shard_token.clone(),
                         delay,
                         Arc::clone(&delay_active),
+                        false,
                     )),
+                    straggler_hedge: None,
                 },
             )
             .await;
@@ -6177,14 +6513,9 @@ async fn e2e_delayed_shard_wave_gap_replay() {
                 .await;
             delay_active.store(true, Ordering::Relaxed);
 
-            let (res, hit_lists) = run_delayed_shard_query_pass(
-                &client,
-                &cluster,
-                &best_queries,
-                include_metadata,
-                eventual,
-            )
-            .await;
+            let (res, hit_lists) =
+                run_delayed_shard_query_pass(&cluster, &best_queries, include_metadata, eventual)
+                    .await;
 
             // Also verify coordinated `query_vector_documents_deferred` path (`QueryVectors`)
             // preserves the delayed shard's #1 best hit with exact (distance, key) ordering.
@@ -6248,7 +6579,7 @@ async fn e2e_delayed_shard_wave_gap_replay() {
             );
             let top1_keys: Vec<String> = hit_lists
                 .iter()
-                .map(|hits| normalize_doc_key(&hits[0]).to_owned())
+                .map(|hits| normalize_doc_key(&hits[0].0).to_owned())
                 .collect();
             for (idx, expected_key) in best_expected_keys.iter().enumerate() {
                 assert_eq!(
@@ -6445,5 +6776,970 @@ async fn e2e_shadow_planner_override_replay() {
             "{}: exact={exact_recall:.3} ann={ann_recall:.3}",
             fset.label
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn e2e_stage_b_large_topk_and_synchronized_burst_parity() {
+    let _global_bench_lock = lock_global_cache_bench().await;
+    let _mask_guard = GlobalMaskConfigGuard::capture();
+    let eventual = ReadConsistency::Eventual {
+        max_staleness_ms: 30_000,
+    };
+
+    let cfg = BenchSeedConfig {
+        shard_count: 16,
+        dimension: 64,
+        total_vectors: 2_048,
+        l0_clusters: 2,
+        l1_per_l0: 2,
+        target_posting_bytes: 4_096,
+        samples_per_centroid: 16,
+        global_tree_groups: 16,
+        global_tree_multi_assign: 4,
+        shard_concurrency: 16,
+        encoding: BulkEncoding::ExRaBitQ4,
+        columnar_rerank: Some(VectorStoragePrecision::F16),
+        colocated_max_bytes: None,
+        seed: 2026_0963,
+    };
+    let corpus = seed_bench_corpus(&cfg, true, 8).await;
+    let seeded_meta = expected_doc_metadata_map(&corpus);
+
+    let opts = ServingOptions {
+        cache_bytes: 64 * 1024 * 1024,
+        cache_packed_pages: false,
+        global_tree_probes: cfg.shard_count,
+        centroid_probes: 2,
+        l0_probes: 2,
+        compact_rerank: Some(64),
+        protected_ann_reads: 64,
+        cpu_tasks: 16,
+        dek_cache: true,
+    };
+
+    // Subcheck 1: Large top_k=48 concurrent Stage B metadata parity + stage_b_pages delta > 0.
+    let stage_b_cluster = BenchCluster::start(
+        &corpus,
+        CalibratedSpacesConfig::zero_rtt_cpu_profile(8),
+        &opts,
+        8,
+    )
+    .await;
+    let unfiltered_queries = &corpus.filtered_sets[0].queries;
+    let baseline_q = &unfiltered_queries[..1];
+    let baseline_detailed = run_http1_load_with_details(
+        &stage_b_cluster,
+        baseline_q,
+        &Http1LoadOptions {
+            consistency: eventual,
+            top_k: 48,
+            include_metadata: true,
+            concurrency: 1,
+            iters_per_worker: 1,
+            require_exact_top_k: true,
+            ..Http1LoadOptions::default()
+        },
+    )
+    .await;
+    assert_eq!(baseline_detailed.result.ok_count, 1);
+    assert_eq!(
+        baseline_detailed.result.status_429_count
+            + baseline_detailed.result.status_503_count
+            + baseline_detailed.result.other_err_count,
+        0
+    );
+    assert_seeded_metadata_matches(
+        &baseline_detailed.hits[0],
+        &seeded_meta,
+        "subcheck1_serial_baseline",
+    );
+
+    let sb_before_prom = stage_b_cluster.prometheus_text().await;
+    let sb_detailed = run_http1_load_with_details(
+        &stage_b_cluster,
+        baseline_q,
+        &Http1LoadOptions {
+            consistency: eventual,
+            top_k: 48,
+            include_metadata: true,
+            concurrency: 8,
+            iters_per_worker: 1,
+            synchronized_per_iter: true,
+            require_exact_top_k: true,
+            ..Http1LoadOptions::default()
+        },
+    )
+    .await;
+    assert_eq!(sb_detailed.result.ok_count, 8);
+    assert_eq!(
+        sb_detailed.result.status_429_count
+            + sb_detailed.result.status_503_count
+            + sb_detailed.result.other_err_count,
+        0
+    );
+    for (idx, hits) in sb_detailed.hits.iter().enumerate() {
+        assert_hits_metadata_parity(
+            hits,
+            &baseline_detailed.hits[0],
+            &seeded_meta,
+            &format!("subcheck1_worker_{idx}"),
+        );
+    }
+    let stage_b_after_prom = stage_b_cluster.prometheus_text().await;
+    let stage_b_pages_delta = prom_delta(
+        &sb_before_prom,
+        &stage_b_after_prom,
+        "s3search_sharded_fanout_shards_total{kind=\"stage_b_pages\"}",
+    );
+    assert!(
+        stage_b_pages_delta >= 8.0,
+        "expected stage_b_pages delta >= 8 across 8 top_k=48 metadata queries, got {stage_b_pages_delta}"
+    );
+    stage_b_cluster.shutdown().await;
+
+    // Subcheck 2: Synchronized c=8 multi-wave burst scheduling, recall parity, and c=12 oversubscription 429 behavior.
+    let burst_cluster = BenchCluster::start_with_replay(
+        &corpus,
+        CalibratedSpacesConfig::zero_rtt_cpu_profile(8),
+        &opts,
+        8,
+        None,
+        Arc::new(Metrics::default()),
+        ReplayClusterOptions {
+            engine_operations: 8,
+            bounded_wave_overlap: true,
+            ..ReplayClusterOptions::default()
+        },
+    )
+    .await;
+    let single_wave = BenchCluster::start_with_replay(
+        &corpus,
+        CalibratedSpacesConfig::zero_rtt_cpu_profile(8),
+        &opts,
+        8,
+        None,
+        Arc::new(Metrics::default()),
+        ReplayClusterOptions {
+            engine_operations: 64,
+            bounded_wave_overlap: false,
+            ..ReplayClusterOptions::default()
+        },
+    )
+    .await;
+    let burst_queries = unfiltered_queries;
+    let single_detailed = run_http1_load_with_details(
+        &single_wave,
+        burst_queries,
+        &Http1LoadOptions {
+            consistency: eventual,
+            top_k: 10,
+            include_metadata: false,
+            concurrency: 1,
+            iters_per_worker: 8,
+            require_exact_top_k: true,
+            ..Http1LoadOptions::default()
+        },
+    )
+    .await;
+    assert_eq!(single_detailed.result.ok_count, 8);
+    assert_eq!(
+        single_detailed.result.status_429_count
+            + single_detailed.result.status_503_count
+            + single_detailed.result.other_err_count,
+        0
+    );
+    single_wave.shutdown().await;
+
+    let burst_before_prom = burst_cluster.prometheus_text().await;
+    let burst_detailed = run_http1_load_with_details(
+        &burst_cluster,
+        burst_queries,
+        &Http1LoadOptions {
+            consistency: eventual,
+            top_k: 10,
+            include_metadata: false,
+            concurrency: 8,
+            iters_per_worker: 2,
+            synchronized_per_iter: true,
+            require_exact_top_k: true,
+            ..Http1LoadOptions::default()
+        },
+    )
+    .await;
+    assert_eq!(burst_detailed.result.ok_count, 16);
+    assert_eq!(
+        burst_detailed.result.status_429_count
+            + burst_detailed.result.status_503_count
+            + burst_detailed.result.other_err_count,
+        0
+    );
+    assert!(
+        burst_detailed.result.mean_recall_at_10 >= single_detailed.result.mean_recall_at_10 - 0.02,
+        "burst mean recall {:.3} fell below baseline {:.3}",
+        burst_detailed.result.mean_recall_at_10,
+        single_detailed.result.mean_recall_at_10
+    );
+    let burst_min_recall = burst_detailed
+        .per_query_recall
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let single_min_recall = single_detailed
+        .per_query_recall
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        single_min_recall >= 0.60,
+        "single-wave min per-query recall {single_min_recall:.3} unexpectedly low"
+    );
+    assert!(
+        burst_min_recall >= single_min_recall - 0.05,
+        "burst min per-query recall {burst_min_recall:.3} fell below single-wave min {single_min_recall:.3}"
+    );
+
+    let burst_after_prom = burst_cluster.prometheus_text().await;
+    let adm_wait_delta = prom_delta(
+        &burst_before_prom,
+        &burst_after_prom,
+        "s3search_sharded_stage_duration_seconds_count{stage=\"admission_wait\"}",
+    );
+    let overlap_delta = prom_delta(
+        &burst_before_prom,
+        &burst_after_prom,
+        "s3search_sharded_stage_events_total{stage=\"wave_overlap\"}",
+    );
+    let steal_delta = prom_delta(
+        &burst_before_prom,
+        &burst_after_prom,
+        "s3search_sharded_stage_events_total{stage=\"work_steal\"}",
+    );
+    assert!(
+        adm_wait_delta >= 16.0,
+        "expected >= 16 sharded admissions across 16 queries, got {adm_wait_delta}"
+    );
+    assert!(
+        overlap_delta > 0.0 || steal_delta > 0.0,
+        "expected multi-wave scheduling activity (overlap={overlap_delta}, steal={steal_delta})"
+    );
+    burst_cluster.shutdown().await;
+
+    // Subcheck 3: Deliberate oversubscription (c=12 vs engine_operations=8 with Spaces RTT) returns 429, never 503.
+    let over_cluster = BenchCluster::start_with_replay(
+        &corpus,
+        CalibratedSpacesConfig::spaces_realistic(16, None, None),
+        &opts,
+        8,
+        None,
+        Arc::new(Metrics::default()),
+        ReplayClusterOptions {
+            engine_operations: 8,
+            bounded_wave_overlap: true,
+            ..ReplayClusterOptions::default()
+        },
+    )
+    .await;
+    over_cluster
+        .warm_directory_and_tree(&burst_queries[..2], eventual)
+        .await;
+    let over_res = run_http1_load_with_details(
+        &over_cluster,
+        burst_queries,
+        &Http1LoadOptions {
+            consistency: eventual,
+            top_k: 10,
+            include_metadata: false,
+            concurrency: 12,
+            iters_per_worker: 1,
+            synchronized_per_iter: true,
+            require_exact_top_k: true,
+            ..Http1LoadOptions::default()
+        },
+    )
+    .await
+    .result;
+    assert_eq!(over_res.total_requests(), 12);
+    assert_eq!(over_res.status_503_count, 0, "overload must not return 503");
+    assert_eq!(
+        over_res.other_err_count, 0,
+        "overload must not return non-429 errors"
+    );
+    assert!(
+        over_res.status_429_count > 0 && over_res.ok_count > 0,
+        "expected mixed 200 ({}) and fail-fast 429 ({}) under c=12 / ops=8",
+        over_res.ok_count,
+        over_res.status_429_count
+    );
+    over_cluster.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "Synchronized burst, large top-K Stage B budget, pct1 warm-pressure, and work-steal vs hedge replay"]
+async fn e2e_burst_large_topk_and_pct1_replay() {
+    let _global_bench_lock = lock_global_cache_bench().await;
+    let _mask_guard = GlobalMaskConfigGuard::capture();
+    let eventual = ReadConsistency::Eventual {
+        max_staleness_ms: 30_000,
+    };
+
+    let cfg = BenchSeedConfig {
+        shard_count: 32,
+        dimension: 128,
+        total_vectors: 8_192,
+        l0_clusters: 2,
+        l1_per_l0: 2,
+        target_posting_bytes: 8_192,
+        samples_per_centroid: 16,
+        global_tree_groups: 32,
+        global_tree_multi_assign: 4,
+        shard_concurrency: 16,
+        encoding: BulkEncoding::ExRaBitQ4,
+        columnar_rerank: Some(VectorStoragePrecision::F16),
+        colocated_max_bytes: None,
+        seed: 2026_0964,
+    };
+    let corpus = seed_bench_corpus(&cfg, true, 8).await;
+    let seeded_meta = expected_doc_metadata_map(&corpus);
+
+    // Scenario A: 1% clustered filtered c=16 under cache capacity pressure (512 KiB < working set).
+    println!("\n=== Scenario A: 1% Clustered Filtered c=16 Under Warm-Pressured Cache ===");
+    println!(
+        "{:<14} | {:>4} | {:>4} | {:>7} | {:>8} | {:>8} | {:>7} | {:>7} | {:>9} | {:>9} | {:>10}",
+        "Mode",
+        "ok",
+        "errs",
+        "QPS",
+        "p50",
+        "p99",
+        "fanout",
+        "GETs/q",
+        "rerank_r",
+        "stage_b",
+        "total_B"
+    );
+    println!("{}", "-".repeat(120));
+
+    let unfiltered_queries = &corpus.filtered_sets[0].queries;
+    let pct1_set = corpus
+        .filtered_sets
+        .iter()
+        .find(|f| f.label == "1% clustered")
+        .expect("1% clustered filtered set");
+    let opts_a = ServingOptions {
+        cache_bytes: 512 * 1024,
+        cache_packed_pages: true,
+        global_tree_probes: 32,
+        centroid_probes: 4,
+        l0_probes: 2,
+        compact_rerank: Some(32),
+        protected_ann_reads: 64,
+        cpu_tasks: 16,
+        dek_cache: true,
+    };
+    let cluster_a = BenchCluster::start(
+        &corpus,
+        CalibratedSpacesConfig::spaces_realistic(16, None, None),
+        &opts_a,
+        8,
+    )
+    .await;
+    // Warm directories + candidates/rerank cache past 512 KiB budget before measuring concurrent 1% bursts.
+    cluster_a
+        .warm_directory_and_tree(unfiltered_queries, eventual)
+        .await;
+    let warm_expected = pct1_set.queries.len() * 2;
+    let (warm_res, _) = run_http1_bench_queries(
+        &cluster_a,
+        &pct1_set.queries,
+        Some(&pct1_set.filter),
+        eventual,
+        4,
+        warm_expected,
+        true,
+    )
+    .await;
+    assert_eq!(
+        warm_res.ok_count, warm_expected,
+        "pct1 warmup must succeed cleanly"
+    );
+    assert_eq!(
+        warm_res.status_429_count + warm_res.status_503_count + warm_res.other_err_count,
+        0,
+        "pct1 warmup errors"
+    );
+
+    for include_metadata in [false, true] {
+        let before_prom = cluster_a.prometheus_text().await;
+        let detailed = run_http1_load_with_details(
+            &cluster_a,
+            &pct1_set.queries,
+            &Http1LoadOptions {
+                filter: Some(&pct1_set.filter),
+                consistency: eventual,
+                top_k: 10,
+                include_metadata,
+                concurrency: 16,
+                iters_per_worker: 3,
+                synchronized_per_iter: true,
+                require_exact_top_k: true,
+                ..Http1LoadOptions::default()
+            },
+        )
+        .await;
+        let res = &detailed.result;
+        let after_prom = cluster_a.prometheus_text().await;
+        let cache_snap = cluster_a.snapshot_cache_stats().await;
+        let f_sum = prom_delta(
+            &before_prom,
+            &after_prom,
+            "s3search_sharded_wave_fanout_sum",
+        );
+        let f_cnt = prom_delta(
+            &before_prom,
+            &after_prom,
+            "s3search_sharded_wave_fanout_count",
+        );
+        let rerank_reads = prom_delta(
+            &before_prom,
+            &after_prom,
+            "s3search_compact_page_reads_total{kind=\"rerank\"}",
+        );
+        let stage_b_pages = prom_delta(
+            &before_prom,
+            &after_prom,
+            "s3search_sharded_fanout_shards_total{kind=\"stage_b_pages\"}",
+        );
+        let mean_fanout = if f_cnt > 0.0 { f_sum / f_cnt } else { 0.0 };
+        let errs = res.status_429_count + res.status_503_count + res.other_err_count;
+
+        println!(
+            "{:<14} | {:>4} | {:>4} | {:>7.1} | {:>6.2}ms | {:>6.2}ms | {:>7.2} | {:>7.1} | {:>9.0} | {:>9.0} | {:>10}",
+            if include_metadata {
+                "meta=true"
+            } else {
+                "meta=false"
+            },
+            res.ok_count,
+            errs,
+            res.qps,
+            res.latency.p50_ms,
+            res.latency.p99_ms,
+            mean_fanout,
+            res.gets_per_query(),
+            rerank_reads,
+            stage_b_pages,
+            cache_snap.total_bytes
+        );
+
+        assert_eq!(res.ok_count, 48);
+        assert_eq!(errs, 0);
+        assert!(res.mean_recall_at_10 >= 0.99);
+        let min_q_recall = detailed
+            .per_query_recall
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            min_q_recall >= 0.80,
+            "Scenario A min per-query recall {min_q_recall:.3} below 0.80"
+        );
+        assert_eq!(cache_snap.budget_bytes, 512 * 1024);
+        assert!(
+            cache_snap.total_bytes >= cache_snap.budget_bytes / 2,
+            "expected pressured cache occupancy >= 50% of budget ({} / {})",
+            cache_snap.total_bytes,
+            cache_snap.budget_bytes
+        );
+        assert!(
+            rerank_reads > 0.0,
+            "expected compact rerank page reads > 0 under 512 KiB budget, got {rerank_reads}"
+        );
+        if include_metadata {
+            for (idx, hits) in detailed.hits.iter().enumerate() {
+                assert_seeded_metadata_matches(
+                    hits,
+                    &seeded_meta,
+                    &format!("scenario_a_meta_q{idx}"),
+                );
+            }
+        }
+    }
+    cluster_a.shutdown().await;
+
+    // Scenario B: Synchronized per-iteration c=16 barrier burst at engine_operations=16, plus c=20 oversubscription check.
+    println!("\n=== Scenario B: Synchronized c=16 Barrier Burst (ops=16, bounded overlap) ===");
+    let opts_b = ServingOptions {
+        cache_bytes: 64 * 1024 * 1024,
+        cache_packed_pages: false,
+        ..opts_a.clone()
+    };
+    let cluster_b = BenchCluster::start_with_replay(
+        &corpus,
+        CalibratedSpacesConfig::spaces_realistic(16, None, None),
+        &opts_b,
+        8,
+        None,
+        Arc::new(Metrics::default()),
+        ReplayClusterOptions {
+            engine_operations: 16,
+            bounded_wave_overlap: true,
+            ..ReplayClusterOptions::default()
+        },
+    )
+    .await;
+    cluster_b
+        .warm_directory_and_tree(&unfiltered_queries[..4], eventual)
+        .await;
+    let b_before_prom = cluster_b.prometheus_text().await;
+    let b_detailed = run_http1_load_with_details(
+        &cluster_b,
+        unfiltered_queries,
+        &Http1LoadOptions {
+            consistency: eventual,
+            top_k: 10,
+            include_metadata: false,
+            concurrency: 16,
+            iters_per_worker: 3,
+            synchronized_per_iter: true,
+            require_exact_top_k: true,
+            ..Http1LoadOptions::default()
+        },
+    )
+    .await;
+    let b_res = &b_detailed.result;
+    let b_after_prom = cluster_b.prometheus_text().await;
+    let b_adm_cnt = prom_delta(
+        &b_before_prom,
+        &b_after_prom,
+        "s3search_sharded_stage_duration_seconds_count{stage=\"admission_wait\"}",
+    );
+    let b_adm_sum = prom_delta(
+        &b_before_prom,
+        &b_after_prom,
+        "s3search_sharded_stage_duration_seconds_sum{stage=\"admission_wait\"}",
+    );
+    let b_overlap = prom_delta(
+        &b_before_prom,
+        &b_after_prom,
+        "s3search_sharded_stage_events_total{stage=\"wave_overlap\"}",
+    );
+    let b_steal = prom_delta(
+        &b_before_prom,
+        &b_after_prom,
+        "s3search_sharded_stage_events_total{stage=\"work_steal\"}",
+    );
+    let adm_mean_us = if b_adm_cnt > 0.0 {
+        (b_adm_sum / b_adm_cnt) * 1_000_000.0
+    } else {
+        0.0
+    };
+    println!(
+        "sync_burst_c16: ok={}/48 p50={:.2}ms p95={:.2}ms p99={:.2}ms adm_wait_n={b_adm_cnt:.0} adm_mean={adm_mean_us:.1}us overlap={b_overlap:.0} steal={b_steal:.0}",
+        b_res.ok_count, b_res.latency.p50_ms, b_res.latency.p95_ms, b_res.latency.p99_ms
+    );
+    assert_eq!(b_res.ok_count, 48);
+    assert_eq!(
+        b_res.status_429_count + b_res.status_503_count + b_res.other_err_count,
+        0
+    );
+    assert!(b_res.mean_recall_at_10 >= 0.99);
+    assert!(
+        b_adm_cnt >= 48.0,
+        "expected >= 48 admissions, got {b_adm_cnt}"
+    );
+    assert!(
+        b_overlap > 0.0,
+        "expected wave_overlap > 0, got {b_overlap}"
+    );
+    assert!(b_steal > 0.0, "expected work_steal > 0, got {b_steal}");
+
+    // Oversubscription gate on cluster_b (c=20 > engine_operations=16 -> fail-fast 429, zero 503).
+    let b_over_res = run_http1_load_with_details(
+        &cluster_b,
+        unfiltered_queries,
+        &Http1LoadOptions {
+            consistency: eventual,
+            top_k: 10,
+            include_metadata: false,
+            concurrency: 20,
+            iters_per_worker: 1,
+            synchronized_per_iter: true,
+            require_exact_top_k: true,
+            ..Http1LoadOptions::default()
+        },
+    )
+    .await
+    .result;
+    assert_eq!(b_over_res.total_requests(), 20);
+    assert_eq!(b_over_res.status_503_count, 0);
+    assert_eq!(b_over_res.other_err_count, 0);
+    assert!(
+        b_over_res.status_429_count > 0 && b_over_res.ok_count > 0,
+        "expected mixed 200 ({}) and 429 ({}) under c=20 / ops=16",
+        b_over_res.ok_count,
+        b_over_res.status_429_count
+    );
+    cluster_b.shutdown().await;
+
+    // Scenario C: Large top_k=100 balanced multi-shard Stage B 24-page budget contention & metadata parity.
+    println!("\n=== Scenario C: Large top_k=100 Stage B 24-Page Budget Contention ===");
+    let opts_c = ServingOptions {
+        cache_bytes: 64 * 1024 * 1024,
+        cache_packed_pages: false,
+        global_tree_probes: 32,
+        centroid_probes: 2,
+        l0_probes: 2,
+        compact_rerank: Some(128),
+        protected_ann_reads: 64,
+        cpu_tasks: 16,
+        dek_cache: true,
+    };
+    let cluster_c = BenchCluster::start_with_replay(
+        &corpus,
+        CalibratedSpacesConfig::spaces_realistic(16, None, None),
+        &opts_c,
+        8,
+        None,
+        Arc::new(Metrics::default()),
+        ReplayClusterOptions {
+            engine_operations: 8,
+            bounded_wave_overlap: false,
+            ..ReplayClusterOptions::default()
+        },
+    )
+    .await;
+    // Build a balanced multi-shard query by equalizing cosine similarity across all 32
+    // shard mean vectors (dimension=128 > shard_count=32) so top_k=100 draws winners from
+    // > 24 distinct L1 rerank pages and saturates STAGE_B_SHARED_PAGE_BUDGET=24.
+    let mut shard_means = vec![vec![0.0_f32; cfg.dimension]; cfg.shard_count];
+    for (i, doc) in corpus.synthetic_docs.iter().enumerate() {
+        let shard = i % cfg.shard_count;
+        for (dst, &src) in shard_means[shard].iter_mut().zip(doc.vector.iter()) {
+            *dst += src;
+        }
+    }
+    for mean in &mut shard_means {
+        normalize_l2(mean);
+    }
+    let mut balanced_vec = vec![0.0_f32; cfg.dimension];
+    for mean in &shard_means {
+        for (dst, &src) in balanced_vec.iter_mut().zip(mean.iter()) {
+            *dst += src;
+        }
+    }
+    normalize_l2(&mut balanced_vec);
+    for _ in 0..256 {
+        let dots: Vec<f32> = shard_means
+            .iter()
+            .map(|mean| {
+                balanced_vec
+                    .iter()
+                    .zip(mean.iter())
+                    .map(|(&a, &b)| a * b)
+                    .sum()
+            })
+            .collect();
+        let mean_dot = dots.iter().sum::<f32>() / dots.len() as f32;
+        for (mean, &dot) in shard_means.iter().zip(&dots) {
+            let err = mean_dot - dot;
+            for (dst, &src) in balanced_vec.iter_mut().zip(mean.iter()) {
+                *dst += 0.10 * err * src;
+            }
+        }
+        normalize_l2(&mut balanced_vec);
+    }
+    assert!(
+        balanced_vec.iter().any(|&v| v != 0.0),
+        "balanced query vector must be non-zero"
+    );
+    let c_gt_docs: Vec<(String, Vec<f32>)> = corpus
+        .synthetic_docs
+        .iter()
+        .map(|d| (d.key.clone(), d.vector.clone()))
+        .collect();
+    let c_q = [QueryCase {
+        ground_truth_top10: brute_force_top_k(&c_gt_docs, &balanced_vec, 10),
+        vector: balanced_vec,
+    }];
+
+    let c_base_before_prom = cluster_c.prometheus_text().await;
+    let c_base_detailed = run_http1_load_with_details(
+        &cluster_c,
+        &c_q,
+        &Http1LoadOptions {
+            consistency: eventual,
+            top_k: 100,
+            include_metadata: true,
+            concurrency: 1,
+            iters_per_worker: 1,
+            require_exact_top_k: true,
+            ..Http1LoadOptions::default()
+        },
+    )
+    .await;
+    assert_eq!(c_base_detailed.result.ok_count, 1);
+    assert_eq!(
+        c_base_detailed.result.status_429_count
+            + c_base_detailed.result.status_503_count
+            + c_base_detailed.result.other_err_count,
+        0
+    );
+    assert_seeded_metadata_matches(
+        &c_base_detailed.hits[0],
+        &seeded_meta,
+        "scenario_c_baseline",
+    );
+    let c_base_after_prom = cluster_c.prometheus_text().await;
+    let c_base_pages = prom_delta(
+        &c_base_before_prom,
+        &c_base_after_prom,
+        "s3search_sharded_fanout_shards_total{kind=\"stage_b_pages\"}",
+    );
+    let c_base_waits = prom_delta(
+        &c_base_before_prom,
+        &c_base_after_prom,
+        "s3search_sharded_stage_events_total{stage=\"stage_b_page_wait\"}",
+    );
+    let c_base_max_inflight = cluster_c
+        .batch_telemetry
+        .max_rerank_gets_inflight
+        .load(Ordering::SeqCst);
+    assert!(
+        c_base_pages > 24.0,
+        "expected single top_k=100 balanced query to require > 24 Stage B pages, got {c_base_pages}"
+    );
+    assert!(
+        c_base_waits > 0.0,
+        "expected single top_k=100 query (> 24 Stage B pages) to contend on 24-page budget, got waits={c_base_waits}"
+    );
+    assert!(
+        (1..=24).contains(&c_base_max_inflight),
+        "expected max concurrent rerank GETs in [1, 24] during single c=1 ops=16 query, got {c_base_max_inflight}"
+    );
+
+    let c_before_prom = c_base_after_prom;
+    let c_detailed = run_http1_load_with_details(
+        &cluster_c,
+        &c_q,
+        &Http1LoadOptions {
+            consistency: eventual,
+            top_k: 100,
+            include_metadata: true,
+            concurrency: 8,
+            iters_per_worker: 2,
+            synchronized_per_iter: true,
+            require_exact_top_k: true,
+            ..Http1LoadOptions::default()
+        },
+    )
+    .await;
+    let c_res = &c_detailed.result;
+    assert_eq!(c_res.ok_count, 16);
+    assert_eq!(
+        c_res.status_429_count + c_res.status_503_count + c_res.other_err_count,
+        0
+    );
+    for (idx, hit_list) in c_detailed.hits.iter().enumerate() {
+        assert_hits_metadata_parity(
+            hit_list,
+            &c_base_detailed.hits[0],
+            &seeded_meta,
+            &format!("scenario_c_q{idx}"),
+        );
+    }
+    let c_after_prom = cluster_c.prometheus_text().await;
+    let c_pages = prom_delta(
+        &c_before_prom,
+        &c_after_prom,
+        "s3search_sharded_fanout_shards_total{kind=\"stage_b_pages\"}",
+    );
+    let c_waits = prom_delta(
+        &c_before_prom,
+        &c_after_prom,
+        "s3search_sharded_stage_events_total{stage=\"stage_b_page_wait\"}",
+    );
+    let c_merge_cnt = prom_delta(
+        &c_before_prom,
+        &c_after_prom,
+        "s3search_sharded_stage_duration_seconds_count{stage=\"stage_b_merge\"}",
+    );
+    let c_merge_sum = prom_delta(
+        &c_before_prom,
+        &c_after_prom,
+        "s3search_sharded_stage_duration_seconds_sum{stage=\"stage_b_merge\"}",
+    );
+    let c_merge_ms = if c_merge_cnt > 0.0 {
+        (c_merge_sum / c_merge_cnt) * 1000.0
+    } else {
+        0.0
+    };
+    println!(
+        "topk_100_c8: ok=16/16 p50={:.2}ms p95={:.2}ms p99={:.2}ms stage_b_pages={c_pages:.0} page_waits={c_waits:.0} base_inflight={c_base_max_inflight} stage_b_merge={c_merge_ms:.2}ms",
+        c_res.latency.p50_ms, c_res.latency.p95_ms, c_res.latency.p99_ms
+    );
+    assert!(
+        c_pages > 16.0 * 24.0,
+        "expected > 384 Stage B pages across 16 top_k=100 queries, got {c_pages}"
+    );
+    assert!(
+        c_waits > 0.0,
+        "expected Stage B 24-page semaphore contention (page_waits > 0), got {c_waits}"
+    );
+    cluster_c.shutdown().await;
+
+    // Scenario D: Work-stealing vs immutable snapshot-pinned hedging on delayed shard #0 (primary-only stall gate).
+    println!("\n=== Scenario D: Work-Steal vs Snapshot-Pinned Hedge (delayed shard 0) ===");
+    println!(
+        "{:<24} | {:>7} | {:>7} | {:>7} | {:>7} | {:>7} | {:>8} | {:>7} | {:>7} | {:>7}",
+        "Variant",
+        "p50",
+        "p99",
+        "GETs/q",
+        "overlap",
+        "steal",
+        "launched",
+        "won",
+        "delay0",
+        "dup_ok"
+    );
+    println!("{}", "-".repeat(110));
+
+    let d_opts = ServingOptions {
+        cache_bytes: 128 * 1024 * 1024,
+        cache_packed_pages: false,
+        global_tree_probes: 32,
+        centroid_probes: 1,
+        l0_probes: 1,
+        compact_rerank: Some(16),
+        protected_ann_reads: 64,
+        cpu_tasks: 16,
+        dek_cache: true,
+    };
+    let (late_shard_token, best_queries, best_top1) = collect_shard0_top1_queries(
+        &corpus,
+        CalibratedSpacesConfig::spaces_realistic(16, None, None),
+        &d_opts,
+        8,
+    )
+    .await;
+
+    let d_variants = [
+        ("work_steal_only", None),
+        (
+            "work_steal_plus_hedge",
+            Some(s3search::engine::StragglerHedgeConfig {
+                enabled: true,
+                // spaces_realistic configures 18ms single-GET RTT across 16 buckets; min_hedge_delay=55ms
+                // (> 3x GET RTT) covers typical non-delayed Stage A shard reads vs shard #0's 280ms stall.
+                min_hedge_delay: Duration::from_millis(55),
+                max_hedge_delay: Duration::from_millis(80),
+                max_hedges_per_request: 1,
+                max_global_inflight_hedges: 8,
+                ..s3search::engine::StragglerHedgeConfig::default()
+            }),
+        ),
+    ];
+    let mut steal_only_p99_ms = 0.0_f64;
+    for &(label, hedge_cfg) in &d_variants {
+        let delay_active = Arc::new(AtomicBool::new(false));
+        let delay_cfg = DelayedShardReplayConfig::new(
+            late_shard_token.clone(),
+            Duration::from_millis(280),
+            Arc::clone(&delay_active),
+            true,
+        );
+        let d_cluster = BenchCluster::start_with_replay(
+            &corpus,
+            CalibratedSpacesConfig::spaces_realistic(16, None, None),
+            &d_opts,
+            8,
+            None,
+            Arc::new(Metrics::default()),
+            ReplayClusterOptions {
+                engine_operations: 8,
+                bounded_wave_overlap: true,
+                straggler_hedge: hedge_cfg,
+                delayed_shard: Some(delay_cfg.clone()),
+                ..ReplayClusterOptions::default()
+            },
+        )
+        .await;
+        d_cluster
+            .warm_directory_and_tree(&best_queries[..1], eventual)
+            .await;
+        let d_before_prom = d_cluster.prometheus_text().await;
+        delay_active.store(true, Ordering::Relaxed);
+        let (res, hit_lists) =
+            run_delayed_shard_query_pass(&d_cluster, &best_queries, false, eventual).await;
+        for (idx, expected) in best_top1.iter().enumerate() {
+            let actual = normalize_doc_key(&hit_lists[idx][0].0);
+            assert_eq!(actual, expected.as_str(), "{label} q{idx} lost #1 hit");
+        }
+        let d_after_prom = d_cluster.prometheus_text().await;
+        let overlap = prom_delta(
+            &d_before_prom,
+            &d_after_prom,
+            "s3search_sharded_stage_events_total{stage=\"wave_overlap\"}",
+        );
+        let steal = prom_delta(
+            &d_before_prom,
+            &d_after_prom,
+            "s3search_sharded_stage_events_total{stage=\"work_steal\"}",
+        );
+        let launched = prom_delta(
+            &d_before_prom,
+            &d_after_prom,
+            "s3search_sharded_stage_events_total{stage=\"hedge_launched\"}",
+        );
+        let won = prom_delta(
+            &d_before_prom,
+            &d_after_prom,
+            "s3search_sharded_stage_events_total{stage=\"hedge_won\"}",
+        );
+        let primary_delays = delay_cfg.delayed_primary_count.load(Ordering::Relaxed);
+        let dup_bypasses = delay_cfg.bypassed_dup_count.load(Ordering::Relaxed);
+        println!(
+            "{:<24} | {:>5.2}ms | {:>5.2}ms | {:>7.1} | {:>7.0} | {:>7.0} | {:>8.0} | {:>7.0} | {:>7} | {:>7}",
+            label,
+            res.latency.p50_ms,
+            res.latency.p99_ms,
+            res.gets_per_query(),
+            overlap,
+            steal,
+            launched,
+            won,
+            primary_delays,
+            dup_bypasses
+        );
+        assert!(
+            primary_delays >= 8,
+            "{label}: expected all 8 queries to hit delayed shard 0 primary GET, got {primary_delays}"
+        );
+        if hedge_cfg.is_none() {
+            steal_only_p99_ms = res.latency.p99_ms;
+            assert_eq!(launched, 0.0, "work_steal_only must not launch hedges");
+            assert_eq!(dup_bypasses, 0, "work_steal_only must have 0 dup bypasses");
+            assert!(
+                overlap > 0.0,
+                "expected wave_overlap > 0 in work_steal_only"
+            );
+        } else {
+            assert!(
+                dup_bypasses >= 1,
+                "expected hedged duplicate reads on delayed shard 0, got {dup_bypasses}"
+            );
+            assert!(
+                launched >= 1.0 && won >= 1.0,
+                "expected isolated hedge_launched >= 1 and hedge_won >= 1 on delayed shard #0 (launched={launched}, won={won})"
+            );
+            assert!(
+                res.latency.p99_ms < steal_only_p99_ms,
+                "expected hedged p99 ({:.2}ms) < work_steal_only p99 ({:.2}ms)",
+                res.latency.p99_ms,
+                steal_only_p99_ms
+            );
+        }
+        d_cluster.shutdown().await;
     }
 }
