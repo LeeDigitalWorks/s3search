@@ -1166,9 +1166,9 @@ impl Engine {
         }
     }
 
-    /// Lock-free snapshot of current semaphore, queue-delay EWMA, and memory-budget headroom.
+    /// Lock-free snapshot of current semaphore, queue-delay EWMA, and non-evictable memory headroom.
     pub(crate) fn wave_pressure(&self) -> crate::api::wave_policy::WavePressure {
-        let (pool_used_bytes, pool_limit_bytes) = self.snapshot_cache_pool_usage();
+        let (pool_used_bytes, pool_limit_bytes) = self.snapshot_cache_non_evictable_pool_usage();
         let workspace_limit_bytes = self.compact_workspace_budget.capacity_bytes();
         let workspace_headroom_bytes =
             workspace_limit_bytes.saturating_sub(self.compact_workspace_budget.reserved_bytes());

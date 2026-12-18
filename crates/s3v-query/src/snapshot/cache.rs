@@ -1381,10 +1381,46 @@ impl SnapshotCache {
         self.byte_pool.used_bytes()
     }
 
-    /// Lock-free, allocation-free `(used_bytes, budget_bytes)` pool usage snapshot.
+    /// Aggregate non-evictable bytes pinned by evicted `TrackedArc` handles still held by callers.
+    fn pinned_bytes(&self) -> usize {
+        self.checkpoints
+            .pinned_bytes()
+            .saturating_add(self.packed_manifests.pinned_bytes())
+            .saturating_add(self.packed_record_manifests.pinned_bytes())
+            .saturating_add(self.packed_pages.pinned_bytes())
+            .saturating_add(self.packed_point_records.pinned_bytes())
+            .saturating_add(self.wal.pinned_bytes())
+            .saturating_add(self.replayed.as_ref().map_or(0, ReadCache::pinned_bytes))
+            .saturating_add(self.centroids.pinned_bytes())
+            .saturating_add(self.centroid_directories.pinned_bytes())
+            .saturating_add(self.centroid_pages.pinned_bytes())
+            .saturating_add(self.compact_candidates.pinned_bytes())
+            .saturating_add(self.compact_rerank_pages.pinned_bytes())
+            .saturating_add(self.hierarchical_l1_partitions.pinned_bytes())
+            .saturating_add(self.posting_filters.pinned_bytes())
+            .saturating_add(self.delta_overlays.pinned_bytes())
+            .saturating_add(self.filtered_pages.pinned_bytes())
+            .saturating_add(
+                self.wal_key_summaries
+                    .as_ref()
+                    .map_or(0, ReadCache::pinned_bytes),
+            )
+            .saturating_add(self.live_wal.as_ref().map_or(0, ReadCache::pinned_bytes))
+    }
+
+    /// Lock-free, allocation-free `(non_evictable_used_bytes, non_evictable_limit_bytes)` snapshot
+    /// for wave admission and straggler hedge pressure gating.
+    ///
+    /// Evictable warm LRU entries (`resident_bytes()`) intentionally operate near 100% of
+    /// `configured_budget` and must not throttle parallel wave fanout or hedging; only evicted
+    /// entries still pinned by active caller handles (`pinned_bytes()`) consume headroom above
+    /// `configured_budget`, sized at 25% of `configured_budget` to protect reader memory headroom.
     #[inline]
-    pub fn pool_usage(&self) -> (usize, usize) {
-        (self.byte_pool.used_bytes(), self.configured_budget)
+    pub fn non_evictable_pool_usage(&self) -> (usize, usize) {
+        if self.configured_budget == 0 {
+            return (0, 0);
+        }
+        (self.pinned_bytes(), (self.configured_budget / 4).max(1))
     }
 
     /// Current byte-accounting breakdown across the shared pool and sub-caches.

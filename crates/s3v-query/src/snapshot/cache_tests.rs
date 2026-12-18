@@ -14614,4 +14614,97 @@ mod adaptive_cache_policy_and_manifest_tests {
             false,
         ));
     }
+
+    #[test]
+    fn non_evictable_pool_usage_ignores_warm_lru_and_tracks_pinned_evictions() {
+        use super::ElasticPoolBatch;
+
+        const MI_B: usize = 1024 * 1024;
+        const POOL_BUDGET: usize = 8 * MI_B;
+
+        let uncached = SnapshotCache::new(0, Arc::new(NoopFactory), Arc::new(UnitObserver));
+        assert_eq!(uncached.non_evictable_pool_usage(), (0, 0));
+
+        let cache = SnapshotCache::new_with_replay_cache(
+            POOL_BUDGET,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+            false,
+        );
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+        let make_ckpt = |tenant: &str, idx_num: usize| {
+            CheckpointKey::new(
+                IndexId {
+                    tenant: tenant.into(),
+                    index: format!("idx-{idx_num}"),
+                },
+                schema.clone(),
+                ManifestRef {
+                    format_version: FORMAT_VERSION,
+                    generation: 1,
+                    indexed_through: 10,
+                    object: ObjectRef {
+                        key: format!("checkpoints/{tenant}/{idx_num}/manifest"),
+                        sha256: format!("{idx_num:064x}"),
+                        bytes: 128,
+                    },
+                },
+            )
+        };
+        let make_page = |tenant: &str, idx_num: usize| CheckpointPageKey {
+            checkpoint: Arc::new(make_ckpt(tenant, idx_num)),
+            object: ObjectRef {
+                key: format!("checkpoints/{tenant}/{idx_num}/cand-0"),
+                sha256: format!("{idx_num:064x}"),
+                bytes: MI_B as u64,
+            },
+        };
+
+        // Fill >= 95% of evictable LRU budget (Bulk + Rerank tiers) with no pinned evicted handles.
+        for i in 0..6usize {
+            let _ = cache.compact_candidates.remember(
+                make_page("t-warm", i),
+                CachedCandidateBatch(Arc::new(ElasticPoolBatch)),
+                MI_B,
+            );
+        }
+        for i in 6..8usize {
+            let _ = cache.compact_rerank_pages.remember(
+                make_page("t-warm", i),
+                crate::snapshot::CachedRerankPage::from_records(Records::new()),
+                MI_B,
+            );
+        }
+        let expected_limit = POOL_BUDGET / 4;
+        assert!(
+            cache.resident_bytes() * 100 >= POOL_BUDGET * 95,
+            "expected >=95% warm LRU occupancy, got resident={} / budget={}",
+            cache.resident_bytes(),
+            POOL_BUDGET
+        );
+        assert_eq!(cache.non_evictable_pool_usage(), (0, expected_limit));
+
+        // Evicting entries while callers still hold handles surfaces exact non-evictable pressure.
+        let mut pinned_handles = Vec::new();
+        for i in 0..2usize {
+            pinned_handles.push(cache.checkpoints.remember(
+                make_ckpt("t-pinned", i),
+                Records::new(),
+                MI_B,
+            ));
+        }
+        assert_eq!(cache.non_evictable_pool_usage(), (0, expected_limit));
+        assert_eq!(cache.evict_tenant("t-pinned"), 2);
+        let (used_while_pinned, limit_while_pinned) = cache.non_evictable_pool_usage();
+        assert_eq!(limit_while_pinned, expected_limit);
+        assert_eq!(used_while_pinned, 2 * MI_B);
+        assert!(used_while_pinned * 8 >= limit_while_pinned * 7);
+
+        drop(pinned_handles);
+        assert_eq!(cache.non_evictable_pool_usage(), (0, expected_limit));
+    }
 }

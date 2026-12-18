@@ -911,10 +911,10 @@ impl Engine {
             .map(|cache| (cache.stats_reporter())())
     }
 
-    pub(crate) fn snapshot_cache_pool_usage(&self) -> (usize, usize) {
+    pub(crate) fn snapshot_cache_non_evictable_pool_usage(&self) -> (usize, usize) {
         self.checkpoint_cache
             .as_ref()
-            .map_or((0, 0), |cache| cache.pool_usage())
+            .map_or((0, 0), |cache| cache.non_evictable_pool_usage())
     }
 
     /// Enable centroid reads with a bounded read window and no retained checkpoint cache.

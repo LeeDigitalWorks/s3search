@@ -410,8 +410,8 @@ impl SnapshotCache {
     }
 
     #[inline]
-    pub(crate) fn pool_usage(&self) -> (usize, usize) {
-        self.inner.pool_usage()
+    pub(crate) fn non_evictable_pool_usage(&self) -> (usize, usize) {
+        self.inner.non_evictable_pool_usage()
     }
 
     pub(crate) fn resident_inventory(&self) -> Vec<snapshot::ResidentCacheEntry> {

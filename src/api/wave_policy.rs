@@ -12,6 +12,11 @@ pub(crate) const QUEUE_DELAY_DEADBAND: Duration = Duration::from_millis(2);
 pub(crate) const QUEUE_DELAY_HYSTERESIS_CLEAR: Duration = Duration::from_millis(1);
 const HYSTERESIS_RECOVERY_STREAK: u8 = 2;
 
+/// Lock-free pressure snapshot guiding shard wave fanout and straggler hedging.
+///
+/// `pool_used_bytes` / `pool_limit_bytes` measure **non-evictable** cache overhead (evicted entries
+/// still pinned by active caller handles against the non-evictable headroom budget), never
+/// evictable warm LRU residency.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WavePressure {
     pub operation_headroom: usize,
@@ -1130,5 +1135,148 @@ mod tests {
             policy.try_acquire_hedge(&req_budget, healthy),
             HedgeAttemptOutcome::BudgetExhausted
         ));
+    }
+
+    #[tokio::test]
+    async fn engine_wave_pressure_warm_evictable_cache_preserves_fanout_and_hedging() {
+        use crate::{
+            engine::{Principal, VectorReadStage},
+            model::{Document, FORMAT_VERSION, IndexId, IndexSchema, Metric, Mutation},
+        };
+        use std::collections::BTreeMap;
+
+        const CACHE_BUDGET: usize = 128 * 1024;
+        let hier_opts = s3v_index::HierarchicalTrainingOptions {
+            target_posting_bytes: 32 * 1024,
+            l0_clusters: 1,
+            l1_per_l0: 1,
+            samples_per_centroid: 16,
+            colocated_max_bytes: None,
+            seed: 7,
+            ..Default::default()
+        };
+        let engine = Engine::with_limits(
+            Arc::new(MemoryMetadata::default()),
+            Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new()))),
+            EngineLimits {
+                operations: 16,
+                cpu_tasks: 16,
+                background_operations: 2,
+            },
+        )
+        .expect("engine limits are valid")
+        .with_vector_only_checkpoints(true)
+        .with_checkpoint_cache_policy(CACHE_BUDGET, false)
+        .with_hierarchical_ivf(hier_opts)
+        .unwrap()
+        .with_centroid_probes(4)
+        .with_rabitq_compact_candidates(Some(24), true)
+        .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16));
+
+        let principal = Principal::local("t-warm-pressure".into()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 16,
+            metric: Metric::Cosine,
+        };
+        let total_docs = s3v_index::MIN_RECORDS.max(256);
+        let qvec = vec![1.0_f32; schema.dimension];
+        let mut indexes = Vec::with_capacity(10);
+        for idx_num in 0..10usize {
+            let index = IndexId {
+                tenant: "t-warm-pressure".into(),
+                index: format!("warm-idx-{idx_num}"),
+            };
+            engine
+                .create_index(&principal, &index, &schema)
+                .await
+                .unwrap();
+            let writer = engine
+                .claim_writer(&principal, &index, "writer-1")
+                .await
+                .unwrap();
+            for start in (0..total_docs).step_by(64) {
+                let mutations: Vec<Mutation> = (start..(start + 64).min(total_docs))
+                    .map(|row| Mutation::Upsert {
+                        document: Document {
+                            key: format!("doc-{idx_num}-{row}"),
+                            vector: vec![(row + 1) as f32; schema.dimension],
+                            metadata: BTreeMap::new(),
+                            text: None,
+                        },
+                    })
+                    .collect();
+                engine
+                    .apply(
+                        &principal,
+                        &index,
+                        &writer,
+                        &format!("req-{start}"),
+                        mutations,
+                    )
+                    .await
+                    .unwrap();
+            }
+            engine
+                .checkpoint(&principal, &index, &writer, 0)
+                .await
+                .unwrap();
+            indexes.push(index);
+        }
+        'warm: for _ in 0..8usize {
+            for index in &indexes {
+                let _ = engine
+                    .query_vector_documents(
+                        &principal,
+                        index,
+                        &qvec,
+                        3,
+                        None,
+                        &mut VectorReadStage::default(),
+                    )
+                    .await
+                    .unwrap();
+                if let Some(stats) = engine.snapshot_cache_stats()
+                    && stats.total_bytes * 2 > stats.budget_bytes
+                {
+                    break 'warm;
+                }
+            }
+        }
+
+        let stats = engine
+            .snapshot_cache_stats()
+            .expect("checkpoint cache configured");
+        assert_eq!(stats.budget_bytes, CACHE_BUDGET);
+        assert!(
+            stats.total_bytes * 2 > stats.budget_bytes,
+            "expected >50% warm evictable cache residency, got stats={stats:?}"
+        );
+        assert_eq!(stats.pinned_bytes, 0);
+
+        let warm_pressure = engine.wave_pressure();
+        assert_eq!(warm_pressure.pool_used_bytes, 0);
+        assert_eq!(warm_pressure.pool_limit_bytes, (CACHE_BUDGET / 4).max(1));
+
+        let mut unfiltered_waves = WaveAdmission::new(16, false, false);
+        let mut filtered_waves = WaveAdmission::new(16, true, false);
+        assert_eq!(unfiltered_waves.admitted_width(16, warm_pressure), 16);
+        assert_eq!(filtered_waves.admitted_width(16, warm_pressure), 16);
+
+        let hedge_policy = StragglerHedgePolicy::new(StragglerHedgeConfig {
+            enabled: true,
+            min_headroom_pct: 50,
+            ..Default::default()
+        });
+        assert!(hedge_policy.is_pressure_healthy(warm_pressure));
+
+        // Genuine non-evictable overhead still suppresses hedging (>50%) and triggers AIMD (>=87.5%).
+        let mut half_pinned = warm_pressure;
+        half_pinned.pool_used_bytes = (warm_pressure.pool_limit_bytes / 2) + 1;
+        assert!(!hedge_policy.is_pressure_healthy(half_pinned));
+
+        let mut high_pinned = warm_pressure;
+        high_pinned.pool_used_bytes = (warm_pressure.pool_limit_bytes * 7) / 8;
+        assert!(unfiltered_waves.admitted_width(16, high_pinned) < 16);
     }
 }

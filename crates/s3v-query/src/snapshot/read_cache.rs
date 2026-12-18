@@ -4410,17 +4410,14 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         self.total_bytes.load(Acquire)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn resident_bytes(&self) -> usize {
         self.total_bytes.load(Acquire)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn live_bytes(&self) -> usize {
         self.live_bytes.load(Acquire)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn pinned_bytes(&self) -> usize {
         self.live_bytes().saturating_sub(self.resident_bytes())
     }
