@@ -2323,12 +2323,11 @@ async fn soft_reader_affinity_fleet_profile() {
         .to_string(),
     );
     let reader_count = 4usize;
-    // Fixed per-reader RAM (8 MiB total, ~1 MiB WAL sub-budget): holds ~2 namespaces per reader
-    // under affinity while causing heavy cross-reader duplication & eviction under RoundRobin.
-    // Fixed per-reader RAM (24 MiB total, ~3 MiB WAL sub-budget): holds ~13 batches/reader
-    // (~52 fleet-wide > 32 total corpus batches), so RoundRobin inevitably duplicates (~0.38+)
-    // while SoftNamespaceAffinity pins each namespace to 1 reader with ~0 duplication.
-    let cache_bytes = 24 * 1024 * 1024;
+    // Fixed per-reader RAM (96 MiB total, 12 MiB WAL sub-budget): holds ~13-14 decoded WAL
+    // batches/reader (~896 KiB decoded batch charge, ~52-56 fleet-wide > 32 total corpus batches),
+    // so SoftNamespaceAffinity fits each reader's assigned namespaces completely while RoundRobin
+    // overflows and duplicates (~0.38+) across readers.
+    let cache_bytes = 96 * 1024 * 1024;
 
     let probe_specs: Vec<ReaderNodeSpec> = (0..reader_count)
         .map(|idx| ReaderNodeSpec {
@@ -2506,7 +2505,7 @@ async fn soft_reader_affinity_fleet_profile() {
     }
 
     print_fleet_metrics_table(
-        "Soft Reader Affinity Fleet Profile (4 readers x 24MiB, 8 namespaces)",
+        "Soft Reader Affinity Fleet Profile (4 readers x 96MiB, 8 namespaces)",
         &all_rows,
     );
 }
