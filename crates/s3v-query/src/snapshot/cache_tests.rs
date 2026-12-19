@@ -15211,10 +15211,15 @@ mod adaptive_cache_policy_and_manifest_tests {
         assert_eq!(cache.compact_candidates.budget, budget * 3 / 4);
         let policy = cache.byte_pool.policy();
 
-        // Populate realistic metadata (budget / 4) so headroom_cand_cap = budget - budget/4 - budget/4 = budget/2.
-        policy.add_resident_bytes(CacheClass::Directory, budget / 4);
+        // Populate realistic metadata (budget / 4) -> data_budget = 3/4 budget,
+        // active_min_rerank_floor = (3/4 budget) / 4 = 3/16 budget.
+        let meta = budget / 4;
+        let data_budget = budget - meta;
+        let active_min_floor = (data_budget / 4).max(budget / 8).min(data_budget);
+        policy.add_resident_bytes(CacheClass::Directory, meta);
 
-        // Trigger active rerank + 512-shard ghost-hit candidate churn to tighten ceiling <= budget/2.
+        // Trigger active rerank + 512-shard ghost-hit candidate churn with unpopulated rerank:
+        // unpopulated rerank floor must NOT strand unused data budget.
         for shard in 0..512usize {
             let fp = (shard + 1) as u64;
             policy.record_eviction(CacheClass::CompactCandidates, fp, 1, 4 * 1024);
@@ -15222,8 +15227,21 @@ mod adaptive_cache_policy_and_manifest_tests {
         }
         policy.record_hit(CacheClass::CompactRerank, 0, 4 * 1024);
         policy.force_recompute_epoch();
-        assert!(policy.candidates_ceiling() <= budget / 2);
-        assert!(policy.rerank_floor() >= budget / 4);
+        assert_eq!(policy.candidates_ceiling(), data_budget);
+        assert!(policy.rerank_floor() >= active_min_floor);
+
+        // Once CompactRerank populates active_min_floor, candidates_ceiling tightens to
+        // data_budget - protected_rerank.
+        policy.add_resident_bytes(CacheClass::CompactRerank, active_min_floor);
+        for _ in 0..8 {
+            policy.record_hit(CacheClass::CompactRerank, 0, 4 * 1024);
+            policy.record_eviction(CacheClass::CompactCandidates, 9_999, 1, 4 * 1024);
+            policy.record_miss(CacheClass::CompactCandidates, 0, 9_999, 1);
+            policy.force_recompute_epoch();
+        }
+        let expected_cap = data_budget - active_min_floor;
+        assert_eq!(policy.rerank_floor(), active_min_floor);
+        assert_eq!(policy.candidates_ceiling(), expected_cap);
 
         let ckpt = Arc::new(CheckpointKey::new(
             IndexId {
@@ -15262,10 +15280,9 @@ mod adaptive_cache_policy_and_manifest_tests {
             );
         }
         assert!(
-            cache.compact_candidates.bytes() <= budget / 2,
-            "compact_candidates resident bytes ({}) must stay <= budget/2 ({})",
-            cache.compact_candidates.bytes(),
-            budget / 2
+            cache.compact_candidates.bytes() <= expected_cap,
+            "compact_candidates resident bytes ({}) must stay <= expected_cap ({expected_cap})",
+            cache.compact_candidates.bytes()
         );
     }
 
@@ -15384,6 +15401,9 @@ mod adaptive_cache_policy_and_manifest_tests {
         }
 
         // Simultaneous candidate + rerank capacity pressure must cancel candidate relief.
+        let meta = budget / 8;
+        let data_budget = budget - meta;
+        let expected_active_min = (data_budget / 4).max(budget / 8).min(data_budget);
         policy.record_hit(CacheClass::CompactRerank, 2, 4 * 1024);
         let _ = cache.observe_hydration_result_at::<()>(
             HydrationStage::CompactCandidate,
@@ -15395,8 +15415,9 @@ mod adaptive_cache_policy_and_manifest_tests {
         );
         policy.force_recompute_epoch();
         assert!(
-            policy.rerank_floor() >= budget / 4,
-            "simultaneous rerank capacity failure must cancel candidate relief"
+            policy.rerank_floor() >= expected_active_min,
+            "simultaneous rerank capacity failure must cancel candidate relief (got {}, expected >= {expected_active_min})",
+            policy.rerank_floor()
         );
     }
 }
