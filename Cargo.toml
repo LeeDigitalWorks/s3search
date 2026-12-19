@@ -9,7 +9,7 @@ default-run = "s3search-api"
 [features]
 default = ["lexical-search"]
 # Tantivy BM25 full-text & hybrid search (disable via --no-default-features for vector-only builds)
-lexical-search = ["dep:tantivy"]
+lexical-search = ["dep:tantivy", "dep:tempfile"]
 # Optional AWS KMS envelope key wrapping
 kms = ["dep:aws-sdk-kms"]
 
@@ -66,7 +66,7 @@ tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 url = "2"
 tantivy = { version = "=0.26.2", default-features = false, optional = true }
-tempfile = "3"
+tempfile = { version = "3", optional = true }
 prometheus = "=0.14.0"
 
 reqwest = { version = "=0.13.5", default-features = false }
@@ -78,6 +78,7 @@ rustix = { version = "1", features = ["fs", "thread"] }
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 proptest = "1"
+tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]

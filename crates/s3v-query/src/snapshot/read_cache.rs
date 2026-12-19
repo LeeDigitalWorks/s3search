@@ -184,6 +184,14 @@ impl<V> TrackedArc<V> {
     }
 
     #[inline]
+    pub(super) fn map_sharing_guard<U>(&self, f: impl FnOnce(&V) -> U) -> TrackedArc<U> {
+        TrackedArc {
+            value: Arc::new(f(&self.value)),
+            guard: self.guard.clone(),
+        }
+    }
+
+    #[inline]
     pub(super) fn guard(&self) -> Option<Arc<LiveAllocationGuard>> {
         self.guard.clone()
     }
@@ -5503,6 +5511,20 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             .is_ok()
     }
 
+    /// Like [`Self::try_remember_if`], but returns the cached [`TrackedArc`] captured
+    /// atomically under the stripe lock so concurrent eviction after unlock cannot
+    /// turn a successful admission into a spurious miss.
+    pub(super) fn try_remember_if_tracked(
+        &self,
+        key: K,
+        value: V,
+        charge: usize,
+        should_commit: impl Fn() -> bool,
+    ) -> Option<TrackedArc<V>> {
+        self.try_remember_if_inner(key, value, charge, should_commit, None)
+            .ok()
+    }
+
     /// Atomically insert `key` when absent or replace it in place when `should_replace` holds,
     /// without promoting frequency, LRU position, policy hit counters, or ghost eviction history.
     pub(super) fn upsert_if(
@@ -6874,13 +6896,15 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> CacheStripe<K, V> {
         let key_arc = Arc::new(key);
         self.add_charge(&tenant, charge);
         self.key_bytes = self.key_bytes.saturating_add(key_charge);
-        let guard = (charge > 0).then(|| match existing_guard {
+        let guard = match existing_guard {
             Some(guard) => {
+                // Always transfer (even when `charge == 0`) so the prior charge is
+                // released from the source cache rather than orphaned on it.
                 guard.transfer_to(live_bytes, charge);
-                Arc::clone(guard)
+                Some(Arc::clone(guard))
             }
-            None => LiveAllocationGuard::new(live_bytes, charge),
-        });
+            None => (charge > 0).then(|| LiveAllocationGuard::new(live_bytes, charge)),
+        };
         let tracked = TrackedArc { value, guard };
         let replaced = self.entries.put_hashed(
             hash,
@@ -6912,6 +6936,67 @@ mod tests {
             .filter(|k| cache_stripe_index(k) == stripe)
             .take(count)
             .collect()
+    }
+
+    #[test]
+    fn remember_if_reusing_guard_with_zero_charge_releases_source_live_bytes() {
+        #[derive(Clone, Eq, PartialEq, Hash)]
+        struct ScopeKey(IndexId);
+        impl CacheScope for ScopeKey {
+            fn tenant(&self) -> &str {
+                &self.0.tenant
+            }
+
+            fn index_id(&self) -> &IndexId {
+                &self.0
+            }
+        }
+        impl CacheKeyCharge for ScopeKey {
+            fn heap_bytes(&self) -> usize {
+                self.0
+                    .tenant
+                    .capacity()
+                    .saturating_add(self.0.index.capacity())
+            }
+        }
+
+        let source = ReadCache::<ScopeKey, usize>::with_capacity(1024, 16);
+        let dest = ReadCache::<ScopeKey, usize>::with_capacity(1024, 16);
+        let src_key = ScopeKey(IndexId {
+            tenant: "t-transfer".into(),
+            index: "idx-src".into(),
+        });
+        let dst_key = ScopeKey(IndexId {
+            tenant: "t-transfer".into(),
+            index: "idx-dst".into(),
+        });
+
+        let src_handle = source.remember_if(src_key.clone(), 7, 128, || true);
+        assert_eq!(source.bytes(), 128);
+        assert_eq!(source.live_bytes(), 128);
+        let existing_guard = src_handle.guard().expect("source guard must exist");
+
+        let dst_handle =
+            dest.remember_if_reusing_guard(dst_key, 9, 0, || true, Some(&existing_guard));
+        assert!(dst_handle.shares_guard(&existing_guard));
+        assert_eq!(
+            source.live_bytes(),
+            0,
+            "zero-charge transfer must release prior charge from source live_bytes"
+        );
+        assert_eq!(dest.live_bytes(), 0);
+        assert_eq!(dest.pinned_bytes(), 0);
+
+        assert!(
+            source
+                .invalidate_key_if_entry(&src_key, |entry| { entry.shares_guard(&existing_guard) })
+        );
+        assert_eq!(source.bytes(), 0);
+        drop(src_handle);
+        drop(dst_handle);
+        drop(existing_guard);
+        assert_eq!(source.live_bytes(), 0);
+        assert_eq!(dest.live_bytes(), 0);
     }
 
     #[test]

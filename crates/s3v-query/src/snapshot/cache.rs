@@ -1893,7 +1893,7 @@ pub(super) struct CanonicalManifestFlightResult {
 }
 
 impl CanonicalManifestFlightResult {
-    fn fresh(view: ProtectedView, gen_before: u64) -> Self {
+    pub(super) fn fresh(view: ProtectedView, gen_before: u64) -> Self {
         Self {
             view,
             gen_before,
@@ -1930,6 +1930,18 @@ impl<'a> FallbackManifestSource<'a> {
             Self::Manifest(manifest) => Some(manifest),
             Self::Flight(flight) => flight.packed_publish.get(),
         }
+    }
+}
+
+/// Project a cached [`ProtectedView`] into an optional packed-manifest handle while
+/// retaining the source `LiveAllocationGuard` whenever the packed view is returned.
+fn packed_manifest_from_directory(
+    directory: &TrackedArc<ProtectedView>,
+) -> TrackedArc<Option<ProtectedView>> {
+    if directory.packed() {
+        directory.map_sharing_guard(|view| Some(view.clone()))
+    } else {
+        TrackedArc::untracked(None)
     }
 }
 
@@ -4083,9 +4095,7 @@ impl SnapshotCache {
         if self.share_checkpoint_loads
             && let Some(directory) = self.centroid_directories.get(&key)
         {
-            return Ok(TrackedArc::untracked(
-                directory.packed().then(|| directory.as_ref().clone()),
-            ));
+            return Ok(packed_manifest_from_directory(&directory));
         }
         if let Some(manifest) = self.packed_manifests.get(&key) {
             return Ok(manifest);
@@ -4133,9 +4143,7 @@ impl SnapshotCache {
         if self.share_checkpoint_loads
             && let Some(directory) = self.centroid_directories.get(&key)
         {
-            return Ok(TrackedArc::untracked(
-                directory.packed().then(|| directory.as_ref().clone()),
-            ));
+            return Ok(packed_manifest_from_directory(&directory));
         }
         if let Some(manifest) = self.packed_manifests.get(&key) {
             return Ok(manifest);
@@ -4168,9 +4176,7 @@ impl SnapshotCache {
         }
         let fetch = async {
             if let Some(directory) = self.centroid_directories.get(&key) {
-                return Ok(TrackedArc::untracked(
-                    directory.packed().then(|| directory.as_ref().clone()),
-                ));
+                return Ok(packed_manifest_from_directory(&directory));
             }
             if let Some(manifest) = self.packed_manifests.get(&key) {
                 return Ok(manifest);
@@ -4204,9 +4210,7 @@ impl SnapshotCache {
                 .max(1024 + 4 * key.manifest.object.bytes as usize);
             let _pub_guard = self.packed_manifest_publish_lock.lock();
             if let Some(directory) = self.centroid_directories.get(&key) {
-                return Ok(TrackedArc::untracked(
-                    directory.packed().then(|| directory.as_ref().clone()),
-                ));
+                return Ok(packed_manifest_from_directory(&directory));
             }
             if let Some(canonical) = self.packed_manifests.get(&key) {
                 return Ok(canonical);
@@ -4558,9 +4562,7 @@ impl SnapshotCache {
             async {
                 let gen_before = self.eviction_generation.load(Acquire);
                 if let Some(directory) = self.centroid_directories.get(key) {
-                    let cached = TrackedArc::untracked(
-                        directory.packed().then(|| directory.as_ref().clone()),
-                    );
+                    let cached = packed_manifest_from_directory(&directory);
                     let dir_view = directory.as_ref().clone();
                     return Ok(CanonicalManifestFlightResult::prepublished(
                         dir_view,
@@ -4618,7 +4620,7 @@ impl SnapshotCache {
         .map(|(flight, lease)| (flight, Some(lease)))
     }
 
-    fn publish_packed_manifest_from_flight(
+    pub(super) fn publish_packed_manifest_from_flight(
         &self,
         key: &CheckpointKey,
         flight: &CanonicalManifestFlightResult,
@@ -4642,9 +4644,7 @@ impl SnapshotCache {
                 if self.share_checkpoint_loads
                     && let Some(directory) = self.centroid_directories.get(key)
                 {
-                    let cached = TrackedArc::untracked(
-                        directory.packed().then(|| directory.as_ref().clone()),
-                    );
+                    let cached = packed_manifest_from_directory(&directory);
                     let _ = self.packed_record_manifests.invalidate_key_if(key, || {
                         self.centroid_directories.peek_ref(key).is_some()
                     });
@@ -5073,7 +5073,7 @@ impl SnapshotCache {
             .is_some_and(|partition| partition.clusters.iter().all(|c| !c.may_match(filter)))
     }
 
-    fn admit_l1_flight(
+    pub(super) fn admit_l1_flight(
         &self,
         key: &CheckpointKey,
         flight: &L1LoadFlightResult,
@@ -5116,13 +5116,12 @@ impl SnapshotCache {
             l0: flight.partition.l0,
         };
         let still_valid = || self.eviction_generation.load(Acquire) == flight.gen_before;
-        if self.hierarchical_l1_partitions.try_remember_if(
+        if let Some(cached) = self.hierarchical_l1_partitions.try_remember_if_tracked(
             cache_key,
             (*flight.partition).clone(),
             charge,
             still_valid,
-        ) && let Some(cached) = self.hierarchical_l1_partitions.peek_ref(&ref_key)
-        {
+        ) {
             *slot = Some(Some(cached.clone()));
             return cached;
         }

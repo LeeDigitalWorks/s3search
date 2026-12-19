@@ -21283,4 +21283,533 @@ mod adaptive_cache_policy_and_manifest_tests {
             "delta-bearing summary must never skip whole shard after eviction"
         );
     }
+
+    #[tokio::test]
+    async fn admit_l1_flight_retains_tracked_handle_across_post_insert_eviction() {
+        let id = IndexId {
+            tenant: "t-l1-toctou".into(),
+            index: "idx-1".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Cosine,
+        };
+        let manifest = ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 5,
+            object: ObjectRef {
+                key: "checkpoints/l1-toctou/manifest".into(),
+                sha256: "a".repeat(64),
+                bytes: 64,
+            },
+        };
+        let key = CheckpointKey::new(id.clone(), schema, manifest);
+        let cache = Arc::new(SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+        ));
+        let partition = HierarchicalL1Partition::new(0, Vec::new(), None, false);
+        let expected_charge = super::cache::hierarchical_partition_charge(&partition);
+        assert!(expected_charge > 0);
+        let gen_before = cache.eviction_generation();
+        let flight = super::cache::L1LoadFlightResult {
+            partition: TrackedArc::untracked(partition),
+            gen_before,
+            admission: Arc::new(parking_lot::Mutex::new(None)),
+        };
+
+        let cache_for_hook = Arc::clone(&cache);
+        let evicted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let evicted_hook = Arc::clone(&evicted);
+        cache
+            .hierarchical_l1_partitions
+            .set_after_insert_unlock_hook(move || {
+                cache_for_hook
+                    .hierarchical_l1_partitions
+                    .evict_tenant("t-l1-toctou");
+                evicted_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+
+        let admitted = cache.admit_l1_flight(&key, &flight);
+        assert!(evicted.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(cache.hierarchical_l1_partitions.bytes(), 0);
+        assert_eq!(
+            cache.hierarchical_l1_partitions.live_bytes(),
+            expected_charge
+        );
+        assert_eq!(
+            cache.hierarchical_l1_partitions.pinned_bytes(),
+            expected_charge
+        );
+        assert!(
+            admitted.guard().is_some(),
+            "admitted handle must retain LiveAllocationGuard across post-insert eviction"
+        );
+        {
+            let slot = flight.admission.lock();
+            match slot.as_ref() {
+                Some(Some(cached)) => assert!(TrackedArc::ptr_eq(cached, &admitted)),
+                Some(None) => panic!("must not cache bogus miss after successful admission"),
+                None => panic!("admission slot must be populated"),
+            }
+        }
+
+        let second = cache.admit_l1_flight(&key, &flight);
+        assert!(TrackedArc::ptr_eq(&admitted, &second));
+
+        drop(second);
+        drop(admitted);
+        assert_eq!(
+            cache.hierarchical_l1_partitions.live_bytes(),
+            expected_charge
+        );
+        drop(flight);
+        assert_eq!(cache.hierarchical_l1_partitions.live_bytes(), 0);
+        assert_eq!(cache.hierarchical_l1_partitions.pinned_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn packed_manifest_from_directory_retains_live_bytes_across_eviction() {
+        struct EmptyStore;
+        #[async_trait::async_trait]
+        impl SnapshotRead for EmptyStore {
+            async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
+                unreachable!()
+            }
+        }
+        struct TogglePackedView {
+            packed: bool,
+            estimate: usize,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for TogglePackedView {
+            fn packed(&self) -> bool {
+                self.packed
+            }
+            fn page_count(&self) -> usize {
+                0
+            }
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                false
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn page_key_bounds(&self, _: usize) -> (&str, &str) {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+                None
+            }
+            fn hierarchical_l0_count(&self) -> usize {
+                0
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            fn resident_bytes_estimate(&self) -> usize {
+                self.estimate
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+        struct Case {
+            name: &'static str,
+            packed: bool,
+            path: &'static str,
+        }
+        let cases = [
+            Case {
+                name: "packed_publish_from_flight",
+                packed: true,
+                path: "publish",
+            },
+            Case {
+                name: "packed_fast_path",
+                packed: true,
+                path: "fast_path",
+            },
+            Case {
+                name: "packed_prepublished_flight",
+                packed: true,
+                path: "prepublished",
+            },
+            Case {
+                name: "unpacked_publish_from_flight",
+                packed: false,
+                path: "publish",
+            },
+            Case {
+                name: "unpacked_fast_path",
+                packed: false,
+                path: "fast_path",
+            },
+        ];
+
+        for case in cases {
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 2,
+                metric: Metric::Cosine,
+            };
+            let id = IndexId {
+                tenant: "t-dir-guard".into(),
+                index: format!("idx-{}", case.name),
+            };
+            let manifest = ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 10,
+                object: ObjectRef {
+                    key: format!("checkpoints/dir-guard-{}/manifest", case.name),
+                    sha256: "b".repeat(64),
+                    bytes: 128,
+                },
+            };
+            let key = CheckpointKey::new(id.clone(), schema, manifest);
+            let view: ProtectedView = Arc::new(TogglePackedView {
+                packed: case.packed,
+                estimate: 4096,
+            });
+            let mut cache = SnapshotCache::new(
+                4 * 1024 * 1024,
+                Arc::new(NoopFactory),
+                Arc::new(UnitObserver),
+            );
+            cache.share_checkpoint_loads(true);
+            let dir_charge = 4096usize;
+            cache
+                .centroid_directories
+                .remember(key.clone(), Arc::clone(&view), dir_charge);
+
+            let (handle, flight_lease) = match case.path {
+                "publish" => {
+                    let flight = super::cache::CanonicalManifestFlightResult::fresh(
+                        Arc::clone(&view),
+                        cache.eviction_generation(),
+                    );
+                    (
+                        cache.publish_packed_manifest_from_flight(&key, &flight),
+                        None,
+                    )
+                }
+                "fast_path" => (
+                    cache
+                        .packed_manifest_tracked(&EmptyStore, key.clone())
+                        .await
+                        .expect("fast path ok"),
+                    None,
+                ),
+                "prepublished" => {
+                    let (flight, lease) = cache
+                        .open_canonical_manifest_shared(&EmptyStore, &key)
+                        .await
+                        .expect("shared flight ok");
+                    let h = cache.publish_packed_manifest_from_flight(&key, &flight);
+                    (h, Some((flight, lease)))
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(handle.is_some(), case.packed, "case '{}'", case.name);
+
+            assert!(
+                cache.centroid_directories.invalidate_key(&key),
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(
+                cache.centroid_directories.bytes(),
+                0,
+                "case '{}'",
+                case.name
+            );
+
+            // Drop any flight lease first so only `handle` keeps the guard alive.
+            drop(flight_lease);
+
+            if case.packed {
+                assert_eq!(
+                    cache.centroid_directories.live_bytes(),
+                    dir_charge,
+                    "case '{}' must retain live_bytes until caller drops handle",
+                    case.name
+                );
+                assert_eq!(
+                    cache.centroid_directories.pinned_bytes(),
+                    dir_charge,
+                    "case '{}'",
+                    case.name
+                );
+            } else {
+                assert_eq!(
+                    cache.centroid_directories.live_bytes(),
+                    0,
+                    "case '{}' must not pin directory live_bytes for None",
+                    case.name
+                );
+                assert_eq!(
+                    cache.centroid_directories.pinned_bytes(),
+                    0,
+                    "case '{}'",
+                    case.name
+                );
+            }
+
+            drop(handle);
+            assert_eq!(
+                cache.centroid_directories.live_bytes(),
+                0,
+                "case '{}' must release live_bytes after handle drop",
+                case.name
+            );
+            assert_eq!(
+                cache.centroid_directories.pinned_bytes(),
+                0,
+                "case '{}'",
+                case.name
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn filtered_probe_guard_and_tracked_directory_release_cleanly_on_cancel_and_eviction() {
+        struct EmptyStore;
+        #[async_trait::async_trait]
+        impl SnapshotRead for EmptyStore {
+            async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
+                unreachable!()
+            }
+        }
+        struct SimplePackedView {
+            estimate: usize,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for SimplePackedView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                0
+            }
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                false
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn page_key_bounds(&self, _: usize) -> (&str, &str) {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+                None
+            }
+            fn hierarchical_l0_count(&self) -> usize {
+                0
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            fn resident_bytes_estimate(&self) -> usize {
+                self.estimate
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Cosine,
+        };
+        let mut cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+        );
+        cache.share_checkpoint_loads(true);
+
+        // 1. FilteredProbeGuard::Manifest retains packed_manifests live_bytes through eviction
+        //    and releases cleanly when dropped (e.g. request cancellation before upgrade).
+        let key_m = CheckpointKey::new(
+            IndexId {
+                tenant: "t-probe-guard".into(),
+                index: "idx-manifest".into(),
+            },
+            schema.clone(),
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 10,
+                object: ObjectRef {
+                    key: "checkpoints/probe-guard/manifest".into(),
+                    sha256: "c".repeat(64),
+                    bytes: 64,
+                },
+            },
+        );
+        let manifest_charge = 2048usize;
+        let view_m: ProtectedView = Arc::new(SimplePackedView {
+            estimate: manifest_charge,
+        });
+        cache
+            .packed_manifests
+            .remember(key_m.clone(), Some(view_m), manifest_charge);
+        let probe = cache
+            .open_canonical_view_for_filtered_probe(&EmptyStore, &key_m)
+            .await
+            .expect("probe ok");
+        let guard_m = match probe {
+            super::cache::FilteredProbeView::ManifestOnly(_, _, Some(g)) => {
+                assert!(matches!(g, super::cache::FilteredProbeGuard::Manifest(_)));
+                g
+            }
+            _ => panic!("expected ManifestOnly with Manifest guard"),
+        };
+        assert!(cache.packed_manifests.invalidate_key(&key_m));
+        assert_eq!(cache.packed_manifests.bytes(), 0);
+        assert_eq!(cache.packed_manifests.live_bytes(), manifest_charge);
+        assert_eq!(cache.packed_manifests.pinned_bytes(), manifest_charge);
+        drop(guard_m);
+        assert_eq!(cache.packed_manifests.live_bytes(), 0);
+        assert_eq!(cache.packed_manifests.pinned_bytes(), 0);
+
+        // 2. CanonicalManifestFlightResult.tracked_directory retains centroid_directories
+        //    live_bytes while flight/lease are alive after eviction, and releases cleanly on drop.
+        let key_d = CheckpointKey::new(
+            IndexId {
+                tenant: "t-probe-guard".into(),
+                index: "idx-dir".into(),
+            },
+            schema,
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 10,
+                object: ObjectRef {
+                    key: "checkpoints/tracked-dir/manifest".into(),
+                    sha256: "d".repeat(64),
+                    bytes: 64,
+                },
+            },
+        );
+        let dir_charge = 4096usize;
+        let view_d: ProtectedView = Arc::new(SimplePackedView {
+            estimate: dir_charge,
+        });
+        cache
+            .centroid_directories
+            .remember(key_d.clone(), view_d, dir_charge);
+        let (flight, lease) = cache
+            .open_canonical_manifest_shared(&EmptyStore, &key_d)
+            .await
+            .expect("shared flight ok");
+        assert!(lease.is_some());
+        assert!(cache.centroid_directories.invalidate_key(&key_d));
+        assert_eq!(cache.centroid_directories.bytes(), 0);
+        assert_eq!(cache.centroid_directories.live_bytes(), dir_charge);
+        assert_eq!(cache.centroid_directories.pinned_bytes(), dir_charge);
+        drop(flight);
+        // Lease still retains the flight result's `tracked_directory` guard.
+        assert_eq!(cache.centroid_directories.live_bytes(), dir_charge);
+        assert_eq!(cache.centroid_directories.pinned_bytes(), dir_charge);
+        drop(lease);
+        assert_eq!(cache.centroid_directories.live_bytes(), 0);
+        assert_eq!(cache.centroid_directories.pinned_bytes(), 0);
+    }
 }
