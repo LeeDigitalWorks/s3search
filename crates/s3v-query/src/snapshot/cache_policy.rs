@@ -881,7 +881,14 @@ impl AdaptivePoolPolicy {
         let max_rerank_floor = self.limit / 2;
         let desired_rerank = state.targets[CacheClass::CompactRerank.index()]
             .clamp(min_rerank_floor, max_rerank_floor);
-        let new_rerank_floor = move_bounded(state.rerank_floor, desired_rerank, max_shift);
+        let bounded_rerank_floor = move_bounded(state.rerank_floor, desired_rerank, max_shift);
+        let new_rerank_floor = if rerank_active {
+            // Enforce the active minimum immediately so candidate churn cannot trap
+            // CompactRerank below limit/4 while recovering from idle epochs.
+            bounded_rerank_floor.max(min_rerank_floor)
+        } else {
+            bounded_rerank_floor
+        };
 
         let desired_candidates_ceiling = if rerank_under_pressure {
             max_cand_cap
@@ -1396,5 +1403,66 @@ mod tests {
             after_idle.rerank_floor <= before_idle_floor,
             "idle CompactRerank may step rerank floor down toward limit/8"
         );
+    }
+
+    #[test]
+    fn idle_to_active_rerank_restores_quarter_floor_immediately_under_churn() {
+        let limit = 64 * 1024 * 1024usize;
+        let dir_bytes = Arc::new(AtomicUsize::new(8 * 1024 * 1024));
+        let policy = AdaptivePoolPolicy::with_epoch_observations(limit, dir_bytes, 4_096);
+        let active_min = limit / 4;
+        let idle_min = limit / 8;
+
+        policy.add_resident_bytes(CacheClass::CompactRerank, idle_min);
+        policy.add_resident_bytes(CacheClass::CompactCandidates, limit / 2);
+        policy.add_resident_bytes(CacheClass::Directory, limit / 8);
+
+        // Drive idle CompactRerank down toward limit/8 under candidate churn.
+        for epoch in 0..40usize {
+            for shard in 0..64usize {
+                let fp = (epoch * 100 + shard + 1) as u64;
+                policy.record_eviction(CacheClass::CompactCandidates, fp, 1, 64 * 1024);
+                policy.record_miss(CacheClass::CompactCandidates, shard, fp, 1);
+            }
+            policy.force_recompute_epoch();
+        }
+        let idle_floor = policy.rerank_floor();
+        assert!(
+            idle_floor < active_min,
+            "setup must reduce rerank floor below limit/4 ({active_min}), got {idle_floor}"
+        );
+        assert!(
+            idle_floor >= idle_min,
+            "idle rerank floor must stay >= limit/8 ({idle_min}), got {idle_floor}"
+        );
+
+        // First active rerank epoch under continuing candidate churn must immediately
+        // restore the published floor to >= limit/4 without stepping by 2% per epoch.
+        for shard in 0..256usize {
+            let fp = (10_000 + shard) as u64;
+            policy.record_eviction(CacheClass::CompactCandidates, fp, 1, 64 * 1024);
+            policy.record_miss(CacheClass::CompactCandidates, shard, fp, 1);
+        }
+        policy.record_hit(CacheClass::CompactRerank, 1, 64 * 1024);
+        policy.force_recompute_epoch();
+
+        let reactivated = policy.snapshot();
+        assert!(
+            reactivated.rerank_floor >= active_min,
+            "first active epoch must publish rerank_floor >= limit/4 ({active_min}), got {}",
+            reactivated.rerank_floor
+        );
+        assert_eq!(
+            policy.rerank_floor(),
+            reactivated.rerank_floor,
+            "published atomic rerank floor must match snapshot"
+        );
+        assert!(
+            reactivated.candidates_ceiling <= limit / 2,
+            "reactivated rerank under churn must tighten candidate ceiling <= limit/2, got {}",
+            reactivated.candidates_ceiling
+        );
+        assert_eq!(reactivated.targets.iter().sum::<usize>(), limit);
+        assert!(reactivated.rerank_floor + reactivated.metadata_ceiling <= limit);
     }
 }

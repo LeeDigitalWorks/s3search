@@ -144,17 +144,102 @@ fn is_root_capacity_error(err: &(dyn std::error::Error + Send + Sync + 'static))
         )
 }
 
+fn is_status_boundary(ch: char) -> bool {
+    !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_' && ch != '/'
+}
+
+fn has_anchored_throttle_status(text: &str) -> bool {
+    const CODES: [&str; 2] = ["429", "503"];
+    const PREFIXES: [&str; 9] = [
+        "status ",
+        "status:",
+        "status=",
+        "status code ",
+        "status code:",
+        "http ",
+        "http/1.1 ",
+        "http/2 ",
+        "transient ",
+    ];
+    const SUFFIXES: [&str; 5] = [
+        " slowdown",
+        " slow down",
+        " service unavailable",
+        " too many requests",
+        " throttl",
+    ];
+    for code in CODES {
+        let mut offset = 0;
+        while let Some(rel) = text[offset..].find(code) {
+            let start = offset + rel;
+            let end = start + code.len();
+            offset = end;
+
+            let right_ok = text[end..].chars().next().is_none_or(is_status_boundary);
+            if !right_ok {
+                continue;
+            }
+            let before = &text[..start];
+            let trimmed_before = before.trim_end();
+            let had_trailing_ws = before.len() > trimmed_before.len();
+            let prefix_match = PREFIXES.iter().any(|prefix| {
+                if prefix.ends_with(' ') && !had_trailing_ws {
+                    return false;
+                }
+                let p = prefix.trim_end();
+                trimmed_before.strip_suffix(p).is_some_and(|rest| {
+                    rest.is_empty() || rest.chars().next_back().is_some_and(is_status_boundary)
+                })
+            });
+            let left_ok = before.chars().next_back().is_none_or(is_status_boundary);
+            let suffix_match = left_ok && SUFFIXES.iter().any(|s| text[end..].starts_with(s));
+            if prefix_match || suffix_match {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_throttle_error_message(raw: &str) -> bool {
+    let text = raw.to_ascii_lowercase();
+    text.contains("slowdown")
+        || text.contains("slow down")
+        || text.contains("too many requests")
+        || text.contains("throttl")
+        || has_anchored_throttle_status(&text)
+}
+
+fn is_throttle_source_chain(root: &(dyn std::error::Error + 'static)) -> bool {
+    // Prefer authoritative structured HTTP status codes before falling back to text matching.
+    for err in std::iter::successors(Some(root), |e| e.source()) {
+        if let Some(req_err) = err.downcast_ref::<reqwest::Error>()
+            && let Some(status) = req_err.status()
+        {
+            return matches!(status.as_u16(), 429 | 503);
+        }
+    }
+    std::iter::successors(Some(root), |e| e.source())
+        .any(|err| is_throttle_error_message(&err.to_string()))
+}
+
 fn is_throttle_object_store_error(category: &str, err: &object_store::Error) -> bool {
     if category == "throttled" {
         return true;
     }
-    let text = err.to_string().to_ascii_lowercase();
-    text.contains("slowdown")
-        || text.contains("slow down")
-        || text.contains("503")
-        || text.contains("429")
-        || text.contains("too many requests")
-        || text.contains("throttl")
+    match err {
+        object_store::Error::NotFound { .. }
+        | object_store::Error::AlreadyExists { .. }
+        | object_store::Error::Precondition { .. }
+        | object_store::Error::NotModified { .. }
+        | object_store::Error::NotImplemented { .. }
+        | object_store::Error::NotSupported { .. }
+        | object_store::Error::PermissionDenied { .. }
+        | object_store::Error::Unauthenticated { .. }
+        | object_store::Error::InvalidPath { .. } => false,
+        object_store::Error::Generic { source, .. } => is_throttle_source_chain(source.as_ref()),
+        _ => is_throttle_source_chain(err),
+    }
 }
 
 fn classify_root_backend_failure(
@@ -1355,6 +1440,173 @@ mod backend_error_tests {
             assert_eq!(stats.hydration_capacity_failures, expected_cap_count);
             assert_eq!(stats.hydration_dependency_failures, expected_dep_count);
             assert_eq!(stats.hydration_backend_failures, expected_backend_count);
+        }
+    }
+
+    #[test]
+    fn throttle_object_store_error_prefers_structured_status_and_anchored_patterns() {
+        let cases: Vec<(&str, &str, object_store::Error, bool)> = vec![
+            (
+                "positive_structured_category",
+                "throttled",
+                object_store::Error::Generic {
+                    store: "s3",
+                    source: Box::new(std::io::Error::other("opaque")),
+                },
+                true,
+            ),
+            (
+                "positive_reqwest_429",
+                "backend_error",
+                object_store::Error::Generic {
+                    store: "s3",
+                    source: Box::new(
+                        reqwest::Response::from(
+                            axum::http::Response::builder()
+                                .status(429)
+                                .body("")
+                                .unwrap(),
+                        )
+                        .error_for_status()
+                        .unwrap_err(),
+                    ),
+                },
+                true,
+            ),
+            (
+                "positive_reqwest_503",
+                "backend_error",
+                object_store::Error::Generic {
+                    store: "s3",
+                    source: Box::new(
+                        reqwest::Response::from(
+                            axum::http::Response::builder()
+                                .status(503)
+                                .body("")
+                                .unwrap(),
+                        )
+                        .error_for_status()
+                        .unwrap_err(),
+                    ),
+                },
+                true,
+            ),
+            (
+                "negative_reqwest_404_with_digits",
+                "backend_error",
+                object_store::Error::Generic {
+                    store: "bucket-5030",
+                    source: Box::new(
+                        reqwest::Response::from(
+                            axum::http::Response::builder()
+                                .status(404)
+                                .body("")
+                                .unwrap(),
+                        )
+                        .error_for_status()
+                        .unwrap_err(),
+                    ),
+                },
+                false,
+            ),
+            (
+                "negative_obj_429_503",
+                "backend_error",
+                object_store::Error::Generic {
+                    store: "s3",
+                    source: Box::new(std::io::Error::other("obj-429-503")),
+                },
+                false,
+            ),
+            (
+                "negative_bucket_5030",
+                "backend_error",
+                object_store::Error::Generic {
+                    store: "bucket-5030",
+                    source: Box::new(std::io::Error::other("read failed")),
+                },
+                false,
+            ),
+            (
+                "negative_key_1429",
+                "backend_error",
+                object_store::Error::Generic {
+                    store: "s3",
+                    source: Box::new(std::io::Error::other("key-1429")),
+                },
+                false,
+            ),
+            (
+                "negative_not_found_with_digits",
+                "not_found",
+                object_store::Error::NotFound {
+                    path: "obj-429-503/bucket-5030/key-1429".into(),
+                    source: Box::new(std::io::Error::other("status 503")),
+                },
+                false,
+            ),
+            (
+                "positive_status_429_text",
+                "backend_error",
+                object_store::Error::Generic {
+                    store: "s3",
+                    source: Box::new(std::io::Error::other("status 429")),
+                },
+                true,
+            ),
+            (
+                "positive_http_503_text",
+                "backend_error",
+                object_store::Error::Generic {
+                    store: "s3",
+                    source: Box::new(std::io::Error::other("HTTP 503")),
+                },
+                true,
+            ),
+            (
+                "positive_slowdown_text",
+                "backend_error",
+                object_store::Error::Generic {
+                    store: "s3",
+                    source: Box::new(std::io::Error::other("503 SlowDown")),
+                },
+                true,
+            ),
+            (
+                "positive_throttling_text",
+                "backend_error",
+                object_store::Error::Generic {
+                    store: "s3",
+                    source: Box::new(std::io::Error::other("RequestThrottled")),
+                },
+                true,
+            ),
+        ];
+        for (name, category, err, expected) in cases {
+            let err_text = err.to_string();
+            assert_eq!(
+                is_throttle_object_store_error(category, &err),
+                expected,
+                "case {name}: category={category}, err={err_text}"
+            );
+            let root_err = Error::ObjectStorage {
+                category: if category == "throttled" {
+                    "throttled"
+                } else {
+                    "backend_error"
+                },
+                source: err,
+            };
+            let expected_reason = if expected {
+                snapshot::HydrationFailureReason::S3Throttle
+            } else {
+                snapshot::HydrationFailureReason::BackendError
+            };
+            assert_eq!(
+                classify_root_backend_failure(&root_err),
+                expected_reason,
+                "case {name}: classify_root_backend_failure mismatch for {err_text}"
+            );
         }
     }
 }

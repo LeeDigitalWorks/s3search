@@ -818,14 +818,91 @@ fn is_worker_failure_message(msg: &str) -> bool {
         )
 }
 
-fn is_throttle_error_text(err: &(dyn std::error::Error + 'static)) -> bool {
-    let text = err.to_string().to_ascii_lowercase();
+fn is_status_boundary(ch: char) -> bool {
+    !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_' && ch != '/'
+}
+
+fn has_anchored_throttle_status(text: &str) -> bool {
+    const CODES: [&str; 2] = ["429", "503"];
+    const PREFIXES: [&str; 9] = [
+        "status ",
+        "status:",
+        "status=",
+        "status code ",
+        "status code:",
+        "http ",
+        "http/1.1 ",
+        "http/2 ",
+        "transient ",
+    ];
+    const SUFFIXES: [&str; 5] = [
+        " slowdown",
+        " slow down",
+        " service unavailable",
+        " too many requests",
+        " throttl",
+    ];
+    for code in CODES {
+        let mut offset = 0;
+        while let Some(rel) = text[offset..].find(code) {
+            let start = offset + rel;
+            let end = start + code.len();
+            offset = end;
+
+            let right_ok = text[end..].chars().next().is_none_or(is_status_boundary);
+            if !right_ok {
+                continue;
+            }
+            let before = &text[..start];
+            let trimmed_before = before.trim_end();
+            let had_trailing_ws = before.len() > trimmed_before.len();
+            let prefix_match = PREFIXES.iter().any(|prefix| {
+                if prefix.ends_with(' ') && !had_trailing_ws {
+                    return false;
+                }
+                let p = prefix.trim_end();
+                trimmed_before.strip_suffix(p).is_some_and(|rest| {
+                    rest.is_empty() || rest.chars().next_back().is_some_and(is_status_boundary)
+                })
+            });
+            let left_ok = before.chars().next_back().is_none_or(is_status_boundary);
+            let suffix_match = left_ok && SUFFIXES.iter().any(|s| text[end..].starts_with(s));
+            if prefix_match || suffix_match {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_throttle_error_message(raw: &str) -> bool {
+    let text = raw.to_ascii_lowercase();
     text.contains("slowdown")
         || text.contains("slow down")
-        || text.contains("503")
-        || text.contains("429")
         || text.contains("too many requests")
         || text.contains("throttl")
+        || has_anchored_throttle_status(&text)
+}
+
+fn is_throttle_error_text(err: &(dyn std::error::Error + 'static)) -> bool {
+    if let Some(obj_err) = err.downcast_ref::<object_store::Error>() {
+        return match obj_err {
+            object_store::Error::NotFound { .. }
+            | object_store::Error::AlreadyExists { .. }
+            | object_store::Error::Precondition { .. }
+            | object_store::Error::NotModified { .. }
+            | object_store::Error::NotImplemented { .. }
+            | object_store::Error::NotSupported { .. }
+            | object_store::Error::PermissionDenied { .. }
+            | object_store::Error::Unauthenticated { .. }
+            | object_store::Error::InvalidPath { .. } => false,
+            object_store::Error::Generic { source, .. } => {
+                is_throttle_error_message(&source.to_string())
+            }
+            _ => is_throttle_error_message(&obj_err.to_string()),
+        };
+    }
+    is_throttle_error_message(&err.to_string())
 }
 
 /// Aggregate pool-accounted byte counters for one [`SnapshotCache`].
@@ -3786,9 +3863,11 @@ impl SnapshotCache {
         }
         let cache_enabled = self.posting_filters.budget > 0;
         let encoded_bytes = usize::try_from(filter_ref.object.bytes).unwrap_or(usize::MAX);
+        // Record caller-level cache miss before joining singleflight so coalesced waiters
+        // are counted alongside the leader.
+        self.observe_posting_filter_lookup("cache", "miss");
         let _timer = super::PhaseTimer::start(timing.map(|t| &mut t.checkpoint_load));
         if !self.share_checkpoint_loads {
-            self.observe_posting_filter_lookup("cache", "miss");
             return self.observe_hydration_result_at(
                 HydrationStage::PostingFilter,
                 async {
@@ -3835,10 +3914,8 @@ impl SnapshotCache {
             self.posting_filter_loads
                 .get_or_init(cache_key.clone(), || {}, async {
                     if cache_enabled && let Some(cached) = self.posting_filters.get(&cache_key) {
-                        self.observe_posting_filter_lookup("cache", "hit");
                         return Ok(Some(cached));
                     }
-                    self.observe_posting_filter_lookup("cache", "miss");
                     let hydration = self.cold_hydration.acquire_metadata(encoded_bytes).await?;
                     let (_sem, budgeted) =
                         self.cold_hydration
@@ -5844,5 +5921,362 @@ mod slice2_cache_tests {
             inv.iter()
                 .any(|e| e.tier == "filtered_pages" && e.object_key.contains("#filter:"))
         );
+    }
+
+    #[derive(Default)]
+    struct RecordingPfObserver(parking_lot::Mutex<Vec<(&'static str, &'static str)>>);
+
+    impl SnapshotObserver for RecordingPfObserver {
+        fn observe_checkpoint_load(&self, _: &'static str) {}
+        fn observe_centroid_page_lookup(&self, _: bool) {}
+        fn observe_centroid_page_read(&self, _: usize) {}
+        fn observe_compact_page_read(&self, _: &'static str) {}
+        fn observe_filtered_page_lookup(&self, _: bool) {}
+        fn observe_posting_filter_lookup(&self, source: &'static str, outcome: &'static str) {
+            self.0.lock().push((source, outcome));
+        }
+        fn observe_centroid_query_route(&self, _: &'static str) {}
+    }
+
+    struct CoalescedPfView {
+        index: Arc<s3v_format::PostingFilterIndex>,
+        loads: AtomicUsize,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl ProtectedCheckpointView for CoalescedPfView {
+        fn packed(&self) -> bool {
+            false
+        }
+        fn page_count(&self) -> usize {
+            1
+        }
+        fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+            true
+        }
+        fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+            unreachable!()
+        }
+        fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+            None
+        }
+        fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+            None
+        }
+        async fn load_posting_filters(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &HierarchicalL1Partition,
+        ) -> Result<Option<Arc<s3v_format::PostingFilterIndex>>> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            Ok(Some(Arc::clone(&self.index)))
+        }
+        async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+            unreachable!()
+        }
+        async fn read_centroid_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_centroid_page_with_budget(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedDecodedCentroidPageBudget,
+        ) -> Result<CentroidPageData> {
+            unreachable!()
+        }
+        async fn read_rerank_page(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+        ) -> Result<Vec<VersionedDocument>> {
+            unreachable!()
+        }
+        async fn read_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: usize,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_rerank_page_with_workspace(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: &SharedCompactWorkspaceBudget,
+        ) -> Result<CompactPageRecords> {
+            unreachable!()
+        }
+        async fn read_candidate_batch(
+            &self,
+            _: SnapshotReadRef<'_>,
+            _: &ObjectRef,
+            _: s3v_index::Encoding,
+        ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn posting_filter_shared_load_counts_every_coalesced_caller_miss() {
+        let docs: Vec<VersionedDocument> = (0..16_u64)
+            .map(|i| VersionedDocument {
+                sequence: i + 1,
+                document: Document {
+                    key: format!("doc-{i:04}"),
+                    vector: vec![1.0, 0.0],
+                    metadata: BTreeMap::from([("tag".into(), serde_json::json!("a"))]),
+                    text: None,
+                },
+            })
+            .collect();
+        let digest = [7u8; 32];
+        let encoded = s3v_format::encode_posting_filter_index(
+            0,
+            500,
+            digest,
+            &[s3v_format::PostingFilterClusterInput {
+                rows: &docs,
+                posting_row_offsets: &[0],
+            }],
+            s3v_format::PostingFilterEncodeOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let index = Arc::new(
+            s3v_format::decode_posting_filter_index(encoded.clone(), 0, 500, digest).unwrap(),
+        );
+        let filter_ref = s3v_format::PostingFilterRef {
+            object: ObjectRef {
+                key: "checkpoints/pf-coalesced/l1-filters/0".into(),
+                bytes: encoded.len() as u64,
+                sha256: "f".repeat(64),
+            },
+            plaintext_bytes: encoded.len() as u32,
+            row_count: docs.len() as u32,
+            layout_sha256: digest,
+        };
+        let ckpt = CheckpointKey::new(
+            IndexId {
+                tenant: "t-pf".into(),
+                index: "idx-pf".into(),
+            },
+            IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 2,
+                metric: Metric::Euclidean,
+            },
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 16,
+                object: ObjectRef {
+                    key: "manifest-pf".into(),
+                    sha256: "m".repeat(64),
+                    bytes: 128,
+                },
+            },
+        );
+        let partition = HierarchicalL1Partition::new(0, Vec::new(), None, false)
+            .with_posting_filters(Some(filter_ref));
+        let observer = Arc::new(RecordingPfObserver::default());
+        let mut cache = SnapshotCache::new(256 * 1024, Arc::new(EmptyFactory), observer.clone());
+        cache.share_checkpoint_loads(true);
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let view = CoalescedPfView {
+            index,
+            loads: AtomicUsize::new(0),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        };
+        let store = EmptyStore;
+
+        let mut leader =
+            Box::pin(cache.hierarchical_posting_filters(&store, &ckpt, &view, &partition, None));
+        assert!(futures::poll!(&mut leader).is_pending());
+        assert_eq!(view.loads.load(Ordering::SeqCst), 1);
+
+        let mut waiters = Vec::new();
+        for _ in 0..3 {
+            let mut waiter = Box::pin(
+                cache.hierarchical_posting_filters(&store, &ckpt, &view, &partition, None),
+            );
+            assert!(futures::poll!(&mut waiter).is_pending());
+            waiters.push(waiter);
+        }
+
+        // All four callers must have recorded cache=miss before joining singleflight.
+        {
+            let events = observer.0.lock();
+            assert_eq!(
+                events.iter().filter(|&&e| e == ("cache", "miss")).count(),
+                4,
+                "expected 4 cache=miss events while flight is in progress, got {events:?}"
+            );
+            assert_eq!(
+                events.iter().filter(|&&e| e.0 == "storage").count(),
+                0,
+                "expected no storage outcome before load finishes, got {events:?}"
+            );
+        }
+
+        release.notify_waiters();
+        assert!(leader.await.unwrap().is_some());
+        for waiter in waiters {
+            assert!(waiter.await.unwrap().is_some());
+        }
+        assert_eq!(view.loads.load(Ordering::SeqCst), 1);
+
+        // Warm lookup must record cache=hit without touching storage again.
+        assert!(
+            cache
+                .hierarchical_posting_filters(&store, &ckpt, &view, &partition, None)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(view.loads.load(Ordering::SeqCst), 1);
+
+        let events = observer.0.lock();
+        assert_eq!(
+            events.iter().filter(|&&e| e == ("cache", "miss")).count(),
+            4
+        );
+        assert_eq!(
+            events.iter().filter(|&&e| e == ("storage", "hit")).count(),
+            1
+        );
+        assert_eq!(events.iter().filter(|&&e| e == ("cache", "hit")).count(), 1);
+        assert_eq!(events.len(), 6, "unexpected lookup events: {events:?}");
+    }
+
+    #[test]
+    fn throttle_error_text_matches_only_anchored_patterns_and_non_identifier_variants() {
+        let cases: Vec<(&str, Box<dyn std::error::Error + 'static>, bool)> = vec![
+            (
+                "negative_obj_429_503",
+                Box::new(std::io::Error::other("obj-429-503")),
+                false,
+            ),
+            (
+                "negative_bucket_5030",
+                Box::new(std::io::Error::other("bucket-5030")),
+                false,
+            ),
+            (
+                "negative_key_1429",
+                Box::new(std::io::Error::other("key-1429")),
+                false,
+            ),
+            (
+                "negative_path_503",
+                Box::new(std::io::Error::other("path/to/503/item")),
+                false,
+            ),
+            (
+                "negative_unspaced_status429",
+                Box::new(std::io::Error::other("status429")),
+                false,
+            ),
+            (
+                "negative_unspaced_http503",
+                Box::new(std::io::Error::other("http503")),
+                false,
+            ),
+            (
+                "negative_object_store_not_found_with_digits",
+                Box::new(object_store::Error::NotFound {
+                    path: "obj-429-503/bucket-5030/key-1429".into(),
+                    source: Box::new(std::io::Error::other("missing status 503")),
+                }),
+                false,
+            ),
+            (
+                "negative_object_store_generic_store_name_digits",
+                Box::new(object_store::Error::Generic {
+                    store: "bucket-5030",
+                    source: Box::new(std::io::Error::other("key-1429")),
+                }),
+                false,
+            ),
+            (
+                "positive_status_429",
+                Box::new(std::io::Error::other("upstream returned status 429")),
+                true,
+            ),
+            (
+                "positive_status_colon_503",
+                Box::new(std::io::Error::other("status: 503")),
+                true,
+            ),
+            (
+                "positive_status_code_429",
+                Box::new(std::io::Error::other("Status Code: 429")),
+                true,
+            ),
+            (
+                "positive_http_503",
+                Box::new(std::io::Error::other("HTTP 503")),
+                true,
+            ),
+            (
+                "positive_http11_503",
+                Box::new(std::io::Error::other("HTTP/1.1 503 Service Unavailable")),
+                true,
+            ),
+            (
+                "positive_503_slowdown",
+                Box::new(std::io::Error::other("503 SlowDown")),
+                true,
+            ),
+            (
+                "positive_transient_503",
+                Box::new(std::io::Error::other("transient 503")),
+                true,
+            ),
+            (
+                "positive_slowdown_word",
+                Box::new(std::io::Error::other(
+                    "SlowDown: please reduce request rate",
+                )),
+                true,
+            ),
+            (
+                "positive_throttling_word",
+                Box::new(std::io::Error::other("RequestThrottled")),
+                true,
+            ),
+            (
+                "positive_too_many_requests",
+                Box::new(std::io::Error::other("Too Many Requests")),
+                true,
+            ),
+            (
+                "positive_object_store_generic_status_429",
+                Box::new(object_store::Error::Generic {
+                    store: "s3",
+                    source: Box::new(std::io::Error::other("status 429")),
+                }),
+                true,
+            ),
+        ];
+        for (name, err, expected) in cases {
+            assert_eq!(
+                is_throttle_error_text(err.as_ref()),
+                expected,
+                "case {name}: error={err}"
+            );
+        }
     }
 }
