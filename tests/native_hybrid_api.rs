@@ -5596,10 +5596,39 @@ async fn native_http_strong_and_hybrid_explain_match_backend_gets_and_initial_sh
     assert!(observed_bytes > 0, "expected positive stored_bytes_read");
     assert_eq!(resp["explain"]["observed"]["eligible_shards"], 2);
     assert_eq!(resp["explain"]["observed"]["probed_shards"], 2);
+    assert_eq!(
+        resp["explain"]["plan"]["global_tree_used"], false,
+        "tree-less sharded hybrid query must not claim global_tree_used"
+    );
     assert!(
         resp["explain"]["observed"]["scored_rows"].as_u64().unwrap() >= 6,
         "expected scored_rows >= 6, got {}",
         resp["explain"]["observed"]["scored_rows"]
+    );
+
+    // Filtered eligibility-only routing (no global tree) must also report global_tree_used == false.
+    let elig_only_body = serde_json::to_vec(&json!({
+        "mode": "vector",
+        "vector": [1.0, 0.0],
+        "top_k": 2,
+        "filter": { "tag": { "$eq": "no-such-tag" } },
+        "consistency": "strong",
+        "explain": true
+    }))
+    .unwrap();
+    let (status, err, elig_resp) = send_bearer(
+        &client,
+        addr,
+        token,
+        "POST",
+        "/v1/namespaces/hybrid-explain-ns/query",
+        Some(&elig_only_body),
+    )
+    .await;
+    assert_eq!(status, 200, "eligibility-only vector explain: {err:?}");
+    assert_eq!(
+        elig_resp["explain"]["plan"]["global_tree_used"], false,
+        "eligibility-only routing without a global tree must report global_tree_used == false"
     );
 
     server.shutdown().await.unwrap();

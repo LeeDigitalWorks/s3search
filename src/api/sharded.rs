@@ -3662,7 +3662,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
             s3v_query::snapshot::explain::record_routing_plan_us(
                 s3v_query::snapshot::explain::saturating_u64_us(plan_elapsed.as_micros()),
             );
-            if routed_indices.is_some() {
+            if routed_tree.is_some() {
                 s3v_query::snapshot::explain::record_global_tree_used();
             }
             engine.metrics().observe_sharded_plan(plan_elapsed);
@@ -3979,7 +3979,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                             started.elapsed().as_micros(),
                         ),
                     );
-                    if routed_indices.is_some() {
+                    if routed_tree.is_some() {
                         s3v_query::snapshot::explain::record_global_tree_used();
                     }
                 }

@@ -161,12 +161,13 @@ fn has_anchored_throttle_status(text: &str) -> bool {
         "http/2 ",
         "transient ",
     ];
-    const SUFFIXES: [&str; 5] = [
+    const SUFFIXES: [&str; 6] = [
         " slowdown",
         " slow down",
         " service unavailable",
         " too many requests",
-        " throttl",
+        " throttled",
+        " throttling",
     ];
     for code in CODES {
         let mut offset = 0;
@@ -192,7 +193,12 @@ fn has_anchored_throttle_status(text: &str) -> bool {
                 })
             });
             let left_ok = before.chars().next_back().is_none_or(is_status_boundary);
-            let suffix_match = left_ok && SUFFIXES.iter().any(|s| text[end..].starts_with(s));
+            let suffix_match = left_ok
+                && SUFFIXES.iter().any(|s| {
+                    text[end..].strip_prefix(s).is_some_and(|rest| {
+                        rest.chars().next().is_none_or(is_throttle_token_boundary)
+                    })
+                });
             if prefix_match || suffix_match {
                 return true;
             }
@@ -1624,6 +1630,33 @@ mod backend_error_tests {
                     source: Box::new(std::io::Error::other("failed my_throttling_bucket")),
                 },
                 false,
+            ),
+            (
+                "negative_503_slowdown_history",
+                "backend_error",
+                object_store::Error::Generic {
+                    store: "s3",
+                    source: Box::new(std::io::Error::other("missing 503 slowdown-history")),
+                },
+                false,
+            ),
+            (
+                "negative_503_throttled_bucket",
+                "backend_error",
+                object_store::Error::Generic {
+                    store: "s3",
+                    source: Box::new(std::io::Error::other("503 throttled-bucket")),
+                },
+                false,
+            ),
+            (
+                "positive_503_throttled",
+                "backend_error",
+                object_store::Error::Generic {
+                    store: "s3",
+                    source: Box::new(std::io::Error::other("503 throttled")),
+                },
+                true,
             ),
             (
                 "positive_slowdown_text",

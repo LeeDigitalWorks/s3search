@@ -1929,6 +1929,34 @@ impl Page<'_> {
         ))
     }
 
+    pub fn count_scored_rows<F>(
+        &self,
+        eligible_mask: Option<&[u64]>,
+        mut is_excluded: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let count = self.rows.len();
+        let mut scored = 0usize;
+        if let Some(mask) = eligible_mask {
+            let required_words = validate_eligible_mask(mask, count)?;
+            for_each_masked_row(mask, count, required_words, |i| {
+                if !is_excluded(self.rows[i].key) {
+                    scored += 1;
+                }
+                Ok(())
+            })?;
+        } else {
+            for row in &self.rows {
+                if !is_excluded(row.key) {
+                    scored += 1;
+                }
+            }
+        }
+        Ok(scored)
+    }
+
     pub fn score(
         &self,
         center: &[f64],
@@ -2402,6 +2430,34 @@ impl OwnedPage {
             cap,
             |idx| !is_changed(self.row_key(idx)),
         ))
+    }
+
+    pub fn count_scored_rows<F>(
+        &self,
+        eligible_mask: Option<&[u64]>,
+        mut is_excluded: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let count = self.pages.len();
+        let mut scored = 0usize;
+        if let Some(mask) = eligible_mask {
+            let required_words = validate_eligible_mask(mask, count)?;
+            for_each_masked_row(mask, count, required_words, |i| {
+                if !is_excluded(self.row_key(i)) {
+                    scored += 1;
+                }
+                Ok(())
+            })?;
+        } else {
+            for i in 0..count {
+                if !is_excluded(self.row_key(i)) {
+                    scored += 1;
+                }
+            }
+        }
+        Ok(scored)
     }
 
     #[inline]

@@ -423,6 +423,29 @@ impl<'a> CandidateFrame<'a> {
         }
     }
 
+    pub(crate) fn count_scored_rows<F>(
+        &self,
+        dimension: usize,
+        eligible_mask: Option<&[u64]>,
+        is_excluded: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        match self.inner {
+            CandidateFrameInner::Decoded(page) => {
+                if page.dimension() != dimension {
+                    return Err(corrupt("invalid compact candidate page format"));
+                }
+                Ok(page.count_scored_rows(eligible_mask, is_excluded)?)
+            }
+            CandidateFrameInner::Plaintext { payload, encoding } => {
+                let page = s3v_index::compact_candidates::decode(payload, encoding, dimension)?;
+                Ok(page.count_scored_rows(eligible_mask, is_excluded)?)
+            }
+        }
+    }
+
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn score_threshold_with_cluster_scorer_masked<F, V>(

@@ -3280,12 +3280,18 @@ fn score_compact_frame(
         *candidates_truncated = true;
     }
     let scored_rows = if track_scored {
-        match mask_info {
-            Some((_, ones)) => ones as u64,
-            None => actual_frame_len
-                .or_else(|| frame.decoded_len())
-                .unwrap_or_else(|| frame.frame_len(ctx.vector.len()).unwrap_or(0))
-                as u64,
+        if ctx.has_changed {
+            frame.count_scored_rows(ctx.vector.len(), eligible_mask, |key| {
+                ctx.changed.contains(key) || ctx.ownership.is_some_and(|owner| !owner.owns_key(key))
+            })? as u64
+        } else {
+            match mask_info {
+                Some((_, ones)) => ones as u64,
+                None => actual_frame_len
+                    .or_else(|| frame.decoded_len())
+                    .unwrap_or_else(|| frame.frame_len(ctx.vector.len()).unwrap_or(0))
+                    as u64,
+            }
         }
     } else {
         0
@@ -7879,6 +7885,156 @@ mod global_rerank_tests {
             },
         ));
         assert_eq!(collector.finish().observed.scored_rows, 2);
+    }
+
+    #[test]
+    fn score_compact_frame_valid_mask_excludes_wal_changed_and_non_owned_rows() {
+        use crate::snapshot::{CandidateFrame, ShardKeyOwnership};
+        use s3v_format::VirtualPartitionMap;
+        use s3v_index::{Encoding, compact_candidates};
+        use s3v_proto::{Document, Metric};
+
+        let dim = 2usize;
+        let center = vec![0.0_f64, 0.0];
+        let docs = [
+            VersionedDocument {
+                sequence: 1,
+                document: Document {
+                    key: "k-owned".into(),
+                    vector: vec![0.1, 0.0],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            },
+            VersionedDocument {
+                sequence: 2,
+                document: Document {
+                    key: "k-other".into(),
+                    vector: vec![0.2, 0.0],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            },
+        ];
+        let payload = compact_candidates::encode(
+            Encoding::Int8,
+            &center,
+            dim,
+            [(0u32, &docs[0]), (1u32, &docs[1])],
+        )
+        .unwrap();
+        let decoded = compact_candidates::decode_owned(&payload, Encoding::Int8, dim).unwrap();
+        let query = vec![0.0_f32, 0.0];
+        let prepared = crate::snapshot::PreparedVectorQuery::new(Metric::Euclidean, dim, &query);
+        let target = SelectedClusterTarget {
+            index: 0,
+            member: 0,
+            center: ClusterCenter::Shared(Arc::from(center)),
+            c_rot: None,
+            q_rel_norm_sq: 0.0,
+            local: true,
+            page_count: 2,
+            page_row_offset: Some(0),
+            eligible_mask: Some(0..1),
+            eligible_mask_rows: 2,
+            eligible_mask_ones: 2,
+            eligible_mask_all_proven: true,
+            proven_mask: None,
+            proven_all_match_rows: None,
+            expected_persistent_rows: None,
+        };
+        let mask_words = [0b11_u64];
+
+        // Find a 2-shard virtual partition map that places k-owned and k-other on distinct shards.
+        let mut pmap =
+            VirtualPartitionMap::uniform(2, 64, s3v_format::ShardRouting::KeyHash).unwrap();
+        let mut owner_shard = pmap.shard_for_key("k-owned");
+        let mut other_shard = pmap.shard_for_key("k-other");
+        if owner_shard == other_shard {
+            let p_other = pmap.virtual_partition_for_key("k-other");
+            let alt = ((owner_shard + 1) % 2) as u16;
+            let mut next_owners = pmap.owners().to_vec();
+            next_owners[p_other] = alt;
+            pmap = VirtualPartitionMap::from_parts(
+                2,
+                2,
+                2,
+                s3v_format::ShardRouting::KeyHash,
+                next_owners,
+            )
+            .unwrap();
+            owner_shard = pmap.shard_for_key("k-owned");
+            other_shard = pmap.shard_for_key("k-other");
+        }
+        assert_ne!(owner_shard, other_shard);
+        let ownership = ShardKeyOwnership::new(Arc::new(pmap), owner_shard);
+
+        let changed_one = BTreeSet::from(["k-other".to_owned()]);
+        let changed_both = BTreeSet::from(["k-owned".to_owned(), "k-other".to_owned()]);
+        let empty = BTreeSet::new();
+        for (name, changed, owner, expected_scored) in [
+            ("wal_changed_one", &changed_one, None, 1u64),
+            ("ownership_excludes_one", &empty, Some(&ownership), 1u64),
+            ("all_masked_excluded", &changed_both, None, 0u64),
+        ] {
+            let ctx = CompactScoreContext {
+                metric: Metric::Euclidean,
+                vector: &query,
+                prevalidated_query_norm: Some(prepared.query_norm()),
+                q_rot: None,
+                cursor: 10,
+                limit: 4,
+                top_k: 2,
+                overlay_eligible: 0,
+                has_changed: true,
+                changed,
+                ownership: owner,
+                has_filter: true,
+            };
+            let mut cluster_scratch =
+                s3v_index::compact_candidates::ClusterScoringScratch::default();
+            let workspace = SharedCompactWorkspaceBudget::with_capacity(
+                8 * 1024 * 1024,
+                Arc::new(crate::snapshot::UnitObserver),
+            )
+            .unwrap();
+            let mut candidates = workspace.candidates(4).unwrap();
+            let mut cutoff = f64::INFINITY;
+            let mut truncated = false;
+            let mut masked_skipped = 0usize;
+            let mut scorer = cluster_scratch
+                .prepare(
+                    Encoding::Int8,
+                    dim,
+                    target.center.as_deref(),
+                    ctx.metric,
+                    ctx.vector,
+                    ctx.prevalidated_query_norm,
+                    ctx.q_rot,
+                    None,
+                    Some(target.q_rel_norm_sq),
+                    None,
+                )
+                .unwrap();
+            let scored = score_compact_frame(
+                &ctx,
+                &target,
+                &CandidateFrame::from_decoded(&decoded),
+                &mut scorer,
+                &mut cutoff,
+                &mut candidates,
+                &mut truncated,
+                &mut masked_skipped,
+                &mask_words,
+                &[],
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                scored.scored_rows, expected_scored,
+                "case {name}: valid mask must exclude skipped rows from scored_rows"
+            );
+        }
     }
 
     #[test]
