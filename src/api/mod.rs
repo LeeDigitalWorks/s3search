@@ -1241,6 +1241,9 @@ pub struct Api {
     global_tree_inflight: GlobalTreeInflightMap,
     global_tree_bg_inflight: Arc<std::sync::Mutex<HashSet<GlobalTreeKey>>>,
     global_tree_bg_sem: Arc<Semaphore>,
+    // Leaf lock: never acquire other cache/engine locks while holding `group_directory_cache`.
+    group_directory_cache: Arc<RwLock<crate::checkpoint::GroupDirectoryCache>>,
+    group_directory_enabled: bool,
     warm_hint_tracker: WarmHintLifecycle,
     warm_hint_sem: Arc<Semaphore>,
     warm_hint_cooldown: Duration,
@@ -2091,6 +2094,10 @@ impl Api {
                 .expect("global tree inflight lock")
                 .retain(|k, _| k.0 != tenant);
         }
+        self.group_directory_cache
+            .write()
+            .expect("group directory cache lock")
+            .invalidate_tenant(tenant);
         removed
     }
     pub fn metrics(&self) -> Arc<crate::metrics::Metrics> {
@@ -2157,6 +2164,10 @@ impl Api {
             global_tree_inflight: Arc::default(),
             global_tree_bg_inflight: Arc::default(),
             global_tree_bg_sem: Arc::new(Semaphore::new(BG_REFRESH_CONCURRENCY)),
+            group_directory_cache: Arc::new(RwLock::new(
+                crate::checkpoint::GroupDirectoryCache::default(),
+            )),
+            group_directory_enabled: true,
             warm_hint_tracker: WarmHintLifecycle::default(),
             warm_hint_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_WARM_HINTS)),
             warm_hint_cooldown: WARM_HINT_COOLDOWN,
@@ -2215,6 +2226,158 @@ impl Api {
 
     pub fn global_tree_shard_probes(&self) -> usize {
         self.global_tree_shard_probes
+    }
+
+    /// Enables or disables versioned group-directory negative filter pruning (default `true`).
+    pub fn with_group_directory_enabled(mut self, enabled: bool) -> Self {
+        self.group_directory_enabled = enabled;
+        self
+    }
+
+    /// Returns whether versioned group-directory negative filter pruning is enabled.
+    pub fn group_directory_enabled(&self) -> bool {
+        self.group_directory_enabled
+    }
+
+    pub(crate) fn group_directory_binding_for_record(
+        record: &IndexRecord,
+    ) -> crate::checkpoint::GroupDirectoryBinding {
+        match &record.virtual_partition_map {
+            Some(vp_map) => crate::checkpoint::GroupDirectoryBinding::from_partition_map(
+                &record.id.tenant,
+                &record.id.index,
+                vp_map,
+            ),
+            None => crate::checkpoint::GroupDirectoryBinding::new(
+                &record.id.tenant,
+                &record.id.index,
+                record.effective_shards().len(),
+                None,
+                None,
+            ),
+        }
+    }
+
+    pub(crate) fn cached_group_directory(
+        &self,
+        tenant: &str,
+        logical_index: &str,
+    ) -> Option<Arc<crate::checkpoint::GroupDirectory>> {
+        if !self.group_directory_enabled {
+            return None;
+        }
+        let key = crate::checkpoint::GroupDirectoryCacheKey::new(tenant, logical_index);
+        self.group_directory_cache
+            .write()
+            .expect("group directory cache lock")
+            .get_current(&key)
+            .map(|(dir, _)| dir)
+    }
+
+    pub(super) fn invalidate_cached_group_directory(&self, tenant: &str, logical_index: &str) {
+        let key = crate::checkpoint::GroupDirectoryCacheKey::new(tenant, logical_index);
+        self.group_directory_cache
+            .write()
+            .expect("group directory cache lock")
+            .invalidate(&key);
+    }
+
+    /// Builds or incrementally refreshes the cached [`GroupDirectory`] for `binding`
+    /// from caller-supplied per-shard summaries without issuing remote GETs.
+    ///
+    /// Stores the resulting directory under eviction-epoch fencing so concurrent
+    /// invalidation/eviction rejects stale builds with [`Error::Fenced`].
+    pub fn refresh_group_directory_from_member_summaries(
+        &self,
+        binding: crate::checkpoint::GroupDirectoryBinding,
+        group_size: usize,
+        members: &[crate::checkpoint::MemberShardSummaryInput],
+        updated_at_ms: u64,
+    ) -> crate::Result<(Arc<crate::checkpoint::GroupDirectory>, usize)> {
+        let key = crate::checkpoint::GroupDirectoryCacheKey::new(
+            binding.tenant.clone(),
+            binding.logical_index.clone(),
+        );
+        let (epoch, existing) = {
+            let mut cache = self
+                .group_directory_cache
+                .write()
+                .expect("group directory cache lock");
+            let epoch = cache.current_epoch(&key);
+            let existing = cache.get(&key, epoch);
+            (epoch, existing)
+        };
+        let (directory, rebuilt_groups) = match existing {
+            Some(current)
+                if current.shard_count() == binding.shard_count
+                    && current.group_size() == group_size
+                    && current.manifest().tenant == binding.tenant
+                    && current.manifest().logical_index == binding.logical_index =>
+            {
+                let refreshed = crate::checkpoint::refresh_group_directory_incremental(
+                    &current,
+                    &binding,
+                    members,
+                    updated_at_ms,
+                )?;
+                (refreshed.directory, refreshed.rebuilt_groups)
+            }
+            _ => {
+                let dir = crate::checkpoint::build_group_directory(
+                    binding,
+                    group_size,
+                    members,
+                    updated_at_ms,
+                )?;
+                let group_count = dir.groups().len();
+                (dir, group_count)
+            }
+        };
+        let inserted = self
+            .group_directory_cache
+            .write()
+            .expect("group directory cache lock")
+            .insert(key, Arc::clone(&directory), epoch);
+        if !inserted {
+            return Err(Error::Fenced);
+        }
+        Ok((directory, rebuilt_groups))
+    }
+
+    /// Loads an optional persisted [`GroupDirectory`] from object storage and
+    /// installs it into `group_directory_cache` under eviction-epoch fencing.
+    pub async fn load_and_cache_group_directory(
+        &self,
+        tenant: &str,
+        logical_index: &str,
+    ) -> crate::Result<Option<Arc<crate::checkpoint::GroupDirectory>>> {
+        if !self.group_directory_enabled {
+            return Ok(None);
+        }
+        let key = crate::checkpoint::GroupDirectoryCacheKey::new(tenant, logical_index);
+        let epoch = self
+            .group_directory_cache
+            .read()
+            .expect("group directory cache lock")
+            .current_epoch(&key);
+        let Some(loaded) = crate::checkpoint::group_directory::load_group_directory(
+            self.engine.blobs(),
+            tenant,
+            logical_index,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        let inserted = self
+            .group_directory_cache
+            .write()
+            .expect("group directory cache lock")
+            .insert(key, Arc::clone(&loaded.directory), epoch);
+        if !inserted {
+            return Err(Error::Fenced);
+        }
+        Ok(Some(loaded.directory))
     }
 
     pub fn with_usage_meter(mut self, meter: Arc<crate::metering::UsageMeter>) -> Self {
@@ -2964,6 +3127,7 @@ impl Api {
             &updated.id.tenant,
             &updated.id.index,
         );
+        self.invalidate_cached_group_directory(&updated.id.tenant, &updated.id.index);
         let guard = self
             .rebalance_fences
             .lock()
@@ -3740,6 +3904,13 @@ impl Api {
             expected,
             &preserved,
         );
+        let topology_changed = replacement.is_none_or(|rep| {
+            rep.effective_shards() != expected.effective_shards()
+                || rep.virtual_partition_map != expected.virtual_partition_map
+        });
+        if topology_changed {
+            self.invalidate_cached_group_directory(tenant, &expected.id.index);
+        }
     }
 
     pub(super) async fn verify_index_unchanged_strong(
@@ -3821,6 +3992,8 @@ impl Api {
             .lock()
             .expect("global tree inflight lock")
             .remove(key_ref);
+        drop(trees);
+        self.invalidate_cached_group_directory(tenant, logical_index);
     }
 
     #[cfg(test)]

@@ -252,6 +252,120 @@ impl ShardFilterEligibility {
         }))
     }
 
+    /// Evaluates negative filter pruning using an optional cached [`GroupDirectory`]
+    /// before falling back per-group to per-shard summary checks.
+    ///
+    /// Groups returning `GroupEligibilityVerdict::ProvenEmpty` exclude all member
+    /// shards without inspecting per-shard filter summary caches. Any group
+    /// returning `Eligible(_)` falls back cleanly to
+    /// `shard_filter_definitely_empty_cached_eventual_compiled` so zero false
+    /// exclusions occur.
+    pub(in crate::api) fn from_eventual_cache_with_group_directory(
+        engine: &Engine,
+        shards: &[IndexId],
+        max_staleness_ms: u64,
+        filter: Option<&Filter>,
+        group_directory: Option<(
+            &crate::checkpoint::GroupDirectory,
+            &crate::checkpoint::GroupDirectoryBinding,
+        )>,
+    ) -> Option<Self> {
+        let active_filter = filter?;
+        let Some((dir, binding)) = group_directory else {
+            return Self::from_eventual_cache(
+                engine,
+                shards,
+                max_staleness_ms,
+                Some(active_filter),
+            );
+        };
+        if binding.shard_count != shards.len() {
+            return Self::from_eventual_cache(
+                engine,
+                shards,
+                max_staleness_ms,
+                Some(active_filter),
+            );
+        }
+
+        let mut shard_age_ms = vec![0u64; shards.len()];
+        let group_result = engine.with_cached_eventual_snapshot_cuts(max_staleness_ms, |peek| {
+            crate::checkpoint::evaluate_group_eligibility(
+                dir,
+                binding,
+                active_filter,
+                |shard, expected_gen, covered_wal| {
+                    let idx = usize::from(shard);
+                    let Some((age_ms, cut)) = shards.get(idx).and_then(&mut *peek) else {
+                        return false;
+                    };
+                    if crate::checkpoint::check_member_cut(Some(cut), expected_gen, covered_wal) {
+                        shard_age_ms[idx] = age_ms;
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+        });
+
+        if group_result.excluded_groups == 0 {
+            return Self::from_eventual_cache(
+                engine,
+                shards,
+                max_staleness_ms,
+                Some(active_filter),
+            );
+        }
+
+        if group_result.excluded_groups == dir.groups().len()
+            && group_result.excluded_shards == shards.len()
+        {
+            let skipped_max_age_ms = shard_age_ms.into_iter().max().unwrap_or(0);
+            return Some(Self {
+                bits: s3v_format::ShardBitSet::new(shards.len()),
+                shard_count: shards.len(),
+                eligible_count: 0,
+                skipped_max_age_ms,
+            });
+        }
+
+        let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
+        let mut bits = s3v_format::ShardBitSet::new(shards.len());
+        let mut eligible_count = 0usize;
+        let mut skipped_max_age_ms = 0u64;
+        for (group, verdict) in dir.groups().iter().zip(group_result.verdicts.iter()) {
+            if *verdict == crate::checkpoint::GroupEligibilityVerdict::ProvenEmpty {
+                for &shard in &group.shards {
+                    skipped_max_age_ms = skipped_max_age_ms.max(shard_age_ms[usize::from(shard)]);
+                }
+            } else {
+                for &shard in &group.shards {
+                    let idx = usize::from(shard);
+                    if let Some(skipped_age) = engine
+                        .shard_filter_definitely_empty_cached_eventual_compiled(
+                            &shards[idx],
+                            max_staleness_ms,
+                            &compiled,
+                            active_filter,
+                        )
+                    {
+                        skipped_max_age_ms = skipped_max_age_ms.max(skipped_age);
+                    } else {
+                        bits.insert(idx);
+                        eligible_count += 1;
+                    }
+                }
+            }
+        }
+        Some(Self {
+            bits,
+            shard_count: shards.len(),
+            eligible_count,
+            skipped_max_age_ms,
+        })
+    }
+
     pub(in crate::api) fn from_snapshots(
         engine: &Engine,
         shards: &[IndexId],

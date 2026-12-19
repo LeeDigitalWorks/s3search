@@ -10332,3 +10332,584 @@ async fn unified_flat_planner_parity_across_signed_native_and_hybrid_paths() {
     .unwrap();
     assert_eq!(plan_a.plan.remaining, plan_b.plan.remaining);
 }
+
+#[tokio::test]
+async fn group_directory_wiring_excludes_proven_empty_and_matches_rollback_parity() {
+    use crate::api::ApiConfig;
+    use crate::checkpoint::{MemberShardSummaryInput, build_group_directory};
+    use crate::metadata::Metadata;
+    use crate::model::{Document, IndexSchema, Metric};
+    use s3v_format::checkpoint::PageFilter;
+    use s3v_index::centroid_blocks::ClusterFilterHints;
+
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let blobs = Arc::new(
+        crate::storage::ObjectStoreBlob::with_limits(store, 32, Duration::from_secs(5)).unwrap(),
+    );
+    let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+    let catalog = Arc::new(crate::catalog::MemoryCatalog::new(metadata.clone()));
+    let engine = Arc::new(
+        Engine::new(metadata.clone(), blobs.clone()).with_checkpoint_cache(32 * 1024 * 1024),
+    );
+    let principal = Principal::local("gd-parity-tenant".into()).unwrap();
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 4,
+        metric: Metric::Cosine,
+    };
+    let shard_count = 8usize;
+    let record = {
+        use s3v_catalog::Catalog;
+        catalog
+            .create_bucket(principal.tenant(), "bucket")
+            .await
+            .unwrap();
+        catalog
+            .create_sharded_index(
+                principal.tenant(),
+                "bucket",
+                "gd-idx",
+                &schema,
+                Vec::new(),
+                shard_count,
+            )
+            .await
+            .unwrap()
+    };
+    let shards = record.effective_shards().to_vec();
+    let tags = [
+        "alpha", "alpha", "beta", "beta", "gamma", "gamma", "alpha", "alpha",
+    ];
+    let mut members = Vec::with_capacity(shard_count);
+
+    for (i, shard_id) in shards.iter().enumerate() {
+        engine
+            .create_index(&principal, shard_id, &schema)
+            .await
+            .unwrap();
+        let writer = engine
+            .claim_writer(&principal, shard_id, "w-gd")
+            .await
+            .unwrap();
+        let mut meta = BTreeMap::new();
+        meta.insert("tag".into(), serde_json::json!(tags[i]));
+        let doc = Document {
+            key: format!("doc-{i}"),
+            vector: vec![1.0, 0.0, 0.0, 0.0],
+            metadata: meta,
+            text: None,
+        };
+        engine
+            .apply(
+                &principal,
+                shard_id,
+                &writer,
+                &format!("gd-req-{i}"),
+                vec![Mutation::Upsert {
+                    document: doc.clone(),
+                }],
+            )
+            .await
+            .unwrap();
+        engine
+            .checkpoint(&principal, shard_id, &writer, 0)
+            .await
+            .unwrap();
+        let snap = metadata.snapshot(shard_id).await.unwrap();
+        let manifest = snap.manifest.as_ref().expect("checkpoint manifest");
+        let vdoc = crate::model::VersionedDocument {
+            sequence: snap.cursor,
+            document: doc,
+        };
+        let pf = PageFilter::from_records(std::iter::once(&vdoc));
+        let mut hints = ClusterFilterHints::default();
+        hints.observe_metadata(&vdoc.document.metadata);
+        members.push(MemberShardSummaryInput {
+            shard: i as u16,
+            generation: manifest.generation,
+            covered_wal_position: manifest.indexed_through,
+            has_delta_overlay: false,
+            page_filter: Some(pf),
+            filter_hints: Some(hints),
+        });
+        engine.seed_cached_eventual_snapshot_for_test(shard_id, snap);
+    }
+
+    let api_on = Arc::new(
+        Api::new(
+            engine.clone(),
+            catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "gd-reader".into(),
+            },
+        )
+        .unwrap()
+        .with_group_directory_enabled(true),
+    );
+    let api_off = Arc::new(
+        Api::new(
+            engine.clone(),
+            catalog,
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "gd-reader-off".into(),
+            },
+        )
+        .unwrap()
+        .with_group_directory_enabled(false),
+    );
+    assert!(api_on.group_directory_enabled());
+    assert!(!api_off.group_directory_enabled());
+
+    let binding = Api::group_directory_binding_for_record(&record);
+    let (dir, rebuilt_initial) = api_on
+        .refresh_group_directory_from_member_summaries(binding.clone(), 2, &members, 1_000)
+        .unwrap();
+    assert_eq!(rebuilt_initial, 4);
+    assert_eq!(dir.groups().len(), 4);
+
+    // Unchanged refresh rebuilds 0 groups.
+    let (_, rebuilt_noop) = api_on
+        .refresh_group_directory_from_member_summaries(binding.clone(), 2, &members, 1_100)
+        .unwrap();
+    assert_eq!(rebuilt_noop, 0);
+
+    // Changing one member's covered WAL position rebuilds only its group.
+    let mut updated_members = members.clone();
+    updated_members[2].covered_wal_position += 1;
+    let (_, rebuilt_one) = api_on
+        .refresh_group_directory_from_member_summaries(binding.clone(), 2, &updated_members, 1_200)
+        .unwrap();
+    assert_eq!(rebuilt_one, 1);
+    // Restore exact covered_wal_position for the checkpointed state.
+    let (dir, _) = api_on
+        .refresh_group_directory_from_member_summaries(binding.clone(), 2, &members, 1_300)
+        .unwrap();
+
+    // Even before per-shard filter summaries are warmed in `checkpoint_cache`,
+    // `from_eventual_cache_with_group_directory` excludes proven-empty groups.
+    let absent_filter = Filter::Eq {
+        field: "tag".into(),
+        value: serde_json::json!("absent"),
+    };
+    let gd_elig = ShardFilterEligibility::from_eventual_cache_with_group_directory(
+        &engine,
+        &shards,
+        10_000,
+        Some(&absent_filter),
+        Some((dir.as_ref(), &binding)),
+    )
+    .expect("eligibility");
+    assert!(gd_elig.is_empty());
+    assert_eq!(gd_elig.skipped_count(), shard_count);
+
+    let alpha_filter = Filter::Eq {
+        field: "tag".into(),
+        value: serde_json::json!("alpha"),
+    };
+    let gd_alpha = ShardFilterEligibility::from_eventual_cache_with_group_directory(
+        &engine,
+        &shards,
+        10_000,
+        Some(&alpha_filter),
+        Some((dir.as_ref(), &binding)),
+    )
+    .expect("eligibility");
+    assert_eq!(gd_alpha.eligible_indices(), vec![0, 1, 6, 7]);
+
+    // Compare live NativeApi query parity between enabled=true and enabled=false.
+    let native_on = crate::api::NativeApi::new(api_on.clone());
+    let native_off = crate::api::NativeApi::new(api_off);
+    let ns = crate::api::native::NamespaceRef {
+        namespace: "bucket".into(),
+        index: "gd-idx".into(),
+    };
+    let opts = crate::api::native::NativeQueryOptions {
+        consistency: ReadConsistency::Eventual {
+            max_staleness_ms: 10_000,
+        },
+        explain: true,
+        ..Default::default()
+    };
+
+    for filter in [absent_filter, alpha_filter] {
+        let req = crate::api::native::NativeQueryRequest {
+            namespace: ns.clone(),
+            mode: crate::api::native::NativeQueryMode::Vector,
+            vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+            text_query: None,
+            top_k: 10,
+            filter: Some(filter),
+            fusion: Default::default(),
+            include_vector: false,
+            include_metadata: true,
+            include_text: false,
+        };
+        let resp_on = native_on
+            .query_with_options(&principal, req.clone(), opts.clone())
+            .await
+            .unwrap();
+        let resp_off = native_off
+            .query_with_options(&principal, req, opts.clone())
+            .await
+            .unwrap();
+        let keys_on: Vec<&str> = resp_on.hits.iter().map(|h| h.key.as_str()).collect();
+        let keys_off: Vec<&str> = resp_off.hits.iter().map(|h| h.key.as_str()).collect();
+        assert_eq!(keys_on, keys_off);
+    }
+
+    // Binding mismatch (different shard count or digest) fails closed.
+    let wrong_binding = crate::checkpoint::GroupDirectoryBinding::new(
+        binding.tenant.clone(),
+        binding.logical_index.clone(),
+        shard_count,
+        Some(99),
+        Some("wrong-digest".into()),
+    );
+    let mismatched_dir =
+        build_group_directory(wrong_binding, 2, &members, 1_400).expect("build mismatched dir");
+    let elig_mismatch = ShardFilterEligibility::from_eventual_cache_with_group_directory(
+        &engine,
+        &shards,
+        10_000,
+        Some(&Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("absent"),
+        }),
+        Some((mismatched_dir.as_ref(), &binding)),
+    )
+    .expect("eligibility");
+    assert_eq!(
+        elig_mismatch.eligible_count(),
+        ShardFilterEligibility::from_eventual_cache(
+            &engine,
+            &shards,
+            10_000,
+            Some(&Filter::Eq {
+                field: "tag".into(),
+                value: serde_json::json!("absent"),
+            }),
+        )
+        .unwrap()
+        .eligible_count()
+    );
+}
+
+#[tokio::test]
+async fn group_directory_wiring_zero_false_exclusions_on_late_wal_delete_ttl_and_rebalance() {
+    use crate::api::ApiConfig;
+    use crate::checkpoint::MemberShardSummaryInput;
+    use crate::metadata::Metadata;
+    use crate::model::{Document, IndexSchema, Metric};
+    use s3v_format::checkpoint::PageFilter;
+    use s3v_index::centroid_blocks::ClusterFilterHints;
+
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let blobs = Arc::new(
+        crate::storage::ObjectStoreBlob::with_limits(store, 32, Duration::from_secs(5)).unwrap(),
+    );
+    let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+    let catalog = Arc::new(crate::catalog::MemoryCatalog::new(metadata.clone()));
+    let engine = Arc::new(
+        Engine::new(metadata.clone(), blobs.clone()).with_checkpoint_cache(32 * 1024 * 1024),
+    );
+    let principal = Principal::local("gd-safety-tenant".into()).unwrap();
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 4,
+        metric: Metric::Cosine,
+    };
+    let shard_count = 4usize;
+    let record = {
+        use s3v_catalog::Catalog;
+        catalog
+            .create_bucket(principal.tenant(), "bucket")
+            .await
+            .unwrap();
+        catalog
+            .create_sharded_index(
+                principal.tenant(),
+                "bucket",
+                "gd-safety",
+                &schema,
+                Vec::new(),
+                shard_count,
+            )
+            .await
+            .unwrap()
+    };
+    let shards = record.effective_shards().to_vec();
+    let mut members = Vec::with_capacity(shard_count);
+    let mut writers = Vec::with_capacity(shard_count);
+
+    for (i, shard_id) in shards.iter().enumerate() {
+        engine
+            .create_index(&principal, shard_id, &schema)
+            .await
+            .unwrap();
+        let writer = engine
+            .claim_writer(&principal, shard_id, "w-gd-safe")
+            .await
+            .unwrap();
+        let mut meta = BTreeMap::new();
+        meta.insert("tag".into(), serde_json::json!("base"));
+        let doc = Document {
+            key: format!("base-{i}"),
+            vector: vec![1.0, 0.0, 0.0, 0.0],
+            metadata: meta,
+            text: None,
+        };
+        engine
+            .apply(
+                &principal,
+                shard_id,
+                &writer,
+                &format!("safe-base-{i}"),
+                vec![Mutation::Upsert {
+                    document: doc.clone(),
+                }],
+            )
+            .await
+            .unwrap();
+        engine
+            .checkpoint(&principal, shard_id, &writer, 0)
+            .await
+            .unwrap();
+        let snap = metadata.snapshot(shard_id).await.unwrap();
+        let manifest = snap.manifest.as_ref().expect("manifest");
+        let vdoc = crate::model::VersionedDocument {
+            sequence: snap.cursor,
+            document: doc,
+        };
+        let pf = PageFilter::from_records(std::iter::once(&vdoc));
+        let mut hints = ClusterFilterHints::default();
+        hints.observe_metadata(&vdoc.document.metadata);
+        members.push(MemberShardSummaryInput {
+            shard: i as u16,
+            generation: manifest.generation,
+            covered_wal_position: manifest.indexed_through,
+            has_delta_overlay: false,
+            page_filter: Some(pf),
+            filter_hints: Some(hints),
+        });
+        engine.seed_cached_eventual_snapshot_for_test(shard_id, snap);
+        writers.push(writer);
+    }
+
+    let api = Arc::new(
+        Api::new(
+            engine.clone(),
+            catalog,
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "gd-safe-reader".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let binding = Api::group_directory_binding_for_record(&record);
+    let (dir, _) = api
+        .refresh_group_directory_from_member_summaries(binding.clone(), 2, &members, 1_000)
+        .unwrap();
+    let native = crate::api::NativeApi::new(api.clone());
+    let ns = crate::api::native::NamespaceRef {
+        namespace: "bucket".into(),
+        index: "gd-safety".into(),
+    };
+    let opts = crate::api::native::NativeQueryOptions {
+        consistency: ReadConsistency::Eventual {
+            max_staleness_ms: 10_000,
+        },
+        explain: true,
+        ..Default::default()
+    };
+    let rare_filter = Filter::Eq {
+        field: "tag".into(),
+        value: serde_json::json!("rare"),
+    };
+
+    // Baseline: all groups proven empty for tag=="rare".
+    let baseline_elig = ShardFilterEligibility::from_eventual_cache_with_group_directory(
+        &engine,
+        &shards,
+        10_000,
+        Some(&rare_filter),
+        Some((dir.as_ref(), &binding)),
+    )
+    .unwrap();
+    assert!(baseline_elig.is_empty());
+
+    // 1. Late WAL insert on shard 2 (same generation, cursor > covered_wal_position).
+    let mut rare_meta = BTreeMap::new();
+    rare_meta.insert("tag".into(), serde_json::json!("rare"));
+    engine
+        .apply(
+            &principal,
+            &shards[2],
+            &writers[2],
+            "late-wal-rare",
+            vec![Mutation::Upsert {
+                document: Document {
+                    key: "wal-rare-2".into(),
+                    vector: vec![1.0, 0.0, 0.0, 0.0],
+                    metadata: rare_meta.clone(),
+                    text: None,
+                },
+            }],
+        )
+        .await
+        .unwrap();
+    let snap2_wal = metadata.snapshot(&shards[2]).await.unwrap();
+    engine.seed_cached_eventual_snapshot_for_test(&shards[2], snap2_wal);
+
+    let wal_elig = ShardFilterEligibility::from_eventual_cache_with_group_directory(
+        &engine,
+        &shards,
+        10_000,
+        Some(&rare_filter),
+        Some((dir.as_ref(), &binding)),
+    )
+    .unwrap();
+    // Group 0 (shards 0, 1) stays excluded; group 1 (shards 2, 3) falls back eligible.
+    assert_eq!(wal_elig.eligible_indices(), vec![2, 3]);
+    let wal_resp = native
+        .query_with_options(
+            &principal,
+            crate::api::native::NativeQueryRequest {
+                namespace: ns.clone(),
+                mode: crate::api::native::NativeQueryMode::Vector,
+                vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                text_query: None,
+                top_k: 5,
+                filter: Some(rare_filter.clone()),
+                fusion: Default::default(),
+                include_vector: false,
+                include_metadata: false,
+                include_text: false,
+            },
+            opts.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        wal_resp
+            .hits
+            .iter()
+            .map(|h| h.key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["wal-rare-2"]
+    );
+
+    // 2. Delete + new checkpoint generation on shard 0 invalidates stale generation fence.
+    engine
+        .apply(
+            &principal,
+            &shards[0],
+            &writers[0],
+            "del-base-0",
+            vec![
+                Mutation::Delete {
+                    key: "base-0".into(),
+                },
+                Mutation::Upsert {
+                    document: Document {
+                        key: "gen2-rare-0".into(),
+                        vector: vec![1.0, 0.0, 0.0, 0.0],
+                        metadata: rare_meta,
+                        text: None,
+                    },
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    engine
+        .checkpoint(&principal, &shards[0], &writers[0], members[0].generation)
+        .await
+        .unwrap();
+    let snap0_gen2 = metadata.snapshot(&shards[0]).await.unwrap();
+    assert!(snap0_gen2.manifest.as_ref().unwrap().generation > members[0].generation);
+    engine.seed_cached_eventual_snapshot_for_test(&shards[0], snap0_gen2);
+
+    let gen_elig = ShardFilterEligibility::from_eventual_cache_with_group_directory(
+        &engine,
+        &shards,
+        10_000,
+        Some(&rare_filter),
+        Some((dir.as_ref(), &binding)),
+    )
+    .unwrap();
+    assert!(gen_elig.allows(0));
+    assert!(gen_elig.allows(2));
+    let gen_resp = native
+        .query_with_options(
+            &principal,
+            crate::api::native::NativeQueryRequest {
+                namespace: ns.clone(),
+                mode: crate::api::native::NativeQueryMode::Vector,
+                vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                text_query: None,
+                top_k: 5,
+                filter: Some(rare_filter.clone()),
+                fusion: Default::default(),
+                include_vector: false,
+                include_metadata: false,
+                include_text: false,
+            },
+            opts,
+        )
+        .await
+        .unwrap();
+    let mut got_keys: Vec<&str> = gen_resp.hits.iter().map(|h| h.key.as_str()).collect();
+    got_keys.sort_unstable();
+    assert_eq!(got_keys, vec!["gen2-rare-0", "wal-rare-2"]);
+
+    // 3. TTL expiry keeps every shard eligible (zero false exclusions).
+    engine.backdate_eventual_snapshot_timestamps(Duration::from_secs(30));
+    let ttl_elig = ShardFilterEligibility::from_eventual_cache_with_group_directory(
+        &engine,
+        &shards,
+        10_000,
+        Some(&rare_filter),
+        Some((dir.as_ref(), &binding)),
+    )
+    .unwrap();
+    assert_eq!(ttl_elig.eligible_count(), shard_count);
+
+    // 4. Rebalance cutover invalidates the cached group directory.
+    assert!(
+        api.cached_group_directory(&record.id.tenant, &record.id.index)
+            .is_some()
+    );
+    let mut rebalanced = record.clone();
+    rebalanced.virtual_partition_map = Some(
+        s3v_format::VirtualPartitionMap::uniform(4, 8, s3v_format::ShardRouting::HashTag).unwrap(),
+    );
+    api.refresh_index_after_rebalance(
+        principal.tenant(),
+        "bucket",
+        "gd-safety",
+        Arc::new(rebalanced),
+    );
+    assert!(
+        api.cached_group_directory(&record.id.tenant, &record.id.index)
+            .is_none()
+    );
+
+    // 5. Tenant cache eviction invalidates the cached group directory.
+    api.refresh_group_directory_from_member_summaries(binding, 2, &members, 2_000)
+        .unwrap();
+    assert!(
+        api.cached_group_directory(&record.id.tenant, &record.id.index)
+            .is_some()
+    );
+    api.evict_tenant_cache(principal.tenant());
+    assert!(
+        api.cached_group_directory(&record.id.tenant, &record.id.index)
+            .is_none()
+    );
+}

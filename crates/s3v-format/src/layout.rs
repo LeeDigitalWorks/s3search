@@ -434,7 +434,10 @@ pub fn encryption_context(key: &str) -> Result<ScopedContext, LayoutError> {
         && ((components.len() >= 7 && components[3] == "indexes")
             || (components.len() >= 6
                 && components[3] == "global-trees"
-                && valid_global_read_tree_key(key)));
+                && valid_global_read_tree_key(key))
+            || (components.len() >= 6
+                && components[3] == "group-directories"
+                && valid_group_directory_key(key)));
     if !valid {
         return Err(invalid("encrypted object requires a scoped logical key"));
     }
@@ -1246,6 +1249,76 @@ pub fn validate_global_read_tree_key(key: &str) -> Result<(), LayoutError> {
 /// Boolean helper matching [`validate_global_read_tree_key`].
 pub fn valid_global_read_tree_key(key: &str) -> bool {
     validate_global_read_tree_key(key).is_ok()
+}
+
+/// Construct the mutable head pointer key for one logical index's group directory.
+pub fn group_directory_head_key(tenant: &str, logical_index: &str) -> Result<String, LayoutError> {
+    validate_resource_id(tenant)?;
+    validate_resource_id(logical_index)?;
+    let key = format!("v1/tenants/{tenant}/group-directories/{logical_index}/head");
+    checked_path(&key)?;
+    Ok(key)
+}
+
+/// Construct the immutable manifest key for a published group directory snapshot.
+pub fn group_directory_manifest_key(
+    tenant: &str,
+    logical_index: &str,
+    directory_uuid: Uuid,
+) -> Result<String, LayoutError> {
+    validate_resource_id(tenant)?;
+    validate_resource_id(logical_index)?;
+    let key =
+        format!("v1/tenants/{tenant}/group-directories/{logical_index}/{directory_uuid}/manifest");
+    checked_path(&key)?;
+    Ok(key)
+}
+
+fn group_directory_key_scope(key: &str) -> Option<(&str, &str)> {
+    let (parts, len) = split_fixed::<7>(key)?;
+    match &parts[..len] {
+        [
+            "v1",
+            "tenants",
+            tenant,
+            "group-directories",
+            logical_index,
+            "head",
+        ] if validate_resource_id(tenant).is_ok()
+            && validate_resource_id(logical_index).is_ok() =>
+        {
+            Some((tenant, logical_index))
+        }
+        [
+            "v1",
+            "tenants",
+            tenant,
+            "group-directories",
+            logical_index,
+            directory_uuid,
+            "manifest",
+        ] if validate_resource_id(tenant).is_ok()
+            && validate_resource_id(logical_index).is_ok()
+            && canonical_uuid(directory_uuid) =>
+        {
+            Some((tenant, logical_index))
+        }
+        _ => None,
+    }
+}
+
+/// Validate a canonical group directory key (`head` or `{directory_uuid}/manifest`).
+pub fn validate_group_directory_key(key: &str) -> Result<(), LayoutError> {
+    validate_key_path_only(key)?;
+    if group_directory_key_scope(key).is_none() {
+        return Err(invalid("invalid group directory object key"));
+    }
+    Ok(())
+}
+
+/// Boolean helper matching [`validate_group_directory_key`].
+pub fn valid_group_directory_key(key: &str) -> bool {
+    validate_group_directory_key(key).is_ok()
 }
 
 /// Lowercase SHA-256 hex for encoded physical objects and plaintext digests.

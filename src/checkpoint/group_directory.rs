@@ -12,7 +12,7 @@
 //! closed (keeping every affected shard eligible).
 
 use super::{MAX_BATCH_BYTES, corrupt, virtual_partition_map_digest};
-use crate::{Error, Result, model::ObjectRef};
+use crate::{Error, Result, model::ObjectRef, storage::BlobStore};
 use bytes::Bytes;
 use lru::LruCache;
 use s3v_filter::Filter;
@@ -1037,6 +1037,41 @@ impl GroupDirectoryCache {
         self.bump_key_epoch(key.clone())
     }
 
+    /// Removes all resident entries belonging to `tenant` and advances eviction
+    /// epochs so in-flight fills captured earlier cannot resurrect entries.
+    pub fn invalidate_tenant(&mut self, tenant: &str) -> u64 {
+        let doomed_entries: Vec<GroupDirectoryCacheKey> = self
+            .entries
+            .iter()
+            .filter(|(k, _)| k.tenant == tenant)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut evicted = 0u64;
+        for key in doomed_entries {
+            if let Some(removed) = self.entries.pop(&key) {
+                self.used_bytes = self.used_bytes.saturating_sub(removed.charged_bytes);
+                self.evictions = self.evictions.saturating_add(1);
+                evicted = evicted.saturating_add(1);
+            }
+            self.bump_key_epoch(key);
+        }
+        let doomed_epochs: Vec<GroupDirectoryCacheKey> = self
+            .epochs
+            .iter()
+            .filter(|(k, _)| k.tenant == tenant)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in doomed_epochs {
+            self.bump_key_epoch(key);
+        }
+        // Advance the global floor epoch so in-flight fills for tenant keys that
+        // were not yet inserted or tracked in `epochs` are also rejected.
+        let floor = self.next_epoch;
+        self.next_epoch = self.next_epoch.saturating_add(1);
+        self.floor_epoch = self.floor_epoch.max(floor);
+        evicted
+    }
+
     /// Clears all resident entries and advances the global floor epoch.
     pub fn invalidate_all(&mut self) -> u64 {
         let evicted = self.entries.len() as u64;
@@ -1312,6 +1347,116 @@ where
         },
         ttl_expired,
     )
+}
+
+/// Loaded persisted group directory together with its head pointer and ETag
+/// for optional CAS successor fencing.
+#[derive(Clone, Debug)]
+pub struct LoadedGroupDirectory {
+    pub head: GroupDirectoryHead,
+    pub head_etag: Option<String>,
+    pub directory: Arc<GroupDirectory>,
+}
+
+fn decode_group_directory_head(bytes: &[u8]) -> Result<GroupDirectoryHead> {
+    if bytes.is_empty() || bytes.len() > MAX_BATCH_BYTES {
+        return Err(corrupt("group directory head payload size invalid"));
+    }
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let head = GroupDirectoryHead::deserialize(&mut de)
+        .map_err(|_| corrupt("invalid group directory head JSON encoding"))?;
+    de.end()
+        .map_err(|_| corrupt("trailing bytes in group directory head JSON"))?;
+    Ok(head)
+}
+
+/// Loads and validates an optional persisted [`GroupDirectory`] under
+/// `v1/tenants/{tenant}/group-directories/{logical_index}/`.
+///
+/// Returns `Ok(None)` when no head pointer has been published yet.
+pub async fn load_group_directory(
+    blobs: &dyn BlobStore,
+    tenant: &str,
+    logical_index: &str,
+) -> Result<Option<LoadedGroupDirectory>> {
+    let head_key =
+        s3v_format::layout::group_directory_head_key(tenant, logical_index).map_err(Error::from)?;
+    let Some((head_bytes, head_etag)) = blobs.read_cas_bytes(&head_key).await? else {
+        return Ok(None);
+    };
+    let head = decode_group_directory_head(&head_bytes)?;
+    if head.format_version != GROUP_DIRECTORY_FORMAT_VERSION {
+        return Err(corrupt("unsupported group directory head format_version"));
+    }
+    let directory_uuid = uuid::Uuid::parse_str(&head.directory_uuid)
+        .ok()
+        .filter(|parsed| parsed.to_string() == head.directory_uuid)
+        .ok_or_else(|| corrupt("group directory head UUID invalid"))?;
+    let expected_manifest_key =
+        s3v_format::layout::group_directory_manifest_key(tenant, logical_index, directory_uuid)
+            .map_err(Error::from)?;
+    if head.manifest.key != expected_manifest_key {
+        return Err(corrupt("group directory head manifest key mismatch"));
+    }
+    let manifest_bytes = blobs.get(&head.manifest).await?;
+    let manifest = decode_group_directory_manifest(&manifest_bytes)?;
+    if manifest.tenant != tenant || manifest.logical_index != logical_index {
+        return Err(corrupt("group directory manifest scope mismatch"));
+    }
+    if manifest.shard_count != head.shard_count || manifest.groups.len() != head.group_count {
+        return Err(corrupt("group directory head counts do not match manifest"));
+    }
+    Ok(Some(LoadedGroupDirectory {
+        head,
+        head_etag,
+        directory: Arc::new(GroupDirectory::new(manifest)?),
+    }))
+}
+
+/// Opt-in persisted publisher storing an immutable encoded manifest and
+/// atomically swapping `head` under predecessor-UUID + ETag CAS fencing.
+///
+/// Pass `expected_predecessor_uuid = None` only when creating the initial head.
+pub async fn publish_group_directory(
+    blobs: &dyn BlobStore,
+    directory: &GroupDirectory,
+    expected_predecessor_uuid: Option<&str>,
+    updated_at_ms: u64,
+) -> Result<GroupDirectoryHead> {
+    let manifest = directory.manifest();
+    validate_group_directory_manifest(manifest)?;
+    let head_key =
+        s3v_format::layout::group_directory_head_key(&manifest.tenant, &manifest.logical_index)
+            .map_err(Error::from)?;
+    let prior = blobs.read_cas_bytes(&head_key).await?;
+    let prior_etag = match (expected_predecessor_uuid, prior) {
+        (None, None) => None,
+        (None, Some(_)) => return Err(Error::Fenced),
+        (Some(_), None) => return Err(Error::Fenced),
+        (Some(expected), Some((head_bytes, etag))) => {
+            let current = decode_group_directory_head(&head_bytes)?;
+            if current.directory_uuid != expected {
+                return Err(Error::Fenced);
+            }
+            etag
+        }
+    };
+
+    let directory_uuid = uuid::Uuid::new_v4();
+    let manifest_key = s3v_format::layout::group_directory_manifest_key(
+        &manifest.tenant,
+        &manifest.logical_index,
+        directory_uuid,
+    )
+    .map_err(Error::from)?;
+    let encoded_manifest = encode_group_directory_manifest(manifest)?;
+    let manifest_ref = blobs.put(&manifest_key, encoded_manifest).await?;
+    let head = directory.head(directory_uuid.to_string(), manifest_ref, updated_at_ms);
+    let head_bytes = Bytes::from(serde_json::to_vec(&head)?);
+    blobs
+        .cas_put_bytes(&head_key, head_bytes, prior_etag.as_deref())
+        .await?;
+    Ok(head)
 }
 
 #[cfg(test)]
@@ -2206,5 +2351,117 @@ mod tests {
         assert!(!tiny.insert(key_a, dir_a, tiny_ep));
         assert!(tiny.is_empty());
         assert_eq!(tiny.used_bytes(), 0);
+    }
+
+    #[test]
+    fn group_directory_cache_invalidate_tenant_fences_only_target_and_unseen_keys() {
+        let (_, _, _, dir_a) = build_fixture(128, 64);
+        let dir_b = Arc::new((*dir_a).clone());
+        let dir_other = Arc::new((*dir_a).clone());
+
+        let key_t1_a = GroupDirectoryCacheKey::new("t1", "idx-a");
+        let key_t1_unseen = GroupDirectoryCacheKey::new("t1", "idx-unseen");
+        let key_t2 = GroupDirectoryCacheKey::new("t2", "idx-other");
+
+        let mut cache = GroupDirectoryCache::new(MAX_GROUP_DIRECTORY_BYTES);
+        let ep_t1_a = cache.current_epoch(&key_t1_a);
+        let ep_t1_unseen = cache.current_epoch(&key_t1_unseen);
+        let ep_t2 = cache.current_epoch(&key_t2);
+
+        assert!(cache.insert(key_t1_a.clone(), Arc::clone(&dir_a), ep_t1_a));
+        assert!(cache.insert(key_t2.clone(), Arc::clone(&dir_other), ep_t2));
+
+        let evicted = cache.invalidate_tenant("t1");
+        assert_eq!(evicted, 1);
+        assert!(cache.get(&key_t1_a, ep_t1_a).is_none());
+        assert!(!cache.insert(key_t1_a.clone(), Arc::clone(&dir_b), ep_t1_a));
+        assert!(!cache.insert(key_t1_unseen.clone(), Arc::clone(&dir_b), ep_t1_unseen));
+        // Resident entry for other tenant remains intact at its epoch.
+        assert!(cache.get(&key_t2, ep_t2).is_some());
+
+        let fresh_ep = cache.current_epoch(&key_t1_a);
+        assert!(fresh_ep > ep_t1_a);
+        assert!(cache.insert(key_t1_a.clone(), dir_a, fresh_ep));
+        assert!(cache.get(&key_t1_a, fresh_ep).is_some());
+    }
+
+    #[tokio::test]
+    async fn load_and_publish_group_directory_enforces_cas_predecessor_and_validation() {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let blobs = crate::storage::ObjectStoreBlob::with_limits(
+            store,
+            16,
+            std::time::Duration::from_secs(5),
+        )
+        .expect("blob store");
+        let (_, _, _, dir_v1) = build_fixture(128, 64);
+
+        assert!(
+            load_group_directory(&blobs, "tenant-a", "idx-a")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let head1 = publish_group_directory(&blobs, &dir_v1, None, 1_000)
+            .await
+            .expect("initial publish");
+        assert_eq!(head1.shard_count, 128);
+        assert_eq!(head1.group_count, 2);
+
+        // Creating again with None predecessor is fenced.
+        let err = publish_group_directory(&blobs, &dir_v1, None, 1_001)
+            .await
+            .expect_err("duplicate initial publish must fail closed");
+        assert!(matches!(err, Error::Fenced));
+
+        // Stale predecessor UUID is fenced.
+        let err = publish_group_directory(
+            &blobs,
+            &dir_v1,
+            Some("00000000-0000-0000-0000-000000000000"),
+            1_002,
+        )
+        .await
+        .expect_err("stale predecessor must fail closed");
+        assert!(matches!(err, Error::Fenced));
+
+        let loaded1 = load_group_directory(&blobs, "tenant-a", "idx-a")
+            .await
+            .unwrap()
+            .expect("head present");
+        assert_eq!(loaded1.head.directory_uuid, head1.directory_uuid);
+        assert_eq!(loaded1.directory.manifest(), dir_v1.manifest());
+
+        // Advancing with matching predecessor succeeds.
+        let mut m2 = dir_v1.manifest().clone();
+        m2.created_at_ms = 2_000;
+        let dir_v2 = GroupDirectory::new(m2).unwrap();
+        let head2 = publish_group_directory(&blobs, &dir_v2, Some(&head1.directory_uuid), 2_000)
+            .await
+            .expect("successor publish");
+        assert_ne!(head2.directory_uuid, head1.directory_uuid);
+
+        let loaded2 = load_group_directory(&blobs, "tenant-a", "idx-a")
+            .await
+            .unwrap()
+            .expect("updated head present");
+        assert_eq!(loaded2.head.directory_uuid, head2.directory_uuid);
+        assert_eq!(loaded2.directory.manifest(), dir_v2.manifest());
+
+        // Corrupt head fails closed.
+        let head_key = s3v_format::layout::group_directory_head_key("tenant-a", "idx-a").unwrap();
+        blobs
+            .cas_put_bytes(
+                &head_key,
+                Bytes::from_static(b"{not-json"),
+                loaded2.head_etag.as_deref(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            load_group_directory(&blobs, "tenant-a", "idx-a").await,
+            Err(Error::Corrupt(_))
+        ));
     }
 }

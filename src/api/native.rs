@@ -1862,11 +1862,22 @@ impl NativeApi {
                         .expect("validated vector query input");
                     let eligibility = match options.consistency {
                         ReadConsistency::Eventual { max_staleness_ms } => {
-                            super::sharded::ShardFilterEligibility::from_eventual_cache(
+                            let active_filter = request.filter.as_ref();
+                            let cached_group_dir = active_filter.and_then(|_| {
+                                self.api
+                                    .cached_group_directory(&record.id.tenant, &record.id.index)
+                            });
+                            let group_binding = cached_group_dir
+                                .as_ref()
+                                .map(|_| super::Api::group_directory_binding_for_record(record));
+                            super::sharded::ShardFilterEligibility::from_eventual_cache_with_group_directory(
                                 &self.engine,
                                 record.effective_shards(),
                                 max_staleness_ms,
-                                request.filter.as_ref(),
+                                active_filter,
+                                cached_group_dir
+                                    .as_deref()
+                                    .zip(group_binding.as_ref()),
                             )
                         }
                         ReadConsistency::Strong => None,

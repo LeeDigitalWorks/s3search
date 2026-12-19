@@ -1701,6 +1701,48 @@ impl Engine {
         )
     }
 
+    /// Peeks cached eventual snapshot `(age_ms, MemberCutState)` metadata for a
+    /// batch of shards under one read lock, without issuing object I/O or
+    /// inspecting per-shard filter summary caches.
+    pub(crate) fn with_cached_eventual_snapshot_cuts<R>(
+        &self,
+        max_staleness_ms: u64,
+        f: impl FnOnce(
+            &mut dyn FnMut(&IndexId) -> Option<(u64, crate::checkpoint::MemberCutState)>,
+        ) -> R,
+    ) -> R {
+        if !self.ram_cache_enabled {
+            let mut none = |_id: &IndexId| None;
+            return f(&mut none);
+        }
+        let max_age = Duration::from_millis(max_staleness_ms);
+        let cache = self.eventual_snapshot_cache.read();
+        let mut lookup = |id: &IndexId| {
+            cache.peek(id).and_then(|(fetched_at, snapshot)| {
+                let elapsed = fetched_at.elapsed();
+                if elapsed > max_age {
+                    return None;
+                }
+                let manifest = snapshot.manifest.as_ref()?;
+                let watermark = manifest.indexed_through;
+                let has_newer_wal = snapshot.cursor > watermark
+                    || snapshot
+                        .wal
+                        .iter()
+                        .any(|entry| entry.token.last_sequence > watermark);
+                Some((
+                    elapsed.as_millis() as u64,
+                    crate::checkpoint::MemberCutState {
+                        generation: manifest.generation,
+                        cursor: snapshot.cursor,
+                        has_newer_wal,
+                    },
+                ))
+            })
+        };
+        f(&mut lookup)
+    }
+
     #[doc(hidden)]
     pub fn backdate_eventual_snapshot_timestamps(&self, age: Duration) {
         self.eventual_snapshot_cache
