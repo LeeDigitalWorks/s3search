@@ -13,9 +13,11 @@ use super::{
         can_prune_group_exact, resolve_grouped_execution,
     },
     probing::{
-        ShardDeferredContext, VectorProbeOutcome, merge_sharded_hit_payloads, probe_vector_shards,
-        probe_vector_snapshots_with_owner, prune_unreferenced_deferred_contexts,
-        prune_unreferenced_deferred_contexts_from, rebase_and_append_deferred_contexts,
+        PayloadOrdinal, ShardDeferredContext, SharedRerankPlan, VectorProbeOutcome,
+        has_active_hedge_policy, merge_sharded_hit_payloads_with_ordinals,
+        probe_vector_shards_with_plan, probe_vector_snapshots_with_owner_and_plan,
+        prune_unreferenced_deferred_contexts, prune_unreferenced_deferred_contexts_from,
+        rebase_and_append_deferred_contexts,
     },
 };
 use crate::{
@@ -91,6 +93,8 @@ impl<'a> ShardedExecutionContext<'a> {
 pub(super) struct GroupProbeContext<'a> {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) group_id: usize,
+    /// Indices into the original un-reordered target list corresponding to `group_targets`.
+    pub(super) member_orig_ordinals: Vec<usize>,
     pub(super) deadline: tokio::time::Instant,
     pub(super) request_hedge_budget: &'a AtomicUsize,
     pub(super) shared_cutoff: Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
@@ -150,9 +154,10 @@ where
 /// - Orders eligible targets by `(route_distance, position)` before chunking into groups.
 /// - Prunes a group only when `planner::can_prune_group_exact` proves its finite lower
 ///   bound is strictly greater than the current finite `k`-th best distance.
-/// - Reduces each group with [`merge_sharded_hit_payloads`] and immediately drops losing
-///   `ShardDeferredContext` views via [`prune_unreferenced_deferred_contexts`] before
-///   rebasing survivors into the root accumulator.
+/// - Reduces each group with [`merge_sharded_hit_payloads_with_ordinals`] (preserving each
+///   target's original un-reordered ordinal on equal-`(key, distance)` ties) and immediately
+///   drops losing `ShardDeferredContext` views via [`prune_unreferenced_deferred_contexts`]
+///   before rebasing survivors into the root accumulator.
 /// - Propagates cancellation and deadline expiration across remaining groups and never
 ///   returns a partial result when a group fails or times out.
 pub(super) async fn execute_target_plan<'a, T, F, Fut>(
@@ -233,24 +238,30 @@ where
     };
 
     if run_as_single_flat {
-        let flat_targets = match plan {
+        let (flat_targets, member_orig_ordinals) = match plan {
             Some(ref p) => {
                 let mut slots: Vec<Option<T>> = targets.into_iter().map(Some).collect();
                 let mut ordered = Vec::with_capacity(p.eligible_count());
+                let mut ordinals = Vec::with_capacity(p.eligible_count());
                 for group in p.groups() {
                     for &pos in &group.member_positions {
                         if let Some(item) = slots.get_mut(pos).and_then(Option::take) {
                             ordered.push(item);
+                            ordinals.push(pos);
                         }
                     }
                 }
-                ordered
+                (ordered, ordinals)
             }
-            None => targets,
+            None => {
+                let ordinals: Vec<usize> = (0..targets.len()).collect();
+                (targets, ordinals)
+            }
         };
         stats.groups_planned = 1;
         let group_ctx = GroupProbeContext {
             group_id: 0,
+            member_orig_ordinals,
             deadline: ctx.deadline,
             request_hedge_budget: ctx.request_hedge_budget,
             shared_cutoff: ctx.shared_cutoff.clone(),
@@ -260,10 +271,13 @@ where
         let raw_len = out.outcome.payloads.len();
         stats.raw_candidates_emitted = raw_len;
         stats.root_merge_input_candidates = raw_len;
-        let merged = merge_sharded_hit_payloads(out.outcome.payloads, ctx.top_k);
+        let (mut merged, merged_ordinals) = merge_sharded_hit_payloads_with_ordinals(
+            out.outcome.payloads,
+            out.outcome.payload_ordinals,
+            ctx.top_k,
+        );
         let pruned_local =
             prune_unreferenced_deferred_contexts(&mut out.deferred_contexts, &merged);
-        let mut merged = merged;
         let pruned_rebase = rebase_and_append_deferred_contexts(
             deferred_contexts,
             &mut out.deferred_contexts,
@@ -273,6 +287,7 @@ where
         return Ok(ShardedExecutionOutcome {
             probe: VectorProbeOutcome {
                 payloads: merged,
+                payload_ordinals: merged_ordinals,
                 scanned: out.outcome.scanned,
                 effective_raw_hits: out.outcome.effective_raw_hits,
                 probed_shards: out.outcome.probed_shards,
@@ -285,6 +300,7 @@ where
     stats.groups_planned = plan.groups().len();
     let mut slots: Vec<Option<T>> = targets.into_iter().map(Some).collect();
     let mut root_payloads = Vec::new();
+    let mut root_ordinals: Vec<PayloadOrdinal> = Vec::new();
     let mut root_deferred: Vec<Option<ShardDeferredContext>> = Vec::new();
     let mut root_kth_dist: Option<f64> = None;
     let mut total_scanned = 0u64;
@@ -302,9 +318,11 @@ where
             continue;
         }
         let mut group_targets = Vec::with_capacity(group.member_positions.len());
+        let mut member_orig_ordinals = Vec::with_capacity(group.member_positions.len());
         for &pos in &group.member_positions {
             if let Some(item) = slots.get_mut(pos).and_then(Option::take) {
                 group_targets.push(item);
+                member_orig_ordinals.push(pos);
             }
         }
         if group_targets.is_empty() {
@@ -312,6 +330,7 @@ where
         }
         let group_ctx = GroupProbeContext {
             group_id: group.group_id,
+            member_orig_ordinals,
             deadline: ctx.deadline,
             request_hedge_budget: ctx.request_hedge_budget,
             shared_cutoff: ctx.shared_cutoff.clone(),
@@ -330,8 +349,12 @@ where
             stats.group_merge_input_candidates.saturating_add(raw_len);
 
         // Local group top-K reduction releases losing ProtectedViews immediately
-        // before moving on to subsequent groups.
-        let mut group_winners = merge_sharded_hit_payloads(group_out.outcome.payloads, ctx.top_k);
+        // before moving on to subsequent groups while preserving original target ordinals.
+        let (mut group_winners, group_winner_ordinals) = merge_sharded_hit_payloads_with_ordinals(
+            group_out.outcome.payloads,
+            group_out.outcome.payload_ordinals,
+            ctx.top_k,
+        );
         let group_pruned =
             prune_unreferenced_deferred_contexts(&mut group_out.deferred_contexts, &group_winners);
         let rebase_pruned = rebase_and_append_deferred_contexts(
@@ -348,7 +371,11 @@ where
             .root_merge_input_candidates
             .saturating_add(group_winners.len());
         root_payloads.extend(group_winners);
-        root_payloads = merge_sharded_hit_payloads(root_payloads, ctx.top_k);
+        root_ordinals.extend(group_winner_ordinals);
+        let (merged_root, merged_root_ordinals) =
+            merge_sharded_hit_payloads_with_ordinals(root_payloads, root_ordinals, ctx.top_k);
+        root_payloads = merged_root;
+        root_ordinals = merged_root_ordinals;
         let root_pruned =
             prune_unreferenced_deferred_contexts_from(&mut root_deferred, &root_payloads, 0);
         stats.deferred_contexts_pruned_early = stats
@@ -369,12 +396,59 @@ where
     Ok(ShardedExecutionOutcome {
         probe: VectorProbeOutcome {
             payloads: root_payloads,
+            payload_ordinals: root_ordinals,
             scanned: total_scanned,
             effective_raw_hits: total_effective_raw_hits,
             probed_shards: total_probed_shards,
         },
         stats,
     })
+}
+
+fn maybe_build_shared_rerank_plan(
+    engine: &Engine,
+    target_len: usize,
+    hints: Option<&[GroupTargetHint]>,
+    top_k: usize,
+    filtered: bool,
+    ctx: &ShardedExecutionContext<'_>,
+    isolate_wave_cutoff: bool,
+) -> Option<Arc<SharedRerankPlan>> {
+    let ShardedExecutionMode::Grouped { group_size } = ctx.mode else {
+        return None;
+    };
+    if target_len == 0 {
+        return None;
+    }
+    let input = GroupedEligibilityInput {
+        target_count: target_len,
+        group_size,
+        top_k: ctx.top_k,
+        has_facets: ctx.has_facets,
+        is_hybrid_pre_fusion: ctx.is_hybrid_pre_fusion,
+        scores_globally_comparable: ctx.scores_globally_comparable,
+        tie_dedup_safe: ctx.tie_dedup_safe,
+    };
+    if resolve_grouped_execution(input).is_err() {
+        return None;
+    }
+    let eligible_count = match hints {
+        Some(provided) if provided.len() == target_len => {
+            provided.iter().filter(|h| h.eligible).count()
+        }
+        _ => target_len,
+    };
+    if eligible_count <= group_size {
+        return None;
+    }
+    Some(Arc::new(SharedRerankPlan::for_request(
+        engine,
+        target_len,
+        top_k,
+        filtered,
+        ctx.shared_cutoff.clone(),
+        isolate_wave_cutoff,
+    )))
 }
 
 /// Snapshot-pinned execution entry point reusing `WaveAdmission`,
@@ -392,32 +466,46 @@ pub(super) async fn execute_vector_snapshot_probe(
     ctx: &ShardedExecutionContext<'_>,
     deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
 ) -> Result<ShardedExecutionOutcome> {
+    let shared_rerank_plan = maybe_build_shared_rerank_plan(
+        engine,
+        targets.len(),
+        hints,
+        top_k,
+        filter.is_some(),
+        ctx,
+        has_active_hedge_policy(engine, consistency),
+    );
     execute_target_plan(
         targets,
         hints,
         ctx,
         deferred_contexts,
-        |group_targets, group_ctx| async move {
-            let mut local_deferred = Vec::new();
-            let outcome = probe_vector_snapshots_with_owner(
-                engine,
-                group_targets,
-                vector,
-                top_k,
-                filter,
-                consistency,
-                group_ctx.deadline,
-                owner_map,
-                &mut local_deferred,
-                group_ctx.request_hedge_budget,
-                group_ctx.shared_cutoff,
-            )
-            .boxed()
-            .await?;
-            Ok(GroupProbeOutput {
-                outcome,
-                deferred_contexts: local_deferred,
-            })
+        |group_targets, group_ctx| {
+            let shared_plan = shared_rerank_plan.clone();
+            async move {
+                let mut local_deferred = Vec::new();
+                let outcome = probe_vector_snapshots_with_owner_and_plan(
+                    engine,
+                    group_targets,
+                    Some(&group_ctx.member_orig_ordinals),
+                    vector,
+                    top_k,
+                    filter,
+                    consistency,
+                    group_ctx.deadline,
+                    owner_map,
+                    &mut local_deferred,
+                    group_ctx.request_hedge_budget,
+                    group_ctx.shared_cutoff,
+                    shared_plan.as_deref(),
+                )
+                .boxed()
+                .await?;
+                Ok(GroupProbeOutput {
+                    outcome,
+                    deferred_contexts: local_deferred,
+                })
+            }
         },
     )
     .await
@@ -440,6 +528,15 @@ pub(super) async fn execute_vector_shard_probe(
     deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
     stage: &mut VectorReadStage,
 ) -> Result<ShardedExecutionOutcome> {
+    let shared_rerank_plan = maybe_build_shared_rerank_plan(
+        engine,
+        indices.len(),
+        hints,
+        top_k,
+        filter.is_some(),
+        ctx,
+        false,
+    );
     let last_stage = std::sync::Mutex::new(std::mem::take(stage));
     let result = execute_target_plan(
         indices,
@@ -448,14 +545,16 @@ pub(super) async fn execute_vector_shard_probe(
         deferred_contexts,
         |group_indices, group_ctx| {
             let last_stage = &last_stage;
+            let shared_plan = shared_rerank_plan.clone();
             async move {
                 let mut local_deferred = Vec::new();
                 let mut local_stage = VectorReadStage::default();
-                let outcome = probe_vector_shards(
+                let outcome = probe_vector_shards_with_plan(
                     engine,
                     principal,
                     shards,
                     &group_indices,
+                    Some(&group_ctx.member_orig_ordinals),
                     vector,
                     top_k,
                     filter,
@@ -464,6 +563,7 @@ pub(super) async fn execute_vector_shard_probe(
                     &mut local_deferred,
                     &mut local_stage,
                     group_ctx.shared_cutoff,
+                    shared_plan.as_deref(),
                 )
                 .boxed()
                 .await?;
@@ -615,6 +715,7 @@ mod tests {
                 Ok(GroupProbeOutput {
                     outcome: VectorProbeOutcome {
                         payloads,
+                        payload_ordinals: Vec::new(),
                         scanned: probed_shards as u64,
                         effective_raw_hits: probed_shards,
                         probed_shards,
@@ -639,6 +740,7 @@ mod tests {
                 Ok(GroupProbeOutput {
                     outcome: VectorProbeOutcome {
                         payloads,
+                        payload_ordinals: Vec::new(),
                         scanned: payload_count as u64,
                         effective_raw_hits: payload_count,
                         probed_shards,
@@ -827,6 +929,7 @@ mod tests {
                     Ok(GroupProbeOutput {
                         outcome: VectorProbeOutcome {
                             payloads,
+                            payload_ordinals: Vec::new(),
                             scanned: group.len() as u64,
                             effective_raw_hits: group.len(),
                             probed_shards: group.len(),
@@ -990,6 +1093,7 @@ mod tests {
                         Ok(GroupProbeOutput {
                             outcome: VectorProbeOutcome {
                                 payloads,
+                                payload_ordinals: Vec::new(),
                                 scanned: group.len() as u64,
                                 effective_raw_hits: group.len(),
                                 probed_shards: group.len(),
@@ -1019,6 +1123,7 @@ mod tests {
                 Ok(GroupProbeOutput {
                     outcome: VectorProbeOutcome {
                         payloads,
+                        payload_ordinals: Vec::new(),
                         scanned: group.len() as u64,
                         effective_raw_hits: group.len(),
                         probed_shards: group.len(),
@@ -1103,6 +1208,7 @@ mod tests {
                     Ok(GroupProbeOutput {
                         outcome: VectorProbeOutcome {
                             payloads,
+                            payload_ordinals: Vec::new(),
                             scanned: group.len() as u64,
                             effective_raw_hits: group.len(),
                             probed_shards: group.len(),
@@ -1163,6 +1269,7 @@ mod tests {
                         Ok(GroupProbeOutput {
                             outcome: VectorProbeOutcome {
                                 payloads,
+                                payload_ordinals: Vec::new(),
                                 scanned: group.len() as u64,
                                 effective_raw_hits: group.len(),
                                 probed_shards: group.len(),
@@ -1229,6 +1336,7 @@ mod tests {
                 Ok(GroupProbeOutput {
                     outcome: VectorProbeOutcome {
                         payloads,
+                        payload_ordinals: Vec::new(),
                         scanned: (probed_shards * TOP_K) as u64,
                         effective_raw_hits: probed_shards * TOP_K,
                         probed_shards,
@@ -1251,6 +1359,7 @@ mod tests {
                 Ok(GroupProbeOutput {
                     outcome: VectorProbeOutcome {
                         payloads,
+                        payload_ordinals: Vec::new(),
                         scanned: (probed_shards * TOP_K) as u64,
                         effective_raw_hits: probed_shards * TOP_K,
                         probed_shards,
@@ -1495,5 +1604,712 @@ mod tests {
             );
         }
         assert_eq!(grouped_docs.len(), top_k);
+    }
+
+    fn parse_stage_event_count(rendered: &str, event: &str) -> u64 {
+        let needle = format!("stage=\"{event}\"");
+        for line in rendered.lines() {
+            if line.starts_with("s3search_sharded_stage_events_total{")
+                && line.contains(&needle)
+                && let Some(val) = line.split_whitespace().last()
+            {
+                return val.parse::<f64>().unwrap_or(0.0) as u64;
+            }
+        }
+        0
+    }
+
+    fn wave_event_counts(engine: &Engine) -> (u64, u64) {
+        let rendered = engine
+            .metrics()
+            .render_prometheus_text()
+            .unwrap_or_default();
+        (
+            parse_stage_event_count(&rendered, "coordinated_wave"),
+            parse_stage_event_count(&rendered, "uncoordinated_scatter"),
+        )
+    }
+
+    #[tokio::test]
+    async fn flat_vs_grouped_reversed_route_ordering_duplicate_key_metadata_parity() {
+        let build_shards = || -> Vec<Vec<ShardHitPayload>> {
+            (0..6usize)
+                .map(|s| {
+                    let doc = VersionedDocument {
+                        document: Document {
+                            key: "dup-key".into(),
+                            vector: vec![0.25],
+                            text: None,
+                            metadata: BTreeMap::from([
+                                ("version".into(), serde_json::json!(format!("v{s}"))),
+                                ("shard".into(), serde_json::json!(s)),
+                            ]),
+                        },
+                        sequence: (s + 1) as u64,
+                    };
+                    vec![ShardHitPayload::Materialized {
+                        hit: SearchHit {
+                            key: "dup-key".into(),
+                            distance: 0.25,
+                            sequence: (s + 1) as u64,
+                        },
+                        shard_id: IndexId {
+                            tenant: "t".into(),
+                            index: format!("s{s}"),
+                        },
+                        doc: Some(Arc::new(doc)),
+                    }]
+                })
+                .collect()
+        };
+        // Reverse route ordering so shard 5 enters group 0 and shard 0 enters the last group.
+        let reversed_hints: Vec<GroupTargetHint> = (0..6usize)
+            .map(|pos| GroupTargetHint {
+                position: pos,
+                route_distance: (6 - pos) as f64,
+                exact_lower_bound: None,
+                eligible: true,
+            })
+            .collect();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let hedge_flat = AtomicUsize::new(0);
+        let hedge_grouped = AtomicUsize::new(0);
+        let flat_ctx = ShardedExecutionContext::flat(3, false, deadline, &hedge_flat, None);
+        let grouped_ctx = ShardedExecutionContext {
+            mode: ShardedExecutionMode::Grouped { group_size: 2 },
+            top_k: 3,
+            has_facets: false,
+            is_hybrid_pre_fusion: false,
+            scores_globally_comparable: true,
+            tie_dedup_safe: true,
+            deadline,
+            request_hedge_budget: &hedge_grouped,
+            shared_cutoff: None,
+        };
+        let run_mock = |group: Vec<Vec<ShardHitPayload>>, gctx: GroupProbeContext<'_>| async move {
+            let mut payloads = Vec::new();
+            let mut payload_ordinals = Vec::new();
+            let probed_shards = group.len();
+            for (i, entries) in group.into_iter().enumerate() {
+                let orig_ordinal = gctx.member_orig_ordinals[i];
+                for (local_ordinal, p) in entries.into_iter().enumerate() {
+                    payloads.push(p);
+                    payload_ordinals.push(PayloadOrdinal {
+                        orig_ordinal,
+                        local_ordinal,
+                    });
+                }
+            }
+            let count = payloads.len();
+            Ok(GroupProbeOutput {
+                outcome: VectorProbeOutcome {
+                    payloads,
+                    payload_ordinals,
+                    scanned: count as u64,
+                    effective_raw_hits: count,
+                    probed_shards,
+                },
+                deferred_contexts: Vec::new(),
+            })
+        };
+
+        let mut flat_deferred = Vec::new();
+        let flat = execute_target_plan(
+            build_shards(),
+            None,
+            &flat_ctx,
+            &mut flat_deferred,
+            run_mock,
+        )
+        .await
+        .unwrap();
+        let mut grouped_deferred = Vec::new();
+        let grouped = execute_target_plan(
+            build_shards(),
+            Some(&reversed_hints),
+            &grouped_ctx,
+            &mut grouped_deferred,
+            run_mock,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(grouped.stats.groups_planned, 3);
+        assert_eq!(grouped.stats.groups_executed, 3);
+        assert_eq!(flat.probe.payloads.len(), 1);
+        assert_eq!(grouped.probe.payloads.len(), 1);
+        let extract = |p: &ShardHitPayload| match p {
+            ShardHitPayload::Materialized { hit, shard_id, doc } => (
+                hit.key.clone(),
+                hit.distance.to_bits(),
+                shard_id.index.clone(),
+                doc.as_ref().map(|d| d.document.metadata.clone()),
+            ),
+            _ => panic!("expected materialized payload"),
+        };
+        assert_eq!(
+            extract(&grouped.probe.payloads[0]),
+            extract(&flat.probe.payloads[0]),
+            "reversed route ordering must preserve original Flat winner and metadata"
+        );
+        assert_eq!(extract(&grouped.probe.payloads[0]).2, "s0");
+
+        // Also cover the single-group fallback path where ShardGroupPlan reorders eligible targets.
+        let subset_hints: Vec<GroupTargetHint> = (0..6usize)
+            .map(|pos| GroupTargetHint {
+                position: pos,
+                route_distance: (6 - pos) as f64,
+                exact_lower_bound: None,
+                eligible: pos >= 2,
+            })
+            .collect();
+        let single_ctx = ShardedExecutionContext {
+            mode: ShardedExecutionMode::Grouped { group_size: 5 },
+            top_k: 3,
+            has_facets: false,
+            is_hybrid_pre_fusion: false,
+            scores_globally_comparable: true,
+            tie_dedup_safe: true,
+            deadline,
+            request_hedge_budget: &hedge_grouped,
+            shared_cutoff: None,
+        };
+        let mut single_deferred = Vec::new();
+        let single = execute_target_plan(
+            build_shards(),
+            Some(&subset_hints),
+            &single_ctx,
+            &mut single_deferred,
+            run_mock,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            single.stats.fallback_reason,
+            Some(GroupExecutionFallback::FitsSingleGroup)
+        );
+        assert_eq!(extract(&single.probe.payloads[0]).2, "s2");
+    }
+
+    async fn build_compact_sharded_engine(
+        tenant: &str,
+        shard_count: usize,
+        compact_rerank: usize,
+        docs_per_shard: impl Fn(usize, usize) -> (String, Vec<f32>, BTreeMap<String, serde_json::Value>),
+    ) -> (
+        Arc<Engine>,
+        Principal,
+        crate::catalog::IndexRecord,
+        Vec<IndexId>,
+        Vec<(IndexId, Snapshot)>,
+    ) {
+        let metadata = Arc::new(MemoryMetadata::default());
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let hier_opts = s3v_index::HierarchicalTrainingOptions {
+            target_posting_bytes: 256 * 1024,
+            l0_clusters: 1,
+            l1_per_l0: 1,
+            samples_per_centroid: 16,
+            colocated_max_bytes: None,
+            seed: 17,
+            ..Default::default()
+        };
+        let engine = Arc::new(
+            Engine::with_limits(
+                metadata.clone(),
+                blobs.clone(),
+                EngineLimits {
+                    operations: 16,
+                    cpu_tasks: 8,
+                    background_operations: 2,
+                },
+            )
+            .unwrap()
+            .with_vector_only_checkpoints(true)
+            .with_checkpoint_cache_policy(64 * 1024 * 1024, false)
+            .with_hierarchical_ivf(hier_opts)
+            .unwrap()
+            .with_centroid_probes(4)
+            .with_rabitq_compact_candidates(Some(compact_rerank), true)
+            .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16))
+            .with_global_approx_cutoff_enabled(true),
+        );
+        let catalog = MemoryCatalog::new(metadata.clone());
+        let principal = crate::engine::Principal::local(tenant.into()).unwrap();
+        catalog
+            .create_bucket(principal.tenant(), "bucket")
+            .await
+            .unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 64,
+            metric: Metric::Euclidean,
+        };
+        let record = catalog
+            .create_sharded_index(
+                principal.tenant(),
+                "bucket",
+                "idx",
+                &schema,
+                Vec::new(),
+                shard_count,
+            )
+            .await
+            .unwrap();
+        let shards = record.effective_shards().to_vec();
+        let total_docs = s3v_index::MIN_RECORDS.max(256);
+        for (s, shard_id) in shards.iter().enumerate() {
+            let writer = engine
+                .claim_writer(&principal, shard_id, "w-exec")
+                .await
+                .unwrap();
+            for start in (0..total_docs).step_by(32) {
+                let mutations: Vec<Mutation> = (start..(start + 32).min(total_docs))
+                    .map(|row| {
+                        let (key, vector, metadata) = docs_per_shard(s, row);
+                        Mutation::Upsert {
+                            document: Document {
+                                key,
+                                vector,
+                                text: None,
+                                metadata,
+                            },
+                        }
+                    })
+                    .collect();
+                engine
+                    .apply(
+                        &principal,
+                        shard_id,
+                        &writer,
+                        &format!("b-{s}-{start}"),
+                        mutations,
+                    )
+                    .await
+                    .unwrap();
+            }
+            engine
+                .checkpoint(&principal, shard_id, &writer, 0)
+                .await
+                .unwrap();
+        }
+        let (selected, _) = crate::api::sharded::snapshots::select_sharded_query_snapshots_for(
+            &engine,
+            &principal,
+            &record,
+            ReadConsistency::Strong,
+            None,
+        )
+        .await
+        .unwrap();
+        let snapshots: Vec<(IndexId, Snapshot)> = selected
+            .into_iter()
+            .map(|(idx, cut)| (shards[idx].clone(), cut))
+            .collect();
+        (engine, principal, record, shards, snapshots)
+    }
+
+    #[tokio::test]
+    async fn deferred_winner_reversed_route_duplicate_key_metadata_parity_real_engine() {
+        let shard_count = 6usize;
+        let (engine, _principal, _record, _shards, snapshots) =
+            build_compact_sharded_engine("t-grouped-dup-ord", shard_count, 64, |s, row| {
+                let mut vector = vec![0.0_f32; 64];
+                let key = if row == 0 {
+                    vector[0] = 0.05;
+                    "shared-dup".to_string()
+                } else {
+                    vector[0] = (row + 1) as f32 + (s as f32 * 0.01);
+                    format!("s{s}-doc-{row:04}")
+                };
+                vector[1] = (row % 5) as f32;
+                let metadata = BTreeMap::from([
+                    ("shard".into(), serde_json::json!(s)),
+                    ("version".into(), serde_json::json!(format!("v{s}"))),
+                    ("pad".into(), serde_json::json!("x".repeat(320))),
+                ]);
+                (key, vector, metadata)
+            })
+            .await;
+
+        let reversed_hints: Vec<GroupTargetHint> = (0..shard_count)
+            .map(|pos| GroupTargetHint {
+                position: pos,
+                route_distance: (shard_count - pos) as f64,
+                exact_lower_bound: None,
+                eligible: true,
+            })
+            .collect();
+        let query = vec![0.0_f32; 64];
+        let top_k = 3usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let hedge_flat = AtomicUsize::new(0);
+        let hedge_grouped = AtomicUsize::new(0);
+        let flat_ctx = ShardedExecutionContext::flat(top_k, false, deadline, &hedge_flat, None);
+        let grouped_ctx = ShardedExecutionContext {
+            mode: ShardedExecutionMode::Grouped { group_size: 2 },
+            top_k,
+            has_facets: false,
+            is_hybrid_pre_fusion: false,
+            scores_globally_comparable: true,
+            tie_dedup_safe: true,
+            deadline,
+            request_hedge_budget: &hedge_grouped,
+            shared_cutoff: None,
+        };
+
+        let mut flat_deferred = Vec::new();
+        let flat_out = execute_vector_snapshot_probe(
+            &engine,
+            snapshots.clone(),
+            None,
+            &query,
+            top_k,
+            None,
+            ReadConsistency::Strong,
+            None,
+            &flat_ctx,
+            &mut flat_deferred,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            flat_out.probe.payloads.first(),
+            Some(ShardHitPayload::Deferred { .. })
+        ));
+        let (flat_hits, flat_docs) = materialize_merged_winners(
+            &engine,
+            flat_out.probe.payloads,
+            &mut flat_deferred,
+            true,
+            deadline,
+        )
+        .await
+        .unwrap();
+
+        let mut grouped_deferred = Vec::new();
+        let grouped_out = execute_vector_snapshot_probe(
+            &engine,
+            snapshots,
+            Some(&reversed_hints),
+            &query,
+            top_k,
+            None,
+            ReadConsistency::Strong,
+            None,
+            &grouped_ctx,
+            &mut grouped_deferred,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            grouped_out.probe.payloads.first(),
+            Some(ShardHitPayload::Deferred { .. })
+        ));
+        assert_eq!(grouped_out.stats.groups_planned, 3);
+        assert_eq!(grouped_out.stats.groups_executed, 3);
+        assert!(grouped_out.stats.deferred_contexts_pruned_early > 0);
+        let (grouped_hits, grouped_docs) = materialize_merged_winners(
+            &engine,
+            grouped_out.probe.payloads,
+            &mut grouped_deferred,
+            true,
+            deadline,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(flat_hits[0].key, "shared-dup");
+        assert_eq!(grouped_hits.len(), flat_hits.len());
+        for (g, f) in grouped_hits.iter().zip(flat_hits.iter()) {
+            assert_eq!(g.key, f.key);
+            assert_eq!(g.distance.to_bits(), f.distance.to_bits());
+            assert_eq!(
+                grouped_docs.get(&g.key).map(|d| &d.document.metadata),
+                flat_docs.get(&f.key).map(|d| &d.document.metadata),
+                "metadata must match Flat winner even when route ordering is reversed"
+            );
+        }
+        assert_eq!(
+            grouped_docs
+                .get("shared-dup")
+                .and_then(|d| d.document.metadata.get("version")),
+            Some(&serde_json::json!("v0")),
+            "shard 0 must win equal-distance duplicate-key tie over shard 5"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_wide_rerank_plan_and_budget_parity_real_engine() {
+        let shard_count = 8usize;
+        let compact_rerank = 32usize;
+        let top_k = 3usize;
+        let (engine, principal, _record, shards, snapshots) = build_compact_sharded_engine(
+            "t-grouped-budget",
+            shard_count,
+            compact_rerank,
+            |s, row| {
+                let mut vector = vec![0.0_f32; 64];
+                // Near shards (0, 1) cluster tightly around the origin; farther shards
+                // sit significantly farther away so a shared GlobalApproxCutoff prunes them.
+                vector[0] = (s as f32) * 0.5 + (row as f32) * 0.01 + 0.05;
+                vector[1] = (row % 7) as f32 * 0.02;
+                let metadata = BTreeMap::from([
+                    ("shard".into(), serde_json::json!(s)),
+                    ("row".into(), serde_json::json!(row)),
+                ]);
+                (format!("s{s}-doc-{row:04}"), vector, metadata)
+            },
+        )
+        .await;
+
+        // Verify SharedRerankPlan uses total request target count rather than local group size.
+        let plan_full_unfiltered =
+            SharedRerankPlan::for_request(&engine, 8, top_k, false, None, false);
+        let plan_local_two = SharedRerankPlan::for_request(&engine, 2, top_k, false, None, false);
+        assert!(plan_full_unfiltered.is_coordinated());
+        assert_eq!(plan_full_unfiltered.global_rerank_budget(), Some(64));
+        assert_eq!(plan_full_unfiltered.per_shard_rerank(), Some(32));
+        assert!(plan_full_unfiltered.shared_cutoff().is_some());
+        assert!(
+            !plan_local_two.is_coordinated(),
+            "local group len 2 would mistakenly drop to uncoordinated path"
+        );
+        assert_eq!(plan_local_two.per_shard_rerank(), None);
+
+        let plan_full_filtered =
+            SharedRerankPlan::for_request(&engine, 8, top_k, true, None, false);
+        let plan_local_four_filtered =
+            SharedRerankPlan::for_request(&engine, 4, top_k, true, None, false);
+        // configured_rerank = Some(32), top_k = 3 -> (32 * 2 / target_len).max(3 * 2)
+        assert_eq!(plan_full_filtered.per_shard_rerank(), Some(8));
+        assert_eq!(plan_local_four_filtered.per_shard_rerank(), Some(16));
+
+        let query = vec![0.0_f32; 64];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let hedge_flat = AtomicUsize::new(0);
+        let hedge_g2 = AtomicUsize::new(0);
+        let hedge_g4 = AtomicUsize::new(0);
+        let hedge_live = AtomicUsize::new(0);
+
+        // 1. Flat baseline (8 shards).
+        let (coord0, uncoord0) = wave_event_counts(&engine);
+        let flat_collector = Arc::new(s3v_query::snapshot::QueryExplainCollector::new());
+        let mut flat_deferred = Vec::new();
+        let flat_out = s3v_query::snapshot::explain::scope(Arc::clone(&flat_collector), async {
+            let flat_ctx = ShardedExecutionContext::flat(top_k, false, deadline, &hedge_flat, None);
+            execute_vector_snapshot_probe(
+                &engine,
+                snapshots.clone(),
+                None,
+                &query,
+                top_k,
+                None,
+                ReadConsistency::Strong,
+                None,
+                &flat_ctx,
+                &mut flat_deferred,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        let (coord1, uncoord1) = wave_event_counts(&engine);
+        let flat_reranked = flat_collector.finish().observed.reranked_rows;
+        assert!(coord1 > coord0, "flat 8-shard query must coordinate");
+        assert_eq!(
+            uncoord1, uncoord0,
+            "flat 8-shard query must not scatter uncoordinated"
+        );
+        let (flat_hits, flat_docs) = materialize_merged_winners(
+            &engine,
+            flat_out.probe.payloads,
+            &mut flat_deferred,
+            true,
+            deadline,
+        )
+        .await
+        .unwrap();
+
+        // 2. Grouped with group_size = 2 (4 groups of 2, near-to-far).
+        let near_to_far_hints: Vec<GroupTargetHint> = (0..shard_count)
+            .map(|pos| GroupTargetHint {
+                position: pos,
+                route_distance: pos as f64,
+                exact_lower_bound: None,
+                eligible: true,
+            })
+            .collect();
+        let g2_collector = Arc::new(s3v_query::snapshot::QueryExplainCollector::new());
+        let mut g2_deferred = Vec::new();
+        let g2_out = s3v_query::snapshot::explain::scope(Arc::clone(&g2_collector), async {
+            let g2_ctx = ShardedExecutionContext {
+                mode: ShardedExecutionMode::Grouped { group_size: 2 },
+                top_k,
+                has_facets: false,
+                is_hybrid_pre_fusion: false,
+                scores_globally_comparable: true,
+                tie_dedup_safe: true,
+                deadline,
+                request_hedge_budget: &hedge_g2,
+                shared_cutoff: None,
+            };
+            execute_vector_snapshot_probe(
+                &engine,
+                snapshots.clone(),
+                Some(&near_to_far_hints),
+                &query,
+                top_k,
+                None,
+                ReadConsistency::Strong,
+                None,
+                &g2_ctx,
+                &mut g2_deferred,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        let (coord2, uncoord2) = wave_event_counts(&engine);
+        let g2_reranked = g2_collector.finish().observed.reranked_rows;
+        assert_eq!(g2_out.stats.groups_planned, 4);
+        assert_eq!(g2_out.stats.groups_executed, 4);
+        assert_eq!(
+            coord2 - coord1,
+            4,
+            "every group of 2 in an 8-shard request must run coordinated"
+        );
+        assert_eq!(
+            uncoord2, uncoord1,
+            "grouped 8/2 must never fall back to uncoordinated scatter"
+        );
+        assert!(
+            g2_reranked < (shard_count * compact_rerank) as u64,
+            "shared request-wide cutoff must prevent uncoordinated rerank multiplication (flat={flat_reranked}, g2={g2_reranked})"
+        );
+        let (g2_hits, g2_docs) = materialize_merged_winners(
+            &engine,
+            g2_out.probe.payloads,
+            &mut g2_deferred,
+            true,
+            deadline,
+        )
+        .await
+        .unwrap();
+
+        // 3. Grouped with group_size = 4 (2 groups of 4, near-to-far).
+        let g4_collector = Arc::new(s3v_query::snapshot::QueryExplainCollector::new());
+        let mut g4_deferred = Vec::new();
+        let g4_out = s3v_query::snapshot::explain::scope(Arc::clone(&g4_collector), async {
+            let g4_ctx = ShardedExecutionContext {
+                mode: ShardedExecutionMode::Grouped { group_size: 4 },
+                top_k,
+                has_facets: false,
+                is_hybrid_pre_fusion: false,
+                scores_globally_comparable: true,
+                tie_dedup_safe: true,
+                deadline,
+                request_hedge_budget: &hedge_g4,
+                shared_cutoff: None,
+            };
+            execute_vector_snapshot_probe(
+                &engine,
+                snapshots,
+                Some(&near_to_far_hints),
+                &query,
+                top_k,
+                None,
+                ReadConsistency::Strong,
+                None,
+                &g4_ctx,
+                &mut g4_deferred,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        let (coord3, uncoord3) = wave_event_counts(&engine);
+        let g4_reranked = g4_collector.finish().observed.reranked_rows;
+        assert_eq!(g4_out.stats.groups_planned, 2);
+        assert_eq!(g4_out.stats.groups_executed, 2);
+        assert_eq!(coord3 - coord2, 2);
+        assert_eq!(uncoord3, uncoord2);
+        assert!(
+            g4_reranked < (shard_count * compact_rerank) as u64,
+            "shared request-wide cutoff must prevent per-group budget multiplication (flat={flat_reranked}, g4={g4_reranked})"
+        );
+        let (g4_hits, g4_docs) = materialize_merged_winners(
+            &engine,
+            g4_out.probe.payloads,
+            &mut g4_deferred,
+            true,
+            deadline,
+        )
+        .await
+        .unwrap();
+
+        // 4. Live-shard entry point with group_size = 2 (4 groups of 2).
+        let mut live_deferred = Vec::new();
+        let mut live_stage = VectorReadStage::default();
+        let live_ctx = ShardedExecutionContext {
+            mode: ShardedExecutionMode::Grouped { group_size: 2 },
+            top_k,
+            has_facets: false,
+            is_hybrid_pre_fusion: false,
+            scores_globally_comparable: true,
+            tie_dedup_safe: true,
+            deadline,
+            request_hedge_budget: &hedge_live,
+            shared_cutoff: None,
+        };
+        let live_out = execute_vector_shard_probe(
+            &engine,
+            &principal,
+            &shards,
+            (0..shard_count).collect(),
+            Some(&near_to_far_hints),
+            &query,
+            top_k,
+            None,
+            None,
+            &live_ctx,
+            &mut live_deferred,
+            &mut live_stage,
+        )
+        .await
+        .unwrap();
+        let (coord4, uncoord4) = wave_event_counts(&engine);
+        assert_eq!(coord4 - coord3, 4);
+        assert_eq!(uncoord4, uncoord3);
+        let (live_hits, live_docs) = materialize_merged_winners(
+            &engine,
+            live_out.probe.payloads,
+            &mut live_deferred,
+            true,
+            deadline,
+        )
+        .await
+        .unwrap();
+
+        for (label, hits, docs) in [
+            ("grouped_2", &g2_hits, &g2_docs),
+            ("grouped_4", &g4_hits, &g4_docs),
+            ("live_grouped_2", &live_hits, &live_docs),
+        ] {
+            assert_eq!(hits.len(), flat_hits.len(), "{label} hit count mismatch");
+            for (g, f) in hits.iter().zip(flat_hits.iter()) {
+                assert_eq!(g.key, f.key, "{label} key mismatch");
+                assert_eq!(
+                    g.distance.to_bits(),
+                    f.distance.to_bits(),
+                    "{label} distance mismatch"
+                );
+                assert_eq!(
+                    docs.get(&g.key).map(|d| &d.document.metadata),
+                    flat_docs.get(&f.key).map(|d| &d.document.metadata),
+                    "{label} metadata mismatch"
+                );
+            }
+        }
     }
 }

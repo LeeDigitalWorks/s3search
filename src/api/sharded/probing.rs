@@ -67,9 +67,18 @@ impl ShardHitPayload {
     }
 }
 
+/// Stable origin order carried through local and root merges so equal-`(key, distance)`
+/// duplicate-key ties always match the original un-reordered target list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct PayloadOrdinal {
+    pub(super) orig_ordinal: usize,
+    pub(super) local_ordinal: usize,
+}
+
 #[derive(Default)]
 pub(super) struct VectorProbeOutcome {
     pub(super) payloads: Vec<ShardHitPayload>,
+    pub(super) payload_ordinals: Vec<PayloadOrdinal>,
     pub(super) scanned: u64,
     pub(super) effective_raw_hits: usize,
     pub(super) probed_shards: usize,
@@ -83,11 +92,13 @@ pub(super) fn outcome_hit_len(outcome: &EngineVectorOutcome) -> usize {
     }
 }
 
-fn push_engine_outcome_payloads(
+fn push_engine_outcome_payloads_with_ordinal(
     shard_id: &IndexId,
     outcome: EngineVectorOutcome,
     owner_map: Option<&ShardOwnershipMap<'_>>,
+    orig_ordinal: usize,
     payloads: &mut Vec<ShardHitPayload>,
+    mut payload_ordinals: Option<&mut Vec<PayloadOrdinal>>,
     deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
 ) -> u64 {
     match outcome {
@@ -96,7 +107,15 @@ fn push_engine_outcome_payloads(
                 result.hits.retain(|hit| map.owns_key(shard_id, &hit.key));
             }
             let count = result.hits.len() as u64;
-            payloads.extend(result.hits.into_iter().map(ShardHitPayload::HitsOnly));
+            for (local_ordinal, hit) in result.hits.into_iter().enumerate() {
+                payloads.push(ShardHitPayload::HitsOnly(hit));
+                if let Some(ords) = payload_ordinals.as_deref_mut() {
+                    ords.push(PayloadOrdinal {
+                        orig_ordinal,
+                        local_ordinal,
+                    });
+                }
+            }
             count
         }
         EngineVectorOutcome::Materialized {
@@ -107,13 +126,19 @@ fn push_engine_outcome_payloads(
                 result.hits.retain(|hit| map.owns_key(shard_id, &hit.key));
             }
             let count = result.hits.len() as u64;
-            for hit in result.hits {
+            for (local_ordinal, hit) in result.hits.into_iter().enumerate() {
                 let doc = records.get(&hit.key).cloned().map(Arc::new);
                 payloads.push(ShardHitPayload::Materialized {
                     hit,
                     shard_id: shard_id.clone(),
                     doc,
                 });
+                if let Some(ords) = payload_ordinals.as_deref_mut() {
+                    ords.push(PayloadOrdinal {
+                        orig_ordinal,
+                        local_ordinal,
+                    });
+                }
             }
             count
         }
@@ -137,26 +162,38 @@ fn push_engine_outcome_payloads(
                 snapshot,
                 view,
             }));
-            payloads.extend(
-                hits.into_iter()
-                    .map(|rhit| ShardHitPayload::Deferred { rhit, shard_slot }),
-            );
+            for (local_ordinal, rhit) in hits.into_iter().enumerate() {
+                payloads.push(ShardHitPayload::Deferred { rhit, shard_slot });
+                if let Some(ords) = payload_ordinals.as_deref_mut() {
+                    ords.push(PayloadOrdinal {
+                        orig_ordinal,
+                        local_ordinal,
+                    });
+                }
+            }
             count
         }
     }
 }
 
-pub(super) fn merge_sharded_hit_payloads(
+pub(super) fn merge_sharded_hit_payloads_with_ordinals(
     payloads: Vec<ShardHitPayload>,
+    ordinals: Vec<PayloadOrdinal>,
     top_k: usize,
-) -> Vec<ShardHitPayload> {
+) -> (Vec<ShardHitPayload>, Vec<PayloadOrdinal>) {
     if top_k == 0 || payloads.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
-    let mut tagged: Vec<(ShardHitPayload, usize)> = payloads
+    let mut tagged: Vec<(ShardHitPayload, PayloadOrdinal)> = payloads
         .into_iter()
         .enumerate()
-        .map(|(idx, payload)| (payload, idx))
+        .map(|(idx, payload)| {
+            let ord = ordinals.get(idx).copied().unwrap_or(PayloadOrdinal {
+                orig_ordinal: idx,
+                local_ordinal: 0,
+            });
+            (payload, ord)
+        })
         .collect();
     tagged.sort_unstable_by(|a, b| {
         let ha = a.0.search_hit();
@@ -176,7 +213,14 @@ pub(super) fn merge_sharded_hit_payloads(
     tagged.sort_unstable_by(|a, b| {
         s3v_query::compare_search_hits(a.0.search_hit(), b.0.search_hit())
     });
-    tagged.into_iter().map(|(payload, _)| payload).collect()
+    tagged.into_iter().unzip()
+}
+
+pub(super) fn merge_sharded_hit_payloads(
+    payloads: Vec<ShardHitPayload>,
+    top_k: usize,
+) -> Vec<ShardHitPayload> {
+    merge_sharded_hit_payloads_with_ordinals(payloads, Vec::new(), top_k).0
 }
 
 pub(super) fn prune_unreferenced_deferred_contexts_from(
@@ -246,6 +290,56 @@ pub(super) fn prune_unreferenced_deferred_contexts(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn fold_and_prune_wave_with_ordinals(
+    wave_outcomes: impl IntoIterator<
+        Item = (
+            usize,
+            IndexId,
+            EngineVectorOutcome,
+            Option<VectorReadStage>,
+            usize,
+        ),
+    >,
+    owner_map: Option<&ShardOwnershipMap<'_>>,
+    merged_payloads: &mut Vec<ShardHitPayload>,
+    mut payload_ordinals: Option<&mut Vec<PayloadOrdinal>>,
+    deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
+    scanned: &mut u64,
+    effective_raw_hits: &mut usize,
+    mut stage: Option<&mut VectorReadStage>,
+    top_k: usize,
+    base_deferred_len: usize,
+) -> usize {
+    for (orig_ordinal, shard_id, outcome, local_stage, effective_hits) in wave_outcomes {
+        if let (Some(dst), Some(src)) = (stage.as_deref_mut(), local_stage) {
+            *dst = src;
+        }
+        *scanned = scanned.saturating_add(push_engine_outcome_payloads_with_ordinal(
+            &shard_id,
+            outcome,
+            owner_map,
+            orig_ordinal,
+            merged_payloads,
+            payload_ordinals.as_deref_mut(),
+            deferred_contexts,
+        ));
+        *effective_raw_hits = effective_raw_hits.saturating_add(effective_hits);
+    }
+    let current = std::mem::take(merged_payloads);
+    if let Some(ords) = payload_ordinals {
+        let current_ords = std::mem::take(ords);
+        let (next_payloads, next_ords) =
+            merge_sharded_hit_payloads_with_ordinals(current, current_ords, top_k);
+        *merged_payloads = next_payloads;
+        *ords = next_ords;
+    } else {
+        *merged_payloads = merge_sharded_hit_payloads(current, top_k);
+    }
+    prune_unreferenced_deferred_contexts_from(deferred_contexts, merged_payloads, base_deferred_len)
+}
+
+#[cfg(feature = "lexical-search")]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn fold_and_prune_wave(
     wave_outcomes: impl IntoIterator<
         Item = (IndexId, EngineVectorOutcome, Option<VectorReadStage>, usize),
@@ -255,26 +349,24 @@ pub(super) fn fold_and_prune_wave(
     deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
     scanned: &mut u64,
     effective_raw_hits: &mut usize,
-    mut stage: Option<&mut VectorReadStage>,
+    stage: Option<&mut VectorReadStage>,
     top_k: usize,
     base_deferred_len: usize,
 ) -> usize {
-    for (shard_id, outcome, local_stage, effective_hits) in wave_outcomes {
-        if let (Some(dst), Some(src)) = (stage.as_deref_mut(), local_stage) {
-            *dst = src;
-        }
-        *scanned = scanned.saturating_add(push_engine_outcome_payloads(
-            &shard_id,
-            outcome,
-            owner_map,
-            merged_payloads,
-            deferred_contexts,
-        ));
-        *effective_raw_hits = effective_raw_hits.saturating_add(effective_hits);
-    }
-    let current = std::mem::take(merged_payloads);
-    *merged_payloads = merge_sharded_hit_payloads(current, top_k);
-    prune_unreferenced_deferred_contexts_from(deferred_contexts, merged_payloads, base_deferred_len)
+    fold_and_prune_wave_with_ordinals(
+        wave_outcomes
+            .into_iter()
+            .map(|(id, out, st, hits)| (0usize, id, out, st, hits)),
+        owner_map,
+        merged_payloads,
+        None,
+        deferred_contexts,
+        scanned,
+        effective_raw_hits,
+        stage,
+        top_k,
+        base_deferred_len,
+    )
 }
 
 type WaveShardResult = (
@@ -302,14 +394,15 @@ pub(super) fn is_wave_overlap_healthy(pressure: crate::api::wave_policy::WavePre
     ws_healthy && !crate::api::wave_policy::is_hydration_pressured(pressure)
 }
 
+type CoordinatedWaveFuture<'a> =
+    futures::future::BoxFuture<'a, Result<(usize, usize, WaveShardResult)>>;
+
 fn spawn_coordinated_wave<'a, T, F>(
     wave_id: usize,
-    chunk: Vec<T>,
+    chunk: Vec<(usize, T)>,
     plan: &GlobalRerankPlan,
     filtered: bool,
-    futs: &mut futures::stream::FuturesUnordered<
-        futures::future::BoxFuture<'a, Result<(usize, WaveShardResult)>>,
-    >,
+    futs: &mut futures::stream::FuturesUnordered<CoordinatedWaveFuture<'a>>,
     run_shard: &F,
 ) -> WaveTracker
 where
@@ -324,13 +417,13 @@ where
 {
     let total_shards = chunk.len();
     let coordinator = plan.coordinator(total_shards, filtered);
-    for (slot, item) in chunk.into_iter().enumerate() {
+    for (slot, (target_idx, item)) in chunk.into_iter().enumerate() {
         let coord = Arc::clone(&coordinator);
         let shard_fut = run_shard(slot, item, coord);
         futs.push(
             async move {
                 let res = shard_fut.await?;
-                Ok::<_, Error>((wave_id, res))
+                Ok::<_, Error>((wave_id, target_idx, res))
             }
             .boxed(),
         );
@@ -428,7 +521,9 @@ where
         filtered,
         enforces_per_shard_ops,
         None,
+        None,
         payloads,
+        None,
         deferred_contexts,
         scanned,
         effective_raw_hits,
@@ -448,7 +543,9 @@ async fn run_coordinated_waves_with_owner<'a, T, F>(
     filtered: bool,
     enforces_per_shard_ops: bool,
     owner_map: Option<&ShardOwnershipMap<'_>>,
+    orig_ordinals: Option<&[usize]>,
     payloads: &mut Vec<ShardHitPayload>,
+    mut payload_ordinals: Option<&mut Vec<PayloadOrdinal>>,
     deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
     scanned: &mut u64,
     effective_raw_hits: &mut usize,
@@ -474,10 +571,9 @@ where
     );
     let overlap_enabled = engine.bounded_wave_overlap_enabled() && plan.chunk_width > 1;
     let max_stragglers = (plan.chunk_width / 4).max(1);
-    let mut iter = targets.into_iter();
-    let mut active_futs: futures::stream::FuturesUnordered<
-        futures::future::BoxFuture<'a, Result<(usize, WaveShardResult)>>,
-    > = futures::stream::FuturesUnordered::new();
+    let mut iter = targets.into_iter().enumerate();
+    let mut active_futs: futures::stream::FuturesUnordered<CoordinatedWaveFuture<'a>> =
+        futures::stream::FuturesUnordered::new();
     let mut waves: BTreeMap<usize, WaveTracker> = BTreeMap::new();
     let mut next_wave_id = 0usize;
 
@@ -488,7 +584,7 @@ where
                 break;
             }
             let width = admission.admitted_width(iter.len(), engine.wave_pressure());
-            let chunk: Vec<T> = iter.by_ref().take(width).collect();
+            let chunk: Vec<(usize, T)> = iter.by_ref().take(width).collect();
             let wave_id = next_wave_id;
             next_wave_id += 1;
             let tracker = spawn_coordinated_wave(
@@ -528,7 +624,7 @@ where
                         for _ in 0..avail {
                             engine.metrics().observe_sharded_work_steal();
                         }
-                        let chunk: Vec<T> = iter.by_ref().take(avail).collect();
+                        let chunk: Vec<(usize, T)> = iter.by_ref().take(avail).collect();
                         let wave_id = next_wave_id;
                         next_wave_id += 1;
                         let tracker = spawn_coordinated_wave(
@@ -580,11 +676,15 @@ where
         let Some(res) = completed else {
             continue;
         };
-        let (wave_id, (shard_id, outcome, local_stage, effective_hits, elapsed)) = res?;
-        let pruned = fold_and_prune_wave(
-            std::iter::once((shard_id, outcome, local_stage, effective_hits)),
+        let (wave_id, target_idx, (shard_id, outcome, local_stage, effective_hits, elapsed)) = res?;
+        let orig_ordinal = orig_ordinals
+            .and_then(|ords| ords.get(target_idx).copied())
+            .unwrap_or(target_idx);
+        let pruned = fold_and_prune_wave_with_ordinals(
+            std::iter::once((orig_ordinal, shard_id, outcome, local_stage, effective_hits)),
             owner_map,
             payloads,
+            payload_ordinals.as_deref_mut(),
             deferred_contexts,
             scanned,
             effective_raw_hits,
@@ -782,6 +882,78 @@ impl Drop for StageBPageStatsGuard<'_> {
     }
 }
 
+/// Precomputed request-wide coordination and rerank budget decision shared across
+/// groups so group partitioning preserves coordinator selection, per-shard gather
+/// limits, and a single `GlobalApproxCutoff` instance.
+pub(super) struct SharedRerankPlan {
+    plan: Option<Arc<GlobalRerankPlan>>,
+    per_shard_rerank: Option<usize>,
+}
+
+impl SharedRerankPlan {
+    pub(super) fn for_request(
+        engine: &Engine,
+        request_target_len: usize,
+        top_k: usize,
+        filtered: bool,
+        shared_cutoff: Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
+        isolate_wave_cutoff: bool,
+    ) -> Self {
+        let should_coordinate = RerankBudgetPlan::should_coordinate(
+            request_target_len,
+            filtered,
+            shared_cutoff.is_some(),
+        );
+        if should_coordinate {
+            let mut plan = GlobalRerankPlan::new_with_shared_cutoff(
+                engine,
+                request_target_len,
+                top_k,
+                filtered,
+                shared_cutoff,
+            );
+            if isolate_wave_cutoff {
+                plan = plan.with_isolated_wave_cutoff(true);
+            }
+            let per_shard_rerank = plan.per_shard_rerank_override(request_target_len);
+            Self {
+                plan: Some(Arc::new(plan)),
+                per_shard_rerank,
+            }
+        } else {
+            let per_shard_rerank = RerankBudgetPlan::uncoordinated_per_shard_rerank(
+                engine.compact_rerank(),
+                request_target_len,
+                top_k,
+            );
+            Self {
+                plan: None,
+                per_shard_rerank,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_coordinated(&self) -> bool {
+        self.plan.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn global_rerank_budget(&self) -> Option<usize> {
+        self.plan.as_ref().map(|p| p.global_rerank_budget)
+    }
+
+    #[cfg(test)]
+    pub(super) fn per_shard_rerank(&self) -> Option<usize> {
+        self.per_shard_rerank
+    }
+
+    #[cfg(test)]
+    pub(super) fn shared_cutoff(&self) -> Option<&Arc<s3v_query::snapshot::GlobalApproxCutoff>> {
+        self.plan.as_ref().and_then(|p| p.shared_cutoff())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn probe_vector_shards(
     engine: &Engine,
@@ -797,32 +969,81 @@ pub(super) async fn probe_vector_shards(
     stage: &mut VectorReadStage,
     shared_cutoff: Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
 ) -> Result<VectorProbeOutcome> {
+    probe_vector_shards_with_plan(
+        engine,
+        principal,
+        shards,
+        indices,
+        None,
+        vector,
+        top_k,
+        filter,
+        deadline,
+        owner_map,
+        deferred_contexts,
+        stage,
+        shared_cutoff,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn probe_vector_shards_with_plan(
+    engine: &Engine,
+    principal: &Principal,
+    shards: &[IndexId],
+    indices: &[usize],
+    orig_ordinals: Option<&[usize]>,
+    vector: &[f32],
+    top_k: usize,
+    filter: Option<&Filter>,
+    deadline: tokio::time::Instant,
+    owner_map: Option<&ShardOwnershipMap<'_>>,
+    deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
+    stage: &mut VectorReadStage,
+    shared_cutoff: Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
+    shared_plan: Option<&SharedRerankPlan>,
+) -> Result<VectorProbeOutcome> {
+    let target_ordinals: Vec<usize> = (0..indices.len())
+        .map(|i| orig_ordinals.and_then(|o| o.get(i).copied()).unwrap_or(i))
+        .collect();
     let targets: Vec<IndexId> = indices.iter().map(|&idx| shards[idx].clone()).collect();
     let target_len = targets.len();
     let op_fanout = shard_engine_op_fanout(engine);
     let fanout = op_fanout.min(shard_cpu_fanout(engine));
     let base_deferred_len = deferred_contexts.len();
     let mut payloads = Vec::new();
+    let mut payload_ordinals = Vec::new();
     let mut scanned = 0u64;
     let mut effective_raw_hits = 0usize;
     let filtered = filter.is_some();
-    if RerankBudgetPlan::should_coordinate(target_len, filtered, shared_cutoff.is_some()) {
-        let plan = GlobalRerankPlan::new_with_shared_cutoff(
-            engine,
-            target_len,
-            top_k,
-            filtered,
-            shared_cutoff,
-        );
-        let per_shard_override = plan.per_shard_rerank_override(target_len);
+    let owned_plan;
+    let (global_plan, per_shard_rerank) = match shared_plan {
+        Some(shared) => (shared.plan.as_deref(), shared.per_shard_rerank),
+        None => {
+            owned_plan = SharedRerankPlan::for_request(
+                engine,
+                target_len,
+                top_k,
+                filtered,
+                shared_cutoff,
+                false,
+            );
+            (owned_plan.plan.as_deref(), owned_plan.per_shard_rerank)
+        }
+    };
+    if let Some(plan) = global_plan {
         run_coordinated_waves_with_owner(
             engine,
             targets,
-            &plan,
+            plan,
             filtered,
             true,
             owner_map,
+            Some(&target_ordinals),
             &mut payloads,
+            Some(&mut payload_ordinals),
             deferred_contexts,
             &mut scanned,
             &mut effective_raw_hits,
@@ -852,7 +1073,7 @@ pub(super) async fn probe_vector_shards(
                         query_fut,
                     );
                     let outcome = s3v_query::snapshot::with_shard_key_ownership(owner, async {
-                        match per_shard_override {
+                        match per_shard_rerank {
                             Some(rerank) => {
                                 s3v_query::snapshot::with_compact_rerank_override(rerank, coord_fut)
                                     .await
@@ -876,11 +1097,6 @@ pub(super) async fn probe_vector_shards(
         )
         .await?;
     } else {
-        let per_shard_rerank = RerankBudgetPlan::uncoordinated_per_shard_rerank(
-            engine.compact_rerank(),
-            targets.len(),
-            top_k,
-        );
         let results = run_work_stealing_fanout(engine, targets, fanout, |_, shard_id| {
             let owner = owner_map.and_then(|m| m.ownership_for_shard(&shard_id));
             async move {
@@ -927,12 +1143,14 @@ pub(super) async fn probe_vector_shards(
         engine
             .metrics()
             .observe_sharded_wave(false, results.len(), slowest_shard, None, false);
-        let pruned = fold_and_prune_wave(
+        let pruned = fold_and_prune_wave_with_ordinals(
             results
                 .into_iter()
-                .map(|(id, out, st, hits, _)| (id, out, st, hits)),
+                .enumerate()
+                .map(|(i, (id, out, st, hits, _))| (target_ordinals[i], id, out, st, hits)),
             owner_map,
             &mut payloads,
+            Some(&mut payload_ordinals),
             deferred_contexts,
             &mut scanned,
             &mut effective_raw_hits,
@@ -944,6 +1162,7 @@ pub(super) async fn probe_vector_shards(
     }
     Ok(VectorProbeOutcome {
         payloads,
+        payload_ordinals,
         scanned,
         effective_raw_hits,
         probed_shards: target_len,
@@ -1013,6 +1232,10 @@ async fn query_snapshot_once(
 
 fn is_retryable_hedge_error(err: &Error) -> bool {
     matches!(err, Error::Dependency(_) | Error::Capacity(_))
+}
+
+pub(super) fn has_active_hedge_policy(engine: &Engine, consistency: ReadConsistency) -> bool {
+    active_hedge_policy(engine, consistency).is_some()
 }
 
 fn active_hedge_policy(
@@ -1339,11 +1562,53 @@ pub(super) async fn probe_vector_snapshots_with_owner(
     request_hedge_budget: &std::sync::atomic::AtomicUsize,
     shared_cutoff: Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
 ) -> Result<VectorProbeOutcome> {
-    let targets: Vec<(IndexId, Snapshot)> = if let Some(active_filter) = filter {
+    probe_vector_snapshots_with_owner_and_plan(
+        engine,
+        targets,
+        None,
+        vector,
+        top_k,
+        filter,
+        consistency,
+        deadline,
+        owner_map,
+        deferred_contexts,
+        request_hedge_budget,
+        shared_cutoff,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn probe_vector_snapshots_with_owner_and_plan(
+    engine: &Engine,
+    targets: Vec<(IndexId, Snapshot)>,
+    orig_ordinals: Option<&[usize]>,
+    vector: &[f32],
+    top_k: usize,
+    filter: Option<&Filter>,
+    consistency: ReadConsistency,
+    deadline: tokio::time::Instant,
+    owner_map: Option<&ShardOwnershipMap<'_>>,
+    deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
+    request_hedge_budget: &std::sync::atomic::AtomicUsize,
+    shared_cutoff: Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
+    shared_plan: Option<&SharedRerankPlan>,
+) -> Result<VectorProbeOutcome> {
+    let indexed_targets: Vec<(usize, IndexId, Snapshot)> = targets
+        .into_iter()
+        .enumerate()
+        .map(|(i, (shard_id, cut))| {
+            let ord = orig_ordinals.and_then(|o| o.get(i).copied()).unwrap_or(i);
+            (ord, shard_id, cut)
+        })
+        .collect();
+    let indexed_targets: Vec<(usize, IndexId, Snapshot)> = if let Some(active_filter) = filter {
         let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
-        targets
+        indexed_targets
             .into_iter()
-            .filter(|(shard_id, cut)| {
+            .filter(|(_, shard_id, cut)| {
                 !engine.shard_filter_definitely_empty_on_snapshot_compiled(
                     shard_id,
                     cut,
@@ -1353,8 +1618,14 @@ pub(super) async fn probe_vector_snapshots_with_owner(
             })
             .collect()
     } else {
-        targets
+        indexed_targets
     };
+    let mut surviving_ordinals = Vec::with_capacity(indexed_targets.len());
+    let mut targets = Vec::with_capacity(indexed_targets.len());
+    for (ord, shard_id, cut) in indexed_targets {
+        surviving_ordinals.push(ord);
+        targets.push((shard_id, cut));
+    }
     let target_len = targets.len();
     if target_len == 0 {
         return Ok(VectorProbeOutcome::default());
@@ -1373,30 +1644,38 @@ pub(super) async fn probe_vector_snapshots_with_owner(
     let fanout = shard_cpu_fanout(engine);
     let base_deferred_len = deferred_contexts.len();
     let mut payloads = Vec::new();
+    let mut payload_ordinals = Vec::new();
     let mut scanned_vectors = 0u64;
     let mut effective_raw_hits = 0usize;
     let filtered = filter.is_some();
-    if RerankBudgetPlan::should_coordinate(target_len, filtered, shared_cutoff.is_some()) {
-        let plan = GlobalRerankPlan::new_with_shared_cutoff(
-            engine,
-            target_len,
-            top_k,
-            filtered,
-            shared_cutoff,
-        )
-        .with_isolated_wave_cutoff(hedge_policy.is_some());
-        let per_shard_override = plan.per_shard_rerank_override(target_len);
-        let plan_ref = &plan;
+    let owned_plan;
+    let (global_plan, per_shard_rerank) = match shared_plan {
+        Some(shared) => (shared.plan.as_deref(), shared.per_shard_rerank),
+        None => {
+            owned_plan = SharedRerankPlan::for_request(
+                engine,
+                target_len,
+                top_k,
+                filtered,
+                shared_cutoff,
+                hedge_policy.is_some(),
+            );
+            (owned_plan.plan.as_deref(), owned_plan.per_shard_rerank)
+        }
+    };
+    if let Some(plan) = global_plan {
         let hedge_ref = hedge_policy;
         let budget_ref = request_hedge_budget;
         run_coordinated_waves_with_owner(
             engine,
             targets,
-            &plan,
+            plan,
             filtered,
             false,
             owner_map,
+            Some(&surviving_ordinals),
             &mut payloads,
+            Some(&mut payload_ordinals),
             deferred_contexts,
             &mut scanned_vectors,
             &mut effective_raw_hits,
@@ -1420,9 +1699,9 @@ pub(super) async fn probe_vector_snapshots_with_owner(
                         top_k,
                         filter,
                         deadline,
-                        per_shard_override,
+                        per_shard_rerank,
                         Some((slot, coordinator)),
-                        Some((plan_ref, filtered)),
+                        Some((plan, filtered)),
                         hedge_ref,
                         budget_ref,
                     ),
@@ -1437,11 +1716,6 @@ pub(super) async fn probe_vector_snapshots_with_owner(
         )
         .await?;
     } else {
-        let per_shard_rerank = RerankBudgetPlan::uncoordinated_per_shard_rerank(
-            engine.compact_rerank(),
-            target_len,
-            top_k,
-        );
         let hedge_ref = hedge_policy;
         let budget_ref = request_hedge_budget;
         let results = run_work_stealing_fanout(engine, targets, fanout, |slot, (shard_id, cut)| {
@@ -1483,12 +1757,14 @@ pub(super) async fn probe_vector_snapshots_with_owner(
         engine
             .metrics()
             .observe_sharded_wave(false, results.len(), slowest_shard, None, false);
-        let pruned = fold_and_prune_wave(
+        let pruned = fold_and_prune_wave_with_ordinals(
             results
                 .into_iter()
-                .map(|(id, out, st, hits, _)| (id, out, st, hits)),
+                .enumerate()
+                .map(|(i, (id, out, st, hits, _))| (surviving_ordinals[i], id, out, st, hits)),
             owner_map,
             &mut payloads,
+            Some(&mut payload_ordinals),
             deferred_contexts,
             &mut scanned_vectors,
             &mut effective_raw_hits,
@@ -1505,6 +1781,7 @@ pub(super) async fn probe_vector_snapshots_with_owner(
     }
     Ok(VectorProbeOutcome {
         payloads,
+        payload_ordinals,
         scanned: scanned_vectors,
         effective_raw_hits,
         probed_shards: target_len,
