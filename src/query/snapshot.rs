@@ -608,6 +608,11 @@ impl SnapshotCache {
         self.inner.non_evictable_pool_usage()
     }
 
+    #[inline]
+    pub(crate) fn cold_hydration_pressure(&self) -> s3v_query::snapshot::ColdHydrationPressure {
+        self.inner.cold_hydration_pressure()
+    }
+
     pub(crate) fn resident_inventory(&self) -> Vec<snapshot::ResidentCacheEntry> {
         self.inner.resident_inventory()
     }

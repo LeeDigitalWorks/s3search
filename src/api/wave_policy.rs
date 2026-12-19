@@ -16,7 +16,8 @@ const HYSTERESIS_RECOVERY_STREAK: u8 = 2;
 ///
 /// `pool_used_bytes` / `pool_limit_bytes` measure **non-evictable** cache overhead (evicted entries
 /// still pinned by active caller handles against the non-evictable headroom budget), never
-/// evictable warm LRU residency.
+/// evictable warm LRU residency. `hydration` tracks `ColdHydrationBudget` permit, byte, and waiter
+/// saturation so parallel waves back off before cold-hydration timeouts trigger.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WavePressure {
     pub operation_headroom: usize,
@@ -27,6 +28,7 @@ pub(crate) struct WavePressure {
     pub pool_limit_bytes: usize,
     pub workspace_headroom_bytes: usize,
     pub workspace_limit_bytes: usize,
+    pub hydration: s3v_query::snapshot::ColdHydrationPressure,
     pub queue_delay: Duration,
 }
 
@@ -56,18 +58,22 @@ impl WaveAdmission {
         }
     }
 
-    /// Computes the next shard probe wave width in `1..=remaining.min(configured_max)`,
-    /// or `0` when `remaining == 0`.
-    pub(crate) fn admitted_width(&mut self, remaining: usize, pressure: WavePressure) -> usize {
-        if remaining == 0 {
-            return 0;
-        }
-        let max_width = remaining.min(self.configured_max).max(1);
-        let permit_and_mem_target = self.pressure_target(max_width, pressure);
+    /// Records queue, memory, or hydration congestion observed outside a dispatch call
+    /// (for example, when bounded wave overlap is rejected) without advancing recovery streaks
+    /// or mutating `previous_width`.
+    pub(crate) fn observe_congestion(&mut self, pressure: WavePressure) {
+        let permit_and_mem_target = self.pressure_target(self.configured_max.max(1), pressure);
+        let _ = self.apply_congestion_backoff(pressure, permit_and_mem_target);
+    }
 
+    fn apply_congestion_backoff(
+        &mut self,
+        pressure: WavePressure,
+        permit_and_mem_target: usize,
+    ) -> bool {
         let queue_congested = pressure.queue_delay > QUEUE_DELAY_DEADBAND;
-        let mem_congested = is_memory_pressured(pressure);
-        if queue_congested || mem_congested {
+        let resource_congested = is_memory_pressured(pressure) || is_hydration_pressured(pressure);
+        if queue_congested || resource_congested {
             self.in_aimd_backoff = true;
             self.healthy_streak = 0;
             if queue_congested {
@@ -79,13 +85,30 @@ impl WaveAdmission {
                     .max(1) as usize;
                 self.aimd_cap = halved.min(scaled).max(1);
             }
-            if mem_congested {
+            if resource_congested {
                 self.aimd_cap = self.aimd_cap.min(permit_and_mem_target).max(1);
             }
+            return true;
+        }
+        false
+    }
+
+    /// Computes the next shard probe wave width in `1..=remaining.min(configured_max)`,
+    /// or `0` when `remaining == 0`.
+    pub(crate) fn admitted_width(&mut self, remaining: usize, pressure: WavePressure) -> usize {
+        if remaining == 0 {
+            return 0;
+        }
+        let max_width = remaining.min(self.configured_max).max(1);
+        let permit_and_mem_target = self.pressure_target(max_width, pressure);
+
+        if self.apply_congestion_backoff(pressure, permit_and_mem_target) {
+            // Backoff already applied above.
         } else if self.in_aimd_backoff {
             let queue_recovered = pressure.queue_delay <= QUEUE_DELAY_HYSTERESIS_CLEAR;
-            let mem_recovered = is_memory_recovered(pressure);
-            if queue_recovered && mem_recovered {
+            let resource_recovered =
+                is_memory_recovered(pressure) && is_hydration_recovered(pressure);
+            if queue_recovered && resource_recovered {
                 self.healthy_streak = self.healthy_streak.saturating_add(1);
                 if self.healthy_streak >= HYSTERESIS_RECOVERY_STREAK {
                     let step = (self.configured_max / 8).max(1);
@@ -124,8 +147,11 @@ impl WaveAdmission {
                 pressure.cpu_headroom
             };
             // Preserve a bounded CPU floor on unpressured shared-snapshot reads while keeping
-            // strict per-shard op mode and memory-pressured paths clamped to available headroom.
-            let floor = if !self.enforces_per_shard_ops && !is_memory_pressured(pressure) {
+            // strict per-shard op mode and memory/hydration-pressured paths clamped to headroom.
+            let floor = if !self.enforces_per_shard_ops
+                && !is_memory_pressured(pressure)
+                && !is_hydration_pressured(pressure)
+            {
                 (self.configured_max / 4).max(1)
             } else {
                 1
@@ -151,44 +177,168 @@ impl WaveAdmission {
             target = target.min(op_ceiling);
         }
 
-        temper_by_memory_pressure(target, pressure, self.filtered).clamp(1, max_width)
+        temper_by_resource_pressure(target, pressure, self.filtered).clamp(1, max_width)
     }
 }
 
-fn temper_by_memory_pressure(target: usize, pressure: WavePressure, filtered: bool) -> usize {
+#[inline]
+fn is_headroom_below_pct(headroom: usize, limit: usize, pct: usize) -> bool {
+    limit > 0
+        && (headroom.min(limit) as u128).saturating_mul(100)
+            < (limit as u128).saturating_mul(pct as u128)
+}
+
+#[inline]
+fn is_used_at_least_pct(used: usize, limit: usize, pct: usize) -> bool {
+    limit > 0 && (used as u128).saturating_mul(100) >= (limit as u128).saturating_mul(pct as u128)
+}
+
+#[inline]
+fn is_used_above_pct(used: usize, limit: usize, pct: usize) -> bool {
+    limit > 0 && (used as u128).saturating_mul(100) > (limit as u128).saturating_mul(pct as u128)
+}
+
+#[inline]
+fn temper_headroom_cap(
+    capped: usize,
+    target: usize,
+    half_cap: usize,
+    headroom: usize,
+    limit: usize,
+    factor_num: u128,
+) -> usize {
+    let limit_u = limit as u128;
+    let headroom_u = headroom.min(limit) as u128;
+    let scaled = ((target as u128)
+        .saturating_mul(headroom_u)
+        .saturating_mul(factor_num)
+        / limit_u) as usize;
+    capped.min(scaled.max(1).min(half_cap))
+}
+
+#[inline]
+fn is_hydration_exhausted(h: s3v_query::snapshot::ColdHydrationPressure) -> bool {
+    h.active_waiters > 0
+        || (h.leader_limit > 0 && h.leader_headroom == 0)
+        || (h.metadata_limit > 0 && h.metadata_headroom == 0)
+        || (h.non_metadata_bytes_limit > 0
+            && h.non_metadata_bytes_used >= h.non_metadata_bytes_limit)
+        || (h.total_bytes_limit > 0 && h.total_bytes_used >= h.total_bytes_limit)
+}
+
+/// Applies memory and cold-hydration pressure caps to a target wave width.
+///
+/// Metadata-reserve exhaustion is intentionally treated conservatively (clamping to width 1)
+/// so isolated cold-hydration qualification measures the full saturation signal before deciding
+/// whether metadata-only contention needs softer tempering for warm workloads.
+fn temper_by_resource_pressure(target: usize, pressure: WavePressure, filtered: bool) -> usize {
+    let h = pressure.hydration;
+    if is_hydration_exhausted(h) {
+        return 1;
+    }
+
     let mut capped = target.max(1);
     let half_cap = (target / 2).max(1);
+    let factor_num = if filtered { 1u128 } else { 2u128 };
 
-    if pressure.workspace_limit_bytes > 0 {
-        let limit = pressure.workspace_limit_bytes as u128;
-        let headroom = pressure
-            .workspace_headroom_bytes
-            .min(pressure.workspace_limit_bytes) as u128;
-        if headroom.saturating_mul(4) < limit {
-            let factor_num = if filtered { 1u128 } else { 2u128 };
-            let scaled = ((target as u128)
-                .saturating_mul(headroom)
-                .saturating_mul(factor_num)
-                / limit) as usize;
-            capped = capped.min(scaled.max(1).min(half_cap));
-        }
+    if pressure.workspace_limit_bytes > 0
+        && is_headroom_below_pct(
+            pressure.workspace_headroom_bytes,
+            pressure.workspace_limit_bytes,
+            25,
+        )
+    {
+        capped = temper_headroom_cap(
+            capped,
+            target,
+            half_cap,
+            pressure.workspace_headroom_bytes,
+            pressure.workspace_limit_bytes,
+            factor_num,
+        );
     }
 
     if pressure.pool_limit_bytes > 0 {
         let limit = pressure.pool_limit_bytes as u128;
         let used = pressure.pool_used_bytes as u128;
         if used.saturating_mul(8) >= limit.saturating_mul(7) {
-            let pool_headroom = limit.saturating_sub(used);
-            let factor_num = if filtered { 2u128 } else { 4u128 };
-            let scaled = ((target as u128)
-                .saturating_mul(pool_headroom)
-                .saturating_mul(factor_num)
-                / limit) as usize;
-            capped = capped.min(scaled.max(1).min(half_cap));
+            let pool_headroom = pressure
+                .pool_limit_bytes
+                .saturating_sub(pressure.pool_used_bytes);
+            let pool_factor_num = if filtered { 2u128 } else { 4u128 };
+            capped = temper_headroom_cap(
+                capped,
+                target,
+                half_cap,
+                pool_headroom,
+                pressure.pool_limit_bytes,
+                pool_factor_num,
+            );
         }
     }
 
+    if is_headroom_below_pct(h.leader_headroom, h.leader_limit, 25) {
+        capped = temper_headroom_cap(
+            capped,
+            target,
+            half_cap,
+            h.leader_headroom,
+            h.leader_limit,
+            factor_num,
+        );
+    }
+    if is_headroom_below_pct(h.metadata_headroom, h.metadata_limit, 25) {
+        capped = temper_headroom_cap(
+            capped,
+            target,
+            half_cap,
+            h.metadata_headroom,
+            h.metadata_limit,
+            factor_num,
+        );
+    }
+    if is_used_at_least_pct(h.non_metadata_bytes_used, h.non_metadata_bytes_limit, 75) {
+        capped = temper_headroom_cap(
+            capped,
+            target,
+            half_cap,
+            h.non_metadata_bytes_limit
+                .saturating_sub(h.non_metadata_bytes_used),
+            h.non_metadata_bytes_limit,
+            factor_num,
+        );
+    }
+    if is_used_at_least_pct(h.total_bytes_used, h.total_bytes_limit, 75) {
+        capped = temper_headroom_cap(
+            capped,
+            target,
+            half_cap,
+            h.total_bytes_limit.saturating_sub(h.total_bytes_used),
+            h.total_bytes_limit,
+            factor_num,
+        );
+    }
+
     capped
+}
+
+pub(crate) fn is_hydration_pressured(pressure: WavePressure) -> bool {
+    let h = pressure.hydration;
+    h.active_waiters > 0
+        || is_headroom_below_pct(h.leader_headroom, h.leader_limit, 25)
+        || is_headroom_below_pct(h.metadata_headroom, h.metadata_limit, 25)
+        || is_used_at_least_pct(h.non_metadata_bytes_used, h.non_metadata_bytes_limit, 75)
+        || is_used_at_least_pct(h.total_bytes_used, h.total_bytes_limit, 75)
+}
+
+fn is_hydration_recovered(pressure: WavePressure) -> bool {
+    let h = pressure.hydration;
+    // Require zero waiters, >=30% permit headroom, and <=70% encoded-byte usage to clear backoff.
+    h.active_waiters == 0
+        && !is_headroom_below_pct(h.leader_headroom, h.leader_limit, 30)
+        && !is_headroom_below_pct(h.metadata_headroom, h.metadata_limit, 30)
+        && !is_used_above_pct(h.non_metadata_bytes_used, h.non_metadata_bytes_limit, 70)
+        && !is_used_above_pct(h.total_bytes_used, h.total_bytes_limit, 70)
 }
 
 fn is_memory_pressured(pressure: WavePressure) -> bool {
@@ -400,6 +550,24 @@ impl StragglerHedgePolicy {
                 return false;
             }
         }
+        let h = pressure.hydration;
+        if is_hydration_exhausted(h)
+            || is_headroom_below_pct(h.leader_headroom, h.leader_limit, min_pct)
+            || is_headroom_below_pct(h.metadata_headroom, h.metadata_limit, min_pct)
+            || is_headroom_below_pct(
+                h.non_metadata_bytes_limit
+                    .saturating_sub(h.non_metadata_bytes_used),
+                h.non_metadata_bytes_limit,
+                min_pct,
+            )
+            || is_headroom_below_pct(
+                h.total_bytes_limit.saturating_sub(h.total_bytes_used),
+                h.total_bytes_limit,
+                min_pct,
+            )
+        {
+            return false;
+        }
         true
     }
 
@@ -593,6 +761,7 @@ mod tests {
             pool_limit_bytes: 512 * 1024 * 1024,
             workspace_headroom_bytes: 512 * 1024 * 1024,
             workspace_limit_bytes: 512 * 1024 * 1024,
+            hydration: s3v_query::snapshot::ColdHydrationPressure::default(),
             queue_delay: Duration::ZERO,
         }
     }
@@ -1308,5 +1477,508 @@ mod tests {
         // Strict per-shard operation mode still clamps filtered to cpu_headroom.max(1).
         let mut strict_filtered = WaveAdmission::new(16, true, true);
         assert_eq!(strict_filtered.admitted_width(32, pressure), 1);
+
+        // Hydration pressure also drops shared-snapshot filtered CPU floor to 1.
+        let mut hydration_pressured = pressure;
+        hydration_pressured.hydration = s3v_query::snapshot::ColdHydrationPressure {
+            leader_headroom: 1,
+            leader_limit: 8,
+            ..Default::default()
+        };
+        let mut hyd_filtered = WaveAdmission::new(16, true, false);
+        assert_eq!(hyd_filtered.admitted_width(32, hydration_pressured), 1);
+    }
+
+    #[test]
+    fn wave_admission_responds_to_cold_hydration_pressure_and_hysteresis() {
+        use s3v_query::snapshot::ColdHydrationPressure;
+
+        let base = uncontended_pressure(16, 16);
+        let cases = [
+            (
+                "default_unbounded",
+                ColdHydrationPressure::default(),
+                false,
+                16,
+            ),
+            (
+                "default_unbounded_filtered",
+                ColdHydrationPressure::default(),
+                true,
+                16,
+            ),
+            (
+                "active_waiter_unfiltered",
+                ColdHydrationPressure {
+                    leader_headroom: 8,
+                    leader_limit: 8,
+                    active_waiters: 1,
+                    ..Default::default()
+                },
+                false,
+                1,
+            ),
+            (
+                "active_waiter_filtered",
+                ColdHydrationPressure {
+                    leader_headroom: 8,
+                    leader_limit: 8,
+                    active_waiters: 2,
+                    ..Default::default()
+                },
+                true,
+                1,
+            ),
+            (
+                "leader_zero_headroom",
+                ColdHydrationPressure {
+                    leader_headroom: 0,
+                    leader_limit: 8,
+                    ..Default::default()
+                },
+                false,
+                1,
+            ),
+            (
+                "metadata_zero_headroom",
+                ColdHydrationPressure {
+                    metadata_headroom: 0,
+                    metadata_limit: 4,
+                    ..Default::default()
+                },
+                false,
+                1,
+            ),
+            (
+                "leader_at_25_pct_unpressured",
+                ColdHydrationPressure {
+                    leader_headroom: 25,
+                    leader_limit: 100,
+                    ..Default::default()
+                },
+                false,
+                16,
+            ),
+            (
+                "leader_below_25_pct_unfiltered",
+                ColdHydrationPressure {
+                    leader_headroom: 24,
+                    leader_limit: 100,
+                    ..Default::default()
+                },
+                false,
+                7,
+            ),
+            (
+                "leader_below_25_pct_filtered",
+                ColdHydrationPressure {
+                    leader_headroom: 24,
+                    leader_limit: 100,
+                    ..Default::default()
+                },
+                true,
+                3,
+            ),
+            (
+                "metadata_below_25_pct_unfiltered",
+                ColdHydrationPressure {
+                    metadata_headroom: 20,
+                    metadata_limit: 100,
+                    ..Default::default()
+                },
+                false,
+                6,
+            ),
+            (
+                "non_metadata_bytes_at_74_pct_unpressured",
+                ColdHydrationPressure {
+                    non_metadata_bytes_used: 74,
+                    non_metadata_bytes_limit: 100,
+                    ..Default::default()
+                },
+                false,
+                16,
+            ),
+            (
+                "non_metadata_bytes_at_75_pct_unfiltered",
+                ColdHydrationPressure {
+                    non_metadata_bytes_used: 75,
+                    non_metadata_bytes_limit: 100,
+                    ..Default::default()
+                },
+                false,
+                8,
+            ),
+            (
+                "non_metadata_bytes_at_75_pct_filtered",
+                ColdHydrationPressure {
+                    non_metadata_bytes_used: 75,
+                    non_metadata_bytes_limit: 100,
+                    ..Default::default()
+                },
+                true,
+                4,
+            ),
+            (
+                "total_bytes_at_75_pct_unfiltered",
+                ColdHydrationPressure {
+                    total_bytes_used: 75,
+                    total_bytes_limit: 100,
+                    ..Default::default()
+                },
+                false,
+                8,
+            ),
+            (
+                "usize_max_bytes_overflow_safe",
+                ColdHydrationPressure {
+                    non_metadata_bytes_used: usize::MAX,
+                    non_metadata_bytes_limit: usize::MAX,
+                    total_bytes_used: usize::MAX,
+                    total_bytes_limit: usize::MAX,
+                    ..Default::default()
+                },
+                false,
+                1,
+            ),
+            (
+                "usize_max_leader_healthy_overflow_safe",
+                ColdHydrationPressure {
+                    leader_headroom: usize::MAX,
+                    leader_limit: usize::MAX,
+                    ..Default::default()
+                },
+                false,
+                16,
+            ),
+        ];
+        for (name, hydration, filtered, expected) in cases {
+            let mut pressure = base;
+            pressure.hydration = hydration;
+            let mut policy = WaveAdmission::new(16, filtered, false);
+            assert_eq!(policy.admitted_width(32, pressure), expected, "case={name}");
+        }
+
+        // Verify hysteresis band: after entering backoff on leader < 25%, holding at 29%
+        // leader headroom or 71% byte usage does NOT recover; 30% headroom & 70% bytes DO.
+        let mut policy = WaveAdmission::new(16, false, false);
+        let mut pressured = base;
+        pressured.hydration = ColdHydrationPressure {
+            leader_headroom: 20,
+            leader_limit: 100,
+            non_metadata_bytes_used: 75,
+            non_metadata_bytes_limit: 100,
+            ..Default::default()
+        };
+        assert_eq!(policy.admitted_width(32, pressured), 6);
+
+        let mut in_band_leader = base;
+        in_band_leader.hydration = ColdHydrationPressure {
+            leader_headroom: 29,
+            leader_limit: 100,
+            non_metadata_bytes_used: 70,
+            non_metadata_bytes_limit: 100,
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            assert_eq!(policy.admitted_width(32, in_band_leader), 6);
+        }
+
+        let mut in_band_bytes = base;
+        in_band_bytes.hydration = ColdHydrationPressure {
+            leader_headroom: 30,
+            leader_limit: 100,
+            non_metadata_bytes_used: 71,
+            non_metadata_bytes_limit: 100,
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            assert_eq!(policy.admitted_width(32, in_band_bytes), 6);
+        }
+
+        let mut recovered = base;
+        recovered.hydration = ColdHydrationPressure {
+            leader_headroom: 30,
+            leader_limit: 100,
+            non_metadata_bytes_used: 70,
+            non_metadata_bytes_limit: 100,
+            ..Default::default()
+        };
+        assert_eq!(policy.admitted_width(32, recovered), 6);
+        assert_eq!(policy.admitted_width(32, recovered), 8);
+    }
+
+    #[test]
+    fn straggler_hedge_policy_suppresses_under_cold_hydration_pressure() {
+        use s3v_query::snapshot::ColdHydrationPressure;
+
+        let hedge_policy = StragglerHedgePolicy::new(StragglerHedgeConfig {
+            enabled: true,
+            min_headroom_pct: 50,
+            ..Default::default()
+        });
+        let base = uncontended_pressure(16, 16);
+        let cases = [
+            ("default_unbounded", ColdHydrationPressure::default(), true),
+            (
+                "all_at_50_pct_headroom",
+                ColdHydrationPressure {
+                    leader_headroom: 50,
+                    leader_limit: 100,
+                    metadata_headroom: 50,
+                    metadata_limit: 100,
+                    non_metadata_bytes_used: 50,
+                    non_metadata_bytes_limit: 100,
+                    total_bytes_used: 50,
+                    total_bytes_limit: 100,
+                    active_waiters: 0,
+                },
+                true,
+            ),
+            (
+                "active_waiter",
+                ColdHydrationPressure {
+                    leader_headroom: 100,
+                    leader_limit: 100,
+                    active_waiters: 1,
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                "leader_below_50_pct",
+                ColdHydrationPressure {
+                    leader_headroom: 49,
+                    leader_limit: 100,
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                "metadata_below_50_pct",
+                ColdHydrationPressure {
+                    metadata_headroom: 49,
+                    metadata_limit: 100,
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                "non_metadata_bytes_above_50_pct",
+                ColdHydrationPressure {
+                    non_metadata_bytes_used: 51,
+                    non_metadata_bytes_limit: 100,
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                "total_bytes_above_50_pct",
+                ColdHydrationPressure {
+                    total_bytes_used: 51,
+                    total_bytes_limit: 100,
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                "usize_max_bytes_saturated",
+                ColdHydrationPressure {
+                    total_bytes_used: usize::MAX,
+                    total_bytes_limit: usize::MAX,
+                    ..Default::default()
+                },
+                false,
+            ),
+        ];
+        for (name, hydration, expected) in cases {
+            let mut pressure = base;
+            pressure.hydration = hydration;
+            assert_eq!(
+                hedge_policy.is_pressure_healthy(pressure),
+                expected,
+                "case={name}"
+            );
+        }
+
+        // Verify min_headroom_pct overrides (0, 25, 100) while keeping hard saturation vetoed.
+        let zero_pct_policy = StragglerHedgePolicy::new(StragglerHedgeConfig {
+            enabled: true,
+            min_headroom_pct: 0,
+            ..Default::default()
+        });
+        let pct25_policy = StragglerHedgePolicy::new(StragglerHedgeConfig {
+            enabled: true,
+            min_headroom_pct: 25,
+            ..Default::default()
+        });
+        let pct100_policy = StragglerHedgePolicy::new(StragglerHedgeConfig {
+            enabled: true,
+            min_headroom_pct: 100,
+            ..Default::default()
+        });
+        for (name, policy, hydration, expected) in [
+            (
+                "zero_pct_vetoes_zero_leaders",
+                &zero_pct_policy,
+                ColdHydrationPressure {
+                    leader_headroom: 0,
+                    leader_limit: 8,
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                "zero_pct_vetoes_zero_metadata",
+                &zero_pct_policy,
+                ColdHydrationPressure {
+                    metadata_headroom: 0,
+                    metadata_limit: 4,
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                "zero_pct_vetoes_exhausted_non_metadata_bytes",
+                &zero_pct_policy,
+                ColdHydrationPressure {
+                    non_metadata_bytes_used: 100,
+                    non_metadata_bytes_limit: 100,
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                "zero_pct_vetoes_exhausted_total_bytes",
+                &zero_pct_policy,
+                ColdHydrationPressure {
+                    total_bytes_used: 100,
+                    total_bytes_limit: 100,
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                "zero_pct_vetoes_active_waiter",
+                &zero_pct_policy,
+                ColdHydrationPressure {
+                    leader_headroom: 8,
+                    leader_limit: 8,
+                    active_waiters: 1,
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                "zero_pct_allows_nonzero_headroom",
+                &zero_pct_policy,
+                ColdHydrationPressure {
+                    leader_headroom: 1,
+                    leader_limit: 100,
+                    metadata_headroom: 1,
+                    metadata_limit: 100,
+                    non_metadata_bytes_used: 99,
+                    non_metadata_bytes_limit: 100,
+                    total_bytes_used: 99,
+                    total_bytes_limit: 100,
+                    active_waiters: 0,
+                },
+                true,
+            ),
+            (
+                "pct25_allows_exact_25",
+                &pct25_policy,
+                ColdHydrationPressure {
+                    leader_headroom: 25,
+                    leader_limit: 100,
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                "pct25_blocks_24",
+                &pct25_policy,
+                ColdHydrationPressure {
+                    leader_headroom: 24,
+                    leader_limit: 100,
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                "pct100_allows_full",
+                &pct100_policy,
+                ColdHydrationPressure {
+                    leader_headroom: 100,
+                    leader_limit: 100,
+                    non_metadata_bytes_used: 0,
+                    non_metadata_bytes_limit: 100,
+                    ..Default::default()
+                },
+                true,
+            ),
+            (
+                "pct100_blocks_99",
+                &pct100_policy,
+                ColdHydrationPressure {
+                    leader_headroom: 99,
+                    leader_limit: 100,
+                    ..Default::default()
+                },
+                false,
+            ),
+        ] {
+            let mut pressure = base;
+            pressure.hydration = hydration;
+            assert_eq!(
+                policy.is_pressure_healthy(pressure),
+                expected,
+                "threshold case={name}"
+            );
+        }
+    }
+
+    #[test]
+    fn observe_congestion_latches_backoff_and_hysteresis_without_advancing_recovery() {
+        use s3v_query::snapshot::ColdHydrationPressure;
+
+        let base = uncontended_pressure(16, 16);
+        let mut policy = WaveAdmission::new(16, false, false);
+
+        // Initial wave runs at full width.
+        assert_eq!(policy.admitted_width(32, base), 16);
+
+        // Overlap rejection observes saturation and latches AIMD backoff to width 1.
+        let mut saturated = base;
+        saturated.hydration = ColdHydrationPressure {
+            leader_headroom: 8,
+            leader_limit: 8,
+            active_waiters: 1,
+            ..Default::default()
+        };
+        policy.observe_congestion(saturated);
+
+        // Partial recovery into the 25..30% hysteresis band must NOT jump back to full width.
+        let mut in_band = base;
+        in_band.hydration = ColdHydrationPressure {
+            leader_headroom: 27,
+            leader_limit: 100,
+            ..Default::default()
+        };
+        assert_eq!(policy.admitted_width(32, in_band), 1);
+
+        // Healthy observations via observe_congestion must not advance recovery streak.
+        let mut healthy = base;
+        healthy.hydration = ColdHydrationPressure {
+            leader_headroom: 100,
+            leader_limit: 100,
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            policy.observe_congestion(healthy);
+        }
+        assert_eq!(policy.admitted_width(32, healthy), 1);
+        // Second consecutive healthy dispatch advances by configured_max / 8 = 2.
+        assert_eq!(policy.admitted_width(32, healthy), 3);
     }
 }

@@ -20,7 +20,7 @@ use std::{
         Arc, Mutex,
         atomic::{
             AtomicU64, AtomicUsize,
-            Ordering::{Acquire, Relaxed, Release, SeqCst},
+            Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
         },
     },
     time::Duration,
@@ -45,6 +45,39 @@ const MAX_POOLED_SCRATCH_F32_CAP: usize = 8192;
 const MAX_POOLED_SCRATCH_TARGETS_CAP: usize = 1024;
 const MAX_POOLED_SCRATCH_RANKED_CAP: usize = 16_384;
 
+/// Lock-free snapshot of cold hydration semaphore, byte-budget, and waiter pressure.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColdHydrationPressure {
+    pub leader_headroom: usize,
+    pub leader_limit: usize,
+    pub metadata_headroom: usize,
+    pub metadata_limit: usize,
+    pub non_metadata_bytes_used: usize,
+    pub non_metadata_bytes_limit: usize,
+    pub total_bytes_used: usize,
+    pub total_bytes_limit: usize,
+    pub active_waiters: usize,
+}
+
+struct ColdWaiterGuard<'a> {
+    waiters: &'a AtomicUsize,
+}
+
+impl<'a> ColdWaiterGuard<'a> {
+    #[inline]
+    fn new(waiters: &'a AtomicUsize) -> Self {
+        waiters.fetch_add(1, AcqRel);
+        Self { waiters }
+    }
+}
+
+impl Drop for ColdWaiterGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.waiters.fetch_sub(1, AcqRel);
+    }
+}
+
 pub(super) struct ColdBytePermit {
     budget: Arc<ColdByteBudget>,
     charge: usize,
@@ -57,8 +90,12 @@ impl Drop for ColdBytePermit {
             {
                 let mut state = self.budget.state.lock();
                 state.total -= self.charge;
+                self.budget.used_total.store(state.total, Release);
                 if !self.for_metadata {
                     state.non_metadata -= self.charge;
+                    self.budget
+                        .used_non_metadata
+                        .store(state.non_metadata, Release);
                 }
             }
             self.budget.notify.notify_waiters();
@@ -74,6 +111,8 @@ struct ColdByteState {
 pub(super) struct ColdByteBudget {
     limit: usize,
     non_metadata_limit: usize,
+    used_total: AtomicUsize,
+    used_non_metadata: AtomicUsize,
     state: parking_lot::Mutex<ColdByteState>,
     notify: Notify,
 }
@@ -86,6 +125,8 @@ impl ColdByteBudget {
         Self {
             limit,
             non_metadata_limit,
+            used_total: AtomicUsize::new(0),
+            used_non_metadata: AtomicUsize::new(0),
             state: parking_lot::Mutex::new(ColdByteState {
                 total: 0,
                 non_metadata: 0,
@@ -94,14 +135,24 @@ impl ColdByteBudget {
         }
     }
 
-    #[cfg(test)]
+    #[inline]
     pub(super) fn limit(&self) -> usize {
         self.limit
     }
 
-    #[cfg(test)]
+    #[inline]
     pub(super) fn non_metadata_limit(&self) -> usize {
         self.non_metadata_limit
+    }
+
+    #[inline]
+    pub(super) fn used_lock_free(&self) -> usize {
+        self.used_total.load(Acquire)
+    }
+
+    #[inline]
+    pub(super) fn non_metadata_used_lock_free(&self) -> usize {
+        self.used_non_metadata.load(Acquire)
     }
 
     #[cfg(test)]
@@ -135,8 +186,10 @@ impl ColdByteBudget {
                 return false;
             }
             state.non_metadata = next_non_meta;
+            self.used_non_metadata.store(next_non_meta, Release);
         }
         state.total = next_total;
+        self.used_total.store(next_total, Release);
         true
     }
 
@@ -145,6 +198,7 @@ impl ColdByteBudget {
         requested_bytes: usize,
         wait: Duration,
         for_metadata: bool,
+        waiters: Option<&AtomicUsize>,
     ) -> Result<ColdBytePermit> {
         let cap = if for_metadata {
             self.limit
@@ -159,6 +213,7 @@ impl ColdByteBudget {
                 for_metadata,
             });
         }
+        let _waiter = waiters.map(ColdWaiterGuard::new);
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             let notified = self.notify.notified();
@@ -222,6 +277,7 @@ impl super::SnapshotRead for BudgetedSnapshotRead<'_> {
                         reference.bytes as usize,
                         self.budget.acquire_timeout,
                         self.for_metadata,
+                        Some(&self.budget.waiters),
                     )
                     .await?
             }
@@ -240,7 +296,12 @@ impl super::SnapshotRead for BudgetedSnapshotRead<'_> {
         let _permit = self
             .budget
             .encoded_bytes
-            .acquire(total, self.budget.acquire_timeout, self.for_metadata)
+            .acquire(
+                total,
+                self.budget.acquire_timeout,
+                self.for_metadata,
+                Some(&self.budget.waiters),
+            )
             .await?;
         self.inner.get_plaintext_ranges(reference, ranges).await
     }
@@ -257,7 +318,12 @@ impl super::SnapshotRead for BudgetedSnapshotRead<'_> {
         let _permit = self
             .budget
             .encoded_bytes
-            .acquire(total, self.budget.acquire_timeout, self.for_metadata)
+            .acquire(
+                total,
+                self.budget.acquire_timeout,
+                self.for_metadata,
+                Some(&self.budget.waiters),
+            )
             .await?;
         self.inner
             .get_plaintext_ranges_with_descriptor(reference, descriptor, ranges)
@@ -276,27 +342,40 @@ impl super::SnapshotRead for BudgetedSnapshotRead<'_> {
 #[derive(Clone)]
 pub(super) struct ColdHydrationBudget {
     pub(super) metadata_reserve: Arc<Semaphore>,
+    metadata_limit: usize,
     pub(super) leaders: Arc<Semaphore>,
+    leader_limit: usize,
     pub(super) encoded_bytes: Arc<ColdByteBudget>,
+    waiters: Arc<AtomicUsize>,
     acquire_timeout: Duration,
 }
 
 impl ColdHydrationBudget {
     pub(super) fn new(cache_budget: usize, centroid_reads_limit: usize) -> Self {
         let encoded_limit = (cache_budget / 8).clamp(32 * 1024 * 1024, 256 * 1024 * 1024);
+        let metadata_limit = centroid_reads_limit.clamp(4, 16);
+        let leader_limit = centroid_reads_limit.max(1);
         Self {
-            metadata_reserve: Arc::new(Semaphore::new(centroid_reads_limit.clamp(4, 16))),
-            leaders: Arc::new(Semaphore::new(centroid_reads_limit.max(1))),
+            metadata_reserve: Arc::new(Semaphore::new(metadata_limit)),
+            metadata_limit,
+            leaders: Arc::new(Semaphore::new(leader_limit)),
+            leader_limit,
             encoded_bytes: Arc::new(ColdByteBudget::new(encoded_limit)),
+            waiters: Arc::new(AtomicUsize::new(0)),
             acquire_timeout: DEFAULT_COLD_HYDRATION_WAIT,
         }
     }
 
     pub(super) fn with_centroid_reads_limit(&self, centroid_reads_limit: usize) -> Self {
+        let metadata_limit = centroid_reads_limit.clamp(4, 16);
+        let leader_limit = centroid_reads_limit.max(1);
         Self {
-            metadata_reserve: Arc::new(Semaphore::new(centroid_reads_limit.clamp(4, 16))),
-            leaders: Arc::new(Semaphore::new(centroid_reads_limit.max(1))),
+            metadata_reserve: Arc::new(Semaphore::new(metadata_limit)),
+            metadata_limit,
+            leaders: Arc::new(Semaphore::new(leader_limit)),
+            leader_limit,
             encoded_bytes: Arc::clone(&self.encoded_bytes),
+            waiters: Arc::clone(&self.waiters),
             acquire_timeout: self.acquire_timeout,
         }
     }
@@ -308,11 +387,31 @@ impl ColdHydrationBudget {
         byte_limit: usize,
         acquire_timeout: Duration,
     ) -> Self {
+        let metadata_limit = metadata_permits.max(1);
+        let leader_limit = leader_permits.max(1);
         Self {
-            metadata_reserve: Arc::new(Semaphore::new(metadata_permits.max(1))),
-            leaders: Arc::new(Semaphore::new(leader_permits.max(1))),
+            metadata_reserve: Arc::new(Semaphore::new(metadata_limit)),
+            metadata_limit,
+            leaders: Arc::new(Semaphore::new(leader_limit)),
+            leader_limit,
             encoded_bytes: Arc::new(ColdByteBudget::new(byte_limit.max(1))),
+            waiters: Arc::new(AtomicUsize::new(0)),
             acquire_timeout,
+        }
+    }
+
+    #[inline]
+    pub(super) fn pressure(&self) -> ColdHydrationPressure {
+        ColdHydrationPressure {
+            leader_headroom: self.leaders.available_permits(),
+            leader_limit: self.leader_limit,
+            metadata_headroom: self.metadata_reserve.available_permits(),
+            metadata_limit: self.metadata_limit,
+            non_metadata_bytes_used: self.encoded_bytes.non_metadata_used_lock_free(),
+            non_metadata_bytes_limit: self.encoded_bytes.non_metadata_limit(),
+            total_bytes_used: self.encoded_bytes.used_lock_free(),
+            total_bytes_limit: self.encoded_bytes.limit(),
+            active_waiters: self.waiters.load(Acquire),
         }
     }
 
@@ -320,16 +419,27 @@ impl ColdHydrationBudget {
         &self,
         requested_bytes: usize,
     ) -> Result<ColdHydrationPermit> {
-        let permit = tokio::time::timeout(
-            self.acquire_timeout,
-            self.metadata_reserve.clone().acquire_owned(),
-        )
-        .await
-        .map_err(|_| Error::Capacity("cold metadata hydration reserve exhausted".into()))?
-        .expect("cold hydration metadata semaphore");
+        let permit = match self.metadata_reserve.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                let _waiter = ColdWaiterGuard::new(&self.waiters);
+                tokio::time::timeout(
+                    self.acquire_timeout,
+                    self.metadata_reserve.clone().acquire_owned(),
+                )
+                .await
+                .map_err(|_| Error::Capacity("cold metadata hydration reserve exhausted".into()))?
+                .expect("cold hydration metadata semaphore")
+            }
+        };
         let byte_permit = self
             .encoded_bytes
-            .acquire(requested_bytes, self.acquire_timeout, true)
+            .acquire(
+                requested_bytes,
+                self.acquire_timeout,
+                true,
+                Some(&self.waiters),
+            )
             .await?;
         Ok(ColdHydrationPermit {
             _semaphore_permit: permit,
@@ -341,14 +451,24 @@ impl ColdHydrationBudget {
         &self,
         requested_bytes: usize,
     ) -> Result<ColdHydrationPermit> {
-        let permit =
-            tokio::time::timeout(self.acquire_timeout, self.leaders.clone().acquire_owned())
-                .await
-                .map_err(|_| Error::Capacity("cold hydration leader limit exceeded".into()))?
-                .expect("cold hydration leader semaphore");
+        let permit = match self.leaders.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                let _waiter = ColdWaiterGuard::new(&self.waiters);
+                tokio::time::timeout(self.acquire_timeout, self.leaders.clone().acquire_owned())
+                    .await
+                    .map_err(|_| Error::Capacity("cold hydration leader limit exceeded".into()))?
+                    .expect("cold hydration leader semaphore")
+            }
+        };
         let byte_permit = self
             .encoded_bytes
-            .acquire(requested_bytes, self.acquire_timeout, false)
+            .acquire(
+                requested_bytes,
+                self.acquire_timeout,
+                false,
+                Some(&self.waiters),
+            )
             .await?;
         Ok(ColdHydrationPermit {
             _semaphore_permit: permit,
@@ -1706,6 +1826,12 @@ impl SnapshotCache {
             return (0, 0);
         }
         (self.pinned_bytes(), (self.configured_budget / 4).max(1))
+    }
+
+    /// Lock-free snapshot of cold hydration semaphore, encoded-byte, and waiter pressure.
+    #[inline]
+    pub fn cold_hydration_pressure(&self) -> ColdHydrationPressure {
+        self.cold_hydration.pressure()
     }
 
     /// Current byte-accounting breakdown across the shared pool and sub-caches.

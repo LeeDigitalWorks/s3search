@@ -51,10 +51,10 @@ pub use ann_query_workspace_budget::{
     MAX_ANN_QUERY_WORKSPACE_BYTES, SharedAnnQueryWorkspaceBudget,
 };
 pub use cache::{
-    CachedColumnarRerankIndex, CentroidPrewarmOutcome, ColumnarRerankIndexCache,
-    FleetTierDuplication, HydrationFailureReason, HydrationStage, HydrationStageFailures,
-    ResidentCacheEntry, SnapshotCacheStats, SnapshotPrewarmer, compute_fleet_duplicate_aggregate,
-    compute_fleet_duplicate_stats,
+    CachedColumnarRerankIndex, CentroidPrewarmOutcome, ColdHydrationPressure,
+    ColumnarRerankIndexCache, FleetTierDuplication, HydrationFailureReason, HydrationStage,
+    HydrationStageFailures, ResidentCacheEntry, SnapshotCacheStats, SnapshotPrewarmer,
+    compute_fleet_duplicate_aggregate, compute_fleet_duplicate_stats,
 };
 pub(in crate::snapshot) use cache::{
     centroid_page_scratch_charge, json_value_charge, record_charge,

@@ -917,6 +917,14 @@ impl Engine {
             .map_or((0, 0), |cache| cache.non_evictable_pool_usage())
     }
 
+    pub(crate) fn snapshot_cache_cold_hydration_pressure(
+        &self,
+    ) -> s3v_query::snapshot::ColdHydrationPressure {
+        self.checkpoint_cache
+            .as_ref()
+            .map_or_else(Default::default, |cache| cache.cold_hydration_pressure())
+    }
+
     /// Enable centroid reads with a bounded read window and no retained checkpoint cache.
     pub fn with_uncached_centroid_reads(self, probes: usize, read_window: usize) -> Self {
         self.with_uncached_reader(probes, read_window, 0)

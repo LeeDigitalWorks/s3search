@@ -1622,9 +1622,10 @@ struct WaveTracker {
 }
 
 #[inline]
-fn is_wave_overlap_workspace_healthy(pressure: crate::api::wave_policy::WavePressure) -> bool {
-    pressure.workspace_limit_bytes == 0
-        || pressure.workspace_headroom_bytes.saturating_mul(4) >= pressure.workspace_limit_bytes
+fn is_wave_overlap_healthy(pressure: crate::api::wave_policy::WavePressure) -> bool {
+    let ws_healthy = pressure.workspace_limit_bytes == 0
+        || pressure.workspace_headroom_bytes.saturating_mul(4) >= pressure.workspace_limit_bytes;
+    ws_healthy && !crate::api::wave_policy::is_hydration_pressured(pressure)
 }
 
 fn spawn_coordinated_wave<'a, T, F>(
@@ -1836,7 +1837,7 @@ where
                     earliest.quorum_or_straggler_ready = true;
                 }
                 let pressure = engine.wave_pressure();
-                if is_wave_overlap_workspace_healthy(pressure) {
+                if is_wave_overlap_healthy(pressure) {
                     let budget_width =
                         admission.admitted_width(iter.len().saturating_add(in_flight), pressure);
                     let avail = budget_width.saturating_sub(in_flight).min(iter.len());
@@ -1864,6 +1865,8 @@ where
                         waves.insert(wave_id, tracker);
                         continue;
                     }
+                } else {
+                    admission.observe_congestion(pressure);
                 }
             }
         }
@@ -13585,16 +13588,18 @@ mod tests {
         }
 
         #[test]
-        fn wave_overlap_workspace_headroom_matches_twenty_five_percent_threshold() {
+        fn wave_overlap_healthy_checks_workspace_and_hydration_thresholds() {
+            use s3v_query::snapshot::ColdHydrationPressure;
             let base = crate::api::wave_policy::WavePressure {
                 operation_headroom: 16,
                 max_operations: 16,
                 cpu_headroom: 16,
                 cpu_tasks: 16,
-                workspace_headroom_bytes: 0,
+                workspace_headroom_bytes: 1_000,
                 workspace_limit_bytes: 1_000,
                 pool_used_bytes: 0,
                 pool_limit_bytes: 1_000,
+                hydration: ColdHydrationPressure::default(),
                 queue_delay: Duration::ZERO,
             };
             for (name, limit, headroom, expected) in [
@@ -13609,9 +13614,81 @@ mod tests {
                 pressure.workspace_limit_bytes = limit;
                 pressure.workspace_headroom_bytes = headroom;
                 assert_eq!(
-                    super::super::is_wave_overlap_workspace_healthy(pressure),
+                    super::super::is_wave_overlap_healthy(pressure),
                     expected,
-                    "case={name}"
+                    "workspace case={name}"
+                );
+            }
+            for (name, hydration, expected) in [
+                ("default_unbounded", ColdHydrationPressure::default(), true),
+                (
+                    "healthy_hydration",
+                    ColdHydrationPressure {
+                        leader_headroom: 2,
+                        leader_limit: 8,
+                        metadata_headroom: 2,
+                        metadata_limit: 8,
+                        non_metadata_bytes_used: 74,
+                        non_metadata_bytes_limit: 100,
+                        total_bytes_used: 74,
+                        total_bytes_limit: 100,
+                        active_waiters: 0,
+                    },
+                    true,
+                ),
+                (
+                    "active_waiter",
+                    ColdHydrationPressure {
+                        leader_headroom: 8,
+                        leader_limit: 8,
+                        active_waiters: 1,
+                        ..Default::default()
+                    },
+                    false,
+                ),
+                (
+                    "leader_below_25_pct",
+                    ColdHydrationPressure {
+                        leader_headroom: 24,
+                        leader_limit: 100,
+                        ..Default::default()
+                    },
+                    false,
+                ),
+                (
+                    "metadata_below_25_pct",
+                    ColdHydrationPressure {
+                        metadata_headroom: 24,
+                        metadata_limit: 100,
+                        ..Default::default()
+                    },
+                    false,
+                ),
+                (
+                    "non_metadata_bytes_at_75_pct",
+                    ColdHydrationPressure {
+                        non_metadata_bytes_used: 75,
+                        non_metadata_bytes_limit: 100,
+                        ..Default::default()
+                    },
+                    false,
+                ),
+                (
+                    "total_bytes_at_75_pct",
+                    ColdHydrationPressure {
+                        total_bytes_used: 75,
+                        total_bytes_limit: 100,
+                        ..Default::default()
+                    },
+                    false,
+                ),
+            ] {
+                let mut pressure = base;
+                pressure.hydration = hydration;
+                assert_eq!(
+                    super::super::is_wave_overlap_healthy(pressure),
+                    expected,
+                    "hydration case={name}"
                 );
             }
         }

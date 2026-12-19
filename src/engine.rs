@@ -1183,12 +1183,14 @@ impl Engine {
         }
     }
 
-    /// Lock-free snapshot of current semaphore, queue-delay EWMA, and non-evictable memory headroom.
+    /// Lock-free snapshot of current semaphore, queue-delay EWMA, non-evictable memory,
+    /// and cold-hydration headroom.
     pub(crate) fn wave_pressure(&self) -> crate::api::wave_policy::WavePressure {
         let (pool_used_bytes, pool_limit_bytes) = self.snapshot_cache_non_evictable_pool_usage();
         let workspace_limit_bytes = self.compact_workspace_budget.capacity_bytes();
         let workspace_headroom_bytes =
             workspace_limit_bytes.saturating_sub(self.compact_workspace_budget.reserved_bytes());
+        let hydration = self.snapshot_cache_cold_hydration_pressure();
         crate::api::wave_policy::WavePressure {
             operation_headroom: self.operations.available_permits(),
             max_operations: self.max_operations,
@@ -1198,6 +1200,7 @@ impl Engine {
             pool_limit_bytes,
             workspace_headroom_bytes,
             workspace_limit_bytes,
+            hydration,
             queue_delay: self.queue_delay_ewma.current(),
         }
     }

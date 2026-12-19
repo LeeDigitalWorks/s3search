@@ -11470,6 +11470,133 @@ impl SnapshotRead for EmptySnapshotRead {
 }
 
 #[tokio::test]
+async fn cold_hydration_pressure_tracks_permits_bytes_waiters_and_cleanup() {
+    use super::cache::ColdHydrationBudget;
+
+    let budget = ColdHydrationBudget::with_test_limits(2, 2, 1_024, Duration::from_millis(40));
+    let initial = budget.pressure();
+    assert_eq!(initial.leader_headroom, 2);
+    assert_eq!(initial.leader_limit, 2);
+    assert_eq!(initial.metadata_headroom, 2);
+    assert_eq!(initial.metadata_limit, 2);
+    assert_eq!(initial.non_metadata_bytes_used, 0);
+    assert_eq!(initial.non_metadata_bytes_limit, 768);
+    assert_eq!(initial.total_bytes_used, 0);
+    assert_eq!(initial.total_bytes_limit, 1_024);
+    assert_eq!(initial.active_waiters, 0);
+
+    // Held leader and metadata permits update lock-free counters independently.
+    let l1 = budget.acquire_leader(300).await.unwrap();
+    let m1 = budget.acquire_metadata(100).await.unwrap();
+    let held = budget.pressure();
+    assert_eq!(held.leader_headroom, 1);
+    assert_eq!(held.metadata_headroom, 1);
+    assert_eq!(held.non_metadata_bytes_used, 300);
+    assert_eq!(held.total_bytes_used, 400);
+    assert_eq!(held.active_waiters, 0);
+
+    // Preserving waiter count across with_centroid_reads_limit keeps pressure coherent.
+    let resized = budget.with_centroid_reads_limit(6);
+    let resized_p = resized.pressure();
+    assert_eq!(resized_p.leader_limit, 6);
+    assert_eq!(resized_p.metadata_limit, 6);
+    assert_eq!(resized_p.total_bytes_used, 400);
+    assert_eq!(resized_p.non_metadata_bytes_used, 300);
+
+    // (a) Contended waiters on leaders, metadata_reserve, and encoded_bytes increment active_waiters
+    // and decrement cleanly upon release/acquisition. Poll pinned futures deterministically rather
+    // than racing spawned tasks against the acquire timeout.
+    let l2 = budget.acquire_leader(468).await.unwrap();
+    let m2 = budget.acquire_metadata(100).await.unwrap();
+    let full = budget.pressure();
+    assert_eq!(full.leader_headroom, 0);
+    assert_eq!(full.metadata_headroom, 0);
+    assert_eq!(full.non_metadata_bytes_used, 768);
+    assert_eq!(full.total_bytes_used, 968);
+
+    {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut leader_waiter = Box::pin(budget.acquire_leader(10));
+        let mut meta_waiter = Box::pin(budget.acquire_metadata(10));
+        assert!(leader_waiter.as_mut().poll(&mut cx).is_pending());
+        assert!(meta_waiter.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(budget.pressure().active_waiters, 2);
+        drop((l2, m2));
+        let acquired_l = leader_waiter.await.unwrap();
+        let acquired_m = meta_waiter.await.unwrap();
+        assert_eq!(budget.pressure().active_waiters, 0);
+        drop((acquired_l, acquired_m));
+    }
+
+    // Byte-budget waiter increments active_waiters after acquiring the leader permit and clears on release.
+    drop(l1);
+    let l_full_bytes = budget.acquire_leader(768).await.unwrap();
+    {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut byte_waiter = Box::pin(budget.acquire_leader(100));
+        assert!(byte_waiter.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(budget.pressure().active_waiters, 1);
+        assert_eq!(budget.pressure().leader_headroom, 0);
+        drop(l_full_bytes);
+        let byte_acquired = byte_waiter.await.unwrap();
+        assert_eq!(budget.pressure().active_waiters, 0);
+        drop(byte_acquired);
+    }
+
+    // (b) Timeout decrements active_waiters back to 0.
+    let l1 = budget.acquire_leader(1).await.unwrap();
+    let l_hold = budget.acquire_leader(1).await.unwrap();
+    let timed_out = budget.acquire_leader(1).await;
+    assert!(matches!(timed_out, Err(Error::Capacity(_))));
+    assert_eq!(budget.pressure().active_waiters, 0);
+
+    // (c) Dropping/cancelling a blocked waiter future decrements active_waiters back to 0.
+    {
+        let mut fut = Box::pin(budget.acquire_leader(1));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(budget.pressure().active_waiters, 1);
+    }
+    assert_eq!(budget.pressure().active_waiters, 0);
+
+    // Same cancellation guarantee for metadata reserve and byte-budget waiters, plus byte timeout.
+    let m_hold = budget.acquire_metadata(1).await.unwrap();
+    {
+        let mut fut = Box::pin(budget.acquire_metadata(1));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(budget.pressure().active_waiters, 1);
+    }
+    assert_eq!(budget.pressure().active_waiters, 0);
+    drop((l_hold, m_hold, l1, m1));
+
+    let l_byte_hold = budget.acquire_leader(768).await.unwrap();
+    {
+        let mut fut = Box::pin(budget.acquire_leader(1));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(budget.pressure().active_waiters, 1);
+        assert_eq!(budget.pressure().leader_headroom, 0);
+    }
+    assert_eq!(budget.pressure().active_waiters, 0);
+    let byte_timed_out = budget.acquire_leader(1).await;
+    assert!(matches!(byte_timed_out, Err(Error::Capacity(_))));
+    assert_eq!(budget.pressure().active_waiters, 0);
+    drop(l_byte_hold);
+    let final_p = budget.pressure();
+    assert_eq!(final_p.leader_headroom, 2);
+    assert_eq!(final_p.metadata_headroom, 2);
+    assert_eq!(final_p.non_metadata_bytes_used, 0);
+    assert_eq!(final_p.total_bytes_used, 0);
+    assert_eq!(final_p.active_waiters, 0);
+}
+
+#[tokio::test]
 async fn cold_hydration_budget_isolates_metadata_bounds_bytes_and_tracks_failures() {
     use super::cache::ColdHydrationBudget;
     use s3v_proto::{Metric, model::FORMAT_VERSION};
