@@ -97,6 +97,14 @@ pub(super) fn validate_root_shape(
             prefix,
             checkpoint.delta_segments.is_some() || !dir.l1_partition_watermarks.is_empty(),
         )?;
+        // Incremental rewrites regenerate l0_filter_hints at the current checkpoint prefix;
+        // only delta-segment checkpoints may reuse an unchanged directory's prior sidecar.
+        if checkpoint.delta_segments.is_none()
+            && let Some(hints_ref) = &dir.l0_filter_hints
+            && hints_ref.key.strip_suffix("/l0-filter-hints") != Some(prefix)
+        {
+            return Err(corrupt("hierarchical L0 filter hints prefix mismatch"));
+        }
     } else if checkpoint.delta_segments.is_some() {
         return Err(corrupt("delta_segments require hierarchical_ivf"));
     }

@@ -237,6 +237,74 @@ impl<R: std::io::Read> std::io::Read for BoundedHintsFrameReader<R> {
     }
 }
 
+fn is_valid_l0_filter_hint(hint: &s3v_index::centroid_blocks::ClusterFilterHints) -> bool {
+    // Active L0 partitions are always non-empty; a zero-row hint would falsely prove them empty.
+    hint.row_count > 0 && hint.is_valid()
+}
+
+struct BoundedL0FilterHintsSeed {
+    expected_len: usize,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for BoundedL0FilterHintsSeed {
+    type Value = Vec<Option<s3v_index::centroid_blocks::ClusterFilterHints>>;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct BoundedHintsVisitor {
+            expected_len: usize,
+        }
+
+        impl<'de> serde::de::Visitor<'de> for BoundedHintsVisitor {
+            type Value = Vec<Option<s3v_index::centroid_blocks::ClusterFilterHints>>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a bounded JSON array of optional L0 filter hints")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let cap = seq.size_hint().unwrap_or(0).min(self.expected_len);
+                let mut values = Vec::with_capacity(cap);
+                loop {
+                    if values.len() == self.expected_len {
+                        if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                            return Err(serde::de::Error::custom(
+                                "hierarchical L0 filter hints length exceeds expected count",
+                            ));
+                        }
+                        break;
+                    }
+                    let Some(item) = seq
+                        .next_element::<Option<s3v_index::centroid_blocks::ClusterFilterHints>>()?
+                    else {
+                        return Err(serde::de::Error::custom(
+                            "hierarchical L0 filter hints length mismatch",
+                        ));
+                    };
+                    if let Some(hint) = item.as_ref()
+                        && !is_valid_l0_filter_hint(hint)
+                    {
+                        return Err(serde::de::Error::custom(
+                            "hierarchical L0 filter hint invalid",
+                        ));
+                    }
+                    values.push(item);
+                }
+                Ok(values)
+            }
+        }
+
+        deserializer.deserialize_seq(BoundedHintsVisitor {
+            expected_len: self.expected_len,
+        })
+    }
+}
+
 pub(super) fn encode_l0_filter_hints(
     hints: &[Option<s3v_index::centroid_blocks::ClusterFilterHints>],
 ) -> Result<Bytes> {
@@ -244,7 +312,7 @@ pub(super) fn encode_l0_filter_hints(
         return Err(corrupt("hierarchical L0 filter hints length invalid"));
     }
     for hint in hints.iter().flatten() {
-        if !hint.is_valid() {
+        if !is_valid_l0_filter_hint(hint) {
             return Err(corrupt("hierarchical L0 filter hint invalid"));
         }
     }
@@ -344,9 +412,13 @@ pub(super) fn decode_l0_filter_hints(
         },
     );
     let mut de = serde_json::Deserializer::from_reader(&mut buf_reader);
-    let parsed: Vec<Option<s3v_index::centroid_blocks::ClusterFilterHints>> =
-        Deserialize::deserialize(&mut de)
-            .map_err(|_| corrupt("invalid hierarchical L0 filter hints JSON encoding"))?;
+    let parsed = serde::de::DeserializeSeed::deserialize(
+        BoundedL0FilterHintsSeed {
+            expected_len: expected_l0_count,
+        },
+        &mut de,
+    )
+    .map_err(|_| corrupt("invalid hierarchical L0 filter hints JSON encoding"))?;
     de.end()
         .map_err(|_| corrupt("trailing bytes in hierarchical L0 filter hints JSON"))?;
     drop(de);
@@ -369,13 +441,15 @@ pub(super) fn decode_l0_filter_hints(
             "hierarchical L0 filter hints decompressed length mismatch",
         ));
     }
-    if parsed.len() != expected_l0_count {
-        return Err(corrupt("hierarchical L0 filter hints length mismatch"));
-    }
-    for hint in parsed.iter().flatten() {
-        if !hint.is_valid() {
-            return Err(corrupt("hierarchical L0 filter hint invalid"));
-        }
+    let mut raw = frame_reader.inner.finish();
+    let mut trailing = [0u8; 1];
+    if std::io::Read::read(&mut raw, &mut trailing)
+        .map_err(|_| corrupt("invalid trailing hierarchical L0 filter hints zstd bytes"))?
+        != 0
+    {
+        return Err(corrupt(
+            "trailing bytes after hierarchical L0 filter hints zstd frame",
+        ));
     }
     Ok(parsed)
 }
@@ -860,6 +934,7 @@ impl HierarchicalIvfDirectory {
         for (page, reference) in self.l0_centers.iter().enumerate() {
             checked_reference(reference, &format!("{l0_prefix}/l0-centers/{page}"))?;
         }
+        let mut all_parts_match_l0_prefix = true;
         for (l0, reference) in self.l1_partitions.iter().enumerate() {
             let part_prefix = partition_prefix(reference)?;
             if !part_prefix.starts_with(&expected_tenant_prefix)
@@ -867,6 +942,9 @@ impl HierarchicalIvfDirectory {
                 || (part_prefix != prefix && !allow_reused_dir_prefix)
             {
                 return Err(corrupt("hierarchical IVF directory prefix mismatch"));
+            }
+            if part_prefix != l0_prefix {
+                all_parts_match_l0_prefix = false;
             }
             checked_reference(reference, &format!("{part_prefix}/l1-dir/{l0}"))?;
         }
@@ -904,9 +982,13 @@ impl HierarchicalIvfDirectory {
             let Some(hints_prefix) = hints_ref.key.strip_suffix("/l0-filter-hints") else {
                 return Err(corrupt("hierarchical L0 filter hints key malformed"));
             };
+            // Only accept a reused sidecar prefix when the entire directory
+            // (all L0 centers and every L1 partition) shares that exact prefix.
+            let whole_dir_reused =
+                allow_reused_dir_prefix && l0_prefix == hints_prefix && all_parts_match_l0_prefix;
             if !hints_prefix.starts_with(&expected_tenant_prefix)
                 || crate::storage::deletion_path(id, hints_ref).is_err()
-                || (hints_prefix != prefix && !allow_reused_dir_prefix)
+                || (hints_prefix != prefix && !whole_dir_reused)
             {
                 return Err(corrupt("hierarchical IVF directory prefix mismatch"));
             }
@@ -1646,6 +1728,7 @@ pub(super) async fn build_hierarchical_ivf(
             &cpu,
             &mut total_leaf_pages,
             MAX_HIERARCHICAL_TOTAL_PAGES,
+            config.write_l0_filter_hints,
         )
         .await?;
         let part_leaf_pages = u32::try_from(total_leaf_pages - before_leaf_pages)
@@ -1710,6 +1793,7 @@ async fn encode_and_upload_l1_partition(
     cpu: &Arc<Semaphore>,
     total_leaf_pages: &mut usize,
     max_total_leaf_pages: usize,
+    compute_l0_hints: bool,
 ) -> Result<(
     ObjectRef,
     Option<s3v_index::centroid_blocks::ClusterFilterHints>,
@@ -1932,8 +2016,11 @@ async fn encode_and_upload_l1_partition(
     )
     .await?;
 
-    let l0_filter_hint =
-        s3v_index::centroid_blocks::ClusterFilterHints::merge_from_clusters(&clusters);
+    let l0_filter_hint = if compute_l0_hints {
+        s3v_index::centroid_blocks::ClusterFilterHints::merge_from_clusters(&clusters)
+    } else {
+        None
+    };
     let dir_bytes = finalize_l1_partition_dir(packed_l0, l1_centers, clusters, posting_filters)?;
     let dir_key = format!("{prefix}/l1-dir/{packed_l0}");
     let dir_ref = store.put(&dir_key, dir_bytes).await?;
@@ -2294,6 +2381,9 @@ pub(super) async fn apply_incremental_l1_updates_with_page_limit(
         let (active_l1_centers, active_buckets): (Vec<_>, Vec<_>) =
             active_clusters.into_iter().unzip();
         let before_leaf_pages = total_leaf_pages;
+        // Regenerate hints only when the base directory already carries a sidecar
+        // (preserving existing sidecar compatibility on incremental updates).
+        let compute_l0_hints = new_l0_hints.is_some();
         let (new_dir_ref, l0_hint) = encode_and_upload_l1_partition(
             store,
             id,
@@ -2311,6 +2401,7 @@ pub(super) async fn apply_incremental_l1_updates_with_page_limit(
             &cpu,
             &mut total_leaf_pages,
             max_total_leaf_pages,
+            compute_l0_hints,
         )
         .await?;
         let part_leaf_pages = u32::try_from(total_leaf_pages - before_leaf_pages)
@@ -2419,6 +2510,14 @@ mod tests {
         };
         assert!(encode_l0_filter_hints(&[Some(invalid_hint.clone())]).is_err());
 
+        // Zero-row hints are invalid for active L0 partitions on both encode and decode.
+        let zero_row_hint = ClusterFilterHints {
+            row_count: 0,
+            fields: BTreeMap::new(),
+            fields_truncated: false,
+        };
+        assert!(encode_l0_filter_hints(&[Some(zero_row_hint.clone())]).is_err());
+
         let valid_json = serde_json::to_vec(&hints).unwrap();
         let bad_magic = framed_zstd(b"S3GD\x01", valid_json.len() as u32, &valid_json);
         let zero_len = framed_zstd(L0_FILTER_HINTS_MAGIC, 0, &valid_json);
@@ -2443,6 +2542,39 @@ mod tests {
             invalid_json.len() as u32,
             &invalid_json,
         );
+        let zero_row_json = serde_json::to_vec(&vec![Some(zero_row_hint)]).unwrap();
+        let zero_row_payload = framed_zstd(
+            L0_FILTER_HINTS_MAGIC,
+            zero_row_json.len() as u32,
+            &zero_row_json,
+        );
+        let mut trailing_compressed_byte = encoded.to_vec();
+        trailing_compressed_byte.push(0x00);
+        let mut concatenated_frames = encoded.to_vec();
+        concatenated_frames.extend_from_slice(&encoded[L0_FILTER_HINTS_HEADER_BYTES..]);
+        let excess_nulls_json = {
+            let mut buf = Vec::with_capacity(500_002);
+            buf.push(b'[');
+            for i in 0..100_000usize {
+                if i > 0 {
+                    buf.push(b',');
+                }
+                buf.extend_from_slice(b"null");
+            }
+            buf.push(b']');
+            buf
+        };
+        let excess_nulls_payload = framed_zstd(
+            L0_FILTER_HINTS_MAGIC,
+            excess_nulls_json.len() as u32,
+            &excess_nulls_json,
+        );
+        let one_extra_null_json = b"[null,null,null,null,null]";
+        let one_extra_null_payload = framed_zstd(
+            L0_FILTER_HINTS_MAGIC,
+            one_extra_null_json.len() as u32,
+            one_extra_null_json,
+        );
         let mut corrupt_zstd = Vec::from(&L0_FILTER_HINTS_MAGIC[..]);
         corrupt_zstd.extend_from_slice(&(valid_json.len() as u32).to_le_bytes());
         corrupt_zstd.extend_from_slice(&[0xff, 0x00, 0xaa, 0x55, 0xde, 0xad]);
@@ -2456,9 +2588,20 @@ mod tests {
             ("oversized uncompressed len", &oversized_len, 4),
             ("claimed length mismatch", &wrong_claimed_len, 4),
             ("trailing json", &trailing_json, 4),
+            ("trailing compressed byte", &trailing_compressed_byte, 4),
+            ("concatenated zstd frames", &concatenated_frames, 4),
             ("corrupt zstd stream", &corrupt_zstd, 4),
             ("wrong l0_count", &encoded, 3),
+            ("too few entries", &encoded, 5),
+            ("one excess null", &one_extra_null_payload, 4),
+            ("compressed excess nulls (4)", &excess_nulls_payload, 4),
+            (
+                "compressed excess nulls (max)",
+                &excess_nulls_payload,
+                MAX_HIERARCHICAL_L0_CLUSTERS,
+            ),
             ("invalid hint fields", &invalid_payload, 1),
+            ("zero-row hint entry", &zero_row_payload, 1),
         ];
         for (name, bytes, expected_len) in cases {
             assert!(
@@ -2466,6 +2609,18 @@ mod tests {
                 "expected decode_l0_filter_hints to fail closed for case '{name}'"
             );
         }
+
+        // Exact-count decoding with all-null entries succeeds.
+        let exact_nulls_json = b"[null,null,null,null]";
+        let exact_nulls_payload = framed_zstd(
+            L0_FILTER_HINTS_MAGIC,
+            exact_nulls_json.len() as u32,
+            exact_nulls_json,
+        );
+        assert_eq!(
+            decode_l0_filter_hints(&exact_nulls_payload, 4).expect("decode exact nulls"),
+            vec![None, None, None, None]
+        );
     }
 
     #[test]
@@ -2787,6 +2942,116 @@ mod tests {
                 );
             }
         }
+
+        // Zero-row sidecar entry substituted for a populated L1 partition fails closed.
+        let mut zero_row_entries = base_hints.clone();
+        zero_row_entries[touched_l0] = Some(ClusterFilterHints {
+            row_count: 0,
+            fields: BTreeMap::new(),
+            fields_truncated: false,
+        });
+        let zero_row_json = serde_json::to_vec(&zero_row_entries).unwrap();
+        let zero_row_payload = framed_zstd(
+            L0_FILTER_HINTS_MAGIC,
+            zero_row_json.len() as u32,
+            &zero_row_json,
+        );
+        let zero_row_key = format!("{}/l0-filter-hints", crate::checkpoint::new_prefix(&id));
+        let zero_row_ref = store
+            .put(&zero_row_key, Bytes::from(zero_row_payload))
+            .await
+            .unwrap();
+        let mut zero_row_dir = dir_with_hints.clone();
+        zero_row_dir.l0_filter_hints = Some(zero_row_ref);
+        let populated_part = load_l1_partition(&store, &schema, &zero_row_dir, touched_l0)
+            .await
+            .unwrap();
+        assert!(!populated_part.clusters.is_empty());
+        assert!(
+            load_l0_filter_hints(&store, &zero_row_dir).await.is_err(),
+            "zero-row sidecar entry must fail closed for populated L1 partition"
+        );
+
+        // Stale prior-prefix sidecar substitution on incremental directory is rejected,
+        // while whole-directory reuse (all L0 centers, L1 partitions, and sidecar sharing one prefix) is accepted.
+        let mut stale_inc_dir = inc_dir.clone();
+        stale_inc_dir.l0_filter_hints = Some(base_hints_ref.clone());
+        assert!(
+            stale_inc_dir
+                .validate(&id, &schema, cursor + 1, &inc_prefix, true)
+                .is_err(),
+            "incremental directory must reject stale prior-prefix l0_filter_hints"
+        );
+
+        let delta_prefix = crate::checkpoint::new_prefix(&id);
+        assert!(
+            dir_with_hints
+                .validate(&id, &schema, cursor + 1, &delta_prefix, true)
+                .is_ok(),
+            "whole-directory reuse must allow matching prior-prefix l0_filter_hints"
+        );
+        assert!(
+            dir_with_hints
+                .validate(&id, &schema, cursor + 1, &delta_prefix, false)
+                .is_err(),
+            "non-reused directory validation must reject prior-prefix l0_filter_hints"
+        );
+        let mut mismatched_reuse_dir = dir_with_hints.clone();
+        mismatched_reuse_dir.l0_filter_hints = Some(inc_hints_ref.clone());
+        assert!(
+            mismatched_reuse_dir
+                .validate(&id, &schema, cursor + 1, &delta_prefix, true)
+                .is_err(),
+            "reused directory must reject sidecar from a different prefix than L0/L1"
+        );
+
+        let dummy_record_dir = vec![super::super::tree_manifest::RecordDirChunkRef {
+            object: base_ckpt.records_pages[0].clone(),
+            page_count: 1,
+            first_key: "a".to_owned(),
+            last_key: "z".to_owned(),
+            plaintext_bytes: 1,
+        }];
+        let mut inc_manifest = base_ckpt.clone();
+        inc_manifest.format_version = super::super::tree_manifest::TREE_MANIFEST_VERSION;
+        inc_manifest.indexed_through = cursor + 1;
+        inc_manifest.records_pages.clear();
+        inc_manifest.record_page_ranges = None;
+        inc_manifest.record_directory = Some(dummy_record_dir);
+        inc_manifest.hierarchical_ivf = Some(stale_inc_dir);
+        inc_manifest.delta_segments = None;
+        assert!(
+            super::super::tree_manifest::validate_root_shape(
+                &inc_manifest,
+                &id,
+                &schema,
+                cursor + 1,
+                &inc_prefix,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("prefix mismatch"),
+            "incremental tree manifest must reject stale prior-prefix sidecar"
+        );
+        // Even if every L1 partition and L0 center share base_prefix, an incremental
+        // rewrite (delta_segments = None) still requires sidecar at current prefix.
+        let mut stale_whole_inc_dir = dir_with_hints.clone();
+        stale_whole_inc_dir.l1_partition_watermarks = vec![cursor; dir_with_hints.l0_count];
+        let mut stale_whole_inc_manifest = inc_manifest.clone();
+        stale_whole_inc_manifest.hierarchical_ivf = Some(stale_whole_inc_dir);
+        assert!(
+            super::super::tree_manifest::validate_root_shape(
+                &stale_whole_inc_manifest,
+                &id,
+                &schema,
+                cursor + 1,
+                &inc_prefix,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("prefix mismatch"),
+            "incremental tree manifest without delta_segments must require sidecar at current prefix"
+        );
 
         // Corrupt sidecar fails closed on incremental update.
         let mut corrupt_dir = dir_with_hints.clone();
