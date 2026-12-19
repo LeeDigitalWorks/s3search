@@ -19,7 +19,7 @@ const MIN_MARGINAL_ADVANTAGE_PCT: u128 = 120;
 const REQUIRED_CONSECUTIVE_WINS: u8 = 2;
 const REVERSAL_COOLDOWN_EPOCHS: u64 = 2;
 const MAX_SHIFT_DIVISOR: usize = 50; // 2% of aggregate budget per epoch.
-const CAND_PRESSURE_HOLD_EPOCHS: u8 = 4;
+const CAND_PRESSURE_HOLD_EPOCHS: u8 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(usize)]
@@ -789,17 +789,19 @@ impl AdaptivePoolPolicy {
         let cand_has_unmet_demand = delta_ghost_work[cand_idx] > 0
             || delta_rejections[cand_idx] > 0
             || cand_has_hydration_pressure;
-        // Candidate hydration relief activates and continues when candidate capacity
-        // pressure strictly dominates collateral rerank capacity pressure (> 2x). During
-        // clean cooldown hold epochs, only real rerank capacity/admission rejections
-        // cancel the hold early (not a single routine rerank ghost hit).
+        // Candidate hydration relief is governed strictly by hard cold-hydration capacity
+        // failures (HTTP 429s), not by soft rerank full-page promotion deferrals
+        // (`delta_rejections`, which `admit_compact_rerank_full_load_cost` can emit under
+        // pool pressure when rerank residency meets its floor and displacement cost prevents
+        // promotion as it falls back to sparse range reads). Keep `delta_rejections` feeding
+        // `rerank_has_unmet_demand` for normal budget competition, while gating relief
+        // cancellation solely on hard rerank hydration capacity failures (`rerank_pressure`).
         let cand_dominates_hydration_pressure = cand_pressure > rerank_pressure.saturating_mul(2);
-        let rerank_cancels_relief = delta_rejections[rerank_idx] > 0
-            || if cand_has_hydration_pressure {
-                !cand_dominates_hydration_pressure
-            } else {
-                rerank_pressure > 0
-            };
+        let rerank_cancels_relief = if cand_has_hydration_pressure {
+            !cand_dominates_hydration_pressure
+        } else {
+            rerank_pressure > 0
+        };
         if rerank_cancels_relief {
             state.cand_pressure_hold_epochs = 0;
         } else if cand_dominates_hydration_pressure {
@@ -986,15 +988,12 @@ impl AdaptivePoolPolicy {
             let desired_rerank =
                 state.targets[rerank_idx].clamp(min_rerank_floor, max_rerank_floor);
             let bounded = move_bounded(state.rerank_floor, desired_rerank, max_shift);
-            // Enforce limit/4 immediately on idle->active transitions, when candidate churn
-            // has subsided, or when CompactRerank suffers capacity/admission rejections.
-            // Otherwise probe smoothly upward by max_shift (2%/epoch) to avoid sawtooth
-            // saturation after a candidate hydration-pressure relief window.
-            if !state.prev_rerank_active
-                || !cand_has_unmet_demand
-                || delta_hydration_pressure[rerank_idx] > 0
-                || delta_rejections[rerank_idx] > 0
-            {
+            // Enforce limit/4 immediately on idle->active transitions or hard CompactRerank
+            // hydration capacity failures. After a candidate hydration-pressure relief window
+            // where CompactRerank remained active, probe smoothly upward by max_shift (2%/epoch)
+            // so a newly stabilized candidate working set (now having zero ghost misses) is not
+            // cliff-evicted back below its working-set knee.
+            if !state.prev_rerank_active || rerank_pressure > 0 {
                 bounded.max(min_rerank_floor)
             } else {
                 bounded
@@ -1605,10 +1604,9 @@ mod tests {
         enum Scenario {
             LowMetaActiveRerankUsesFullHeadroom,
             CandidateHydrationPressureStepsHoldAndRecovers,
-            RoutineRerankGhostDoesNotCancelHoldButRejectionDoes,
+            SoftRerankDeferralsAndGhostsDoNotCancelReliefOrHold,
             RerankHydrationPressureCancelsHold,
             DominantCandidatePressureRelievesDespiteCollateralRerankPressure,
-            DominantCandidatePressureCancelledByRerankRejection,
             NonDominantCandidatePressureCancelsRelief,
             HighMetaActiveRerankProtectsThenRelieves,
             PostReliefOngoingChurnWithRerankGhostRecoversSmoothly,
@@ -1634,9 +1632,9 @@ mod tests {
                 scenario: Scenario::CandidateHydrationPressureStepsHoldAndRecovers,
             },
             Case {
-                name: "routine_rerank_ghost_does_not_cancel_hold_but_rejection_does",
+                name: "soft_rerank_deferrals_and_ghosts_do_not_cancel_relief_or_hold",
                 meta_bytes: limit / 8,
-                scenario: Scenario::RoutineRerankGhostDoesNotCancelHoldButRejectionDoes,
+                scenario: Scenario::SoftRerankDeferralsAndGhostsDoNotCancelReliefOrHold,
             },
             Case {
                 name: "rerank_hydration_pressure_cancels_cooldown_hold",
@@ -1648,11 +1646,6 @@ mod tests {
                 meta_bytes: limit / 8,
                 scenario:
                     Scenario::DominantCandidatePressureRelievesDespiteCollateralRerankPressure,
-            },
-            Case {
-                name: "dominant_candidate_pressure_cancelled_by_rerank_rejection",
-                meta_bytes: limit / 8,
-                scenario: Scenario::DominantCandidatePressureCancelledByRerankRejection,
             },
             Case {
                 name: "non_dominant_candidate_pressure_cancels_relief",
@@ -1730,8 +1723,8 @@ mod tests {
                         case.name
                     );
 
-                    // Next 3 clean epochs stay in cooldown hold without draining further.
-                    for i in 0..3usize {
+                    let hold_clean_epochs = usize::from(CAND_PRESSURE_HOLD_EPOCHS - 1);
+                    for i in 0..hold_clean_epochs {
                         policy.record_hit(CacheClass::CompactRerank, i, 64 * 1024);
                         policy.force_recompute_epoch();
                         let held = policy.snapshot();
@@ -1742,15 +1735,30 @@ mod tests {
                         );
                     }
 
-                    // Once cooldown expires with no candidate churn, floor returns to >= limit/4.
-                    policy.record_hit(CacheClass::CompactRerank, 99, 64 * 1024);
-                    policy.force_recompute_epoch();
-                    let recovered = policy.snapshot();
+                    // Once cooldown expires with no candidate churn, floor probes smoothly upward
+                    // by <= max_shift per epoch and reaches >= limit/4 within 3 epochs.
+                    let mut prev_floor = expected_floor;
+                    for i in 0..3usize {
+                        policy.record_hit(CacheClass::CompactRerank, 99 + i, 64 * 1024);
+                        policy.force_recompute_epoch();
+                        let next_floor = policy.rerank_floor();
+                        assert!(
+                            next_floor > prev_floor || next_floor >= limit / 4,
+                            "{}: post-cooldown epoch {i} failed to advance ({next_floor} vs {prev_floor})",
+                            case.name
+                        );
+                        assert!(
+                            next_floor - prev_floor <= max_shift,
+                            "{}: post-cooldown epoch {i} jumped {} > max_shift {max_shift}",
+                            case.name,
+                            next_floor - prev_floor
+                        );
+                        prev_floor = next_floor;
+                    }
                     assert!(
-                        recovered.rerank_floor >= limit / 4,
-                        "{}: post-cooldown clean epoch must restore rerank_floor >= limit/4 (got {})",
-                        case.name,
-                        recovered.rerank_floor
+                        prev_floor >= limit / 4,
+                        "{}: post-cooldown clean epochs must restore rerank_floor >= limit/4 within 3 epochs (got {prev_floor})",
+                        case.name
                     );
 
                     // Sustained hydration pressure never drops rerank_floor below limit/8.
@@ -1768,33 +1776,39 @@ mod tests {
                     }
                     assert_eq!(policy.rerank_floor(), limit / 8, "{}", case.name);
                 }
-                Scenario::RoutineRerankGhostDoesNotCancelHoldButRejectionDoes => {
+                Scenario::SoftRerankDeferralsAndGhostsDoNotCancelReliefOrHold => {
                     policy.record_hit(CacheClass::CompactRerank, 0, 64 * 1024);
                     policy.record_hydration_pressure(CacheClass::CompactCandidates);
                     policy.force_recompute_epoch();
                     let held_floor = policy.rerank_floor();
                     assert!(held_floor < limit / 4, "{}", case.name);
 
-                    // A single routine CompactRerank ghost hit during cooldown hold must NOT cancel relief.
+                    // Routine CompactRerank ghost hits and soft promotion deferrals
+                    // (record_rejection from RejectedByPoolPressure) must NOT cancel cooldown hold.
                     policy.record_eviction(CacheClass::CompactRerank, 777, 1, 64 * 1024);
                     policy.record_miss(CacheClass::CompactRerank, 0, 777, 1);
+                    policy.record_rejection(CacheClass::CompactRerank, 0, 888, 1, 64 * 1024);
                     policy.force_recompute_epoch();
                     assert_eq!(
                         policy.rerank_floor(),
                         held_floor,
-                        "{}: routine rerank ghost hit must preserve cooldown hold",
+                        "{}: routine rerank ghost and soft deferral must preserve cooldown hold",
                         case.name
                     );
 
-                    // An admission rejection on CompactRerank MUST cancel relief and restore limit/4.
-                    policy.record_rejection(CacheClass::CompactRerank, 0, 888, 1, 64 * 1024);
+                    // Even under ongoing 10:1 dominant candidate hydration pressure, soft rerank
+                    // promotion deferrals must NOT veto further candidate relief steps.
+                    for _ in 0..10 {
+                        policy.record_hydration_pressure(CacheClass::CompactCandidates);
+                    }
+                    policy.record_hydration_pressure(CacheClass::CompactRerank);
+                    policy.record_rejection(CacheClass::CompactRerank, 0, 999, 1, 64 * 1024);
                     policy.force_recompute_epoch();
-                    let restored = policy.snapshot();
                     assert!(
-                        restored.rerank_floor >= limit / 4,
-                        "{}: rerank admission rejection must restore rerank_floor >= limit/4 (got {})",
+                        policy.rerank_floor() < held_floor,
+                        "{}: soft rerank deferral must not veto 10:1 dominant candidate relief ({} vs {held_floor})",
                         case.name,
-                        restored.rerank_floor
+                        policy.rerank_floor()
                     );
                 }
                 Scenario::RerankHydrationPressureCancelsHold => {
@@ -1832,28 +1846,6 @@ mod tests {
                         limit - expected_floor - case.meta_bytes,
                         "{}: dominant candidate relief must open candidates_ceiling",
                         case.name
-                    );
-                }
-                Scenario::DominantCandidatePressureCancelledByRerankRejection => {
-                    policy.record_hit(CacheClass::CompactRerank, 0, 64 * 1024);
-                    policy.record_hydration_pressure(CacheClass::CompactCandidates);
-                    policy.force_recompute_epoch();
-                    assert!(policy.rerank_floor() < limit / 4, "{}", case.name);
-
-                    // Even 10:1 dominant candidate hydration pressure must yield to a genuine
-                    // CompactRerank admission rejection (independent pool-pressure signal).
-                    for _ in 0..10 {
-                        policy.record_hydration_pressure(CacheClass::CompactCandidates);
-                    }
-                    policy.record_hydration_pressure(CacheClass::CompactRerank);
-                    policy.record_rejection(CacheClass::CompactRerank, 0, 999, 1, 64 * 1024);
-                    policy.force_recompute_epoch();
-                    let restored = policy.snapshot();
-                    assert!(
-                        restored.rerank_floor >= limit / 4,
-                        "{}: rerank admission rejection must cancel dominant candidate relief (got {})",
-                        case.name,
-                        restored.rerank_floor
                     );
                 }
                 Scenario::NonDominantCandidatePressureCancelsRelief => {
@@ -1916,7 +1908,8 @@ mod tests {
                     assert_eq!(policy.rerank_floor(), limit / 8, "{}", case.name);
 
                     // Drain the cooldown hold epochs with ongoing candidate ghost hits (no pressure).
-                    for epoch in 0..3usize {
+                    let hold_clean_epochs = usize::from(CAND_PRESSURE_HOLD_EPOCHS - 1);
+                    for epoch in 0..hold_clean_epochs {
                         for shard in 0..32usize {
                             let fp = (10_000 + epoch * 100 + shard) as u64;
                             policy.record_eviction(CacheClass::CompactCandidates, fp, 1, 64 * 1024);
@@ -1928,8 +1921,8 @@ mod tests {
                     let before_recovery = policy.rerank_floor();
                     assert_eq!(before_recovery, limit / 8, "{}", case.name);
 
-                    // First epoch after cooldown with ongoing candidate churn AND a routine
-                    // rerank ghost hit probes upward by <= max_shift instead of cliff-jumping.
+                    // First epoch after cooldown with ongoing candidate churn, routine rerank
+                    // ghost hit, AND soft rerank deferral probes upward by <= max_shift.
                     for shard in 0..32usize {
                         let fp = (20_000 + shard) as u64;
                         policy.record_eviction(CacheClass::CompactCandidates, fp, 1, 64 * 1024);
@@ -1937,6 +1930,7 @@ mod tests {
                     }
                     policy.record_eviction(CacheClass::CompactRerank, 30_000, 1, 64 * 1024);
                     policy.record_miss(CacheClass::CompactRerank, 0, 30_000, 1);
+                    policy.record_rejection(CacheClass::CompactRerank, 0, 30_001, 1, 64 * 1024);
                     policy.force_recompute_epoch();
                     let after_step = policy.rerank_floor();
                     assert!(
@@ -1986,7 +1980,8 @@ mod tests {
         assert_eq!(after_pressure, expected);
         assert!(after_pressure > limit / 4);
 
-        for i in 0..3usize {
+        let hold_clean_epochs = usize::from(CAND_PRESSURE_HOLD_EPOCHS - 1);
+        for i in 0..hold_clean_epochs {
             policy.record_hit(CacheClass::CompactRerank, i, 64 * 1024);
             policy.force_recompute_epoch();
             assert_eq!(
@@ -2177,7 +2172,7 @@ mod tests {
             }
 
             // Expire cooldown and recover with ongoing candidate churn + active rerank.
-            for epoch in 0..32usize {
+            for epoch in 0..48usize {
                 let fp = (epoch + 1) as u64;
                 if limit > 0 {
                     policy.record_eviction(CacheClass::CompactCandidates, fp, 1, 1);
