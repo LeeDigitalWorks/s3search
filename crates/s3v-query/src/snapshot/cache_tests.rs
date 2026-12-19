@@ -15084,6 +15084,9 @@ mod adaptive_cache_policy_and_manifest_tests {
         assert_eq!(cache.compact_candidates.budget, budget * 3 / 4);
         let policy = cache.byte_pool.policy();
 
+        // Populate realistic metadata (budget / 4) so headroom_cand_cap = budget - budget/4 - budget/4 = budget/2.
+        policy.add_resident_bytes(CacheClass::Directory, budget / 4);
+
         // Trigger active rerank + 512-shard ghost-hit candidate churn to tighten ceiling <= budget/2.
         for shard in 0..512usize {
             let fp = (shard + 1) as u64;
@@ -15136,6 +15139,137 @@ mod adaptive_cache_policy_and_manifest_tests {
             "compact_candidates resident bytes ({}) must stay <= budget/2 ({})",
             cache.compact_candidates.bytes(),
             budget / 2
+        );
+    }
+
+    #[test]
+    fn hydration_capacity_failure_signals_adaptive_policy_relief_only_on_capacity() {
+        let budget = 64 * 1024usize;
+        let cache = SnapshotCache::new(budget, Arc::new(NoopFactory), Arc::new(UnitObserver));
+        let policy = cache.byte_pool.policy();
+        policy.add_resident_bytes(CacheClass::Directory, budget / 8);
+        policy.add_resident_bytes(CacheClass::CompactRerank, budget / 4);
+        policy.add_resident_bytes(CacheClass::CompactCandidates, budget / 2);
+
+        // Non-capacity hydration errors must NOT trigger candidate hydration relief.
+        policy.record_hit(CacheClass::CompactRerank, 0, 4 * 1024);
+        let _ = cache.observe_hydration_result_at::<()>(
+            HydrationStage::CompactCandidate,
+            Err(Error::Dependency("transient".into())),
+        );
+        policy.force_recompute_epoch();
+        assert!(
+            policy.rerank_floor() >= budget / 4,
+            "non-capacity error must keep rerank_floor >= budget/4 (got {})",
+            policy.rerank_floor()
+        );
+        let protected_ceiling = policy.candidates_ceiling();
+
+        // Capacity hydration failure on CompactCandidate MUST trigger bounded relief.
+        policy.record_hit(CacheClass::CompactRerank, 1, 4 * 1024);
+        let _ = cache.observe_hydration_result_at::<()>(
+            HydrationStage::CompactCandidate,
+            Err(Error::Capacity("cold hydration saturated".into())),
+        );
+        policy.force_recompute_epoch();
+        assert!(
+            policy.rerank_floor() < budget / 4,
+            "capacity error must step rerank_floor below budget/4 (got {})",
+            policy.rerank_floor()
+        );
+        assert!(
+            policy.rerank_floor() >= budget / 8,
+            "capacity relief must never drop rerank_floor below budget/8 (got {})",
+            policy.rerank_floor()
+        );
+        assert!(
+            policy.candidates_ceiling() > protected_ceiling,
+            "capacity relief must expand candidates_ceiling ({} vs {protected_ceiling})",
+            policy.candidates_ceiling()
+        );
+
+        // Verify exact HydrationStage -> CacheClass mapping for every stage variant.
+        let stage_cases: &[(HydrationStage, Option<CacheClass>)] = &[
+            (HydrationStage::Checkpoint, None),
+            (HydrationStage::Manifest, None),
+            (HydrationStage::PackedPage, None),
+            (HydrationStage::CentroidDir, None),
+            (HydrationStage::CentroidPage, None),
+            (HydrationStage::DeltaOverlay, None),
+            (
+                HydrationStage::CompactCandidate,
+                Some(CacheClass::CompactCandidates),
+            ),
+            (
+                HydrationStage::CompactRerank,
+                Some(CacheClass::CompactRerank),
+            ),
+            (
+                HydrationStage::HierarchicalL1,
+                Some(CacheClass::HierarchicalL1),
+            ),
+            (
+                HydrationStage::PostingFilter,
+                Some(CacheClass::PostingFilters),
+            ),
+        ];
+        for &(stage, expected_class) in stage_cases {
+            let before_policy =
+                SnapshotCache::new(budget, Arc::new(NoopFactory), Arc::new(UnitObserver));
+            let p = before_policy.byte_pool.policy();
+            p.add_resident_bytes(CacheClass::Directory, budget / 8);
+            p.add_resident_bytes(CacheClass::CompactRerank, budget / 4);
+            p.add_resident_bytes(CacheClass::CompactCandidates, budget / 2);
+            p.record_hit(CacheClass::CompactRerank, 0, 4 * 1024);
+            let _ = before_policy
+                .observe_hydration_result_at::<()>(stage, Err(Error::Capacity("saturated".into())));
+            p.force_recompute_epoch();
+            match expected_class {
+                Some(CacheClass::CompactCandidates) => {
+                    assert!(
+                        p.rerank_floor() < budget / 4,
+                        "stage {stage:?} must trigger candidate relief"
+                    );
+                }
+                _ => {
+                    assert!(
+                        p.rerank_floor() >= budget / 4,
+                        "stage {stage:?} must keep rerank floor >= budget/4"
+                    );
+                }
+            }
+            for class in CacheClass::ALL {
+                if class == CacheClass::CompactRerank {
+                    continue;
+                }
+                let expected_nonzero = expected_class == Some(class);
+                assert_eq!(
+                    p.hydration_pressure_count(class) > 0,
+                    expected_nonzero,
+                    "stage {stage:?} pressure counter mismatch for {class:?}"
+                );
+            }
+            assert_eq!(
+                p.hydration_pressure_count(CacheClass::CompactRerank) > 0,
+                expected_class == Some(CacheClass::CompactRerank),
+                "stage {stage:?} pressure counter mismatch for CompactRerank"
+            );
+        }
+
+        // Simultaneous candidate + rerank capacity pressure must cancel candidate relief.
+        policy.record_hit(CacheClass::CompactRerank, 2, 4 * 1024);
+        let _ = cache.observe_hydration_result_at::<()>(
+            HydrationStage::CompactCandidate,
+            Err(Error::Capacity("candidate saturated".into())),
+        );
+        let _ = cache.observe_hydration_result_at::<()>(
+            HydrationStage::CompactRerank,
+            Err(Error::Capacity("rerank saturated".into())),
+        );
+        policy.force_recompute_epoch();
+        assert!(
+            policy.rerank_floor() >= budget / 4,
+            "simultaneous rerank capacity failure must cancel candidate relief"
         );
     }
 }

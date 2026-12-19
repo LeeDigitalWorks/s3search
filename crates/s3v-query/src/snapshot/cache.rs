@@ -2981,6 +2981,23 @@ impl SnapshotCache {
             };
             if let Some(reason) = reason {
                 self.hydration_failures.record(stage, reason);
+                if reason == HydrationFailureReason::Capacity {
+                    let class = match stage {
+                        HydrationStage::CompactCandidate => Some(CacheClass::CompactCandidates),
+                        HydrationStage::CompactRerank => Some(CacheClass::CompactRerank),
+                        HydrationStage::HierarchicalL1 => Some(CacheClass::HierarchicalL1),
+                        HydrationStage::PostingFilter => Some(CacheClass::PostingFilters),
+                        HydrationStage::Checkpoint
+                        | HydrationStage::Manifest
+                        | HydrationStage::PackedPage
+                        | HydrationStage::CentroidDir
+                        | HydrationStage::CentroidPage
+                        | HydrationStage::DeltaOverlay => None,
+                    };
+                    if let Some(class) = class {
+                        self.byte_pool.policy().record_hydration_pressure(class);
+                    }
+                }
             }
         }
         result
