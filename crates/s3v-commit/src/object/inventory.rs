@@ -6,7 +6,7 @@
 //! a complete inventory; the serving adapter composes complete comparison walks.
 use super::slots::{Loaded, SlotRuntime};
 use crate::{CommitError, IndexState, Result};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use object_store::{ObjectMeta, path::Path};
 use s3v_format::{control, layout};
 use s3v_objstore::BlobStore;
@@ -127,6 +127,16 @@ pub struct SlotPhysicalInventory {
     pub usage: SlotInventoryUsage,
 }
 
+/// Maximum concurrent per-resource loads within one inventory page.
+///
+/// Clamped to the runtime's configured active immutable-I/O concurrency so
+/// inventory never self-saturates pending admission on tightly bounded stores.
+/// At 1,024 resources (2 verification walks, 5 GETs per visit = 10,240 GETs),
+/// bounded concurrency of 8-16 keeps typical 10-20 ms remote GET latency
+/// within the 30 s `SLOT_INVENTORY_TTL_MS` window without weakening any
+/// per-resource control reread or budget check.
+const INVENTORY_LOAD_MAX_CONCURRENCY: usize = 16;
+
 fn capacity() -> CommitError {
     CommitError::Capacity("native recovery inventory scan".into())
 }
@@ -204,6 +214,22 @@ impl InventoryBudget {
 
     fn charge_metadata(&self, row: &ObjectMeta) -> Result<()> {
         self.charge(row.location.as_ref(), metadata_bytes(row)?)
+    }
+
+    fn charge_usage(&self, delta: SlotInventoryUsage) -> Result<()> {
+        let mut usage = self
+            .0
+            .lock()
+            .map_err(|_| bad("inventory accounting lock"))?;
+        let next = SlotInventoryUsage {
+            rows: usage.rows.checked_add(delta.rows).ok_or_else(capacity)?,
+            bytes: usage.bytes.checked_add(delta.bytes).ok_or_else(capacity)?,
+        };
+        if !next.valid() {
+            return Err(capacity());
+        }
+        *usage = next;
+        Ok(())
     }
 
     // A decoded page is copied into each returned Root, including on an exact
@@ -453,15 +479,7 @@ impl SlotRuntime {
             let next_after = next
                 .filter(|_| !ids.is_empty())
                 .and_then(|_| ids.last().map(|id| id.index.clone()));
-            let mut resources = Vec::with_capacity(ids.len());
-            for id in ids {
-                let loaded = self.load_rooted(&id, budget).await?;
-                let resource = self.inventory_resource(&loaded, budget)?;
-                resources.push(resource);
-                if resources.len() > SLOT_INVENTORY_MAX_RESOURCES {
-                    return Err(capacity());
-                }
-            }
+            let resources = self.load_inventory_resources(ids, budget).await?;
             Ok(SlotInventoryPage {
                 items: resources,
                 next_after,
@@ -469,6 +487,42 @@ impl SlotRuntime {
             })
         })
         .await
+    }
+
+    fn inventory_load_concurrency(&self) -> usize {
+        let (active, _pending) = self.blobs.io_budget().capacity();
+        active.clamp(1, INVENTORY_LOAD_MAX_CONCURRENCY)
+    }
+
+    async fn load_inventory_resources(
+        &self,
+        ids: Vec<IndexId>,
+        budget: &mut SlotInventoryUsage,
+    ) -> Result<Vec<SlotInventoryResource>> {
+        if ids.len() > SLOT_INVENTORY_MAX_RESOURCES {
+            return Err(capacity());
+        }
+        let page_budget = InventoryBudget(Mutex::new(*budget));
+        let concurrency = self.inventory_load_concurrency();
+        let mut indexed = Vec::with_capacity(ids.len());
+        let mut stream = futures::stream::iter(ids.into_iter().enumerate())
+            .map(|(position, id)| {
+                let page_budget = &page_budget;
+                async move {
+                    let mut local_budget = SlotInventoryUsage::default();
+                    let loaded = self.load_rooted(&id, &mut local_budget).await?;
+                    let resource = self.inventory_resource(&loaded, &mut local_budget)?;
+                    page_budget.charge_usage(local_budget)?;
+                    Ok::<_, CommitError>((position, resource))
+                }
+            })
+            .buffer_unordered(concurrency);
+        while let Some(item) = stream.next().await {
+            indexed.push(item?);
+        }
+        indexed.sort_by_key(|(position, _)| *position);
+        *budget = page_budget.finish()?;
+        Ok(indexed.into_iter().map(|(_, resource)| resource).collect())
     }
 
     /// One full scan from the optional cursor. It intentionally is not labelled
@@ -1549,5 +1603,272 @@ mod tests {
                 bytes: cut_charge * 2 + root_charge + control_charge * 2,
             }
         );
+    }
+
+    struct TokioClock {
+        origin: tokio::time::Instant,
+        base_ms: u64,
+    }
+
+    impl TokioClock {
+        fn new() -> Self {
+            Self {
+                origin: tokio::time::Instant::now(),
+                base_ms: 1_700_000_000_000,
+            }
+        }
+    }
+
+    impl super::super::Clock for TokioClock {
+        fn now_ms(&self) -> Result<u64> {
+            let elapsed_ms = u64::try_from(self.origin.elapsed().as_millis())
+                .map_err(|_| CommitError::Capacity("test clock overflow".into()))?;
+            self.base_ms
+                .checked_add(elapsed_ms)
+                .ok_or_else(|| CommitError::Capacity("test clock overflow".into()))
+        }
+    }
+
+    struct InFlightGuard<'a> {
+        current: &'a std::sync::atomic::AtomicUsize,
+    }
+
+    impl Drop for InFlightGuard<'_> {
+        fn drop(&mut self) {
+            self.current
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct DelayedInMemory {
+        inner: object_store::memory::InMemory,
+        latency_ms: std::sync::atomic::AtomicU64,
+        in_flight: std::sync::atomic::AtomicUsize,
+        peak_in_flight: std::sync::atomic::AtomicUsize,
+    }
+
+    impl DelayedInMemory {
+        fn new() -> Self {
+            Self {
+                inner: object_store::memory::InMemory::new(),
+                latency_ms: std::sync::atomic::AtomicU64::new(0),
+                in_flight: std::sync::atomic::AtomicUsize::new(0),
+                peak_in_flight: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn set_latency_ms(&self, ms: u64) {
+            self.latency_ms
+                .store(ms, std::sync::atomic::Ordering::SeqCst);
+            self.peak_in_flight
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn peak_in_flight(&self) -> usize {
+            self.peak_in_flight
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn enter(&self) -> InFlightGuard<'_> {
+            let active = self
+                .in_flight
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.peak_in_flight
+                .fetch_max(active, std::sync::atomic::Ordering::SeqCst);
+            InFlightGuard {
+                current: &self.in_flight,
+            }
+        }
+
+        async fn delay(&self) {
+            let ms = self.latency_ms.load(std::sync::atomic::Ordering::SeqCst);
+            if ms > 0 {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+        }
+    }
+
+    impl std::fmt::Debug for DelayedInMemory {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("DelayedInMemory")
+        }
+    }
+
+    impl std::fmt::Display for DelayedInMemory {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("DelayedInMemory")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for DelayedInMemory {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            opts: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            let _guard = self.enter();
+            self.delay().await;
+            self.inner.get_opts(location, opts).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            let ms = self.latency_ms.load(std::sync::atomic::Ordering::SeqCst);
+            let stream = self.inner.list(prefix);
+            if ms == 0 {
+                return stream;
+            }
+            futures::stream::once(async move {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            })
+            .filter_map(|_| async { None })
+            .chain(stream)
+            .boxed()
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.delay().await;
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            opts: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+    }
+
+    async fn seeded_latency_runtime(
+        count: usize,
+        concurrency: usize,
+    ) -> (Arc<DelayedInMemory>, SlotRuntime) {
+        let store = Arc::new(DelayedInMemory::new());
+        let io_budget = s3v_objstore::ImmutableIoBudget::with_concurrency(concurrency).unwrap();
+        let mut runtime = SlotRuntime::new(store.clone(), "inventory_latency", None, false)
+            .unwrap()
+            .with_shared_io_budget(&io_budget);
+        runtime.clock = Arc::new(TokioClock::new());
+        let schema = s3v_proto::IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: s3v_proto::Metric::Euclidean,
+        };
+        for ordinal in 0..count {
+            let id = IndexId {
+                tenant: "tenant".into(),
+                index: format!("idx-{ordinal:04}"),
+            };
+            runtime.create_index(&id, &schema).await.unwrap();
+        }
+        (store, runtime)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn verify_metadata_completes_1024_resources_under_latency_with_bounded_concurrency() {
+        let cases = [
+            (
+                "default_concurrency_8_at_10ms",
+                s3v_objstore::ImmutableIoBudget::DEFAULT_CONCURRENCY,
+                10u64,
+                8usize,
+            ),
+            ("max_concurrency_16_at_20ms", 16usize, 20u64, 16usize),
+        ];
+        for (name, concurrency, latency_ms, expected_cap) in cases {
+            let (store, runtime) =
+                seeded_latency_runtime(SLOT_INVENTORY_MAX_RESOURCES, concurrency).await;
+            store.set_latency_ms(latency_ms);
+            let started = tokio::time::Instant::now();
+            let deadline = runtime.inventory_deadline().unwrap();
+            let mut usage = SlotInventoryUsage::default();
+            let resources = runtime
+                .verify_metadata("tenant", deadline, &mut usage)
+                .await
+                .unwrap_or_else(|err| panic!("{name}: verify_metadata failed: {err:?}"));
+            let elapsed = started.elapsed();
+            assert_eq!(resources.len(), SLOT_INVENTORY_MAX_RESOURCES, "{name}");
+            assert!(
+                resources
+                    .windows(2)
+                    .all(|pair| pair[0].index < pair[1].index),
+                "{name}: resources must preserve sorted order"
+            );
+            assert!(
+                elapsed < Duration::from_millis(SLOT_INVENTORY_TTL_MS),
+                "{name}: elapsed {elapsed:?} must stay under {SLOT_INVENTORY_TTL_MS}ms"
+            );
+            let peak = store.peak_in_flight();
+            assert!(
+                (2..=expected_cap).contains(&peak),
+                "{name}: expected peak concurrency in 2..={expected_cap}, got {peak}"
+            );
+            assert!(usage.valid(), "{name}: usage must remain within bounds");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn verify_metadata_fails_closed_when_latency_exceeds_deadline() {
+        let (store, runtime) = seeded_latency_runtime(
+            SLOT_INVENTORY_MAX_RESOURCES,
+            s3v_objstore::ImmutableIoBudget::DEFAULT_CONCURRENCY,
+        )
+        .await;
+        // At 30 ms per GET with concurrency 8, 256 waves * 5 RTT = ~38.4 s > 30 s TTL.
+        store.set_latency_ms(30);
+        let deadline = runtime.inventory_deadline().unwrap();
+        let mut usage = SlotInventoryUsage::default();
+        let result = runtime
+            .verify_metadata("tenant", deadline, &mut usage)
+            .await;
+        assert!(matches!(result, Err(CommitError::GenerationConflict)));
+        assert!(store.peak_in_flight() <= s3v_objstore::ImmutableIoBudget::DEFAULT_CONCURRENCY);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn verify_metadata_clamps_concurrency_to_tight_io_budget() {
+        let (store, runtime) = seeded_latency_runtime(8, 1).await;
+        store.set_latency_ms(5);
+        let deadline = runtime.inventory_deadline().unwrap();
+        let mut usage = SlotInventoryUsage::default();
+        let resources = runtime
+            .verify_metadata("tenant", deadline, &mut usage)
+            .await
+            .expect("single-permit io budget must not self-saturate pending admission");
+        assert_eq!(resources.len(), 8);
+        assert_eq!(store.peak_in_flight(), 1);
     }
 }

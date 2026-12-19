@@ -367,16 +367,30 @@ fn validate_tenant_inventory(t: &TenantInventory) -> Result<()> {
     for c in &t.catalog.resources {
         crate::catalog::validate_bucket_name(&c.record.bucket).map_err(catalog_error)?;
         crate::catalog::validate_index_name(&c.record.name).map_err(catalog_error)?;
-        let r = resources
-            .get(&c.record.id)
-            .ok_or_else(|| corrupt("catalog identity missing metadata"))?;
-        if c.record.schema != r.schema
-            || c.retired != r.retirement.is_some()
-            || (!c.retired && c.cleanup_pending)
-            || !ids.insert(&c.record.id)
-            || last.is_some_and(|p| p >= &c.record.id)
-        {
+        if (!c.retired && c.cleanup_pending) || last.is_some_and(|p| p >= &c.record.id) {
             return Err(corrupt("catalog metadata disagreement"));
+        }
+        if !c.record.shard_ids.is_empty()
+            && (c.record.shard_ids.len() < 2
+                || c.record.shard_ids.len() > MAX_INVENTORY_RESOURCES
+                || c.record.shard_ids[0] != c.record.id)
+        {
+            return Err(corrupt("catalog shard identity layout"));
+        }
+        for shard in c.record.effective_shards() {
+            crate::query::validate_id(shard)?;
+            if shard.tenant != m.tenant {
+                return Err(corrupt("catalog shard tenant mismatch"));
+            }
+            let r = resources
+                .get(shard)
+                .ok_or_else(|| corrupt("catalog identity missing metadata"))?;
+            if c.record.schema != r.schema
+                || c.retired != r.retirement.is_some()
+                || !ids.insert(shard)
+            {
+                return Err(corrupt("catalog metadata disagreement"));
+            }
         }
         if !c.retired && !active_names.insert((&c.record.bucket, &c.record.name)) {
             return Err(corrupt("catalog aliases"));
