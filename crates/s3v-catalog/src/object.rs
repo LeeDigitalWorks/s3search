@@ -5367,8 +5367,11 @@ mod tests {
         ) -> std::result::Result<s3v_proto::ResourceRetirement, MetadataError> {
             self.retired.lock().await.push(id.clone());
             if self.pause_on_first_retire.swap(false, Ordering::SeqCst) {
+                let wait_release = self.release.notified();
+                tokio::pin!(wait_release);
+                wait_release.as_mut().enable();
                 self.entered.notify_one();
-                self.release.notified().await;
+                wait_release.await;
             }
             self.inner.retire_resource(id).await
         }
@@ -5456,7 +5459,9 @@ mod tests {
         });
 
         // Wait until CAS transitioned pending_rebalance.phase to Aborting and retire_resource started.
-        entered.notified().await;
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .expect("abort timed out entering retire_resource");
         let pending_mid = catalog
             .get_pending_rebalance(tenant, "bucket", "idx")
             .await
@@ -5485,8 +5490,12 @@ mod tests {
             Err(CatalogError::Conflict)
         ));
 
-        release.notify_waiters();
-        let aborted = abort_task.await.unwrap().unwrap();
+        release.notify_one();
+        let aborted = tokio::time::timeout(Duration::from_secs(10), abort_task)
+            .await
+            .expect("abort task timed out after release")
+            .unwrap()
+            .unwrap();
         assert_eq!(aborted, expected_staged);
 
         // Active v1 shards stayed intact and untouched by retire_resource; pending cleared cleanly.
@@ -6046,8 +6055,12 @@ mod tests {
         );
 
         // Release B: abort finishes cleanly and retires shard_s.
-        retire_release.notify_waiters();
-        let aborted = task_b.await.unwrap().unwrap();
+        retire_release.notify_one();
+        let aborted = tokio::time::timeout(Duration::from_secs(10), task_b)
+            .await
+            .expect("abort B timed out after release")
+            .unwrap()
+            .unwrap();
         assert!(aborted.contains(&shard_s));
         assert!(
             raw_meta.retired_lifecycle_view(&shard_s).await.is_ok(),
