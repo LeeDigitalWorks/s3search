@@ -179,7 +179,7 @@ pub(super) fn merge_sharded_hit_payloads(
     tagged.into_iter().map(|(payload, _)| payload).collect()
 }
 
-fn prune_unreferenced_deferred_contexts_from(
+pub(super) fn prune_unreferenced_deferred_contexts_from(
     deferred_contexts: &mut [Option<ShardDeferredContext>],
     payloads: &[ShardHitPayload],
     start_slot: usize,
@@ -199,6 +199,39 @@ fn prune_unreferenced_deferred_contexts_from(
     let mut pruned = 0usize;
     for (slot, retain) in deferred_contexts[start_slot..].iter_mut().zip(keep) {
         if !retain && slot.take().is_some() {
+            pruned += 1;
+        }
+    }
+    pruned
+}
+
+/// Moves only `ShardDeferredContext` entries still referenced by `payloads` from `src`
+/// into `dst` (compacting out pruned `None` slots), rebasing each surviving payload's
+/// `shard_slot` in place. Returns the number of unreferenced `Some` contexts dropped.
+pub(super) fn rebase_and_append_deferred_contexts(
+    dst: &mut Vec<Option<ShardDeferredContext>>,
+    src: &mut Vec<Option<ShardDeferredContext>>,
+    payloads: &mut [ShardHitPayload],
+) -> usize {
+    if src.is_empty() {
+        return 0;
+    }
+    let mut remap: Vec<Option<usize>> = vec![None; src.len()];
+    for payload in payloads.iter_mut() {
+        if let ShardHitPayload::Deferred { shard_slot, .. } = payload
+            && let Some(entry) = remap.get_mut(*shard_slot)
+        {
+            let mapped = *entry.get_or_insert_with(|| {
+                let next_slot = dst.len();
+                dst.push(src[*shard_slot].take());
+                next_slot
+            });
+            *shard_slot = mapped;
+        }
+    }
+    let mut pruned = 0usize;
+    for leftover in src.drain(..) {
+        if leftover.is_some() {
             pruned += 1;
         }
     }

@@ -2,6 +2,7 @@
 //!
 //! Single-shard indexes (`!record.is_sharded()`) never enter this module.
 
+mod executor;
 mod mutations;
 mod planner;
 mod probing;
@@ -9,6 +10,11 @@ mod routing;
 mod snapshots;
 #[cfg(test)]
 mod tests;
+
+use self::executor::{
+    ShardedExecutionContext, execute_vector_shard_probe, execute_vector_snapshot_probe,
+    materialize_merged_winners,
+};
 
 #[cfg(test)]
 use self::planner::{ExpansionBatchPolicy, FlatExpansionPlan, RerankBudgetInput, RerankBudgetPlan};
@@ -26,13 +32,12 @@ pub(super) use self::{
 use self::probing::ShardHitPayload;
 #[cfg(feature = "lexical-search")]
 use self::probing::{
-    fold_and_prune_wave, outcome_hit_len, payload_source, run_hybrid_vec_shard_explained,
+    fold_and_prune_wave, outcome_hit_len, payload_source, prune_unreferenced_deferred_contexts,
+    run_hybrid_vec_shard_explained,
 };
 use self::{
     probing::{
-        materialize_merged_winners, merge_sharded_hit_payloads, probe_vector_shards,
-        probe_vector_snapshots_with_owner, prune_unreferenced_deferred_contexts,
-        with_explain_shard_ordinals,
+        probe_vector_shards, probe_vector_snapshots_with_owner, with_explain_shard_ordinals,
     },
     routing::{
         ExpansionFoldTarget, FilteredExpansionPlanner, new_query_shared_cutoff,
@@ -285,26 +290,36 @@ pub(super) async fn query_vectors_sharded(
                         .then(|| new_query_shared_cutoff(engine, top_k))
                         .flatten();
                     let mut deferred_contexts = Vec::new();
-                    let initial = probe_vector_shards(
-                        engine,
-                        principal,
-                        shards,
-                        &initial_indices,
-                        prepared_vector,
-                        top_k,
-                        filter,
-                        deadline,
-                        owner_map.as_ref(),
-                        &mut deferred_contexts,
-                        &mut local_stage,
-                        shared_cutoff.clone(),
-                    )
-                    .boxed()
-                    .await?;
+                    let initial = {
+                        let hedge_budget = std::sync::atomic::AtomicUsize::new(0);
+                        let exec_ctx = ShardedExecutionContext::flat(
+                            top_k,
+                            false,
+                            deadline,
+                            &hedge_budget,
+                            shared_cutoff.clone(),
+                        );
+                        execute_vector_shard_probe(
+                            engine,
+                            principal,
+                            shards,
+                            initial_indices.clone(),
+                            None,
+                            prepared_vector,
+                            top_k,
+                            filter,
+                            owner_map.as_ref(),
+                            &exec_ctx,
+                            &mut deferred_contexts,
+                            &mut local_stage,
+                        )
+                        .boxed()
+                        .await?
+                        .probe
+                    };
                     let mut scanned = initial.scanned;
                     let initial_raw_hits = initial.effective_raw_hits;
-                    let mut merged_payloads = merge_sharded_hit_payloads(initial.payloads, top_k);
-                    prune_unreferenced_deferred_contexts(&mut deferred_contexts, &merged_payloads);
+                    let mut merged_payloads = initial.payloads;
 
                     if filter.is_some()
                         && let Some(routed) = routed_indices.as_deref()
@@ -593,30 +608,32 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
                             engine
                                 .metrics()
                                 .observe_sharded_admission_wait(admit_elapsed);
-                            probe_vector_snapshots_with_owner(
+                            let exec_ctx = ShardedExecutionContext::flat(
+                                request.top_k,
+                                need_facets,
+                                deadline,
+                                request_hedge_budget,
+                                shared_cutoff.clone(),
+                            );
+                            execute_vector_snapshot_probe(
                                 engine,
                                 targets,
+                                None,
                                 prepared_vector,
                                 request.top_k,
                                 request.filter.as_ref(),
                                 consistency,
-                                deadline,
                                 owner_map.as_ref(),
+                                &exec_ctx,
                                 &mut deferred_contexts,
-                                request_hedge_budget,
-                                shared_cutoff.clone(),
                             )
                             .boxed()
                             .await?
+                            .probe
                         };
                         let mut scanned_vectors = initial.scanned;
                         let initial_raw_hits = initial.effective_raw_hits;
-                        let mut merged_payloads =
-                            merge_sharded_hit_payloads(initial.payloads, request.top_k);
-                        prune_unreferenced_deferred_contexts(
-                            &mut deferred_contexts,
-                            &merged_payloads,
-                        );
+                        let mut merged_payloads = initial.payloads;
 
                         if request.filter.is_some()
                             && let Some(routed) = routed_indices.as_deref()
@@ -927,29 +944,31 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                     .then(|| new_query_shared_cutoff(engine, request.top_k))
                                     .flatten();
                                 let mut deferred_contexts = Vec::new();
-                                let initial = probe_vector_snapshots_with_owner(
+                                let exec_ctx = ShardedExecutionContext::flat(
+                                    request.top_k,
+                                    need_facets,
+                                    deadline,
+                                    request_hedge_budget,
+                                    shared_cutoff.clone(),
+                                );
+                                let initial = execute_vector_snapshot_probe(
                                     engine,
                                     targets,
+                                    None,
                                     prepared_vector,
                                     request.top_k,
                                     request.filter.as_ref(),
                                     consistency,
-                                    deadline,
                                     owner_map.as_ref(),
+                                    &exec_ctx,
                                     &mut deferred_contexts,
-                                    request_hedge_budget,
-                                    shared_cutoff.clone(),
                                 )
                                 .boxed()
-                                .await?;
+                                .await?
+                                .probe;
                                 let mut scanned_vectors = initial.scanned;
                                 let initial_raw_hits = initial.effective_raw_hits;
-                                let mut merged_payloads =
-                                    merge_sharded_hit_payloads(initial.payloads, request.top_k);
-                                prune_unreferenced_deferred_contexts(
-                                    &mut deferred_contexts,
-                                    &merged_payloads,
-                                );
+                                let mut merged_payloads = initial.payloads;
 
                                 if request.filter.is_some()
                                     && let Some(routed) = routed_indices.as_deref()

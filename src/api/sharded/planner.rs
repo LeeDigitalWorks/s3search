@@ -416,3 +416,183 @@ impl FlatExpansionPlan {
         self.last_round_all_pruned = round_probed > 0 && round_actually_probed == 0;
     }
 }
+
+/// Reason why grouped execution bypassed or fell back to flat execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GroupExecutionFallback {
+    /// `group_size <= 1` offers no local reduction benefit.
+    TrivialGroupSize,
+    /// `target_count <= group_size` fits inside one group.
+    FitsSingleGroup,
+    /// `top_k == 0` yields no hits.
+    ZeroTopK,
+    /// Facet computation cannot safely rely on grouped local truncation.
+    FacetsUnsupported,
+    /// Hybrid pre-fusion combines vector and lexical signals outside vector top-K.
+    HybridPreFusion,
+    /// Candidate scores across groups are not proven globally comparable.
+    ScoresNotComparable,
+    /// Local reduction cannot prove tie-break and deduplication safety.
+    TieDedupUnsafe,
+}
+
+/// Pure eligibility inputs determining whether grouped local reduction is exact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct GroupedEligibilityInput {
+    pub(super) target_count: usize,
+    pub(super) group_size: usize,
+    pub(super) top_k: usize,
+    pub(super) has_facets: bool,
+    pub(super) is_hybrid_pre_fusion: bool,
+    pub(super) scores_globally_comparable: bool,
+    pub(super) tie_dedup_safe: bool,
+}
+
+/// Returns `Ok(())` when grouped execution with local top-K reduction is guaranteed
+/// to preserve exact global top-K results; otherwise returns the bypass/fallback reason.
+pub(super) fn resolve_grouped_execution(
+    input: GroupedEligibilityInput,
+) -> Result<(), GroupExecutionFallback> {
+    if input.top_k == 0 {
+        return Err(GroupExecutionFallback::ZeroTopK);
+    }
+    if input.has_facets {
+        return Err(GroupExecutionFallback::FacetsUnsupported);
+    }
+    if input.is_hybrid_pre_fusion {
+        return Err(GroupExecutionFallback::HybridPreFusion);
+    }
+    if !input.scores_globally_comparable {
+        return Err(GroupExecutionFallback::ScoresNotComparable);
+    }
+    if !input.tie_dedup_safe {
+        return Err(GroupExecutionFallback::TieDedupUnsafe);
+    }
+    if input.group_size <= 1 {
+        return Err(GroupExecutionFallback::TrivialGroupSize);
+    }
+    if input.target_count <= input.group_size {
+        return Err(GroupExecutionFallback::FitsSingleGroup);
+    }
+    Ok(())
+}
+
+/// Plain per-target routing and eligibility hint consumed by `ShardGroupPlan`.
+///
+/// `route_distance` controls only group execution **order** (approximate proximity
+/// is safe for ordering). `exact_lower_bound` may only be `Some(lb)` when `lb` is a
+/// mathematically proven lower bound on every matching hit distance in that target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct GroupTargetHint {
+    pub(super) position: usize,
+    pub(super) route_distance: f64,
+    pub(super) exact_lower_bound: Option<f64>,
+    pub(super) eligible: bool,
+}
+
+impl GroupTargetHint {
+    #[inline]
+    pub(super) fn opaque(position: usize) -> Self {
+        Self {
+            position,
+            route_distance: 0.0,
+            exact_lower_bound: None,
+            eligible: true,
+        }
+    }
+}
+
+/// One locality group of target positions ordered for progressive execution.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PlannedShardGroup {
+    pub(super) group_id: usize,
+    pub(super) member_positions: Vec<usize>,
+    pub(super) min_route_distance: f64,
+    /// `Some(lb)` only when every member in the group carries a finite proven lower bound.
+    pub(super) exact_lower_bound: Option<f64>,
+}
+
+/// Deterministic progressive group plan built from plain target hints.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ShardGroupPlan {
+    groups: Vec<PlannedShardGroup>,
+    eligible_count: usize,
+}
+
+impl ShardGroupPlan {
+    /// Filters to eligible targets, orders deterministically by `(route_distance, position)`,
+    /// and partitions into disjoint groups of at most `group_size`.
+    pub(super) fn build(hints: &[GroupTargetHint], group_size: usize) -> Self {
+        let mut eligible: Vec<GroupTargetHint> =
+            hints.iter().copied().filter(|h| h.eligible).collect();
+        eligible.sort_unstable_by(|a, b| {
+            a.route_distance
+                .total_cmp(&b.route_distance)
+                .then_with(|| a.position.cmp(&b.position))
+        });
+        let eligible_count = eligible.len();
+        let width = group_size.max(1);
+        let mut groups = Vec::with_capacity(eligible_count.div_ceil(width));
+        for (group_id, chunk) in eligible.chunks(width).enumerate() {
+            let member_positions = chunk.iter().map(|h| h.position).collect();
+            let min_route_distance = chunk
+                .iter()
+                .map(|h| h.route_distance)
+                .min_by(f64::total_cmp)
+                .unwrap_or(f64::INFINITY);
+            // A group bound is sound only if every member carries a finite proven bound.
+            let exact_lower_bound = chunk.iter().try_fold(f64::INFINITY, |acc, h| {
+                let lb = h.exact_lower_bound?;
+                if lb.is_finite() {
+                    Some(acc.min(lb))
+                } else {
+                    None
+                }
+            });
+            groups.push(PlannedShardGroup {
+                group_id,
+                member_positions,
+                min_route_distance,
+                exact_lower_bound,
+            });
+        }
+        Self {
+            groups,
+            eligible_count,
+        }
+    }
+
+    #[inline]
+    pub(super) fn groups(&self) -> &[PlannedShardGroup] {
+        &self.groups
+    }
+
+    #[inline]
+    pub(super) fn eligible_count(&self) -> usize {
+        self.eligible_count
+    }
+}
+
+/// Returns `true` only when a group's proven finite `exact_lower_bound` strictly exceeds
+/// the current finite `k`-th best distance across `top_k` distinct keys.
+///
+/// Ties (`lb == kth`) and unknown/non-finite bounds are never pruned so exact lexicographic
+/// key tie-breaking and slow final groups holding the best hit are always preserved.
+#[inline]
+pub(super) fn can_prune_group_exact(
+    merged_len: usize,
+    top_k: usize,
+    kth_dist: Option<f64>,
+    exact_lower_bound: Option<f64>,
+) -> bool {
+    if top_k == 0 || merged_len < top_k {
+        return false;
+    }
+    let (Some(kth), Some(lb)) = (kth_dist, exact_lower_bound) else {
+        return false;
+    };
+    if !kth.is_finite() || !lb.is_finite() {
+        return false;
+    }
+    lb > kth
+}
