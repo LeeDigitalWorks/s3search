@@ -1251,8 +1251,38 @@ impl<'a, const RABITQ_BITS: usize> PreparedClusterScorer<'a, RABITQ_BITS> {
         F: FnMut(&str) -> bool,
         V: FnMut(u32, u32, u64, &str, f64, &mut f64),
     {
+        self.score_page_with_rows_masked_counted(
+            page,
+            cutoff,
+            has_changed,
+            is_changed,
+            eligible_mask,
+            visit,
+        )
+        .map(|(eligible, _)| eligible)
+    }
+
+    /// Scores only rows whose bit is set in `eligible_mask` (when `Some`) and returns
+    /// `(eligible, scored_rows)`, where `scored_rows` is the exact number of rows for which
+    /// the dispatched kernel computed a distance (or entered batched bitplane scoring).
+    #[inline]
+    pub fn score_page_with_rows_masked_counted<F, V>(
+        &mut self,
+        page: &OwnedPage,
+        cutoff: &mut f64,
+        has_changed: bool,
+        is_changed: F,
+        eligible_mask: Option<&[u64]>,
+        visit: V,
+    ) -> Result<(bool, u64)>
+    where
+        F: FnMut(&str) -> bool,
+        V: FnMut(u32, u32, u64, &str, f64, &mut f64),
+    {
         let Some(mask) = eligible_mask else {
-            return self.score_page_with_rows(page, cutoff, has_changed, is_changed, visit);
+            let eligible =
+                self.score_page_with_rows(page, cutoff, has_changed, is_changed, visit)?;
+            return Ok((eligible, page.pages.len() as u64));
         };
         self.validate_page_match(page)?;
         let required_words = validate_eligible_mask(mask, page.pages.len())?;
@@ -1929,34 +1959,6 @@ impl Page<'_> {
         ))
     }
 
-    pub fn count_scored_rows<F>(
-        &self,
-        eligible_mask: Option<&[u64]>,
-        mut is_excluded: F,
-    ) -> Result<usize>
-    where
-        F: FnMut(&str) -> bool,
-    {
-        let count = self.rows.len();
-        let mut scored = 0usize;
-        if let Some(mask) = eligible_mask {
-            let required_words = validate_eligible_mask(mask, count)?;
-            for_each_masked_row(mask, count, required_words, |i| {
-                if !is_excluded(self.rows[i].key) {
-                    scored += 1;
-                }
-                Ok(())
-            })?;
-        } else {
-            for row in &self.rows {
-                if !is_excluded(row.key) {
-                    scored += 1;
-                }
-            }
-        }
-        Ok(scored)
-    }
-
     pub fn score(
         &self,
         center: &[f64],
@@ -2430,34 +2432,6 @@ impl OwnedPage {
             cap,
             |idx| !is_changed(self.row_key(idx)),
         ))
-    }
-
-    pub fn count_scored_rows<F>(
-        &self,
-        eligible_mask: Option<&[u64]>,
-        mut is_excluded: F,
-    ) -> Result<usize>
-    where
-        F: FnMut(&str) -> bool,
-    {
-        let count = self.pages.len();
-        let mut scored = 0usize;
-        if let Some(mask) = eligible_mask {
-            let required_words = validate_eligible_mask(mask, count)?;
-            for_each_masked_row(mask, count, required_words, |i| {
-                if !is_excluded(self.row_key(i)) {
-                    scored += 1;
-                }
-                Ok(())
-            })?;
-        } else {
-            for i in 0..count {
-                if !is_excluded(self.row_key(i)) {
-                    scored += 1;
-                }
-            }
-        }
-        Ok(scored)
     }
 
     #[inline]
@@ -3637,13 +3611,14 @@ impl OwnedPage {
         required_words: usize,
         mut visit: V,
         mut score_row: D,
-    ) -> Result<bool>
+    ) -> Result<(bool, u64)>
     where
         F: FnMut(&str) -> bool,
         V: FnMut(u32, u32, u64, &str, f64, &mut f64),
         D: FnMut(usize, f64) -> Result<Option<f64>>,
     {
         let mut eligible = !has_changed;
+        let mut scored = 0_u64;
         for_each_masked_row(mask, count, required_words, |i| {
             let key = self.row_key(i);
             if has_changed {
@@ -3652,6 +3627,7 @@ impl OwnedPage {
                 }
                 eligible = true;
             }
+            scored += 1;
             if let Some(distance) = score_row(i, *cutoff)?
                 && distance <= *cutoff
             {
@@ -3669,7 +3645,7 @@ impl OwnedPage {
         if has_changed && !eligible {
             eligible = self.any_unmasked_unchanged(mask, count, required_words, &mut is_changed);
         }
-        Ok(eligible)
+        Ok((eligible, scored))
     }
 
     #[inline]
@@ -3685,14 +3661,14 @@ impl OwnedPage {
         mask: &[u64],
         required_words: usize,
         visit: V,
-    ) -> Result<bool>
+    ) -> Result<(bool, u64)>
     where
         F: FnMut(&str) -> bool,
         V: FnMut(u32, u32, u64, &str, f64, &mut f64),
     {
         let count = self.pages.len();
         if count == 0 {
-            return Ok(false);
+            return Ok((false, 0));
         }
         match self.prepare_int8_fast_query(dimension, query_rel_norm_sq, scratch) {
             Some(query_rel_norm_sq) => self.score_masked_rows(
@@ -3737,14 +3713,14 @@ impl OwnedPage {
         mask: &[u64],
         required_words: usize,
         visit: V,
-    ) -> Result<bool>
+    ) -> Result<(bool, u64)>
     where
         F: FnMut(&str) -> bool,
         V: FnMut(u32, u32, u64, &str, f64, &mut f64),
     {
         let count = self.pages.len();
         if count == 0 {
-            return Ok(false);
+            return Ok((false, 0));
         }
         self.score_masked_rows(
             count,
@@ -3775,7 +3751,7 @@ impl OwnedPage {
         mask: &[u64],
         required_words: usize,
         visit: V,
-    ) -> Result<bool>
+    ) -> Result<(bool, u64)>
     where
         F: FnMut(&str) -> bool,
         V: FnMut(u32, u32, u64, &str, f64, &mut f64),
@@ -3783,6 +3759,7 @@ impl OwnedPage {
         struct MaskedEmitState<'c, F, V> {
             cutoff: &'c mut f64,
             eligible: bool,
+            scored: u64,
             is_changed: F,
             visit: V,
         }
@@ -3796,6 +3773,7 @@ impl OwnedPage {
         let mut state = MaskedEmitState {
             cutoff,
             eligible: !has_changed,
+            scored: 0,
             is_changed,
             visit,
         };
@@ -3805,6 +3783,7 @@ impl OwnedPage {
             required_words,
             &mut state,
             |state, rows| {
+                state.scored += 4;
                 let [i0, i1, i2, i3] = rows;
                 let c0 = &self.codes_u64[i0 * stride..i0 * stride + words];
                 let c1 = &self.codes_u64[i1 * stride..i1 * stride + words];
@@ -3929,6 +3908,7 @@ impl OwnedPage {
                 Ok(())
             },
             |state, i| {
+                state.scored += 1;
                 let code_row = &self.codes_u64[i * stride..i * stride + words];
                 let active_cutoff = *state.cutoff;
                 if let Some(distance) = Self::score_rabitq_bitplane_row(
@@ -3961,7 +3941,7 @@ impl OwnedPage {
             eligible =
                 self.any_unmasked_unchanged(mask, count, required_words, &mut state.is_changed);
         }
-        Ok(eligible)
+        Ok((eligible, state.scored))
     }
 
     #[inline]
@@ -3976,14 +3956,14 @@ impl OwnedPage {
         mask: &[u64],
         required_words: usize,
         visit: V,
-    ) -> Result<bool>
+    ) -> Result<(bool, u64)>
     where
         F: FnMut(&str) -> bool,
         V: FnMut(u32, u32, u64, &str, f64, &mut f64),
     {
         let count = self.pages.len();
         if count == 0 {
-            return Ok(false);
+            return Ok((false, 0));
         }
         let (stride, _) = self.validate_rabitq_layout(count)?;
         match kernel {
@@ -4087,7 +4067,7 @@ impl OwnedPage {
         mask: &[u64],
         required_words: usize,
         visit: V,
-    ) -> Result<bool>
+    ) -> Result<(bool, u64)>
     where
         F: FnMut(&str) -> bool,
         V: FnMut(u32, u32, u64, &str, f64, &mut f64),
@@ -4095,6 +4075,7 @@ impl OwnedPage {
         struct ExMaskedEmitState<'c, F, V> {
             cutoff: &'c mut f64,
             eligible: bool,
+            scored: u64,
             is_changed: F,
             visit: V,
         }
@@ -4105,6 +4086,7 @@ impl OwnedPage {
         let mut state = ExMaskedEmitState {
             cutoff,
             eligible: !has_changed,
+            scored: 0,
             is_changed,
             visit,
         };
@@ -4114,6 +4096,7 @@ impl OwnedPage {
             required_words,
             &mut state,
             |state, rows| {
+                state.scored += 4;
                 let [i0, i1, i2, i3] = rows;
                 let wpop4 = [
                     self.row_weighted_popcnt[i0],
@@ -4145,6 +4128,7 @@ impl OwnedPage {
                 Ok(())
             },
             |state, i| {
+                state.scored += 1;
                 let row_words = &self.codes_u64[i * stride..(i + 1) * stride];
                 let distance = self.score_exrabitq_bitplane_row::<RABITQ_BITS, EX_BITS>(
                     i, row_words, q_norm_sq, tables,
@@ -4166,7 +4150,7 @@ impl OwnedPage {
             eligible =
                 self.any_unmasked_unchanged(mask, count, required_words, &mut state.is_changed);
         }
-        Ok(eligible)
+        Ok((eligible, state.scored))
     }
 
     #[inline]
@@ -4182,14 +4166,14 @@ impl OwnedPage {
         mask: &[u64],
         required_words: usize,
         visit: V,
-    ) -> Result<bool>
+    ) -> Result<(bool, u64)>
     where
         F: FnMut(&str) -> bool,
         V: FnMut(u32, u32, u64, &str, f64, &mut f64),
     {
         let count = self.pages.len();
         if count == 0 {
-            return Ok(false);
+            return Ok((false, 0));
         }
         let (total_bits, stride, plane_words, _) = self.validate_exrabitq_layout(count, bits)?;
         match kernel {
@@ -7960,7 +7944,7 @@ mod tests {
             let mut batch_cutoff = initial_cutoff;
             let mut batch_hits = Vec::new();
             let mut batch_seen = 0usize;
-            let batch_eligible = match encoding.exrabitq_bits() {
+            let (batch_eligible, _) = match encoding.exrabitq_bits() {
                 None => {
                     let (stride, _) = owned.validate_rabitq_layout(count).unwrap();
                     owned

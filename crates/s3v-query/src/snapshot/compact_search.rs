@@ -3189,7 +3189,7 @@ fn score_compact_frame(
                 .then_some(&proven_mask_words[range.clone()])
         })
     };
-    let eligible = frame.score_threshold_with_cluster_scorer_masked(
+    let (eligible, scored_rows) = frame.score_threshold_with_cluster_scorer_masked(
         scorer,
         target.center.as_deref(),
         ctx.metric,
@@ -3279,23 +3279,7 @@ fn score_compact_frame(
     {
         *candidates_truncated = true;
     }
-    let scored_rows = if track_scored {
-        if ctx.has_changed && frame.skips_excluded_before_scoring(eligible_mask) {
-            frame.count_scored_rows(ctx.vector.len(), eligible_mask, |key| {
-                ctx.changed.contains(key) || ctx.ownership.is_some_and(|owner| !owner.owns_key(key))
-            })? as u64
-        } else {
-            match mask_info {
-                Some((_, ones)) => ones as u64,
-                None => actual_frame_len
-                    .or_else(|| frame.decoded_len())
-                    .unwrap_or_else(|| frame.frame_len(ctx.vector.len()).unwrap_or(0))
-                    as u64,
-            }
-        }
-    } else {
-        0
-    };
+    let scored_rows = if track_scored { scored_rows } else { 0 };
     Ok(CompactFrameScore {
         eligible,
         scored_rows,
@@ -8036,8 +8020,11 @@ mod global_rerank_tests {
             );
         }
 
-        // Plaintext masked Int8, decoded unmasked Int8, and decoded masked ExRaBitQ4 all compute
-        // distance before invoking exclusion checks, so scored_rows must reflect all 2 rows scored.
+        // Exercise every distinct scoring-order contract:
+        // - Plaintext masked Int8 computes distance before checking exclusion (2).
+        // - Decoded unmasked Int8 computes distance before checking exclusion (2).
+        // - Decoded masked ExRaBitQ4 at dim=2 uses NibbleF32 pre-exclusion (1).
+        // - Decoded masked ExRaBitQ4 at dim=256 uses BitPlane post-exclusion on x86_64 and ARM64 (2).
         let unmasked_target = SelectedClusterTarget {
             index: target.index,
             member: target.member,
@@ -8064,33 +8051,121 @@ mod global_rerank_tests {
         .unwrap();
         let exrabitq_decoded =
             compact_candidates::decode_owned(&exrabitq_payload, Encoding::ExRaBitQ4, dim).unwrap();
-        for (name, encoding, frame, frame_target, words) in [
+        let bp_dim = 256usize;
+        let bp_center = vec![0.0_f64; bp_dim];
+        let bp_query = vec![0.0_f32; bp_dim];
+        let bp_prepared =
+            crate::snapshot::PreparedVectorQuery::new(Metric::Euclidean, bp_dim, &bp_query);
+        let mut bp_vec_a = vec![0.0_f32; bp_dim];
+        let mut bp_vec_b = vec![0.0_f32; bp_dim];
+        bp_vec_a[0] = 0.1;
+        bp_vec_b[0] = 0.2;
+        let bp_docs = [
+            VersionedDocument {
+                sequence: 1,
+                document: Document {
+                    key: "k-owned".into(),
+                    vector: bp_vec_a,
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            },
+            VersionedDocument {
+                sequence: 2,
+                document: Document {
+                    key: "k-other".into(),
+                    vector: bp_vec_b,
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            },
+        ];
+        let bp_payload = compact_candidates::encode(
+            Encoding::ExRaBitQ4,
+            &bp_center,
+            bp_dim,
+            [(0u32, &bp_docs[0]), (1u32, &bp_docs[1])],
+        )
+        .unwrap();
+        let bp_decoded =
+            compact_candidates::decode_owned(&bp_payload, Encoding::ExRaBitQ4, bp_dim).unwrap();
+        let bp_target = SelectedClusterTarget {
+            index: 0,
+            member: 0,
+            center: ClusterCenter::Shared(Arc::from(bp_center)),
+            c_rot: None,
+            q_rel_norm_sq: 0.0,
+            local: true,
+            page_count: 2,
+            page_row_offset: Some(0),
+            eligible_mask: Some(0..1),
+            eligible_mask_rows: 2,
+            eligible_mask_ones: 2,
+            eligible_mask_all_proven: true,
+            proven_mask: None,
+            proven_all_match_rows: None,
+            expected_persistent_rows: None,
+        };
+        for (
+            name,
+            encoding,
+            frame_dim,
+            frame_query,
+            frame_prepared,
+            frame,
+            frame_target,
+            words,
+            expected_scored,
+        ) in [
             (
                 "plaintext_masked_int8",
                 Encoding::Int8,
+                dim,
+                &query,
+                &prepared,
                 CandidateFrame::from_plaintext(&payload, Encoding::Int8),
                 &target,
                 &mask_words[..],
+                2u64,
             ),
             (
                 "decoded_unmasked_int8",
                 Encoding::Int8,
+                dim,
+                &query,
+                &prepared,
                 CandidateFrame::from_decoded(&decoded),
                 &unmasked_target,
                 &[][..],
+                2u64,
             ),
             (
-                "decoded_masked_exrabitq4",
+                "decoded_masked_exrabitq4_nibble",
                 Encoding::ExRaBitQ4,
+                dim,
+                &query,
+                &prepared,
                 CandidateFrame::from_decoded(&exrabitq_decoded),
                 &target,
                 &mask_words[..],
+                1u64,
+            ),
+            (
+                "decoded_masked_exrabitq4_bitplane",
+                Encoding::ExRaBitQ4,
+                bp_dim,
+                &bp_query,
+                &bp_prepared,
+                CandidateFrame::from_decoded(&bp_decoded),
+                &bp_target,
+                &mask_words[..],
+                2u64,
             ),
         ] {
             let ctx = CompactScoreContext {
                 metric: Metric::Euclidean,
-                vector: &query,
-                prevalidated_query_norm: Some(prepared.query_norm()),
+                vector: frame_query,
+                prevalidated_query_norm: Some(frame_prepared.query_norm()),
                 q_rot: None,
                 cursor: 10,
                 limit: 4,
@@ -8115,7 +8190,7 @@ mod global_rerank_tests {
             let mut scorer = cluster_scratch
                 .prepare(
                     encoding,
-                    dim,
+                    frame_dim,
                     frame_target.center.as_deref(),
                     ctx.metric,
                     ctx.vector,
@@ -8141,8 +8216,8 @@ mod global_rerank_tests {
             )
             .unwrap();
             assert_eq!(
-                scored.scored_rows, 2,
-                "case {name}: kernel scores both rows before exclusion checks"
+                scored.scored_rows, expected_scored,
+                "case {name}: scored_rows must match dispatched kernel distance count"
             );
         }
     }

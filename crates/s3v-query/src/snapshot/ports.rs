@@ -423,42 +423,6 @@ impl<'a> CandidateFrame<'a> {
         }
     }
 
-    pub(crate) fn count_scored_rows<F>(
-        &self,
-        dimension: usize,
-        eligible_mask: Option<&[u64]>,
-        is_excluded: F,
-    ) -> Result<usize>
-    where
-        F: FnMut(&str) -> bool,
-    {
-        match self.inner {
-            CandidateFrameInner::Decoded(page) => {
-                if page.dimension() != dimension {
-                    return Err(corrupt("invalid compact candidate page format"));
-                }
-                Ok(page.count_scored_rows(eligible_mask, is_excluded)?)
-            }
-            CandidateFrameInner::Plaintext { payload, encoding } => {
-                let page = s3v_index::compact_candidates::decode(payload, encoding, dimension)?;
-                Ok(page.count_scored_rows(eligible_mask, is_excluded)?)
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn skips_excluded_before_scoring(&self, eligible_mask: Option<&[u64]>) -> bool {
-        eligible_mask.is_some()
-            && matches!(
-                self.inner,
-                CandidateFrameInner::Decoded(page)
-                    if matches!(
-                        page.encoding(),
-                        s3v_index::Encoding::Int8 | s3v_index::Encoding::OneBit
-                    )
-            )
-    }
-
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn score_threshold_with_cluster_scorer_masked<F, V>(
@@ -474,7 +438,7 @@ impl<'a> CandidateFrame<'a> {
         is_changed: F,
         eligible_mask: Option<&[u64]>,
         visit: V,
-    ) -> Result<bool>
+    ) -> Result<(bool, u64)>
     where
         F: FnMut(&str) -> bool,
         V: FnMut(u32, u32, u64, &str, f64, &mut f64),
@@ -501,7 +465,7 @@ impl<'a> CandidateFrame<'a> {
                 if page.max_ordinal() as usize >= page_count || page.max_sequence() > cursor {
                     return Err(corrupt("invalid compact candidate address"));
                 }
-                Ok(scorer.score_page_with_rows_masked(
+                Ok(scorer.score_page_with_rows_masked_counted(
                     page,
                     cutoff,
                     has_changed,
@@ -529,7 +493,7 @@ fn score_plaintext_frame_masked<F, V>(
     mut is_changed: F,
     eligible_mask: Option<&[u64]>,
     mut visit: V,
-) -> Result<bool>
+) -> Result<(bool, u64)>
 where
     F: FnMut(&str) -> bool,
     V: FnMut(u32, u32, u64, &str, f64, &mut f64),
@@ -542,12 +506,14 @@ where
         return Err(corrupt("invalid compact candidate address"));
     }
     let mut eligible = false;
+    let mut scored = 0_u64;
     page.score_with_metric_rows_masked(
         center,
         metric,
         vector,
         eligible_mask,
         |row_in_page, ordinal, sequence, key, distance| {
+            scored += 1;
             if distance <= *cutoff {
                 if has_changed && is_changed(key) {
                     return;
@@ -566,7 +532,7 @@ where
             eligible = page.rows().any(|(_, _, key)| !is_changed(key));
         }
     }
-    Ok(eligible)
+    Ok((eligible, scored))
 }
 
 /// Framed and bounded candidate data split from one immutable object by a
