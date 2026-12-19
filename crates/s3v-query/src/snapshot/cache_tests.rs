@@ -16334,6 +16334,11 @@ mod adaptive_cache_policy_and_manifest_tests {
             fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
                 None
             }
+            fn hierarchical_l0_centers(&self) -> Option<&[Vec<f64>]> {
+                static CENTERS: std::sync::LazyLock<Vec<Vec<f64>>> =
+                    std::sync::LazyLock::new(|| vec![vec![0.0, 0.0], vec![1.0, 0.0]]);
+                Some(&CENTERS)
+            }
             fn hierarchical_l0_count(&self) -> usize {
                 2
             }
@@ -16749,6 +16754,7 @@ mod adaptive_cache_policy_and_manifest_tests {
                 view.as_ref(),
                 &mid_valid,
             );
+            order_cache.maybe_upgrade_shard_filter_summary_from_l0(&key, view.as_ref(), gen_mid);
             assert!(
                 order_cache
                     .l0_filter_summaries
@@ -16780,6 +16786,7 @@ mod adaptive_cache_policy_and_manifest_tests {
                 view.as_ref(),
                 &mid_valid,
             );
+            order_cache.maybe_upgrade_shard_filter_summary_from_l0(&key, view.as_ref(), gen_mid);
             assert!(
                 order_cache
                     .l0_filter_summaries
@@ -16790,6 +16797,180 @@ mod adaptive_cache_policy_and_manifest_tests {
             assert!(
                 order_cache.shard_filter_summaries.peek_ref(&key).is_none(),
                 "{mode}: intermediate generation must fence shard summary after second bump"
+            );
+        }
+
+        // Also verify the interval strictly between L0 summary eviction and shard summary
+        // eviction AND a viable L0->shard upgrade paused after collecting L0 summaries:
+        // first confirm an unfenced upgrade succeeds, then verify eviction fences it across
+        // all three entry points.
+        let mut l0_hints_part = l0_part.clone();
+        let mut h = s3v_index::centroid_blocks::ClusterFilterHints::default();
+        h.observe_metadata(&BTreeMap::from([("cluster".into(), serde_json::json!(1))]));
+        for c in &mut l0_hints_part.clusters {
+            c.filter_hints = Some(h.clone());
+        }
+        let viable_cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(L0Factory {
+                view: Arc::clone(&view) as Arc<dyn ProtectedCheckpointView>,
+            }),
+            Arc::new(UnitObserver),
+        );
+        let gen_ok = viable_cache.eviction_generation();
+        for l0 in 0..view.hierarchical_l0_count() {
+            viable_cache.remember_l0_filter_summary_if(
+                HierarchicalPartitionKey {
+                    checkpoint: Arc::new(key.clone()),
+                    l0,
+                },
+                &l0_hints_part,
+                gen_ok,
+            );
+        }
+        viable_cache.maybe_upgrade_shard_filter_summary_from_l0(&key, view.as_ref(), gen_ok);
+        let impossible_cluster = s3v_filter::Filter::Gt {
+            field: "cluster".into(),
+            value: serde_json::Number::from(99),
+        };
+        assert!(
+            viable_cache.cached_shard_filter_base_hints_definitely_empty(&key, &impossible_cluster),
+            "unfenced viable L0->shard upgrade must publish merged_hints"
+        );
+
+        for mode in ["evict_index", "evict_indexes", "evict_tenant"] {
+            // Pause upgrade AFTER collecting L0 summaries and BEFORE publication, run eviction
+            // to completion, then resume upgrade and assert eviction fenced publication.
+            let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            let resume_rx = std::sync::Mutex::new(resume_rx);
+            let mut fence_cache = SnapshotCache::new(
+                4 * 1024 * 1024,
+                Arc::new(L0Factory {
+                    view: Arc::clone(&view) as Arc<dyn ProtectedCheckpointView>,
+                }),
+                Arc::new(UnitObserver),
+            );
+            fence_cache.on_shard_upgrade_before_publish_hook = Some(Arc::new(move || {
+                let _ = paused_tx.send(());
+                let _ = resume_rx
+                    .lock()
+                    .expect("resume lock")
+                    .recv_timeout(Duration::from_secs(5));
+            }));
+            let fence_cache = Arc::new(fence_cache);
+            let gen_init = fence_cache.eviction_generation();
+            for l0 in 0..view.hierarchical_l0_count() {
+                fence_cache.remember_l0_filter_summary_if(
+                    HierarchicalPartitionKey {
+                        checkpoint: Arc::new(key.clone()),
+                        l0,
+                    },
+                    &l0_hints_part,
+                    gen_init,
+                );
+            }
+            let fc_up = Arc::clone(&fence_cache);
+            let key_up = key.clone();
+            let view_up = Arc::clone(&view);
+            let upgrade_thread = std::thread::spawn(move || {
+                fc_up.maybe_upgrade_shard_filter_summary_from_l0(
+                    &key_up,
+                    view_up.as_ref(),
+                    gen_init,
+                );
+            });
+            paused_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("{mode} paused before shard upgrade publish"));
+            match mode {
+                "evict_index" => fence_cache.evict_index(&id),
+                "evict_indexes" => {
+                    let set = std::collections::HashSet::from([&id]);
+                    fence_cache.evict_indexes(&set)
+                }
+                _ => fence_cache.evict_tenant(&id.tenant),
+            };
+            resume_tx.send(()).expect("resume upgrade");
+            upgrade_thread.join().expect("upgrade joined");
+            assert!(
+                fence_cache.shard_filter_summaries.peek_ref(&key).is_none(),
+                "{mode}: in-flight upgrade must be fenced by eviction"
+            );
+
+            // Also pause eviction strictly between L0 summary clear and shard summary clear.
+            let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            let resume_rx = std::sync::Mutex::new(resume_rx);
+            let mut order_cache = SnapshotCache::new(
+                4 * 1024 * 1024,
+                Arc::new(L0Factory {
+                    view: Arc::clone(&view) as Arc<dyn ProtectedCheckpointView>,
+                }),
+                Arc::new(UnitObserver),
+            );
+            order_cache.after_l0_summary_evict_hook = Some(Arc::new(move || {
+                let _ = paused_tx.send(());
+                let _ = resume_rx
+                    .lock()
+                    .expect("resume lock")
+                    .recv_timeout(Duration::from_secs(5));
+            }));
+            let order_cache = Arc::new(order_cache);
+            let gen_init = order_cache.eviction_generation();
+            for l0 in 0..view.hierarchical_l0_count() {
+                order_cache.remember_l0_filter_summary_if(
+                    HierarchicalPartitionKey {
+                        checkpoint: Arc::new(key.clone()),
+                        l0,
+                    },
+                    &l0_hints_part,
+                    gen_init,
+                );
+            }
+            let init_valid = || order_cache.eviction_generation() == gen_init;
+            super::cache::remember_shard_filter_summary_if(
+                &order_cache.shard_filter_summaries,
+                &key,
+                view.as_ref(),
+                &init_valid,
+            );
+            let oc = Arc::clone(&order_cache);
+            let evict_id = id.clone();
+            let evict_thread = std::thread::spawn(move || match mode {
+                "evict_index" => oc.evict_index(&evict_id),
+                "evict_indexes" => {
+                    let set = std::collections::HashSet::from([&evict_id]);
+                    oc.evict_indexes(&set)
+                }
+                _ => oc.evict_tenant(&evict_id.tenant),
+            });
+            paused_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("{mode} paused after L0 summary eviction"));
+            assert!(
+                order_cache
+                    .l0_filter_summaries
+                    .peek_ref(&part_key)
+                    .is_none(),
+                "{mode}: L0 summaries must be evicted before final generation bump"
+            );
+            assert!(
+                order_cache.shard_filter_summaries.peek_ref(&key).is_some(),
+                "{mode}: shard summary is cleared after final generation bump"
+            );
+            let gen_mid = order_cache.eviction_generation();
+            order_cache.maybe_upgrade_shard_filter_summary_from_l0(&key, view.as_ref(), gen_mid);
+            resume_tx.send(()).expect("resume eviction");
+            let _ = evict_thread.join().expect("eviction joined");
+            assert!(
+                order_cache.shard_filter_summaries.peek_ref(&key).is_none(),
+                "{mode}: shard summary must not survive after eviction returns"
+            );
+            order_cache.maybe_upgrade_shard_filter_summary_from_l0(&key, view.as_ref(), gen_mid);
+            assert!(
+                order_cache.shard_filter_summaries.peek_ref(&key).is_none(),
+                "{mode}: intermediate generation must fence shard upgrade after final bump"
             );
         }
     }
@@ -20470,5 +20651,636 @@ mod adaptive_cache_policy_and_manifest_tests {
             assert_eq!(final_stats.live_bytes, 0, "case '{}'", case.name);
             assert_eq!(final_stats.pinned_bytes, 0, "case '{}'", case.name);
         }
+    }
+
+    #[test]
+    fn cached_shard_filter_summary_dedup_page_filters_table() {
+        use s3v_filter::Filter;
+        use s3v_format::checkpoint::PageFilter;
+        use s3v_proto::{Metric, model::FORMAT_VERSION};
+
+        struct DedupPagesView {
+            packed: bool,
+            has_delta: bool,
+            agg: Option<PageFilter>,
+            bits: Vec<Option<PageFilter>>,
+            obj: ObjectRef,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for DedupPagesView {
+            fn packed(&self) -> bool {
+                self.packed
+            }
+            fn page_count(&self) -> usize {
+                self.bits.len()
+            }
+            fn page_may_match(&self, _: usize, _: &Filter) -> bool {
+                true
+            }
+            fn aggregate_page_filter(&self) -> Option<&PageFilter> {
+                self.agg.as_ref()
+            }
+            fn page_filter_bits(&self, ordinal: usize) -> Option<&PageFilter> {
+                self.bits[ordinal].as_ref()
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                CanonicalPageIdentity {
+                    object: std::borrow::Cow::Borrowed(&self.obj),
+                    watermark: 1,
+                    first: "",
+                    last: "",
+                    bytes: 0,
+                    summary: Some([0; 4]),
+                }
+            }
+            fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+                None
+            }
+            fn has_delta_overlay(&self) -> bool {
+                self.has_delta
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+
+        let mut p0 = PageFilter::default();
+        p0.insert_term(s3v_format::checkpoint::term("a", &serde_json::json!(1)));
+        p0.insert_term(s3v_format::checkpoint::term("b", &serde_json::json!(2)));
+        let mut p1 = PageFilter::default();
+        p1.insert_term(s3v_format::checkpoint::term("a", &serde_json::json!(3)));
+        p1.insert_term(s3v_format::checkpoint::term("b", &serde_json::json!(4)));
+        let mut agg = p0.clone();
+        agg.union_assign(&p1);
+
+        let cross_page_fp = Filter::And {
+            filters: vec![
+                Filter::Eq {
+                    field: "a".into(),
+                    value: serde_json::json!(1),
+                },
+                Filter::Eq {
+                    field: "b".into(),
+                    value: serde_json::json!(4),
+                },
+            ],
+        };
+        let same_page_match = Filter::And {
+            filters: vec![
+                Filter::Eq {
+                    field: "a".into(),
+                    value: serde_json::json!(1),
+                },
+                Filter::Eq {
+                    field: "b".into(),
+                    value: serde_json::json!(2),
+                },
+            ],
+        };
+
+        // Construct > 512 distinct page filters (each containing terms "a"=1 and "b"=4? No, distinct pairs).
+        let mut many_bits = Vec::new();
+        let mut many_agg = PageFilter::default();
+        let mut unique_words = std::collections::BTreeSet::new();
+        many_agg.union_assign(&p0);
+        many_agg.union_assign(&p1);
+        for i in 0..513u64 {
+            let mut f = PageFilter::default();
+            let a = i % 128;
+            let b = 128 + (i / 128);
+            f.insert_term(a | (b << 8) | (b << 16));
+            unique_words.insert(f.summary_words());
+            many_agg.union_assign(&f);
+            many_bits.push(Some(f));
+        }
+        assert_eq!(unique_words.len(), 513);
+
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let obj = ObjectRef {
+            key: "dedup".into(),
+            sha256: "a".repeat(64),
+            bytes: 64,
+        };
+
+        let cases = [
+            (
+                "cross_page_fp_pruned",
+                false,
+                vec![Some(p0.clone()), Some(p1.clone())],
+                Some(agg.clone()),
+                &cross_page_fp,
+                true,
+            ),
+            (
+                "same_page_match_kept",
+                false,
+                vec![Some(p0.clone()), Some(p1.clone())],
+                Some(agg.clone()),
+                &same_page_match,
+                false,
+            ),
+            (
+                "missing_page_bits_fails_closed",
+                false,
+                vec![Some(p0.clone()), None],
+                Some(agg.clone()),
+                &cross_page_fp,
+                false,
+            ),
+            (
+                "delta_overlay_fails_closed",
+                true,
+                vec![Some(p0.clone()), Some(p1.clone())],
+                Some(agg.clone()),
+                &cross_page_fp,
+                false,
+            ),
+            (
+                "over_512_unique_omits_dedup",
+                false,
+                many_bits,
+                Some(many_agg),
+                &cross_page_fp,
+                false,
+            ),
+        ];
+
+        for (i, (name, has_delta, bits, agg_opt, filter, expected)) in cases.into_iter().enumerate()
+        {
+            let id = IndexId {
+                tenant: "t".into(),
+                index: format!("idx-dedup-{name}"),
+            };
+            let manifest = ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: i as u64 + 1,
+                indexed_through: 10,
+                object: obj.clone(),
+            };
+            let snap = Snapshot {
+                schema: schema.clone(),
+                manifest: Some(manifest.clone()),
+                wal: Vec::new(),
+                wal_floor: 10,
+                cursor: 10,
+                slot_cut: None,
+            };
+            let key = CheckpointKey::new(id.clone(), schema.clone(), manifest);
+            let cache = SnapshotCache::new(
+                4 * 1024 * 1024,
+                Arc::new(NoopFactory),
+                Arc::new(UnitObserver),
+            );
+            let view = DedupPagesView {
+                packed: true,
+                has_delta,
+                agg: agg_opt,
+                bits,
+                obj: obj.clone(),
+            };
+            super::cache::remember_shard_filter_summary_if(
+                &cache.shard_filter_summaries,
+                &key,
+                &view,
+                &|| true,
+            );
+            if name == "over_512_unique_omits_dedup" {
+                let stored = cache.shard_filter_summaries.peek_ref(&key).unwrap();
+                assert!(
+                    stored.charge() <= size_of::<super::cache::CachedShardFilterSummary>().max(64),
+                    "over-limit summary must omit dedup slice; charge={}",
+                    stored.charge()
+                );
+            }
+            assert_eq!(
+                cache.cached_shard_filter_definitely_empty(&id, &snap, filter),
+                expected,
+                "case {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_shard_filter_summary_merged_hints_compact_and_hierarchical() {
+        use s3v_filter::Filter;
+        use s3v_format::checkpoint::PageFilter;
+        use s3v_index::centroid_blocks::{Cluster, ClusterFilterHints};
+        use s3v_proto::{Metric, model::FORMAT_VERSION};
+
+        struct HintsTestView {
+            has_delta: bool,
+            l0_centers: Vec<Vec<f64>>,
+            clusters: Option<Vec<Cluster>>,
+            agg: Option<PageFilter>,
+            obj: ObjectRef,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for HintsTestView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                1
+            }
+            fn page_may_match(&self, _: usize, _: &Filter) -> bool {
+                true
+            }
+            fn aggregate_page_filter(&self) -> Option<&PageFilter> {
+                self.agg.as_ref()
+            }
+            fn page_filter_bits(&self, _: usize) -> Option<&PageFilter> {
+                self.agg.as_ref()
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                CanonicalPageIdentity {
+                    object: std::borrow::Cow::Borrowed(&self.obj),
+                    watermark: 1,
+                    first: "",
+                    last: "",
+                    bytes: 0,
+                    summary: Some([1; 4]),
+                }
+            }
+            fn clusters(&self) -> Option<&[Cluster]> {
+                self.clusters.as_deref()
+            }
+            fn hierarchical_l0_centers(&self) -> Option<&[Vec<f64>]> {
+                (!self.l0_centers.is_empty()).then_some(self.l0_centers.as_slice())
+            }
+            fn hierarchical_l0_count(&self) -> usize {
+                self.l0_centers.len()
+            }
+            fn has_delta_overlay(&self) -> bool {
+                self.has_delta
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+
+        let mk_hints = |shard_val: i64| {
+            let mut h = ClusterFilterHints::default();
+            h.observe_metadata(&BTreeMap::from([(
+                "shard".into(),
+                serde_json::json!(shard_val),
+            )]));
+            h
+        };
+        let mk_cluster = |hints: Option<ClusterFilterHints>| Cluster {
+            center: vec![0.0, 0.0],
+            pages: Vec::new(),
+            encoding: None,
+            rerank_pages: Vec::new(),
+            filter_terms: None,
+            filter_hints: hints,
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
+        };
+
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let obj = ObjectRef {
+            key: "hints".into(),
+            sha256: "b".repeat(64),
+            bytes: 64,
+        };
+        // Aggregate filter includes shard=0..100? Make it permissive so Bloom cannot prune.
+        let mut agg = PageFilter::default();
+        for v in 0..512i64 {
+            agg.insert_term(s3v_format::checkpoint::term("shard", &serde_json::json!(v)));
+        }
+        let fp_eq = Filter::Eq {
+            field: "shard".into(),
+            value: serde_json::json!(0),
+        };
+        let fp_gt = Filter::Gt {
+            field: "shard".into(),
+            value: serde_json::Number::from(60),
+        };
+        let match_eq = Filter::Eq {
+            field: "shard".into(),
+            value: serde_json::json!(49),
+        };
+
+        // 1. Compact shard: prunes Bloom FP and numeric range while directory is resident AND after eviction.
+        let id_c = IndexId {
+            tenant: "t".into(),
+            index: "idx-compact-hints".into(),
+        };
+        let m_c = ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 10,
+            object: obj.clone(),
+        };
+        let snap_c = Snapshot {
+            schema: schema.clone(),
+            manifest: Some(m_c.clone()),
+            wal: Vec::new(),
+            wal_floor: 10,
+            cursor: 10,
+            slot_cut: None,
+        };
+        let key_c = CheckpointKey::new(id_c.clone(), schema.clone(), m_c);
+        let cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+        );
+        let compact_view: ProtectedView = Arc::new(HintsTestView {
+            has_delta: false,
+            l0_centers: Vec::new(),
+            clusters: Some(vec![mk_cluster(Some(mk_hints(49)))]),
+            agg: Some(agg.clone()),
+            obj: obj.clone(),
+        });
+        cache
+            .centroid_directories
+            .remember(key_c.clone(), Arc::clone(&compact_view), 1024);
+        super::cache::remember_shard_filter_summary_if(
+            &cache.shard_filter_summaries,
+            &key_c,
+            compact_view.as_ref(),
+            &|| true,
+        );
+        assert!(cache.cached_shard_filter_definitely_empty(&id_c, &snap_c, &fp_eq));
+        assert!(cache.cached_shard_filter_definitely_empty(&id_c, &snap_c, &fp_gt));
+        assert!(!cache.cached_shard_filter_definitely_empty(&id_c, &snap_c, &match_eq));
+
+        // Evict full directory -> still pruned by summary.
+        cache.centroid_directories.invalidate_key(&key_c);
+        assert!(cache.cached_shard_filter_definitely_empty(&id_c, &snap_c, &fp_eq));
+        assert!(cache.cached_shard_filter_definitely_empty(&id_c, &snap_c, &fp_gt));
+
+        // Attempting to re-remember from a view without clusters must NOT downgrade merged_hints.
+        let bare_view: ProtectedView = Arc::new(HintsTestView {
+            has_delta: false,
+            l0_centers: Vec::new(),
+            clusters: None,
+            agg: Some(agg.clone()),
+            obj: obj.clone(),
+        });
+        super::cache::remember_shard_filter_summary_if(
+            &cache.shard_filter_summaries,
+            &key_c,
+            bare_view.as_ref(),
+            &|| true,
+        );
+        assert!(cache.cached_shard_filter_definitely_empty(&id_c, &snap_c, &fp_eq));
+
+        // 2. Hierarchical shard: fail-closed until ALL l0 summaries present; evicted gen fence; overlay safety.
+        let id_h = IndexId {
+            tenant: "t-hier".into(),
+            index: "idx-hier-hints".into(),
+        };
+        let m_h = ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 2,
+            indexed_through: 10,
+            object: obj.clone(),
+        };
+        let snap_h = Snapshot {
+            schema: schema.clone(),
+            manifest: Some(m_h.clone()),
+            wal: Vec::new(),
+            wal_floor: 10,
+            cursor: 10,
+            slot_cut: None,
+        };
+        let key_h = CheckpointKey::new(id_h.clone(), schema, m_h);
+        let hier_view: ProtectedView = Arc::new(HintsTestView {
+            has_delta: false,
+            l0_centers: vec![vec![0.0, 0.0], vec![1.0, 0.0]],
+            clusters: None,
+            agg: Some(agg),
+            obj: obj.clone(),
+        });
+        cache
+            .centroid_directories
+            .remember(key_h.clone(), Arc::clone(&hier_view), 1024);
+        let gen0 = cache.eviction_generation_snapshot();
+        let p0 = HierarchicalL1Partition::new(0, vec![mk_cluster(Some(mk_hints(49)))], None, false);
+        let p1 = HierarchicalL1Partition::new(1, vec![mk_cluster(Some(mk_hints(50)))], None, false);
+        let interned = cache.intern_checkpoint_key(&key_h);
+        cache.remember_l0_filter_summary_if(
+            super::HierarchicalPartitionKey {
+                checkpoint: Arc::clone(&interned),
+                l0: 0,
+            },
+            &p0,
+            gen0,
+        );
+        // Only 1 of 2 L0 summaries -> fail-closed.
+        cache.maybe_upgrade_shard_filter_summary_from_l0(&key_h, hier_view.as_ref(), gen0);
+        assert!(!cache.cached_shard_filter_definitely_empty(&id_h, &snap_h, &fp_eq));
+
+        // Add 2nd L0 summary, try stale gen -> fenced.
+        cache.remember_l0_filter_summary_if(
+            super::HierarchicalPartitionKey {
+                checkpoint: interned,
+                l0: 1,
+            },
+            &p1,
+            gen0,
+        );
+        cache.maybe_upgrade_shard_filter_summary_from_l0(
+            &key_h,
+            hier_view.as_ref(),
+            gen0.saturating_add(99),
+        );
+        assert!(!cache.cached_shard_filter_definitely_empty(&id_h, &snap_h, &fp_eq));
+
+        // Current gen -> upgrades and prunes both while directory is resident and after eviction!
+        cache.maybe_upgrade_shard_filter_summary_from_l0(&key_h, hier_view.as_ref(), gen0);
+        assert!(cache.cached_shard_filter_definitely_empty(&id_h, &snap_h, &fp_eq));
+        assert!(cache.cached_shard_filter_definitely_empty(&id_h, &snap_h, &fp_gt));
+        assert!(!cache.cached_shard_filter_definitely_empty(&id_h, &snap_h, &match_eq));
+        assert!(super::hierarchical_search::is_manifest_only_zero_match(
+            &cache, &key_h, &hier_view, &fp_eq
+        ));
+        cache.centroid_directories.invalidate_key(&key_h);
+        assert!(cache.cached_shard_filter_definitely_empty(&id_h, &snap_h, &fp_eq));
+
+        // Separate delta-bearing checkpoint: build and upgrade its own summary from a
+        // `has_delta_overlay == true` view. Whole-shard pruning must return false both while
+        // resident and after eviction, while overlay-aware `is_manifest_only_zero_match` succeeds.
+        let id_hd = IndexId {
+            tenant: "t-hier-delta".into(),
+            index: "idx-hier-delta".into(),
+        };
+        let m_hd = ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 3,
+            indexed_through: 10,
+            object: obj.clone(),
+        };
+        let snap_hd = Snapshot {
+            schema: snap_h.schema.clone(),
+            manifest: Some(m_hd.clone()),
+            wal: Vec::new(),
+            wal_floor: 10,
+            cursor: 10,
+            slot_cut: None,
+        };
+        let key_hd = CheckpointKey::new(id_hd.clone(), snap_h.schema.clone(), m_hd);
+        let hier_delta_view: ProtectedView = Arc::new(HintsTestView {
+            has_delta: true,
+            l0_centers: vec![vec![0.0, 0.0], vec![1.0, 0.0]],
+            clusters: None,
+            agg: None,
+            obj,
+        });
+        cache
+            .centroid_directories
+            .remember(key_hd.clone(), Arc::clone(&hier_delta_view), 1024);
+        super::cache::remember_shard_filter_summary_if(
+            &cache.shard_filter_summaries,
+            &key_hd,
+            hier_delta_view.as_ref(),
+            &|| true,
+        );
+        let gen_hd = cache.eviction_generation_snapshot();
+        let interned_hd = cache.intern_checkpoint_key(&key_hd);
+        cache.remember_l0_filter_summary_if(
+            super::HierarchicalPartitionKey {
+                checkpoint: Arc::clone(&interned_hd),
+                l0: 0,
+            },
+            &p0,
+            gen_hd,
+        );
+        cache.remember_l0_filter_summary_if(
+            super::HierarchicalPartitionKey {
+                checkpoint: interned_hd,
+                l0: 1,
+            },
+            &p1,
+            gen_hd,
+        );
+        cache.maybe_upgrade_shard_filter_summary_from_l0(&key_hd, hier_delta_view.as_ref(), gen_hd);
+        assert!(
+            !cache.cached_shard_filter_definitely_empty(&id_hd, &snap_hd, &fp_eq),
+            "delta-bearing summary must never skip whole shard while resident"
+        );
+        assert!(super::hierarchical_search::is_manifest_only_zero_match(
+            &cache,
+            &key_hd,
+            &hier_delta_view,
+            &fp_eq
+        ));
+        cache.centroid_directories.invalidate_key(&key_hd);
+        assert!(
+            !cache.cached_shard_filter_definitely_empty(&id_hd, &snap_hd, &fp_eq),
+            "delta-bearing summary must never skip whole shard after eviction"
+        );
     }
 }

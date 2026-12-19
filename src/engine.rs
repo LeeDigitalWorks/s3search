@@ -1185,6 +1185,13 @@ impl Engine {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn evict_centroid_directories_for_test(&self, id: &IndexId) -> usize {
+        self.checkpoint_cache
+            .as_ref()
+            .map_or(0, |cache| cache.evict_centroid_directories_for_test(id))
+    }
+
     /// Lock-free snapshot of current semaphore, queue-delay EWMA, non-evictable memory,
     /// and cold-hydration headroom.
     pub(crate) fn wave_pressure(&self) -> crate::api::wave_policy::WavePressure {

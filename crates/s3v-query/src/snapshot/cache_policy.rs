@@ -520,6 +520,11 @@ impl AdaptivePoolPolicy {
     }
 
     #[cfg(test)]
+    pub(crate) fn ghost_entry_count(&self) -> usize {
+        self.ghosts.iter().map(|slot| slot.inner.lock().len()).sum()
+    }
+
+    #[cfg(test)]
     pub(crate) fn class_hit_stats(&self, class: CacheClass) -> (u64, u64, u64) {
         let idx = class.index();
         self.shards.iter().fold((0u64, 0u64, 0u64), |acc, shard| {

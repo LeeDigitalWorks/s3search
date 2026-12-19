@@ -861,24 +861,22 @@ async fn resolve_progressive_remaining_shards_with_distances(
         (filter, consistency)
     {
         let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
-        if !compiled.is_always_true() {
-            remaining.retain(|&(idx, _)| {
-                match api
-                    .engine
-                    .shard_filter_definitely_empty_cached_eventual_compiled(
-                        &shards[idx],
-                        max_staleness_ms,
-                        &compiled,
-                        active_filter,
-                    ) {
-                    Some(skipped_age) => {
-                        *snapshot_age_ms = (*snapshot_age_ms).max(skipped_age);
-                        false
-                    }
-                    None => true,
+        remaining.retain(|&(idx, _)| {
+            match api
+                .engine
+                .shard_filter_definitely_empty_cached_eventual_compiled(
+                    &shards[idx],
+                    max_staleness_ms,
+                    &compiled,
+                    active_filter,
+                ) {
+                Some(skipped_age) => {
+                    *snapshot_age_ms = (*snapshot_age_ms).max(skipped_age);
+                    false
                 }
-            });
-        }
+                None => true,
+            }
+        });
     }
     Ok(remaining)
 }
@@ -1026,9 +1024,6 @@ impl ShardFilterEligibility {
     ) -> Option<Self> {
         let active_filter = filter?;
         let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
-        if compiled.is_always_true() {
-            return None;
-        }
         Some(Self::from_predicate(shards.len(), |idx| {
             engine.shard_filter_definitely_empty_cached_eventual_compiled(
                 &shards[idx],
@@ -1047,9 +1042,6 @@ impl ShardFilterEligibility {
     ) -> Option<Self> {
         let active_filter = filter?;
         let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
-        if compiled.is_always_true() {
-            return None;
-        }
         Some(Self::from_predicate(shards.len(), |idx| {
             engine
                 .shard_filter_definitely_empty_on_snapshot_compiled(
@@ -2993,21 +2985,17 @@ async fn probe_vector_snapshots_with_owner(
 ) -> Result<VectorProbeOutcome> {
     let targets: Vec<(IndexId, Snapshot)> = if let Some(active_filter) = filter {
         let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
-        if compiled.is_always_true() {
-            targets
-        } else {
-            targets
-                .into_iter()
-                .filter(|(shard_id, cut)| {
-                    !engine.shard_filter_definitely_empty_on_snapshot_compiled(
-                        shard_id,
-                        cut,
-                        &compiled,
-                        active_filter,
-                    )
-                })
-                .collect()
-        }
+        targets
+            .into_iter()
+            .filter(|(shard_id, cut)| {
+                !engine.shard_filter_definitely_empty_on_snapshot_compiled(
+                    shard_id,
+                    cut,
+                    &compiled,
+                    active_filter,
+                )
+            })
+            .collect()
     } else {
         targets
     };
@@ -5603,6 +5591,40 @@ mod tests {
         assert!(
             skipped_age >= 15,
             "expected skipped age >= 15ms, got {skipped_age}"
+        );
+
+        // Evict centroid directories and verify sharded routing still prunes an impossible
+        // numeric range (where `CompiledPageFilter::is_always_true()` is true) via merged hints.
+        let impossible_range = Filter::Gt {
+            field: "missing_rank".into(),
+            value: serde_json::Number::from(100),
+        };
+        assert!(
+            s3v_format::checkpoint::CompiledPageFilter::compile(&impossible_range).is_always_true()
+        );
+        assert!(engine.evict_centroid_directories_for_test(&shards[1]) > 0);
+        let ev_elig = ShardFilterEligibility::from_eventual_cache(
+            &engine,
+            &shards,
+            10_000,
+            Some(&impossible_range),
+        )
+        .expect("eventual eligibility must evaluate range filters");
+        assert!(
+            !ev_elig.allows(1),
+            "evicted shard 1 must be pruned by merged hints on impossible range (eventual)"
+        );
+        let snaps_vec = vec![initial_snaps[&0].clone(), initial_snaps[&1].clone()];
+        let snap_elig = ShardFilterEligibility::from_snapshots(
+            &engine,
+            &shards,
+            &snaps_vec,
+            Some(&impossible_range),
+        )
+        .expect("snapshot eligibility must evaluate range filters");
+        assert!(
+            !snap_elig.allows(1),
+            "evicted shard 1 must be pruned by merged hints on impossible range (snapshot)"
         );
 
         let initial_only_s0 = BTreeMap::from([(0usize, initial_snaps[&0].clone())]);

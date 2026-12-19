@@ -227,6 +227,10 @@ pub struct SnapshotCache {
     #[cfg(test)]
     after_source_evict_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
+    after_l0_summary_evict_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    on_shard_upgrade_before_publish_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
     after_record_canonical_check_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     on_canonical_publish_locked_hook: Option<Arc<dyn Fn() + Send + Sync>>,

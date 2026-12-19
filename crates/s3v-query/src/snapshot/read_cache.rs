@@ -1256,6 +1256,16 @@ impl<K: Eq, V> PrehashedLru<K, V> {
     }
 
     #[inline]
+    pub(super) fn peek_slot_mut_hashed<Q: KeyEquivalent<K> + ?Sized>(
+        &mut self,
+        hash: u64,
+        key: &Q,
+    ) -> Option<&mut LruSlot<K, V>> {
+        let (_, slot_idx) = self.find_slot_pos(hash, key)?;
+        self.slots[slot_idx].as_mut()
+    }
+
+    #[inline]
     pub(super) fn peek_hashed_with_freq<Q: KeyEquivalent<K> + ?Sized>(
         &self,
         hash: u64,
@@ -4278,6 +4288,20 @@ impl CachedRerankPage {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReserveOutcome {
+    Reserved,
+    LocalFull,
+    PoolFull,
+}
+
+enum UpsertStep<K, V> {
+    Done(bool),
+    Rejected,
+    RetryReplace(K, Arc<V>, usize),
+    RetryInsert(K, Arc<V>),
+}
+
 impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
     pub(super) fn new(budget: usize) -> Self {
         Self::with_capacity(budget, MAX_CACHE_ENTRIES)
@@ -5031,11 +5055,11 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         self.remember_with_budget(key, value, charge, self.effective_budget(), None)
     }
 
-    fn try_reserve_under_stripe_lock(&self, charge: usize, budget: usize) -> bool {
+    fn try_reserve_under_stripe_lock(&self, charge: usize, budget: usize) -> ReserveOutcome {
         loop {
             let cur_entries = self.total_entries.load(Acquire);
             if cur_entries >= self.max_entries {
-                return false;
+                return ReserveOutcome::LocalFull;
             }
             if self
                 .total_entries
@@ -5048,7 +5072,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                 let cur_bytes = self.total_bytes.load(Acquire);
                 if cur_bytes.saturating_add(charge) > budget {
                     self.total_entries.fetch_sub(1, Release);
-                    return false;
+                    return ReserveOutcome::LocalFull;
                 }
                 if self
                     .total_bytes
@@ -5064,10 +5088,36 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             {
                 self.total_bytes.fetch_sub(charge, Release);
                 self.total_entries.fetch_sub(1, Release);
-                return false;
+                return ReserveOutcome::PoolFull;
             }
+            return ReserveOutcome::Reserved;
+        }
+    }
+
+    fn try_reserve_delta_bytes(&self, delta: usize, budget: usize) -> bool {
+        if delta == 0 {
             return true;
         }
+        loop {
+            let cur_bytes = self.total_bytes.load(Acquire);
+            if cur_bytes.saturating_add(delta) > budget {
+                return false;
+            }
+            if self
+                .total_bytes
+                .compare_exchange_weak(cur_bytes, cur_bytes + delta, SeqCst, Relaxed)
+                .is_ok()
+            {
+                break;
+            }
+        }
+        if let Some(pool) = &self.byte_pool
+            && !pool.try_reserve(self.pool_tier, delta)
+        {
+            self.total_bytes.fetch_sub(delta, Release);
+            return false;
+        }
+        true
     }
 
     #[cfg(test)]
@@ -5342,7 +5392,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             }
             if !self.evicting.load(Acquire)
                 && !track_tenant
-                && self.try_reserve_under_stripe_lock(charge, budget)
+                && self.try_reserve_under_stripe_lock(charge, budget) == ReserveOutcome::Reserved
             {
                 let seq = self.next_seq();
                 let tenant_owned = key.tenant().to_owned();
@@ -5387,6 +5437,10 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         let mut pending_key = key;
         let mut pending_value = value;
         for attempt in 0..8 {
+            if attempt == 0 {
+                #[cfg(test)]
+                self.fire_before_evict_lock_hook();
+            }
             let mut evicted_entries = Vec::new();
             let mut tenant_evicted = Vec::new();
             let outcome = {
@@ -5448,6 +5502,272 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
     ) -> bool {
         self.try_remember_if_inner(key, value, charge, should_commit, None)
             .is_ok()
+    }
+
+    /// Atomically insert `key` when absent or replace it in place when `should_replace` holds,
+    /// without promoting frequency, LRU position, policy hit counters, or ghost eviction history.
+    pub(super) fn upsert_if(
+        &self,
+        key: K,
+        value: V,
+        charge: usize,
+        should_replace: impl Fn(&V) -> bool,
+        should_commit: impl Fn() -> bool,
+    ) -> bool {
+        let hash = cache_key_hash(&key);
+        let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
+        if charge > self.budget
+            || self.budget == 0
+            || self
+                .byte_pool
+                .as_ref()
+                .is_some_and(|pool| charge > pool.limit())
+            || self
+                .per_tenant_budget
+                .is_some_and(|cap| charge > cap || cap == 0)
+            || !should_commit()
+        {
+            return false;
+        }
+        let mut is_absent = true;
+        {
+            let stripe_slot = &self.stripes[idx];
+            if !stripe_slot.is_empty_hint() {
+                let stripe = stripe_slot.read();
+                if !should_commit() {
+                    return false;
+                }
+                if let Some(slot) = stripe.entries.peek_slot_hashed(hash, &key) {
+                    is_absent = false;
+                    if !should_replace(slot.entry.value.as_ref()) {
+                        return false;
+                    }
+                }
+            }
+        }
+        // Perform shared-pool preflight outside `evict_lock` for fresh inserts so
+        // peer tiers (e.g. Bulk) are evicted before local entries.
+        if is_absent
+            && let Some(pool) = &self.byte_pool
+            && !pool.has_room(charge)
+            && (!should_commit()
+                || pool.evict_to_make_room_status(charge, self.pool_tier)
+                    == PoolRoomOutcome::BlockedByTierCeiling)
+        {
+            self.record_policy_rejection(idx, hash, key.tenant(), charge);
+            return false;
+        }
+        let tenant_owned = key.tenant().to_owned();
+        let mut pending_key = key;
+        let mut pending_value = Arc::new(value);
+        for attempt in 0..8 {
+            if attempt == 0 {
+                #[cfg(test)]
+                self.fire_before_evict_lock_hook();
+            }
+            let mut evicted_entries = Vec::new();
+            let mut tenant_evicted = Vec::new();
+            let mut replaced_value: Option<TrackedArc<V>> = None;
+            let step = {
+                let _evict = self.evict_lock.acquire();
+                if !should_commit() {
+                    return false;
+                }
+                self.evicting.store(true, SeqCst);
+                let _reset = ResetEvictingFlag(&self.evicting);
+                let existing_state = self.stripes[idx]
+                    .read()
+                    .entries
+                    .peek_slot_hashed(hash, &pending_key)
+                    .map(|slot| (should_replace(slot.entry.value.as_ref()), slot.entry.charge));
+                match existing_state {
+                    Some((false, _)) => UpsertStep::Done(false),
+                    Some((true, old_charge)) => {
+                        let delta = charge.saturating_sub(old_charge);
+                        if delta > 0
+                            && matches!(
+                                self.pool_tier,
+                                PoolEvictionTier::Directory | PoolEvictionTier::Metadata
+                            )
+                            && self.byte_pool.as_ref().is_some_and(|pool| {
+                                !pool.has_room(delta) && charge > pool.metadata_ceiling()
+                            })
+                        {
+                            UpsertStep::Rejected
+                        } else {
+                            if delta > 0 {
+                                if let Some(cap) = self.per_tenant_budget {
+                                    let _ = self.trim_tenant_to_collecting(
+                                        &tenant_owned,
+                                        cap - delta,
+                                        &mut tenant_evicted,
+                                    );
+                                }
+                                let _ = self
+                                    .trim_to_collecting(self.budget - delta, &mut evicted_entries);
+                            }
+                            let mut stripe = self.stripes[idx].write();
+                            if let Some(slot) =
+                                stripe.entries.peek_slot_mut_hashed(hash, &pending_key)
+                            {
+                                if !should_replace(slot.entry.value.as_ref()) {
+                                    UpsertStep::Done(false)
+                                } else {
+                                    let current_old = slot.entry.charge;
+                                    if charge <= current_old {
+                                        let tracked = TrackedArc {
+                                            value: Arc::clone(&pending_value),
+                                            guard: (charge > 0).then(|| {
+                                                LiveAllocationGuard::new(&self.live_bytes, charge)
+                                            }),
+                                        };
+                                        replaced_value =
+                                            Some(std::mem::replace(&mut slot.entry.value, tracked));
+                                        slot.entry.charge = charge;
+                                        stripe.adjust_charge(&tenant_owned, current_old, charge);
+                                        let shrink = current_old - charge;
+                                        if shrink > 0 {
+                                            self.total_bytes.fetch_sub(shrink, Release);
+                                            if let Some(pool) = &self.byte_pool {
+                                                pool.release(self.pool_tier, shrink);
+                                            }
+                                            self.record_policy_sub(shrink);
+                                        }
+                                        UpsertStep::Done(true)
+                                    } else {
+                                        let need_delta = charge - current_old;
+                                        if self.try_reserve_delta_bytes(need_delta, self.budget) {
+                                            let tracked = TrackedArc {
+                                                value: Arc::clone(&pending_value),
+                                                guard: (charge > 0).then(|| {
+                                                    LiveAllocationGuard::new(
+                                                        &self.live_bytes,
+                                                        charge,
+                                                    )
+                                                }),
+                                            };
+                                            replaced_value = Some(std::mem::replace(
+                                                &mut slot.entry.value,
+                                                tracked,
+                                            ));
+                                            slot.entry.charge = charge;
+                                            stripe.adjust_charge(
+                                                &tenant_owned,
+                                                current_old,
+                                                charge,
+                                            );
+                                            self.record_policy_insert(need_delta);
+                                            UpsertStep::Done(true)
+                                        } else {
+                                            drop(stripe);
+                                            UpsertStep::RetryReplace(
+                                                pending_key,
+                                                pending_value,
+                                                need_delta,
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                drop(stripe);
+                                if self
+                                    .byte_pool
+                                    .as_ref()
+                                    .is_some_and(|pool| !pool.has_room(charge))
+                                {
+                                    UpsertStep::RetryInsert(pending_key, pending_value)
+                                } else {
+                                    match self.remember_with_budget_collecting(
+                                        pending_key,
+                                        pending_value,
+                                        charge,
+                                        self.budget,
+                                        None,
+                                        &mut evicted_entries,
+                                        &mut tenant_evicted,
+                                        None,
+                                        false,
+                                    ) {
+                                        Ok((_, inserted)) => UpsertStep::Done(inserted),
+                                        Err((ret_key, ret_val)) => {
+                                            UpsertStep::RetryInsert(ret_key, ret_val)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        if self
+                            .byte_pool
+                            .as_ref()
+                            .is_some_and(|pool| !pool.has_room(charge))
+                        {
+                            UpsertStep::RetryInsert(pending_key, pending_value)
+                        } else {
+                            match self.remember_with_budget_collecting(
+                                pending_key,
+                                pending_value,
+                                charge,
+                                self.budget,
+                                None,
+                                &mut evicted_entries,
+                                &mut tenant_evicted,
+                                None,
+                                false,
+                            ) {
+                                Ok((_, inserted)) => UpsertStep::Done(inserted),
+                                Err((ret_key, ret_val)) => {
+                                    UpsertStep::RetryInsert(ret_key, ret_val)
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            self.record_policy_evictions(&evicted_entries);
+            drop(replaced_value);
+            drop(evicted_entries);
+            drop(tenant_evicted);
+            let need_pool_room = match step {
+                UpsertStep::Done(updated) => return updated,
+                UpsertStep::Rejected => break,
+                UpsertStep::RetryReplace(ret_key, ret_val, need_delta) => {
+                    pending_key = ret_key;
+                    pending_value = ret_val;
+                    if matches!(
+                        self.pool_tier,
+                        PoolEvictionTier::Directory | PoolEvictionTier::Metadata
+                    ) && self
+                        .byte_pool
+                        .as_ref()
+                        .is_some_and(|pool| charge > pool.metadata_ceiling())
+                    {
+                        break;
+                    }
+                    need_delta
+                }
+                UpsertStep::RetryInsert(ret_key, ret_val) => {
+                    pending_key = ret_key;
+                    pending_value = ret_val;
+                    charge
+                }
+            };
+            if !should_commit() {
+                return false;
+            }
+            let room = self
+                .byte_pool
+                .as_ref()
+                .map(|pool| pool.evict_to_make_room_status(need_pool_room, self.pool_tier));
+            if room == Some(PoolRoomOutcome::BlockedByTierCeiling)
+                || (room != Some(PoolRoomOutcome::Ready) && attempt >= 1)
+            {
+                break;
+            }
+        }
+        self.record_policy_rejection(idx, hash, &tenant_owned, charge);
+        false
     }
 
     pub(super) fn remember_if(
@@ -5710,8 +6030,10 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                 evicted += 1;
             }
             evicted += self.trim_to_collecting(budget - charge, evicted_entries);
-            if self.try_reserve_under_stripe_lock(charge, budget) {
-                break;
+            match self.try_reserve_under_stripe_lock(charge, budget) {
+                ReserveOutcome::Reserved => break,
+                ReserveOutcome::PoolFull => return Err((key, value)),
+                ReserveOutcome::LocalFull => {}
             }
             let cur_bytes = self.total_bytes.load(Acquire);
             let removed = if cur_bytes.saturating_add(charge) > budget {
@@ -6303,6 +6625,23 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> CacheStripe<K, V> {
         self.bytes += charge;
         *self.tenant_bytes.entry(tenant.to_owned()).or_default() += charge;
         *self.tenant_counts.entry(tenant.to_owned()).or_default() += 1;
+    }
+
+    fn adjust_charge(&mut self, tenant: &str, old_charge: usize, new_charge: usize) {
+        if new_charge > old_charge {
+            let delta = new_charge - old_charge;
+            self.bytes += delta;
+            *self.tenant_bytes.entry(tenant.to_owned()).or_default() += delta;
+        } else if old_charge > new_charge {
+            let shrink = old_charge - new_charge;
+            self.bytes -= shrink;
+            if let Some(used) = self.tenant_bytes.get_mut(tenant) {
+                *used -= shrink;
+                if *used == 0 {
+                    self.tenant_bytes.remove(tenant);
+                }
+            }
+        }
     }
 
     fn release_charge(&mut self, tenant: &str, charge: usize) {
@@ -7608,5 +7947,326 @@ mod tests {
             .count();
         assert_eq!(warm_selected, 4);
         assert_eq!(cold_selected, 4);
+    }
+
+    #[test]
+    fn upsert_if_accounting_non_promoting_fenced_and_pool_handling() {
+        use super::super::cache_policy::CacheClass;
+
+        #[derive(Clone, Eq, PartialEq, Hash)]
+        struct ScopeKey {
+            tenant: String,
+            name: String,
+        }
+        impl CacheScope for ScopeKey {
+            fn tenant(&self) -> &str {
+                &self.tenant
+            }
+            fn index_id(&self) -> &IndexId {
+                unreachable!("index_id unused")
+            }
+        }
+        impl CacheKeyCharge for ScopeKey {
+            fn heap_bytes(&self) -> usize {
+                self.tenant.capacity().saturating_add(self.name.capacity())
+            }
+        }
+        let mk = |tenant: &str, name: &str| ScopeKey {
+            tenant: tenant.into(),
+            name: name.into(),
+        };
+
+        let pool = SharedSnapshotBytePool::new(500);
+        let policy = Arc::clone(pool.policy());
+        let mut cache = ReadCache::<ScopeKey, usize>::with_capacity(400, 16);
+        cache.attach_byte_pool_with_class(
+            Arc::clone(&pool),
+            PoolEvictionTier::Directory,
+            CacheClass::Directory,
+        );
+        let k1 = mk("t1", "k1");
+
+        // 1. Fresh insert via upsert_if.
+        assert!(cache.upsert_if(k1.clone(), 1, 100, |_| true, || true));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.bytes(), 100);
+        assert_eq!(cache.live_bytes(), 100);
+        assert_eq!(pool.used_bytes(), 100);
+        assert_eq!(policy.class_hit_stats(CacheClass::Directory), (0, 0, 0));
+
+        // Verify entry stays cold (freq == 0).
+        let freq_of = |c: &ReadCache<ScopeKey, usize>, k: &ScopeKey| {
+            let h = cache_key_hash(k);
+            let idx = (h as usize) & (READ_CACHE_STRIPES - 1);
+            c.stripes[idx]
+                .read()
+                .entries
+                .peek_slot_hashed(h, k)
+                .map(|s| s.freq.load(Relaxed))
+        };
+        let tenant_bytes_of = |c: &ReadCache<ScopeKey, usize>, k: &ScopeKey| {
+            let h = cache_key_hash(k);
+            let idx = (h as usize) & (READ_CACHE_STRIPES - 1);
+            c.stripes[idx]
+                .read()
+                .tenant_bytes
+                .get(k.tenant.as_str())
+                .copied()
+                .unwrap_or(0)
+        };
+        assert_eq!(freq_of(&cache, &k1), Some(0));
+        assert_eq!(tenant_bytes_of(&cache, &k1), 100);
+
+        // 2. should_replace == false leaves existing value, bytes, and freq untouched.
+        assert!(!cache.upsert_if(k1.clone(), 2, 150, |&v| v > 10, || true));
+        assert_eq!(*cache.peek_ref(&k1).unwrap(), 1);
+        assert_eq!(cache.bytes(), 100);
+        assert_eq!(cache.live_bytes(), 100);
+        assert_eq!(freq_of(&cache, &k1), Some(0));
+
+        // 3. should_commit == false rejects in-place replacement without dropping existing entry.
+        assert!(!cache.upsert_if(k1.clone(), 2, 150, |_| true, || false));
+        assert_eq!(*cache.peek_ref(&k1).unwrap(), 1);
+        assert_eq!(cache.bytes(), 100);
+        assert_eq!(cache.live_bytes(), 100);
+
+        // 4. In-place upgrade (grow, shrink, equal) keeps exact local, pool, policy, tenant,
+        //    and live_bytes accounting (including while an external TrackedArc pins old value)
+        //    with zero hits, zero promotion, and zero ghost-history pollution.
+        let pinned_old = cache.peek_ref(&k1).unwrap();
+        let policy_before = policy.class_resident_bytes(CacheClass::Directory);
+        let ghost_before = policy.ghost_entry_count();
+        assert!(cache.upsert_if(k1.clone(), 10, 180, |_| true, || true));
+        assert_eq!(*cache.peek_ref(&k1).unwrap(), 10);
+        assert_eq!(cache.bytes(), 180);
+        assert_eq!(pool.used_bytes(), 180);
+        assert_eq!(tenant_bytes_of(&cache, &k1), 180);
+        assert_eq!(
+            policy.class_resident_bytes(CacheClass::Directory),
+            policy_before + 80
+        );
+        assert_eq!(policy.ghost_entry_count(), ghost_before);
+        assert_eq!(cache.live_bytes(), 100 + 180);
+        drop(pinned_old);
+        assert_eq!(cache.live_bytes(), 180);
+
+        let mut cases = [("shrink", 20, 80usize), ("equal", 30, 80usize)];
+        for (name, new_val, new_charge) in &mut cases {
+            assert!(
+                cache.upsert_if(k1.clone(), *new_val, *new_charge, |_| true, || true),
+                "case {name}"
+            );
+            assert_eq!(*cache.peek_ref(&k1).unwrap(), *new_val, "case {name}");
+            assert_eq!(cache.len(), 1, "case {name}");
+            assert_eq!(cache.bytes(), *new_charge, "case {name}");
+            assert_eq!(cache.live_bytes(), *new_charge, "case {name}");
+            assert_eq!(pool.used_bytes(), *new_charge, "case {name}");
+            assert_eq!(tenant_bytes_of(&cache, &k1), *new_charge, "case {name}");
+            assert_eq!(
+                policy.class_resident_bytes(CacheClass::Directory),
+                *new_charge,
+                "case {name}"
+            );
+            assert_eq!(policy.ghost_entry_count(), ghost_before, "case {name}");
+            assert_eq!(freq_of(&cache, &k1), Some(0), "case {name}");
+            assert_eq!(
+                policy.class_hit_stats(CacheClass::Directory),
+                (0, 0, 0),
+                "case {name}"
+            );
+        }
+
+        // 4b. Already-promoted entry keeps its freq and LRU position on in-place upgrade.
+        let k_other = keys_in_stripe(0, 1, 0)[0];
+        let lru_cache = ReadCache::<ScopeKey, usize>::with_capacity(400, 16);
+        let ka = mk("t1", &format!("a-{k_other}"));
+        let kb_same = mk("t1", &format!("b-{k_other}"));
+        assert!(lru_cache.upsert_if(ka.clone(), 1, 50, |_| true, || true));
+        assert!(lru_cache.upsert_if(kb_same.clone(), 2, 50, |_| true, || true));
+        assert!(lru_cache.get(&ka).is_some());
+        let freq_after_get = freq_of(&lru_cache, &ka);
+        assert!(freq_after_get.unwrap_or(0) >= 1);
+        let seq_before = {
+            let h = cache_key_hash(&ka);
+            let idx = (h as usize) & (READ_CACHE_STRIPES - 1);
+            lru_cache.stripes[idx]
+                .read()
+                .entries
+                .peek_slot_hashed(h, &ka)
+                .unwrap()
+                .entry
+                .access_seq
+        };
+        assert!(lru_cache.upsert_if(ka.clone(), 11, 70, |_| true, || true));
+        assert_eq!(freq_of(&lru_cache, &ka), freq_after_get);
+        let seq_after = {
+            let h = cache_key_hash(&ka);
+            let idx = (h as usize) & (READ_CACHE_STRIPES - 1);
+            lru_cache.stripes[idx]
+                .read()
+                .entries
+                .peek_slot_hashed(h, &ka)
+                .unwrap()
+                .entry
+                .access_seq
+        };
+        assert_eq!(seq_after, seq_before);
+
+        // 5. Shared byte pool full: peer sub-cache is evicted to make room for upgrade delta.
+        //    Use pool limit 500 so Directory (80 -> 160) stays below metadata_ceiling (500*3/8=187).
+        let pool2 = SharedSnapshotBytePool::new(500);
+        let mut dir_cache = ReadCache::<ScopeKey, usize>::with_capacity(500, 16);
+        dir_cache.attach_byte_pool_with_class(
+            Arc::clone(&pool2),
+            PoolEvictionTier::Directory,
+            CacheClass::Directory,
+        );
+        let mut bulk_cache = ReadCache::<ScopeKey, usize>::with_capacity(500, 16);
+        bulk_cache.attach_byte_pool_with_class(
+            Arc::clone(&pool2),
+            PoolEvictionTier::Bulk,
+            CacheClass::PackedPages,
+        );
+        let kd = mk("t1", "dir");
+        let kd2 = mk("t1", "dir-fresh");
+        let kb = mk("t1", "bulk");
+        assert!(dir_cache.upsert_if(kd.clone(), 1, 80, |_| true, || true));
+        bulk_cache.remember(kb.clone(), 9, 420);
+        assert_eq!(pool2.used_bytes(), 500);
+        assert!(dir_cache.upsert_if(kd.clone(), 2, 160, |_| true, || true));
+        assert_eq!(*dir_cache.peek_ref(&kd).unwrap(), 2);
+        assert_eq!(dir_cache.bytes(), 160);
+        assert_eq!(dir_cache.live_bytes(), 160);
+        assert_eq!(bulk_cache.bytes(), 0);
+        assert_eq!(pool2.used_bytes(), 160);
+
+        // 5b. Fresh upsert_if under full pool dominated by Bulk evicts Bulk, NOT existing Directory.
+        bulk_cache.remember(kb.clone(), 10, 340);
+        assert_eq!(pool2.used_bytes(), 500);
+        assert!(dir_cache.upsert_if(kd2.clone(), 4, 20, |_| true, || true));
+        assert!(dir_cache.peek_ref(&kd).is_some());
+        assert_eq!(*dir_cache.peek_ref(&kd2).unwrap(), 4);
+        assert_eq!(dir_cache.bytes(), 180);
+        assert_eq!(bulk_cache.bytes(), 0);
+
+        // 6. Tier-ceiling / over-budget upgrade returns false and preserves existing entry.
+        bulk_cache.remember(kb.clone(), 11, 320);
+        assert_eq!(pool2.used_bytes(), 500);
+        assert!(!dir_cache.upsert_if(kd.clone(), 3, 250, |_| true, || true));
+        assert_eq!(*dir_cache.peek_ref(&kd).unwrap(), 2);
+        assert_eq!(dir_cache.bytes(), 180);
+        assert_eq!(dir_cache.live_bytes(), 180);
+        assert!(!dir_cache.upsert_if(kd.clone(), 3, 550, |_| true, || true));
+        assert_eq!(*dir_cache.peek_ref(&kd).unwrap(), 2);
+        assert_eq!(dir_cache.bytes(), 180);
+        assert_eq!(dir_cache.live_bytes(), 180);
+
+        // 6b. Generation invalidation AFTER pool eviction and BEFORE retry aborts cleanly,
+        //     leaving original Directory value and accounting intact.
+        let epoch = Arc::new(AtomicUsize::new(1));
+        let epoch_trim = Arc::clone(&epoch);
+        let trim_hits = Arc::new(AtomicUsize::new(0));
+        let trim_hits_c = Arc::clone(&trim_hits);
+        let pool3 = SharedSnapshotBytePool::new(500);
+        pool3.register_trimmer(
+            PoolEvictionTier::Bulk,
+            Box::new(move |_, _, _| {
+                trim_hits_c.fetch_add(1, SeqCst);
+                epoch_trim.store(2, SeqCst);
+                TrimOutcome::Empty
+            }),
+        );
+        let mut dir3 = ReadCache::<ScopeKey, usize>::with_capacity(500, 16);
+        dir3.attach_byte_pool_with_class(
+            Arc::clone(&pool3),
+            PoolEvictionTier::Directory,
+            CacheClass::Directory,
+        );
+        let mut bulk3 = ReadCache::<ScopeKey, usize>::with_capacity(500, 16);
+        bulk3.attach_byte_pool_with_class(
+            Arc::clone(&pool3),
+            PoolEvictionTier::Bulk,
+            CacheClass::PackedPages,
+        );
+        assert!(dir3.upsert_if(kd.clone(), 7, 80, |_| true, || true));
+        bulk3.remember(kb.clone(), 8, 420);
+        assert!(!dir3.upsert_if(kd.clone(), 9, 160, |_| true, || epoch.load(SeqCst) == 1));
+        assert!(
+            trim_hits.load(SeqCst) >= 1,
+            "pool trim must run before retry generation check"
+        );
+        assert_eq!(bulk3.bytes(), 0);
+        assert_eq!(*dir3.peek_ref(&kd).unwrap(), 7);
+        assert_eq!(dir3.bytes(), 80);
+        assert_eq!(dir3.live_bytes(), 80);
+
+        // 6c. Pool exhaustion race between preflight `has_room` and `try_reserve_under_stripe_lock`
+        //     must NOT evict local Directory entries before evicting peer Bulk.
+        //     Exercise both the end-to-end hook AND `remember_with_budget_collecting` directly
+        //     under an already-exhausted shared pool with ample local Directory budget.
+        let pool4 = SharedSnapshotBytePool::new(500);
+        let mut dir4 = ReadCache::<ScopeKey, usize>::with_capacity(500, 16);
+        dir4.attach_byte_pool_with_class(
+            Arc::clone(&pool4),
+            PoolEvictionTier::Directory,
+            CacheClass::Directory,
+        );
+        let bulk4 = Arc::new({
+            let mut b = ReadCache::<ScopeKey, usize>::with_capacity(500, 16);
+            b.attach_byte_pool_with_class(
+                Arc::clone(&pool4),
+                PoolEvictionTier::Bulk,
+                CacheClass::PackedPages,
+            );
+            b
+        });
+        assert!(dir4.upsert_if(kd.clone(), 1, 80, |_| true, || true));
+        bulk4.remember(kb.clone(), 99, 420);
+        assert_eq!(pool4.used_bytes(), 500);
+        let mut evicted_local = Vec::new();
+        let mut tenant_evicted = Vec::new();
+        let direct_res = {
+            let _evict = dir4.evict_lock.acquire();
+            dir4.remember_with_budget_collecting(
+                kd2.clone(),
+                Arc::new(2),
+                40,
+                dir4.budget,
+                None,
+                &mut evicted_local,
+                &mut tenant_evicted,
+                None,
+                false,
+            )
+        };
+        assert!(
+            direct_res.is_err(),
+            "PoolFull must return Err immediately instead of evicting local Directory entries"
+        );
+        assert!(evicted_local.is_empty());
+        assert!(tenant_evicted.is_empty());
+        assert_eq!(*dir4.peek_ref(&kd).unwrap(), 1);
+        assert_eq!(dir4.bytes(), 80);
+        assert_eq!(dir4.live_bytes(), 80);
+        assert!(dir4.upsert_if(kd2.clone(), 2, 40, |_| true, || true));
+        assert!(dir4.peek_ref(&kd).is_some());
+        assert_eq!(*dir4.peek_ref(&kd2).unwrap(), 2);
+        assert_eq!(dir4.bytes(), 120);
+        assert_eq!(bulk4.bytes(), 0);
+
+        // 7. Per-tenant budget trim evicting the OLDEST entry (the target key itself) falls back
+        //    cleanly to fresh insert while keeping exact accounting.
+        let mut tenant_cache = ReadCache::<ScopeKey, usize>::with_capacity(400, 16);
+        tenant_cache.set_per_tenant_budget(Some(160));
+        let kt1 = mk("t1", "oldest");
+        let kt2 = mk("t1", "newer");
+        assert!(tenant_cache.upsert_if(kt1.clone(), 1, 80, |_| true, || true));
+        assert!(tenant_cache.upsert_if(kt2.clone(), 2, 80, |_| true, || true));
+        assert!(tenant_cache.upsert_if(kt1.clone(), 3, 140, |_| true, || true));
+        assert_eq!(tenant_cache.bytes(), 140);
+        assert_eq!(tenant_cache.live_bytes(), 140);
+        assert_eq!(tenant_cache.len(), 1);
+        assert_eq!(*tenant_cache.peek_ref(&kt1).unwrap(), 3);
+        assert!(tenant_cache.peek_ref(&kt2).is_none());
     }
 }

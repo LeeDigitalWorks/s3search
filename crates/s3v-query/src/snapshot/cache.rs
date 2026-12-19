@@ -1613,46 +1613,167 @@ fn centroid_directory_charge(key: &CheckpointKey, directory: &ProtectedView) -> 
         .max(1024 + 2 * key.manifest.object.bytes as usize + directory.external_centroid_bytes())
 }
 
+const MAX_SHARD_SUMMARY_DEDUP_PAGE_FILTERS: usize = 512;
+
+fn compact_dedup_page_filters(filters: &mut Vec<s3v_format::checkpoint::PageFilter>) {
+    filters.sort_unstable_by_key(s3v_format::checkpoint::PageFilter::summary_words);
+    filters.dedup_by_key(|filter| filter.summary_words());
+}
+
+fn build_dedup_page_filters(
+    view: &dyn ProtectedCheckpointView,
+    packed: bool,
+    has_delta_overlay: bool,
+    page_count: usize,
+    has_aggregate: bool,
+) -> Option<Box<[s3v_format::checkpoint::PageFilter]>> {
+    if !packed || has_delta_overlay || page_count <= 1 {
+        return None;
+    }
+    let mut unique: Vec<s3v_format::checkpoint::PageFilter> = Vec::new();
+    for ordinal in 0..page_count {
+        unique.push(view.page_filter_bits(ordinal)?.clone());
+        if unique.len() >= 2 * MAX_SHARD_SUMMARY_DEDUP_PAGE_FILTERS {
+            compact_dedup_page_filters(&mut unique);
+            if unique.len() > MAX_SHARD_SUMMARY_DEDUP_PAGE_FILTERS {
+                return None;
+            }
+        }
+    }
+    compact_dedup_page_filters(&mut unique);
+    if unique.len() > MAX_SHARD_SUMMARY_DEDUP_PAGE_FILTERS {
+        return None;
+    }
+    if unique.len() <= 1 && has_aggregate {
+        return None;
+    }
+    Some(unique.into_boxed_slice())
+}
+
 /// Compact shard-level filter summary retained after a full `centroid_directory`
 /// is evicted, allowing zero-I/O negative pruning across wide shard sets.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct CachedShardFilterSummary {
     packed: bool,
     has_delta_overlay: bool,
     has_packed_totals: bool,
     empty_pages: bool,
     aggregate_page_filter: Option<s3v_format::checkpoint::PageFilter>,
+    dedup_page_filters: Option<Box<[s3v_format::checkpoint::PageFilter]>>,
+    merged_hints: Option<s3v_index::centroid_blocks::ClusterFilterHints>,
 }
 
 impl CachedShardFilterSummary {
     pub(super) fn from_view(view: &dyn ProtectedCheckpointView) -> Self {
+        let packed = view.packed();
+        let has_delta_overlay = view.has_delta_overlay();
+        let page_count = view.page_count();
+        let aggregate_page_filter = view.aggregate_page_filter().cloned();
+        let dedup_page_filters = build_dedup_page_filters(
+            view,
+            packed,
+            has_delta_overlay,
+            page_count,
+            aggregate_page_filter.is_some(),
+        );
+        let merged_hints =
+            if packed && view.hierarchical_l0_count() == 0 && !view.has_hierarchical_l0_centers() {
+                view.posting_metadata()
+                    .filter(|clusters| !clusters.is_empty())
+                    .and_then(s3v_index::centroid_blocks::ClusterFilterHints::merge_from_clusters)
+            } else {
+                None
+            };
         Self {
-            packed: view.packed(),
-            has_delta_overlay: view.has_delta_overlay(),
+            packed,
+            has_delta_overlay,
             has_packed_totals: view.packed_totals().is_some(),
-            empty_pages: view.page_count() == 0,
-            aggregate_page_filter: view.aggregate_page_filter().cloned(),
+            empty_pages: page_count == 0,
+            aggregate_page_filter,
+            dedup_page_filters,
+            merged_hints,
         }
+    }
+
+    pub(super) fn with_merged_hints(
+        mut self,
+        merged_hints: s3v_index::centroid_blocks::ClusterFilterHints,
+    ) -> Self {
+        self.merged_hints = Some(merged_hints);
+        self
     }
 
     pub(super) fn definitely_empty(
         &self,
         compiled: &s3v_format::checkpoint::CompiledPageFilter,
+        filter: &s3v_filter::Filter,
     ) -> bool {
-        if compiled.is_always_true() || !self.packed || self.has_delta_overlay {
+        if !self.packed || self.has_delta_overlay {
             return false;
         }
         if compiled.is_never() {
             return self.has_packed_totals || self.empty_pages;
         }
-        if let Some(agg) = self.aggregate_page_filter.as_ref() {
-            return !compiled.may_match(agg);
+        if !compiled.is_always_true()
+            && self
+                .aggregate_page_filter
+                .as_ref()
+                .is_some_and(|agg| !compiled.may_match(agg))
+        {
+            return true;
         }
-        self.empty_pages
+        if self
+            .merged_hints
+            .as_ref()
+            .is_some_and(|hints| !hints.may_match_filter(filter))
+        {
+            return true;
+        }
+        if !compiled.is_always_true()
+            && self
+                .dedup_page_filters
+                .as_ref()
+                .is_some_and(|filters| filters.iter().all(|bits| !compiled.may_match(bits)))
+        {
+            return true;
+        }
+        if !compiled.is_always_true() && self.aggregate_page_filter.is_none() {
+            return self.empty_pages;
+        }
+        false
+    }
+
+    pub(super) fn definitely_empty_by_hints(&self, filter: &s3v_filter::Filter) -> bool {
+        self.packed
+            && !self.has_delta_overlay
+            && self
+                .merged_hints
+                .as_ref()
+                .is_some_and(|hints| !hints.may_match_filter(filter))
+    }
+
+    pub(super) fn base_hints_definitely_empty(&self, filter: &s3v_filter::Filter) -> bool {
+        self.packed
+            && self
+                .merged_hints
+                .as_ref()
+                .is_some_and(|hints| !hints.may_match_filter(filter))
     }
 
     pub(super) fn charge(&self) -> usize {
-        size_of::<Self>().max(64)
+        let dedup_bytes = self.dedup_page_filters.as_ref().map_or(0, |filters| {
+            filters
+                .len()
+                .saturating_mul(size_of::<s3v_format::checkpoint::PageFilter>())
+        });
+        let hints_bytes = self.merged_hints.as_ref().map_or(
+            0,
+            s3v_index::centroid_blocks::ClusterFilterHints::heap_bytes,
+        );
+        size_of::<Self>()
+            .saturating_add(dedup_bytes)
+            .saturating_add(hints_bytes)
+            .max(64)
     }
 }
 
@@ -1802,7 +1923,29 @@ pub(super) fn remember_shard_filter_summary_if(
     view: &dyn ProtectedCheckpointView,
     should_commit: &impl Fn() -> bool,
 ) {
-    if summaries.budget == 0 || summaries.peek_ref(key).is_some() {
+    if summaries.budget == 0 {
+        return;
+    }
+    if let Some(existing) = summaries.peek_ref(key) {
+        if existing.merged_hints.is_some()
+            || view.hierarchical_l0_count() > 0
+            || view.has_hierarchical_l0_centers()
+            || view.posting_metadata().is_none()
+        {
+            return;
+        }
+        let summary = CachedShardFilterSummary::from_view(view);
+        if summary.merged_hints.is_none() {
+            return;
+        }
+        let charge = summary.charge();
+        let _ = summaries.upsert_if(
+            key.clone(),
+            summary,
+            charge,
+            |cur| cur.merged_hints.is_none(),
+            should_commit,
+        );
         return;
     }
     let summary = CachedShardFilterSummary::from_view(view);
@@ -1963,9 +2106,6 @@ impl SnapshotCache {
         compiled: &s3v_format::checkpoint::CompiledPageFilter,
         filter: &s3v_filter::Filter,
     ) -> bool {
-        if compiled.is_always_true() {
-            return false;
-        }
         let Some(manifest) = &snapshot.manifest else {
             return false;
         };
@@ -1984,28 +2124,120 @@ impl SnapshotCache {
             manifest,
         };
         if let Some(dir) = self.centroid_directories.peek_ref(&key) {
-            return dir.packed()
-                && !dir.has_delta_overlay()
+            if !dir.packed() || dir.has_delta_overlay() {
+                return false;
+            }
+            return (!compiled.is_always_true()
                 && super::hierarchical_search::all_packed_pages_summarized_zero_match_compiled(
                     dir.as_ref().as_ref(),
                     compiled,
                     filter,
-                );
+                ))
+                || self
+                    .shard_filter_summaries
+                    .peek_ref(&key)
+                    .is_some_and(|summary| summary.definitely_empty_by_hints(filter));
         }
         if let Some(manifest) = self.packed_manifests.peek_ref(&key)
             && let Some(dir) = manifest.as_ref().as_ref()
         {
-            return dir.packed()
-                && !dir.has_delta_overlay()
+            if !dir.packed() || dir.has_delta_overlay() {
+                return false;
+            }
+            return (!compiled.is_always_true()
                 && super::hierarchical_search::all_packed_pages_summarized_zero_match_compiled(
                     dir.as_ref(),
                     compiled,
                     filter,
-                );
+                ))
+                || self
+                    .shard_filter_summaries
+                    .peek_ref(&key)
+                    .is_some_and(|summary| summary.definitely_empty_by_hints(filter));
         }
         self.shard_filter_summaries
             .peek_ref(&key)
-            .is_some_and(|summary| summary.definitely_empty(compiled))
+            .is_some_and(|summary| summary.definitely_empty(compiled, filter))
+    }
+
+    #[inline]
+    pub(super) fn eviction_generation_snapshot(&self) -> u64 {
+        self.eviction_generation.load(Acquire)
+    }
+
+    pub(super) fn cached_shard_filter_base_hints_definitely_empty(
+        &self,
+        key: &CheckpointKey,
+        filter: &s3v_filter::Filter,
+    ) -> bool {
+        self.shard_filter_summaries
+            .peek_ref(key)
+            .is_some_and(|summary| summary.base_hints_definitely_empty(filter))
+    }
+
+    /// Upgrade a hierarchical shard's summary with merged `ClusterFilterHints` once every
+    /// `0..l0_len` L0 summary is resident with valid, non-truncated hints.
+    pub(super) fn maybe_upgrade_shard_filter_summary_from_l0(
+        &self,
+        key: &CheckpointKey,
+        directory: &dyn ProtectedCheckpointView,
+        gen_before: u64,
+    ) {
+        if self.shard_filter_summaries.budget == 0
+            || self.l0_filter_summaries.budget == 0
+            || !directory.packed()
+        {
+            return;
+        }
+        let l0_len = directory.hierarchical_l0_centers_len();
+        let declared_l0 = directory.hierarchical_l0_count();
+        if l0_len == 0 || (declared_l0 > 0 && declared_l0 != l0_len) {
+            return;
+        }
+        if self
+            .shard_filter_summaries
+            .peek_ref(key)
+            .is_some_and(|summary| summary.merged_hints.is_some())
+        {
+            return;
+        }
+        if self.eviction_generation.load(Acquire) != gen_before {
+            return;
+        }
+        let mut l0_summaries = Vec::with_capacity(l0_len);
+        for l0 in 0..l0_len {
+            let ref_key = HierarchicalPartitionKeyRef {
+                checkpoint: key,
+                l0,
+            };
+            let Some(entry) = self.l0_filter_summaries.peek_ref(&ref_key) else {
+                return;
+            };
+            if entry.merged_hints.is_none() {
+                return;
+            }
+            l0_summaries.push(entry);
+        }
+        let Some(merged_hints) = s3v_index::centroid_blocks::ClusterFilterHints::merge_from_hints(
+            l0_summaries.iter().map(|entry| entry.merged_hints.as_ref()),
+        ) else {
+            return;
+        };
+        let summary =
+            CachedShardFilterSummary::from_view(directory).with_merged_hints(merged_hints);
+        let charge = summary.charge();
+        #[cfg(test)]
+        if let Some(hook) = &self.on_shard_upgrade_before_publish_hook {
+            hook();
+        }
+        let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
+        let _ = self.shard_filter_summaries.upsert_if(
+            key.clone(),
+            summary,
+            charge,
+            |existing| existing.merged_hints.is_none(),
+            still_valid,
+        );
     }
 
     /// Return `true` without performing I/O when a cached packed checkpoint
@@ -2572,7 +2804,9 @@ impl SnapshotCache {
         let (summary_budget, summary_entries) = if budget == 0 {
             (0, 1)
         } else {
-            let sb = (budget / 256).clamp(64 * 1024, 4 * 1024 * 1024).min(budget);
+            let sb = (budget / 128)
+                .clamp(64 * 1024, 16 * 1024 * 1024)
+                .min(budget);
             let se = (sb / 128).clamp(64, 16_384);
             (sb, se)
         };
@@ -2806,6 +3040,10 @@ impl SnapshotCache {
             #[cfg(test)]
             after_source_evict_hook: None,
             #[cfg(test)]
+            after_l0_summary_evict_hook: None,
+            #[cfg(test)]
+            on_shard_upgrade_before_publish_hook: None,
+            #[cfg(test)]
             after_record_canonical_check_hook: None,
             #[cfg(test)]
             on_canonical_publish_locked_hook: None,
@@ -2958,6 +3196,16 @@ impl SnapshotCache {
 
     pub fn decoded_centroid_page_budget(&self) -> &SharedDecodedCentroidPageBudget {
         &self.decoded_centroid_pages
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_cold_hydration_for_test(&mut self, budget: ColdHydrationBudget) {
+        self.cold_hydration = budget;
+    }
+
+    #[doc(hidden)]
+    pub fn evict_centroid_directories_for_test(&self, id: &IndexId) -> usize {
+        self.centroid_directories.evict_index(id)
     }
 
     #[cfg(test)]
@@ -3535,10 +3783,19 @@ impl SnapshotCache {
         if let Some(hook) = &self.after_source_evict_hook {
             hook();
         }
+        // Bump generation before clearing L0 summaries so in-flight source readers
+        // cannot repopulate L0s, then bump again before clearing shard summaries so
+        // no concurrent L0->shard upgrade can survive after eviction returns.
+        self.eviction_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        evicted += self.l0_filter_summaries.evict_tenant(tenant);
+        #[cfg(test)]
+        if let Some(hook) = &self.after_l0_summary_evict_hook {
+            hook();
+        }
         self.eviction_generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         evicted += self.shard_filter_summaries.evict_tenant(tenant);
-        evicted += self.l0_filter_summaries.evict_tenant(tenant);
         self.checkpoint_key_interner.prune();
         evicted
     }
@@ -3578,10 +3835,19 @@ impl SnapshotCache {
         if let Some(hook) = &self.after_source_evict_hook {
             hook();
         }
+        // Bump generation before clearing L0 summaries so in-flight source readers
+        // cannot repopulate L0s, then bump again before clearing shard summaries so
+        // no concurrent L0->shard upgrade can survive after eviction returns.
+        self.eviction_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        evicted += self.l0_filter_summaries.evict_index(id);
+        #[cfg(test)]
+        if let Some(hook) = &self.after_l0_summary_evict_hook {
+            hook();
+        }
         self.eviction_generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         evicted += self.shard_filter_summaries.evict_index(id);
-        evicted += self.l0_filter_summaries.evict_index(id);
         self.checkpoint_key_interner.prune();
         evicted
     }
@@ -3624,10 +3890,19 @@ impl SnapshotCache {
         if let Some(hook) = &self.after_source_evict_hook {
             hook();
         }
+        // Bump generation before clearing L0 summaries so in-flight source readers
+        // cannot repopulate L0s, then bump again before clearing shard summaries so
+        // no concurrent L0->shard upgrade can survive after eviction returns.
+        self.eviction_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        evicted += self.l0_filter_summaries.evict_indexes(ids);
+        #[cfg(test)]
+        if let Some(hook) = &self.after_l0_summary_evict_hook {
+            hook();
+        }
         self.eviction_generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         evicted += self.shard_filter_summaries.evict_indexes(ids);
-        evicted += self.l0_filter_summaries.evict_indexes(ids);
         self.checkpoint_key_interner.prune();
         evicted
     }
@@ -4807,6 +5082,30 @@ impl SnapshotCache {
             .await
     }
 
+    pub(super) fn ensure_l0_filter_summary(
+        &self,
+        key: &CheckpointKey,
+        l0: usize,
+        partition: &HierarchicalL1Partition,
+        gen_before: u64,
+    ) {
+        if self.l0_filter_summaries.budget > 0
+            && self
+                .l0_filter_summaries
+                .peek_ref(&HierarchicalPartitionKeyRef {
+                    checkpoint: key,
+                    l0,
+                })
+                .is_none()
+        {
+            let summary_key = HierarchicalPartitionKey {
+                checkpoint: self.intern_checkpoint_key(key),
+                l0,
+            };
+            self.remember_l0_filter_summary_if(summary_key, partition, gen_before);
+        }
+    }
+
     pub(super) async fn hierarchical_l1_partition_inner(
         &self,
         store: SnapshotReadRef<'_>,
@@ -4817,25 +5116,7 @@ impl SnapshotCache {
     ) -> Result<TrackedArc<HierarchicalL1Partition>> {
         let gen_before_fast = self.eviction_generation.load(Acquire);
         if let Some(partition) = self.cached_hierarchical_l1_partition(key, l0) {
-            if self.l0_filter_summaries.budget > 0
-                && self
-                    .l0_filter_summaries
-                    .peek_ref(&HierarchicalPartitionKeyRef {
-                        checkpoint: key,
-                        l0,
-                    })
-                    .is_none()
-            {
-                let summary_key = HierarchicalPartitionKey {
-                    checkpoint: self.intern_checkpoint_key(key),
-                    l0,
-                };
-                self.remember_l0_filter_summary_if(
-                    summary_key,
-                    partition.as_ref(),
-                    gen_before_fast,
-                );
-            }
+            self.ensure_l0_filter_summary(key, l0, partition.as_ref(), gen_before_fast);
             return Ok(partition);
         }
         let cache_key = HierarchicalPartitionKey {
@@ -4851,15 +5132,7 @@ impl SnapshotCache {
                     if cache_enabled
                         && let Some(partition) = self.hierarchical_l1_partitions.get(&cache_key)
                     {
-                        if self.l0_filter_summaries.budget > 0
-                            && self.l0_filter_summaries.peek_ref(&cache_key).is_none()
-                        {
-                            self.remember_l0_filter_summary_if(
-                                cache_key.clone(),
-                                partition.as_ref(),
-                                gen_before,
-                            );
-                        }
+                        self.ensure_l0_filter_summary(key, l0, partition.as_ref(), gen_before);
                         return Ok(partition);
                     }
                     let _hydration = self

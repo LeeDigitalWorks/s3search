@@ -6053,7 +6053,7 @@ pub async fn search_centroid_snapshot_observed_deferred(
                             manifest_guard,
                         ) => {
                             if super::hierarchical_search::is_manifest_only_zero_match(
-                                &view, filter,
+                                cache, &key, &view, filter,
                             ) {
                                 let arc = Arc::clone(&view);
                                 zero_match_manifest = Some((view, manifest_guard));

@@ -80,16 +80,16 @@ impl ClusterFilterHints {
         }
     }
 
-    /// Merge valid, non-truncated cluster filter hints across clusters.
+    /// Merge valid, non-truncated filter hints across multiple summaries (clusters or L0 partitions).
     ///
-    /// Fails closed (returns `None`) if any cluster lacks hints, has invalid or truncated hints,
+    /// Fails closed (returns `None`) if any item lacks hints, has invalid or truncated hints,
     /// overflows counts, exceeds `MAX_FILTER_HINT_FIELDS`, or contains incomparable numbers.
-    pub fn merge_from_clusters<'a>(
-        clusters: impl IntoIterator<Item = &'a Cluster>,
+    pub fn merge_from_hints<'a>(
+        items: impl IntoIterator<Item = Option<&'a ClusterFilterHints>>,
     ) -> Option<Self> {
         let mut merged = Self::default();
-        for cluster in clusters {
-            let hints = cluster.filter_hints.as_ref()?;
+        for item in items {
+            let hints = item?;
             if !hints.is_valid() || hints.fields_truncated {
                 return None;
             }
@@ -124,6 +124,16 @@ impl ClusterFilterHints {
             }
         }
         merged.is_valid().then_some(merged)
+    }
+
+    /// Merge valid, non-truncated cluster filter hints across clusters.
+    ///
+    /// Fails closed (returns `None`) if any cluster lacks hints, has invalid or truncated hints,
+    /// overflows counts, exceeds `MAX_FILTER_HINT_FIELDS`, or contains incomparable numbers.
+    pub fn merge_from_clusters<'a>(
+        clusters: impl IntoIterator<Item = &'a Cluster>,
+    ) -> Option<Self> {
+        Self::merge_from_hints(clusters.into_iter().map(|c| c.filter_hints.as_ref()))
     }
 
     /// Estimate resident heap bytes owned by this summary, conservatively upper-bounding
@@ -2412,5 +2422,182 @@ mod tests {
             fields_truncated: false,
         }));
         assert!(ClusterFilterHints::merge_from_clusters([&max_rows_a, &one_row_b]).is_none());
+    }
+
+    #[test]
+    fn merge_from_hints_table() {
+        let h_single = ClusterFilterHints {
+            row_count: 3,
+            fields: BTreeMap::from([(
+                "shard".into(),
+                ClusterFieldHint {
+                    present_count: 3,
+                    numeric_count: 3,
+                    min_number: Some(serde_json::json!(10).as_number().unwrap().clone()),
+                    max_number: Some(serde_json::json!(10).as_number().unwrap().clone()),
+                },
+            )]),
+            fields_truncated: false,
+        };
+        let h_other = ClusterFilterHints {
+            row_count: 5,
+            fields: BTreeMap::from([(
+                "shard".into(),
+                ClusterFieldHint {
+                    present_count: 4,
+                    numeric_count: 4,
+                    min_number: Some(serde_json::json!(2).as_number().unwrap().clone()),
+                    max_number: Some(serde_json::json!(20).as_number().unwrap().clone()),
+                },
+            )]),
+            fields_truncated: false,
+        };
+        let h_truncated = ClusterFilterHints {
+            row_count: 1,
+            fields: BTreeMap::new(),
+            fields_truncated: true,
+        };
+        let h_invalid_count = ClusterFilterHints {
+            row_count: 1,
+            fields: BTreeMap::from([(
+                "bad".into(),
+                ClusterFieldHint {
+                    present_count: 2,
+                    numeric_count: 0,
+                    min_number: None,
+                    max_number: None,
+                },
+            )]),
+            fields_truncated: false,
+        };
+        let h_invalid_range = ClusterFilterHints {
+            row_count: 2,
+            fields: BTreeMap::from([(
+                "bad".into(),
+                ClusterFieldHint {
+                    present_count: 2,
+                    numeric_count: 2,
+                    min_number: Some(serde_json::json!(9).as_number().unwrap().clone()),
+                    max_number: Some(serde_json::json!(3).as_number().unwrap().clone()),
+                },
+            )]),
+            fields_truncated: false,
+        };
+        let mut max_fields = BTreeMap::new();
+        for i in 0..MAX_FILTER_HINT_FIELDS {
+            max_fields.insert(
+                format!("f{i}"),
+                ClusterFieldHint {
+                    present_count: 1,
+                    numeric_count: 0,
+                    min_number: None,
+                    max_number: None,
+                },
+            );
+        }
+        let h_full = ClusterFilterHints {
+            row_count: 1,
+            fields: max_fields,
+            fields_truncated: false,
+        };
+        let h_extra_field = ClusterFilterHints {
+            row_count: 1,
+            fields: BTreeMap::from([(
+                "overflow".into(),
+                ClusterFieldHint {
+                    present_count: 1,
+                    numeric_count: 0,
+                    min_number: None,
+                    max_number: None,
+                },
+            )]),
+            fields_truncated: false,
+        };
+        let h_overflow_rows = ClusterFilterHints {
+            row_count: u64::MAX,
+            fields: BTreeMap::new(),
+            fields_truncated: false,
+        };
+        let h_one_row = ClusterFilterHints {
+            row_count: 1,
+            fields: BTreeMap::new(),
+            fields_truncated: false,
+        };
+
+        let expected_union = ClusterFilterHints {
+            row_count: 8,
+            fields: BTreeMap::from([(
+                "shard".into(),
+                ClusterFieldHint {
+                    present_count: 7,
+                    numeric_count: 7,
+                    min_number: Some(serde_json::json!(2).as_number().unwrap().clone()),
+                    max_number: Some(serde_json::json!(20).as_number().unwrap().clone()),
+                },
+            )]),
+            fields_truncated: false,
+        };
+
+        struct MergeHintsCase<'a> {
+            name: &'a str,
+            input: Vec<Option<&'a ClusterFilterHints>>,
+            expected: Option<ClusterFilterHints>,
+        }
+        let cases = [
+            MergeHintsCase {
+                name: "empty",
+                input: vec![],
+                expected: Some(ClusterFilterHints::default()),
+            },
+            MergeHintsCase {
+                name: "single_valid",
+                input: vec![Some(&h_single)],
+                expected: Some(h_single.clone()),
+            },
+            MergeHintsCase {
+                name: "multi_range_union",
+                input: vec![Some(&h_single), Some(&h_other)],
+                expected: Some(expected_union),
+            },
+            MergeHintsCase {
+                name: "missing_item",
+                input: vec![Some(&h_single), None],
+                expected: None,
+            },
+            MergeHintsCase {
+                name: "truncated_item",
+                input: vec![Some(&h_single), Some(&h_truncated)],
+                expected: None,
+            },
+            MergeHintsCase {
+                name: "invalid_present_count",
+                input: vec![Some(&h_single), Some(&h_invalid_count)],
+                expected: None,
+            },
+            MergeHintsCase {
+                name: "invalid_min_gt_max",
+                input: vec![Some(&h_single), Some(&h_invalid_range)],
+                expected: None,
+            },
+            MergeHintsCase {
+                name: "exceeds_max_fields",
+                input: vec![Some(&h_full), Some(&h_extra_field)],
+                expected: None,
+            },
+            MergeHintsCase {
+                name: "row_count_overflow",
+                input: vec![Some(&h_overflow_rows), Some(&h_one_row)],
+                expected: None,
+            },
+        ];
+
+        for case in cases {
+            assert_eq!(
+                ClusterFilterHints::merge_from_hints(case.input),
+                case.expected,
+                "case {}",
+                case.name
+            );
+        }
     }
 }

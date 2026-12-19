@@ -639,6 +639,11 @@ impl SnapshotCache {
     }
 
     #[cfg(test)]
+    pub(crate) fn evict_centroid_directories_for_test(&self, id: &IndexId) -> usize {
+        self.inner.evict_centroid_directories_for_test(id)
+    }
+
+    #[cfg(test)]
     async fn load(&self, store: &dyn BlobStore, key: CheckpointKey) -> Result<Arc<Records>> {
         self.inner
             .load(&RootQueryStore::new(store), key)
