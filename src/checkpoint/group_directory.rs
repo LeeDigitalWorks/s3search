@@ -324,7 +324,7 @@ where
                 if seen_entries >= MAX_FILTER_HINT_FIELDS {
                     if map.next_key::<IgnoredAny>()?.is_some() {
                         return Err(de::Error::custom(format!(
-                            "group directory filter hints exceed maximum field count {MAX_FILTER_HINT_FIELDS}"
+                            "filter hints exceed maximum field count {MAX_FILTER_HINT_FIELDS}"
                         )));
                     }
                     break;
@@ -333,9 +333,7 @@ where
                     break;
                 };
                 if fields.contains_key(&key) {
-                    return Err(de::Error::custom(
-                        "duplicate field in group directory filter hints",
-                    ));
+                    return Err(de::Error::custom("duplicate field in filter hints"));
                 }
                 let value = map.next_value::<ClusterFieldHint>()?;
                 fields.insert(key, value);
@@ -350,12 +348,36 @@ where
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BoundedClusterFilterHints {
+pub(super) struct BoundedClusterFilterHints {
     row_count: u64,
     #[serde(default, deserialize_with = "deserialize_bounded_hint_fields")]
     fields: BTreeMap<String, ClusterFieldHint>,
     #[serde(default)]
     fields_truncated: bool,
+}
+
+impl From<BoundedClusterFilterHints> for ClusterFilterHints {
+    fn from(bounded: BoundedClusterFilterHints) -> Self {
+        Self {
+            row_count: bounded.row_count,
+            fields: bounded.fields,
+            fields_truncated: bounded.fields_truncated,
+        }
+    }
+}
+
+pub(super) struct BoundedOptionalClusterFilterHintsSeed;
+
+impl<'de> DeserializeSeed<'de> for BoundedOptionalClusterFilterHintsSeed {
+    type Value = Option<ClusterFilterHints>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        Option::<BoundedClusterFilterHints>::deserialize(deserializer)
+            .map(|opt| opt.map(ClusterFilterHints::from))
+    }
 }
 
 fn deserialize_bounded_merged_hints<'de, D>(
@@ -364,13 +386,7 @@ fn deserialize_bounded_merged_hints<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    Option::<BoundedClusterFilterHints>::deserialize(deserializer).map(|opt| {
-        opt.map(|bounded| ClusterFilterHints {
-            row_count: bounded.row_count,
-            fields: bounded.fields,
-            fields_truncated: bounded.fields_truncated,
-        })
-    })
+    BoundedOptionalClusterFilterHintsSeed.deserialize(deserializer)
 }
 
 struct BoundedMergedHints(Option<ClusterFilterHints>);
@@ -3155,8 +3171,20 @@ mod tests {
             framed
         };
 
-        // 1. Oversized `groups` array (MAX_LOGICAL_SHARDS + 1).
-        let excessive_groups: Vec<Value> = (0..=MAX_LOGICAL_SHARDS).map(|_| json!({})).collect();
+        // 1. Oversized `groups` array (MAX_LOGICAL_SHARDS + 1) using structurally valid
+        // group objects so the collection budget itself is exercised.
+        let excessive_groups: Vec<Value> = (0..=MAX_LOGICAL_SHARDS)
+            .map(|i| {
+                json!({
+                    "group_id": i as u32,
+                    "shards": [],
+                    "shard_generations": [],
+                    "covered_wal_positions": [],
+                    "has_delta_overlay": false,
+                    "complete": false
+                })
+            })
+            .collect();
         let groups_json = serde_json::to_vec(&json!({
             "format_version": GROUP_DIRECTORY_FORMAT_VERSION,
             "tenant": "tenant-a",
@@ -3167,8 +3195,20 @@ mod tests {
             "created_at_ms": 1
         }))
         .unwrap();
+        // Both raw and framed manifest decoders reject the oversized array, and direct
+        // seed decoding confirms the `groups` collection limit itself triggered.
         assert!(decode_group_directory_manifest(&groups_json).is_err());
         assert!(decode_group_directory_manifest(&frame_zstd(&groups_json)).is_err());
+        let direct_budgets = ManifestSeqBudgets::default();
+        let mut direct_de = serde_json::Deserializer::from_slice(&groups_json);
+        let direct_err = GroupDirectoryManifestSeed(&direct_budgets)
+            .deserialize(&mut direct_de)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            direct_err.contains("group directory groups exceeds maximum length"),
+            "unexpected direct oversized groups error: {direct_err}"
+        );
 
         // 2. Oversized compressible `shards` / `shard_generations` / `covered_wal_positions`
         // inside a zstd frame (fits easily inside MAX_BATCH_BYTES).

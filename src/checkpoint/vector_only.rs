@@ -197,6 +197,14 @@ pub(crate) async fn save_vector_checkpoint_with_options(
         {
             let mut next_deltas = existing_deltas.to_vec();
             next_deltas.push(new_seg);
+            // Incremental rewrites can leave L1 partitions under newer prefixes than the
+            // base L0 centers while regenerating the sidecar at the incremental prefix.
+            // Delta checkpoints clone the directory without regenerating the sidecar, so
+            // omit it when prefixes are mixed instead of failing prefix validation.
+            let mut delta_dir = base_dir.clone();
+            if delta_dir.l0_filter_hints.is_some() && !delta_dir.has_uniform_sidecar_prefix() {
+                delta_dir.l0_filter_hints = None;
+            }
             let mut delta_manifest = Checkpoint {
                 format_version: TREE_MANIFEST_VERSION,
                 index: id.clone(),
@@ -212,7 +220,7 @@ pub(crate) async fn save_vector_checkpoint_with_options(
                 record_directory: base_cp.record_directory.clone(),
                 centroid_directory: None,
                 lexical_packs: None,
-                hierarchical_ivf: Some(base_dir.clone()),
+                hierarchical_ivf: Some(delta_dir),
                 delta_segments: Some(next_deltas),
                 l0_centers_cache: None,
             };
@@ -1303,5 +1311,444 @@ mod concurrency_tests {
         );
         let json = serde_json::to_string(&checkpoint).unwrap();
         assert!(!json.contains("filter_hints"));
+    }
+}
+
+#[cfg(test)]
+mod delta_sidecar_tests {
+    use super::*;
+    use crate::{
+        metrics::Metrics,
+        model::{Document, ManifestRef, Metric, Snapshot},
+        storage::ObjectStoreBlob,
+    };
+    use std::sync::Arc;
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_filtered_query(
+        store: &dyn BlobStore,
+        id: &IndexId,
+        schema: &IndexSchema,
+        cursor: u64,
+        manifest_obj: ObjectRef,
+        query_vec: &[f32],
+        filter: &s3v_filter::Filter,
+        l0_probes: usize,
+        top_k: usize,
+    ) -> BTreeSet<String> {
+        let metrics = Arc::new(Metrics::default());
+        let cache = crate::query::snapshot::SnapshotCache::new(64 * 1024 * 1024, metrics.clone());
+        let wal_budget =
+            crate::query::snapshot::decoded_wal_batch_budget(16 * 1024 * 1024, metrics.clone())
+                .unwrap();
+        let workspace =
+            crate::query::snapshot::compact_workspace_budget(16 * 1024 * 1024, metrics).unwrap();
+        let snapshot = Snapshot {
+            cursor,
+            schema: schema.clone(),
+            wal_floor: cursor,
+            slot_cut: None,
+            manifest: Some(ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: cursor,
+                object: manifest_obj,
+            }),
+            wal: vec![],
+        };
+        let (hits, _) = s3v_query::snapshot::with_hierarchical_l0_probes(l0_probes, async {
+            crate::query::snapshot::search_centroid_snapshot(
+                store,
+                id,
+                snapshot,
+                &cache,
+                &wal_budget,
+                Arc::new(tokio::sync::Semaphore::new(4)),
+                &workspace,
+                Some(512),
+                crate::query::CentroidQuery {
+                    vector: query_vec,
+                    top_k,
+                    probes: 32,
+                    filter: Some(filter),
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap()
+        .expect("hierarchical search route");
+        hits.into_iter().map(|h| h.key).collect()
+    }
+
+    fn exact_keys(
+        records: &BTreeMap<String, VersionedDocument>,
+        filter: &s3v_filter::Filter,
+    ) -> BTreeSet<String> {
+        records
+            .iter()
+            .filter(|(_, doc)| s3v_filter::matches(filter, &doc.document.metadata))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn delta_checkpoint_strips_mixed_prefix_sidecar_and_preserves_filtered_parity() {
+        let store = ObjectStoreBlob::new(Arc::new(object_store::memory::InMemory::new()));
+        let id = IndexId {
+            tenant: "tenant-delta-lh".into(),
+            index: "idx-delta-lh".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 8,
+            metric: Metric::Euclidean,
+        };
+        let anchors: [[f32; 8]; 4] = [
+            [10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [-10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, -10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ];
+        let mut records = BTreeMap::new();
+        let mut seq = 0u64;
+        for (group, anchor) in anchors.iter().enumerate() {
+            for i in 0..16usize {
+                seq += 1;
+                let key = format!("doc-g{group}-{i:02}");
+                let mut vector = anchor.to_vec();
+                vector[0] += (i as f32) * 0.01;
+                vector[1] += ((i % 4) as f32) * 0.01;
+                let metadata = BTreeMap::from([
+                    ("group".into(), serde_json::json!(group as i64)),
+                    ("tag".into(), serde_json::json!("base")),
+                ]);
+                records.insert(
+                    key.clone(),
+                    VersionedDocument {
+                        sequence: seq,
+                        document: Document {
+                            key,
+                            vector,
+                            metadata,
+                            text: None,
+                        },
+                    },
+                );
+            }
+        }
+        let cursor_a = seq;
+
+        let metrics = Arc::new(Metrics::default());
+        let budget = BuildPageBudget::new(64 * 1024 * 1024, metrics.clone()).unwrap();
+        let training_budget = BuildCentroidTrainingBudget::new(64 * 1024 * 1024, metrics).unwrap();
+        let build_cfg = |max_l1_delta_segments: usize| CentroidBuild {
+            cpu: Arc::new(tokio::sync::Semaphore::new(2)),
+            training_budget: training_budget.clone(),
+            encoding: Some(CompactEncoding::ExRaBitQ4),
+            local_rerank: true,
+            bundle_profile: None,
+            scaled: None,
+            hierarchical_ivf: Some(HierarchicalBuildConfig {
+                options: s3v_index::HierarchicalTrainingOptions {
+                    l0_clusters: 4,
+                    l1_per_l0: 2,
+                    target_posting_bytes: 256,
+                    samples_per_centroid: 16,
+                    max_distance_coordinates: 1_000_000,
+                    seed: 42,
+                    colocated_max_bytes: None,
+                },
+                spill_dir: None,
+                max_l1_delta_segments,
+                columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+                write_l0_filter_hints: true,
+            }),
+        };
+
+        // 1. Full checkpoint A with L0 filter hints sidecar.
+        let cp_a_ref = save_vector_checkpoint_with_options(
+            &store,
+            &id,
+            &Snapshot {
+                schema: schema.clone(),
+                cursor: cursor_a,
+                wal_floor: 0,
+                manifest: None,
+                slot_cut: None,
+                wal: vec![],
+            },
+            &BTreeSet::new(),
+            records.clone(),
+            &budget,
+            Some(build_cfg(2)),
+            true,
+        )
+        .await
+        .unwrap()
+        .expect("full checkpoint A");
+        let cp_a = read_manifest(&store, &id, &schema, cursor_a, &cp_a_ref)
+            .await
+            .unwrap();
+        let dir_a = cp_a.hierarchical_ivf.as_ref().unwrap();
+        let sidecar_a = dir_a
+            .l0_filter_hints
+            .clone()
+            .expect("full checkpoint A must write l0_filter_hints");
+        assert!(dir_a.has_uniform_sidecar_prefix());
+        let l0_prefix_a = dir_a.l0_centers[0]
+            .key
+            .rsplit_once("/l0-centers/")
+            .unwrap()
+            .0
+            .to_owned();
+
+        // A delta checkpoint directly on uniform-prefix A preserves its sidecar.
+        seq += 1;
+        let uniform_delta_key = "doc-g0-00".to_owned();
+        let mut uniform_delta_doc = records[&uniform_delta_key].clone();
+        uniform_delta_doc.sequence = seq;
+        uniform_delta_doc
+            .document
+            .metadata
+            .insert("tag".into(), serde_json::json!("uniform-delta"));
+        let cp_uniform_delta_ref = save_vector_checkpoint_with_options(
+            &store,
+            &id,
+            &Snapshot {
+                schema: schema.clone(),
+                cursor: seq,
+                wal_floor: 0,
+                manifest: Some(ManifestRef {
+                    format_version: FORMAT_VERSION,
+                    generation: 1,
+                    indexed_through: cursor_a,
+                    object: cp_a_ref.clone(),
+                }),
+                slot_cut: None,
+                wal: vec![],
+            },
+            &BTreeSet::from([uniform_delta_key.clone()]),
+            BTreeMap::from([(uniform_delta_key, uniform_delta_doc)]),
+            &budget,
+            Some(build_cfg(2)),
+            true,
+        )
+        .await
+        .unwrap()
+        .expect("uniform-prefix delta checkpoint");
+        let cp_uniform_delta = read_manifest(&store, &id, &schema, seq, &cp_uniform_delta_ref)
+            .await
+            .unwrap();
+        assert_eq!(
+            cp_uniform_delta
+                .hierarchical_ivf
+                .as_ref()
+                .unwrap()
+                .l0_filter_hints
+                .as_ref(),
+            Some(&sidecar_a),
+            "uniform-prefix delta checkpoint should retain its matching sidecar"
+        );
+
+        // 2. Mixed-prefix incremental rewrite B (only one L0 partition rewritten).
+        seq += 1;
+        let cursor_b = seq;
+        let inc_key = "doc-g0-00".to_owned();
+        let mut inc_doc = records[&inc_key].clone();
+        inc_doc.sequence = cursor_b;
+        inc_doc
+            .document
+            .metadata
+            .insert("tag".into(), serde_json::json!("inc-b"));
+        records.insert(inc_key.clone(), inc_doc.clone());
+
+        let cp_b_ref = save_vector_checkpoint_with_options(
+            &store,
+            &id,
+            &Snapshot {
+                schema: schema.clone(),
+                cursor: cursor_b,
+                wal_floor: 0,
+                manifest: Some(ManifestRef {
+                    format_version: FORMAT_VERSION,
+                    generation: 2,
+                    indexed_through: cursor_a,
+                    object: cp_a_ref,
+                }),
+                slot_cut: None,
+                wal: vec![],
+            },
+            &BTreeSet::from([inc_key.clone()]),
+            BTreeMap::from([(inc_key.clone(), inc_doc)]),
+            &budget,
+            Some(build_cfg(0)),
+            true,
+        )
+        .await
+        .unwrap()
+        .expect("incremental checkpoint B");
+        let cp_b = read_manifest(&store, &id, &schema, cursor_b, &cp_b_ref)
+            .await
+            .unwrap();
+        assert!(cp_b.delta_segments.is_none());
+        let dir_b = cp_b.hierarchical_ivf.as_ref().unwrap();
+        let sidecar_b = dir_b
+            .l0_filter_hints
+            .clone()
+            .expect("incremental checkpoint B must regenerate l0_filter_hints");
+        assert_ne!(sidecar_b, sidecar_a);
+        assert!(
+            dir_b
+                .l1_partitions
+                .iter()
+                .any(|p| hierarchical_ivf::partition_prefix(p).unwrap() == l0_prefix_a),
+            "incremental checkpoint B must reuse at least one base L1 partition"
+        );
+        assert!(
+            dir_b
+                .l1_partitions
+                .iter()
+                .any(|p| hierarchical_ivf::partition_prefix(p).unwrap() != l0_prefix_a),
+            "incremental checkpoint B must rewrite at least one L1 partition"
+        );
+        assert!(
+            !dir_b.has_uniform_sidecar_prefix(),
+            "mixed-prefix incremental directory must not report uniform sidecar prefix"
+        );
+
+        // 3. Delta checkpoint C on top of mixed-prefix incremental directory B.
+        let mut delta_changed = BTreeSet::new();
+        let mut delta_upserts = BTreeMap::new();
+
+        let deleted_key = "doc-g1-00".to_owned();
+        records.remove(&deleted_key);
+        delta_changed.insert(deleted_key);
+
+        seq += 1;
+        let inserted_key = "doc-delta-new".to_owned();
+        let inserted_doc = VersionedDocument {
+            sequence: seq,
+            document: Document {
+                key: inserted_key.clone(),
+                vector: vec![10.05, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                metadata: BTreeMap::from([
+                    ("group".into(), serde_json::json!(0i64)),
+                    ("tag".into(), serde_json::json!("delta-c")),
+                ]),
+                text: None,
+            },
+        };
+        records.insert(inserted_key.clone(), inserted_doc.clone());
+        delta_changed.insert(inserted_key.clone());
+        delta_upserts.insert(inserted_key.clone(), inserted_doc);
+        let cursor_c = seq;
+
+        let cp_c_ref = save_vector_checkpoint_with_options(
+            &store,
+            &id,
+            &Snapshot {
+                schema: schema.clone(),
+                cursor: cursor_c,
+                wal_floor: 0,
+                manifest: Some(ManifestRef {
+                    format_version: FORMAT_VERSION,
+                    generation: 3,
+                    indexed_through: cursor_b,
+                    object: cp_b_ref,
+                }),
+                slot_cut: None,
+                wal: vec![],
+            },
+            &delta_changed,
+            delta_upserts,
+            &budget,
+            Some(build_cfg(2)),
+            true,
+        )
+        .await
+        .expect("delta checkpoint C on mixed-prefix incremental directory must succeed")
+        .expect("delta checkpoint C ref");
+
+        let cp_c = read_manifest(&store, &id, &schema, cursor_c, &cp_c_ref)
+            .await
+            .expect("reload delta checkpoint C");
+        assert_eq!(cp_c.delta_segments.as_ref().unwrap().len(), 1);
+        let dir_c = cp_c.hierarchical_ivf.as_ref().unwrap();
+        assert!(
+            dir_c.l0_filter_hints.is_none(),
+            "delta checkpoint C must omit mixed-prefix sidecar"
+        );
+        assert_eq!(dir_c.l0_centers, dir_b.l0_centers);
+        assert_eq!(dir_c.l1_partitions, dir_b.l1_partitions);
+
+        // 4. Filtered query parity against reloaded delta checkpoint C.
+        let query_vec = vec![0.0_f32; 8];
+        let filters = [
+            s3v_filter::Filter::Eq {
+                field: "tag".into(),
+                value: serde_json::json!("inc-b"),
+            },
+            s3v_filter::Filter::Eq {
+                field: "tag".into(),
+                value: serde_json::json!("delta-c"),
+            },
+            s3v_filter::Filter::Eq {
+                field: "group".into(),
+                value: serde_json::json!(1i64),
+            },
+            s3v_filter::Filter::Eq {
+                field: "tag".into(),
+                value: serde_json::json!("no-such-tag"),
+            },
+        ];
+        for filter in &filters {
+            let expected = exact_keys(&records, filter);
+            let actual = run_filtered_query(
+                &store,
+                &id,
+                &schema,
+                cursor_c,
+                cp_c_ref.clone(),
+                &query_vec,
+                filter,
+                dir_c.l0_count,
+                records.len() + 4,
+            )
+            .await;
+            assert_eq!(
+                actual, expected,
+                "filtered query parity mismatch for {filter:?}"
+            );
+        }
+
+        // 5. Substituted stale or mixed-prefix sidecars remain rejected.
+        let c_prefix = cp_c_ref.key.strip_suffix("/manifest").unwrap();
+        let mut stale_sidecar_dir = dir_b.clone();
+        stale_sidecar_dir.l0_filter_hints = Some(sidecar_a);
+        assert!(
+            stale_sidecar_dir
+                .validate(&id, &schema, cursor_c, c_prefix, true)
+                .unwrap_err()
+                .to_string()
+                .contains("prefix mismatch"),
+            "substituted stale sidecar A must remain rejected"
+        );
+
+        let cp_c_raw: Checkpoint = decode(&store.get(&cp_c_ref).await.unwrap()).unwrap();
+        let mut tampered_cp_c = cp_c_raw;
+        tampered_cp_c
+            .hierarchical_ivf
+            .as_mut()
+            .unwrap()
+            .l0_filter_hints = Some(sidecar_b);
+        let tampered_err =
+            tree_manifest::validate_root_shape(&tampered_cp_c, &id, &schema, cursor_c, c_prefix)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            tampered_err.contains("prefix mismatch"),
+            "mixed-prefix sidecar B on delta checkpoint C must remain rejected, got: {tampered_err}"
+        );
     }
 }

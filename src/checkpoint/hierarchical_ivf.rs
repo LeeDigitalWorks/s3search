@@ -279,8 +279,9 @@ impl<'de> serde::de::DeserializeSeed<'de> for BoundedL0FilterHintsSeed {
                         }
                         break;
                     }
-                    let Some(item) = seq
-                        .next_element::<Option<s3v_index::centroid_blocks::ClusterFilterHints>>()?
+                    let Some(item) = seq.next_element_seed(
+                        super::group_directory::BoundedOptionalClusterFilterHintsSeed,
+                    )?
                     else {
                         return Err(serde::de::Error::custom(
                             "hierarchical L0 filter hints length mismatch",
@@ -846,6 +847,27 @@ async fn fetch_and_decode_centers(
 }
 
 impl HierarchicalIvfDirectory {
+    /// Returns true when no L0 filter hints sidecar is present, or when the
+    /// sidecar, every L0 center object, and every L1 partition share one prefix.
+    pub(super) fn has_uniform_sidecar_prefix(&self) -> bool {
+        let Some(hints_ref) = &self.l0_filter_hints else {
+            return true;
+        };
+        let Some(hints_prefix) = hints_ref.key.strip_suffix("/l0-filter-hints") else {
+            return false;
+        };
+        !self.l0_centers.is_empty()
+            && !self.l1_partitions.is_empty()
+            && self
+                .l0_centers
+                .iter()
+                .all(|r| r.key.rsplit_once("/l0-centers/").map(|(p, _)| p) == Some(hints_prefix))
+            && self
+                .l1_partitions
+                .iter()
+                .all(|r| partition_prefix(r).ok() == Some(hints_prefix))
+    }
+
     pub(super) fn validate(
         &self,
         id: &IndexId,
@@ -2621,6 +2643,105 @@ mod tests {
             decode_l0_filter_hints(&exact_nulls_payload, 4).expect("decode exact nulls"),
             vec![None, None, None, None]
         );
+
+        // Nested `fields` map limits are enforced while decoding (before allocating excess entries).
+        let max_fields = s3v_index::centroid_blocks::MAX_FILTER_HINT_FIELDS;
+        let build_fields_json = |count: usize, value_json: &str| -> Vec<u8> {
+            let mut buf = Vec::with_capacity(count * 32 + 64);
+            buf.extend_from_slice(br#"[{"row_count":1,"fields":{"#);
+            for i in 0..count {
+                if i > 0 {
+                    buf.push(b',');
+                }
+                buf.extend_from_slice(format!("\"f{i}\":{value_json}").as_bytes());
+            }
+            buf.extend_from_slice(br#"}}]"#);
+            buf
+        };
+        // Oversized compressible map: 65th+ entries carry invalid values to verify
+        // rejection occurs on the 65th key before decoding its value.
+        let oversized_map_json = {
+            let mut buf = Vec::with_capacity(4096);
+            buf.extend_from_slice(br#"[{"row_count":1,"fields":{"#);
+            for i in 0..max_fields {
+                if i > 0 {
+                    buf.push(b',');
+                }
+                buf.extend_from_slice(format!(r#""f{i}":{{"present_count":1}}"#).as_bytes());
+            }
+            for i in max_fields..4096usize {
+                buf.extend_from_slice(format!(r#","f{i}":"not-an-object""#).as_bytes());
+            }
+            buf.extend_from_slice(br#"}}]"#);
+            buf
+        };
+        let oversized_map_payload = framed_zstd(
+            L0_FILTER_HINTS_MAGIC,
+            oversized_map_json.len() as u32,
+            &oversized_map_json,
+        );
+        assert!(decode_l0_filter_hints(&oversized_map_payload, 1).is_err());
+        let mut oversized_de = serde_json::Deserializer::from_slice(&oversized_map_json);
+        let oversized_err = serde::de::DeserializeSeed::deserialize(
+            BoundedL0FilterHintsSeed { expected_len: 1 },
+            &mut oversized_de,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            oversized_err.contains("exceed maximum field count"),
+            "65th field must be rejected before decoding its value, got: {oversized_err}"
+        );
+
+        let one_over_json = build_fields_json(max_fields + 1, r#"{"present_count":1}"#);
+        let one_over_payload = framed_zstd(
+            L0_FILTER_HINTS_MAGIC,
+            one_over_json.len() as u32,
+            &one_over_json,
+        );
+        assert!(decode_l0_filter_hints(&one_over_payload, 1).is_err());
+        let mut one_over_de = serde_json::Deserializer::from_slice(&one_over_json);
+        assert!(
+            serde::de::DeserializeSeed::deserialize(
+                BoundedL0FilterHintsSeed { expected_len: 1 },
+                &mut one_over_de
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("exceed maximum field count"),
+            "expected MAX_FILTER_HINT_FIELDS + 1 to fail"
+        );
+
+        let dup_key_json =
+            br#"[{"row_count":1,"fields":{"a":{"present_count":1},"a":{"present_count":1}}}]"#;
+        let dup_key_payload = framed_zstd(
+            L0_FILTER_HINTS_MAGIC,
+            dup_key_json.len() as u32,
+            dup_key_json,
+        );
+        assert!(decode_l0_filter_hints(&dup_key_payload, 1).is_err());
+        let mut dup_de = serde_json::Deserializer::from_slice(dup_key_json);
+        assert!(
+            serde::de::DeserializeSeed::deserialize(
+                BoundedL0FilterHintsSeed { expected_len: 1 },
+                &mut dup_de
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate field"),
+            "duplicate field key must be rejected"
+        );
+
+        let exact_fields_json = build_fields_json(max_fields, r#"{"present_count":1}"#);
+        let exact_fields_payload = framed_zstd(
+            L0_FILTER_HINTS_MAGIC,
+            exact_fields_json.len() as u32,
+            &exact_fields_json,
+        );
+        let exact_decoded =
+            decode_l0_filter_hints(&exact_fields_payload, 1).expect("exact field limit succeeds");
+        assert_eq!(exact_decoded.len(), 1);
+        assert_eq!(exact_decoded[0].as_ref().unwrap().fields.len(), max_fields);
     }
 
     #[test]
