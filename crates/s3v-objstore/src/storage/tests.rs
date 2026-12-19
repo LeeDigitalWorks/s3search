@@ -5751,3 +5751,148 @@ async fn physical_io_observer_counts_both_hedged_backend_gets() {
         "hedged read must count 2 backend GET attempts, 1 winner success, 1 cancelled loser"
     );
 }
+
+#[tokio::test]
+async fn physical_io_observer_tracks_conditional_gets_and_not_found_and_bytes() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    struct FailAllGetStore;
+    impl std::fmt::Display for FailAllGetStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("FailAllGetStore")
+        }
+    }
+    impl std::fmt::Debug for FailAllGetStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("FailAllGetStore")
+        }
+    }
+    #[async_trait::async_trait]
+    impl ObjectStore for FailAllGetStore {
+        async fn put_opts(
+            &self,
+            _: &Path,
+            _: object_store::PutPayload,
+            _: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            unreachable!()
+        }
+        async fn put_multipart_opts(
+            &self,
+            _: &Path,
+            _: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            unreachable!()
+        }
+        async fn get_opts(
+            &self,
+            _: &Path,
+            _: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            Err(object_store::Error::Generic {
+                store: "fail-get",
+                source: Box::new(std::io::Error::other("injected failure")),
+            })
+        }
+        fn delete_stream(
+            &self,
+            _: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            unreachable!()
+        }
+        fn list(
+            &self,
+            _: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            unreachable!()
+        }
+        async fn list_with_delimiter(
+            &self,
+            _: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            unreachable!()
+        }
+        async fn copy_opts(
+            &self,
+            _: &Path,
+            _: &Path,
+            _: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            unreachable!()
+        }
+        async fn rename_opts(
+            &self,
+            _: &Path,
+            _: &Path,
+            _: object_store::RenameOptions,
+        ) -> object_store::Result<()> {
+            unreachable!()
+        }
+    }
+
+    let backend = Arc::new(CountingRemoteStore {
+        inner: InMemory::new(),
+        gets: AtomicUsize::new(0),
+    });
+    let cond =
+        crate::ConditionalState::new::<ChunkedTestCipher>(backend.clone(), "cond-phys-io", None)
+            .unwrap();
+    let id = s3v_proto::IndexId {
+        tenant: "tenant-a".into(),
+        index: "idx-a".into(),
+    };
+    let payload = Bytes::from_static(b"conditional-coordination-payload");
+    assert!(
+        cond.write(&id, "slot-control", None, payload.clone())
+            .await
+            .unwrap()
+    );
+    let encoded_len = {
+        let context = s3v_format::layout::coordination_context(
+            "cond-phys-io",
+            &id,
+            s3v_format::layout::CoordinationKind::SlotControl,
+        )
+        .unwrap();
+        let meta = backend
+            .head(&Path::from(context.object_key.as_str()))
+            .await
+            .unwrap();
+        meta.size
+    };
+
+    // 1. Existing coordination object attributes exact GET count and streamed stored bytes.
+    let rec = Arc::new(RecordingPhysicalIo::default());
+    backend.gets.store(0, SeqCst);
+    let read = crate::with_physical_io_observer(rec.clone(), cond.read(&id, "slot-control"))
+        .await
+        .unwrap()
+        .expect("coordination object present");
+    assert_eq!(read.bytes, payload);
+    assert_eq!(backend.gets.load(SeqCst), 1);
+    assert_eq!(rec.snapshot(), (1, 1, 0, encoded_len, 0));
+
+    // 2. Missing coordination object (NotFound) counts 1 completed attempt and 0 bytes.
+    rec.reset();
+    backend.gets.store(0, SeqCst);
+    let missing = crate::with_physical_io_observer(rec.clone(), cond.read(&id, "head"))
+        .await
+        .unwrap();
+    assert!(missing.is_none());
+    assert_eq!(backend.gets.load(SeqCst), 1);
+    assert_eq!(rec.snapshot(), (1, 1, 0, 0, 0));
+
+    // 3. Backend read error counts 1 failed attempt and 0 bytes.
+    let fail_cond = cond.with_read_backend(Arc::new(FailAllGetStore));
+    rec.reset();
+    let err =
+        match crate::with_physical_io_observer(rec.clone(), fail_cond.read(&id, "slot-control"))
+            .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("expected backend error"),
+        };
+    assert!(matches!(err, Error::ObjectStorage { .. }), "got {err:?}");
+    assert_eq!(rec.snapshot(), (1, 0, 1, 0, 0));
+}

@@ -29,7 +29,7 @@ use hedge::{ImmutableHedgePolicy, MIN_IMMUTABLE_HEDGE_DELAY};
 mod ops;
 #[allow(unused_imports)]
 pub use ops::PrefixListingPage;
-mod physical_io;
+pub(crate) mod physical_io;
 pub use physical_io::{
     PhysicalIoObserver, is_physical_io_observer_active, with_physical_io_observer,
 };

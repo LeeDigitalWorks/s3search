@@ -43,7 +43,7 @@ pub fn is_physical_io_observer_active() -> bool {
 ///
 /// Dropping an unfinished guard reports `succeeded = false`, ensuring cancelled
 /// requests (such as losing hedged reads) remain counted as attempted GETs.
-pub(super) struct BackendGetGuard {
+pub(crate) struct BackendGetGuard {
     observer: Option<Arc<dyn PhysicalIoObserver>>,
     tag: u8,
     finished: bool,
@@ -60,7 +60,7 @@ impl BackendGetGuard {
     }
 
     #[inline]
-    pub(super) fn add_bytes(&self, bytes: u64) {
+    pub(crate) fn add_bytes(&self, bytes: u64) {
         if bytes > 0
             && let Some(observer) = &self.observer
         {
@@ -69,7 +69,7 @@ impl BackendGetGuard {
     }
 
     #[inline]
-    pub(super) fn finish(&mut self, succeeded: bool) {
+    pub(crate) fn finish(&mut self, succeeded: bool) {
         if !self.finished {
             self.finished = true;
             if let Some(observer) = &self.observer {
@@ -91,7 +91,7 @@ impl Drop for BackendGetGuard {
 }
 
 #[inline]
-pub(super) fn begin_get(key: &str) -> BackendGetGuard {
+pub(crate) fn begin_get(key: &str) -> BackendGetGuard {
     let Ok(observer) = ACTIVE_PHYSICAL_IO.try_with(Arc::clone) else {
         return BackendGetGuard::inactive();
     };

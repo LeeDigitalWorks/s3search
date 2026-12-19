@@ -2940,6 +2940,41 @@ fn explain_shard_ordinal(shard_id: &IndexId, fallback_slot: usize) -> usize {
         .unwrap_or(fallback_slot)
 }
 
+#[cfg(feature = "lexical-search")]
+#[allow(clippy::too_many_arguments)]
+fn run_hybrid_vec_shard_explained<'a>(
+    idx: usize,
+    round: usize,
+    engine: &'a Engine,
+    vec_owner: Option<s3v_query::snapshot::ShardKeyOwnership>,
+    shard_id: IndexId,
+    cut: Snapshot,
+    prepared_vector: &'a [f32],
+    top_k: usize,
+    filter: Option<&'a Filter>,
+    deadline: tokio::time::Instant,
+) -> futures::future::BoxFuture<'a, Result<crate::engine::EngineVectorOutcome>> {
+    let inner = Box::pin(async move {
+        let mut stage = VectorReadStage::default();
+        engine
+            .query_vector_documents_deferred_on_snapshot(
+                &shard_id,
+                cut,
+                prepared_vector,
+                top_k,
+                filter,
+                Some(deadline),
+                &mut stage,
+            )
+            .await
+    });
+    Box::pin(s3v_query::snapshot::explain::scope_shard(
+        idx,
+        round,
+        s3v_query::snapshot::with_shard_key_ownership(vec_owner, inner),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn probe_vector_snapshots_with_owner(
     engine: &Engine,
@@ -3918,6 +3953,18 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                     snapshots,
                     request.filter.as_ref(),
                 );
+                let explain_active = s3v_query::snapshot::explain::is_active();
+                if explain_active {
+                    if let Some(elig) = vector_eligibility.as_ref() {
+                        s3v_query::snapshot::explain::record_eligible_shards(elig.eligible_count());
+                        s3v_query::snapshot::explain::record_pruned_empty_shards(
+                            elig.skipped_count(),
+                        );
+                    } else {
+                        s3v_query::snapshot::explain::record_eligible_shards(shard_len);
+                    }
+                }
+                let plan_started = explain_active.then(std::time::Instant::now);
                 let (routed_indices, routed_tree) = resolve_global_tree_routes_with_eligibility(
                     api,
                     record,
@@ -3926,6 +3973,16 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                     vector_eligibility.as_ref(),
                 )
                 .await?;
+                if let Some(started) = plan_started {
+                    s3v_query::snapshot::explain::record_routing_plan_us(
+                        s3v_query::snapshot::explain::saturating_u64_us(
+                            started.elapsed().as_micros(),
+                        ),
+                    );
+                    if routed_indices.is_some() {
+                        s3v_query::snapshot::explain::record_global_tree_used();
+                    }
+                }
                 let deadline = vector_read_deadline();
                 let (
                     merged_lexical_with_source,
@@ -3941,6 +3998,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                             async {
                             let prepared_vector = prepared.vector();
                             let owner_ref = owner_map.as_ref();
+                            let initial_probe_started = explain_active.then(std::time::Instant::now);
                             let mut stream = futures::stream::iter((0..shard_len).map(|idx| {
                                 let shard_id = shards[idx].clone();
                                 let cut_lex = snapshots[idx].clone();
@@ -3983,37 +4041,44 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                         }
                                         Ok::<_, Error>((lex_res, lex_docs))
                                     };
-                                    let vec_fut = Box::pin(async move {
+                                    let vec_fut = async move {
                                         if !run_vec {
                                             return Ok(None);
                                         }
-                                        let mut stage = VectorReadStage::default();
-                                        let inner = s3v_query::snapshot::with_shard_key_ownership(
-                                            vec_owner,
-                                            engine.query_vector_documents_deferred_on_snapshot(
-                                                &shard_id_vec,
+                                        let outcome = if explain_active {
+                                            let round =
+                                                s3v_query::snapshot::explain::current_expansion_round();
+                                            run_hybrid_vec_shard_explained(
+                                                idx,
+                                                round,
+                                                engine,
+                                                vec_owner,
+                                                shard_id_vec,
                                                 cut_vec,
                                                 prepared_vector,
                                                 request.top_k,
                                                 filter,
-                                                Some(deadline),
-                                                &mut stage,
-                                            ),
-                                        );
-                                        let outcome = if s3v_query::snapshot::explain::is_active() {
-                                            let round =
-                                                s3v_query::snapshot::explain::current_expansion_round();
-                                            futures::future::Either::Right(Box::pin(
-                                                s3v_query::snapshot::explain::scope_shard(
-                                                    idx, round, inner,
-                                                ),
-                                            ))
+                                                deadline,
+                                            )
+                                            .await?
                                         } else {
-                                            futures::future::Either::Left(inner)
-                                        }
-                                        .await?;
+                                            let mut stage = VectorReadStage::default();
+                                            s3v_query::snapshot::with_shard_key_ownership(
+                                                vec_owner,
+                                                engine.query_vector_documents_deferred_on_snapshot(
+                                                    &shard_id_vec,
+                                                    cut_vec,
+                                                    prepared_vector,
+                                                    request.top_k,
+                                                    filter,
+                                                    Some(deadline),
+                                                    &mut stage,
+                                                ),
+                                            )
+                                            .await?
+                                        };
                                         Ok::<_, Error>(Some(outcome))
-                                    });
+                                    };
                                     let ((lex_res, lex_docs), vec_outcome) =
                                         tokio::try_join!(lex_fut, vec_fut)?;
                                     Ok::<_, Error>((
@@ -4062,6 +4127,16 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                         0,
                                     );
                                 }
+                            }
+                            if let Some(started) = initial_probe_started
+                                && initial_vec_probed > 0
+                            {
+                                s3v_query::snapshot::explain::add_probed_shards(initial_vec_probed);
+                                s3v_query::snapshot::explain::record_shard_probe_us(
+                                    s3v_query::snapshot::explain::saturating_u64_us(
+                                        started.elapsed().as_micros(),
+                                    ),
+                                );
                             }
 
                             let merged_lexical_with_source =

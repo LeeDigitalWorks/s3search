@@ -337,12 +337,17 @@ impl ConditionalState {
     pub async fn read_context(&self, context: &ScopedContext) -> Result<Option<Versioned>> {
         let path = Path::from(context.object_key.as_str());
         let _permit = self.operations.try_acquire(ConditionalOperation::Read)?;
+        let mut io_guard = crate::storage::physical_io::begin_get(path.as_ref());
         let result = tokio::time::timeout(DEADLINE, async {
             let mut timer = ProviderTimer::at(ProviderCall::ConditionalRead, path.as_ref());
             let response = match self.read_backend.get(&path).await {
                 Ok(response) => response,
-                Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                Err(object_store::Error::NotFound { .. }) => {
+                    io_guard.finish(true);
+                    return Ok(None);
+                }
                 Err(source) => {
+                    io_guard.finish(false);
                     return Err(Error::ObjectStorage {
                         category: "coordination read",
                         source,
@@ -352,7 +357,10 @@ impl ConditionalState {
             let size = usize::try_from(response.meta.size)
                 .ok()
                 .filter(|size| *size <= MAX_READ_BYTES)
-                .ok_or_else(|| Error::Corrupt("coordination object size".into()))?;
+                .ok_or_else(|| {
+                    io_guard.finish(false);
+                    Error::Corrupt("coordination object size".into())
+                })?;
             let version = UpdateVersion {
                 e_tag: Some(conditional_etag(
                     response.meta.e_tag.as_deref(),
@@ -362,17 +370,18 @@ impl ConditionalState {
             };
             let mut data = BytesMut::with_capacity(size);
             let mut stream = response.into_stream();
-            while let Some(chunk) =
-                stream
-                    .try_next()
-                    .await
-                    .map_err(|source| Error::ObjectStorage {
-                        category: "coordination body",
-                        source,
-                    })?
-            {
-                ProviderTimer::add_bytes(&mut timer, chunk.len());
-                if chunk.len() > size.saturating_sub(data.len()) {
+            while let Some(chunk) = stream.try_next().await.map_err(|source| {
+                io_guard.finish(false);
+                Error::ObjectStorage {
+                    category: "coordination body",
+                    source,
+                }
+            })? {
+                let chunk_len = chunk.len();
+                ProviderTimer::add_bytes(&mut timer, chunk_len);
+                io_guard.add_bytes(chunk_len as u64);
+                if chunk_len > size.saturating_sub(data.len()) {
+                    io_guard.finish(false);
                     return Err(Error::Corrupt(
                         "coordination body exceeds declared size".into(),
                     ));
@@ -380,8 +389,10 @@ impl ConditionalState {
                 data.extend_from_slice(&chunk);
             }
             if data.len() != size {
+                io_guard.finish(false);
                 return Err(Error::Corrupt("truncated coordination body".into()));
             }
+            io_guard.finish(true);
             Ok(Some((data.freeze(), version)))
         })
         .await

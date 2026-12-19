@@ -875,12 +875,47 @@ fn has_anchored_throttle_status(text: &str) -> bool {
     false
 }
 
+fn is_throttle_token_boundary(ch: char) -> bool {
+    !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_' && ch != '/'
+}
+
+fn has_delimited_throttle_token(text: &str, token: &str) -> bool {
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find(token) {
+        let start = offset + rel;
+        let end = start + token.len();
+        offset = end;
+        let left_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(is_throttle_token_boundary);
+        let right_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(is_throttle_token_boundary);
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_throttle_error_message(raw: &str) -> bool {
+    const TOKENS: [&str; 9] = [
+        "slowdown",
+        "slow down",
+        "too many requests",
+        "throttled",
+        "throttling",
+        "requestthrottled",
+        "throttlingexception",
+        "slowdownexception",
+        "serviceunavailable",
+    ];
     let text = raw.to_ascii_lowercase();
-    text.contains("slowdown")
-        || text.contains("slow down")
-        || text.contains("too many requests")
-        || text.contains("throttl")
+    TOKENS
+        .iter()
+        .any(|token| has_delimited_throttle_token(&text, token))
         || has_anchored_throttle_status(&text)
 }
 
@@ -6203,12 +6238,32 @@ mod slice2_cache_tests {
                 false,
             ),
             (
+                "negative_unthrottled_index",
+                Box::new(std::io::Error::other("missing unthrottled-index")),
+                false,
+            ),
+            (
+                "negative_slowdown_history",
+                Box::new(std::io::Error::other("corrupt slowdown-history")),
+                false,
+            ),
+            (
+                "negative_my_throttling_bucket",
+                Box::new(std::io::Error::other("failed my_throttling_bucket")),
+                false,
+            ),
+            (
                 "negative_object_store_generic_store_name_digits",
                 Box::new(object_store::Error::Generic {
                     store: "bucket-5030",
                     source: Box::new(std::io::Error::other("key-1429")),
                 }),
                 false,
+            ),
+            (
+                "positive_throttling_exception",
+                Box::new(std::io::Error::other("ThrottlingException: slow down")),
+                true,
             ),
             (
                 "positive_status_429",

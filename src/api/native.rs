@@ -1782,41 +1782,44 @@ impl NativeApi {
     }
 
     #[inline(never)]
-    async fn execute_query_with_options_explain(
-        &self,
-        principal: &Principal,
-        record: &IndexRecord,
+    fn execute_query_with_options_explain<'a>(
+        &'a self,
+        principal: &'a Principal,
+        record: &'a IndexRecord,
         request: NativeQueryRequest,
         options: NativeQueryOptions,
         verify_catalog: bool,
-        request_hedge_budget: &std::sync::atomic::AtomicUsize,
-    ) -> Result<(NativeQueryResponse, QueryMeterStats)> {
-        let collector = Arc::new(s3v_query::snapshot::QueryExplainCollector::new());
-        let (mut response, mut meter_stats) = Box::pin(crate::storage::query::scope_explain(
-            Arc::clone(&collector),
-            self.execute_query_with_options_attempt(
-                principal,
-                record,
-                request,
-                options,
-                verify_catalog,
-                request_hedge_budget,
-            ),
-        ))
-        .await?;
-        let explain = collector.finish();
-        meter_stats.physical_gets = Some(explain.observed.io.physical_gets);
-        meter_stats.storage_bytes_read = Some(explain.observed.io.stored_bytes_read);
-        meter_stats.cache_hits = Some(
-            explain
-                .observed
-                .cache_hits
-                .total()
-                .saturating_add(explain.observed.io.disk_cache_hits),
-        );
-        meter_stats.reranked_rows = Some(explain.observed.reranked_rows);
-        response.explain = Some(Box::new(explain));
-        Ok((response, meter_stats))
+        request_hedge_budget: &'a std::sync::atomic::AtomicUsize,
+    ) -> futures::future::BoxFuture<'a, Result<(NativeQueryResponse, QueryMeterStats)>> {
+        Box::pin(async move {
+            let collector = Arc::new(s3v_query::snapshot::QueryExplainCollector::new());
+            let attempt = Box::pin(async move {
+                self.execute_query_with_options_attempt(
+                    principal,
+                    record,
+                    request,
+                    options,
+                    verify_catalog,
+                    request_hedge_budget,
+                )
+                .await
+            });
+            let (mut response, mut meter_stats) =
+                crate::storage::query::scope_explain(Arc::clone(&collector), attempt).await?;
+            let explain = collector.finish();
+            meter_stats.physical_gets = Some(explain.observed.io.physical_gets);
+            meter_stats.storage_bytes_read = Some(explain.observed.io.stored_bytes_read);
+            meter_stats.cache_hits = Some(
+                explain
+                    .observed
+                    .cache_hits
+                    .total()
+                    .saturating_add(explain.observed.io.disk_cache_hits),
+            );
+            meter_stats.reranked_rows = Some(explain.observed.reranked_rows);
+            response.explain = Some(Box::new(explain));
+            Ok((response, meter_stats))
+        })
     }
 
     async fn execute_query_with_optional_explain(
@@ -1838,7 +1841,6 @@ impl NativeApi {
                     verify_catalog,
                     request_hedge_budget,
                 )
-                .boxed()
                 .await;
         }
         self.execute_query_with_options_attempt(

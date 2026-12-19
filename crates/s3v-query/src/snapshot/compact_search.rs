@@ -3114,6 +3114,12 @@ fn resolve_target_filter_mask(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CompactFrameScore {
+    eligible: bool,
+    scored_rows: u64,
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn score_compact_frame(
@@ -3127,7 +3133,8 @@ fn score_compact_frame(
     masked_skipped_unchanged: &mut usize,
     eligible_mask_words: &[u64],
     proven_mask_words: &[u64],
-) -> Result<bool> {
+    track_scored: bool,
+) -> Result<CompactFrameScore> {
     if target.page_count > usize::from(u16::MAX) + 1 {
         return Err(Error::Corrupt(
             "compact candidate page count exceeds ordinal range".into(),
@@ -3272,7 +3279,21 @@ fn score_compact_frame(
     {
         *candidates_truncated = true;
     }
-    Ok(eligible)
+    let scored_rows = if track_scored {
+        match mask_info {
+            Some((_, ones)) => ones as u64,
+            None => actual_frame_len
+                .or_else(|| frame.decoded_len())
+                .unwrap_or_else(|| frame.frame_len(ctx.vector.len()).unwrap_or(0))
+                as u64,
+        }
+    } else {
+        0
+    };
+    Ok(CompactFrameScore {
+        eligible,
+        scored_rows,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3514,7 +3535,7 @@ fn spawn_compact_scoring_worker(
                         Some(target.q_rel_norm_sq),
                         tables,
                     )?;
-                    if score_compact_frame(
+                    let scored = score_compact_frame(
                         &ctx,
                         target,
                         &frame,
@@ -3525,17 +3546,13 @@ fn spawn_compact_scoring_worker(
                         &mut masked_skipped_unchanged,
                         eligible_mask_words,
                         proven_mask_words,
-                    )? {
+                        explain.is_some(),
+                    )?;
+                    if scored.eligible {
                         wave_nonempty.push(target.index);
                     }
                     if explain.is_some() {
-                        let rows = target
-                            .eligible_mask
-                            .as_ref()
-                            .map(|_| target.eligible_mask_ones)
-                            .or_else(|| frame.decoded_len())
-                            .unwrap_or_else(|| frame.frame_len(ctx.vector.len()).unwrap_or(0));
-                        batch_scored = batch_scored.saturating_add(rows as u64);
+                        batch_scored = batch_scored.saturating_add(scored.scored_rows);
                     }
                     continue;
                 }
@@ -3565,7 +3582,7 @@ fn spawn_compact_scoring_worker(
                     let mut found = false;
                     for (_, frame) in frames.iter().filter(|(id, _)| *id == target.member) {
                         found = true;
-                        if score_compact_frame(
+                        let scored = score_compact_frame(
                             &ctx,
                             target,
                             frame,
@@ -3576,17 +3593,13 @@ fn spawn_compact_scoring_worker(
                             &mut masked_skipped_unchanged,
                             eligible_mask_words,
                             proven_mask_words,
-                        )? {
+                            explain.is_some(),
+                        )?;
+                        if scored.eligible {
                             wave_nonempty.push(target.index);
                         }
                         if explain.is_some() {
-                            let rows = target
-                                .eligible_mask
-                                .as_ref()
-                                .map(|_| target.eligible_mask_ones)
-                                .or_else(|| frame.decoded_len())
-                                .unwrap_or_else(|| frame.frame_len(ctx.vector.len()).unwrap_or(0));
-                            batch_scored = batch_scored.saturating_add(rows as u64);
+                            batch_scored = batch_scored.saturating_add(scored.scored_rows);
                         }
                     }
                     if !found {
@@ -7692,8 +7705,10 @@ mod global_rerank_tests {
             &mut masked_skipped,
             &[],
             &[],
+            false,
         )
-        .unwrap();
+        .unwrap()
+        .eligible;
         assert!(e0);
         assert!(!truncated);
         assert_eq!(masked_skipped, 0);
@@ -7725,8 +7740,10 @@ mod global_rerank_tests {
             &mut masked_skipped,
             &[],
             &[],
+            false,
         )
-        .unwrap();
+        .unwrap()
+        .eligible;
         assert!(e1);
         assert!(truncated);
         assert_eq!(masked_skipped, 0);
@@ -7741,18 +7758,31 @@ mod global_rerank_tests {
 
         let dim = 2usize;
         let center = vec![0.0_f64, 0.0];
-        let doc = VersionedDocument {
+        let doc0 = VersionedDocument {
             sequence: 1,
             document: Document {
-                key: "k-mismatch".into(),
+                key: "k-mismatch-0".into(),
                 vector: vec![0.1, 0.0],
                 metadata: BTreeMap::new(),
                 text: None,
             },
         };
-        let payload =
-            compact_candidates::encode(Encoding::Int8, &center, dim, std::iter::once((0u32, &doc)))
-                .unwrap();
+        let doc1 = VersionedDocument {
+            sequence: 2,
+            document: Document {
+                key: "k-mismatch-1".into(),
+                vector: vec![0.2, 0.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        };
+        let payload = compact_candidates::encode(
+            Encoding::Int8,
+            &center,
+            dim,
+            [(0u32, &doc0), (1u32, &doc1)],
+        )
+        .unwrap();
         let decoded = compact_candidates::decode_owned(&payload, Encoding::Int8, dim).unwrap();
         let query = vec![0.0_f32, 0.0];
         let prepared = crate::snapshot::PreparedVectorQuery::new(Metric::Euclidean, dim, &query);
@@ -7778,7 +7808,7 @@ mod global_rerank_tests {
             c_rot: None,
             q_rel_norm_sq: 0.0,
             local: true,
-            page_count: 1,
+            page_count: 2,
             page_row_offset: Some(0),
             eligible_mask: Some(0..1),
             eligible_mask_rows: 99,
@@ -7813,7 +7843,7 @@ mod global_rerank_tests {
             )
             .unwrap();
         let eligible_mask_words = [1u64];
-        let eligible = score_compact_frame(
+        let scored = score_compact_frame(
             &ctx,
             &target,
             &CandidateFrame::from_decoded(&decoded),
@@ -7824,15 +7854,31 @@ mod global_rerank_tests {
             &mut masked_skipped,
             &eligible_mask_words,
             &[],
+            true,
         )
         .unwrap();
-        assert!(eligible);
+        assert!(scored.eligible);
+        assert_eq!(
+            scored.scored_rows, 2,
+            "mask length mismatch must count the full frame actually scored rather than stale eligible_mask_ones"
+        );
         let emitted = candidates.into_parts().0.into_vec();
-        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted.len(), 2);
         assert!(
-            !emitted[0].proven_filter_match(),
+            emitted.iter().all(|c| !c.proven_filter_match()),
             "mask length mismatch must fall back to unresolved"
         );
+        let collector = Arc::new(crate::snapshot::QueryExplainCollector::new());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(crate::snapshot::explain::scope(
+            Arc::clone(&collector),
+            async {
+                crate::snapshot::explain::record_scored_rows(scored.scored_rows);
+            },
+        ));
+        assert_eq!(collector.finish().observed.scored_rows, 2);
     }
 
     #[test]
@@ -13242,6 +13288,7 @@ mod persistent_posting_filter_tests {
                 &mut masked_skipped,
                 &page_mask.possible,
                 &page_mask.proven,
+                false,
             )
             .unwrap();
             let emitted = candidates.into_parts().0.into_vec();

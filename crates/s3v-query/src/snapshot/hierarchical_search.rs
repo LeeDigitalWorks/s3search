@@ -178,13 +178,14 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
             });
         }
         let _score = super::PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.scoring));
-        let hits = crate::exact_search(
+        let (scored_rows, hits) = crate::score_records_with_count(
             &key.schema,
             &overlay.records,
             request.vector,
             request.top_k,
             Some(filter),
         )?;
+        super::explain::record_scored_rows(scored_rows as u64);
         return compact_search::wrap_ready_search_output(hits, &overlay.records, workspace);
     }
 
@@ -4535,5 +4536,200 @@ mod deferred_hierarchical_tests {
         assert!(fast_records.is_empty());
         assert_eq!(view.stage_b_calls.load(Ordering::SeqCst), 0);
         assert_eq!(ws.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn hierarchical_overlay_zero_match_records_scored_rows_before_top_k() {
+        struct ZeroMatchHierView {
+            l0_centers: Vec<Vec<f64>>,
+            page_ref: ObjectRef,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for ZeroMatchHierView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                1
+            }
+            fn page_may_match(&self, _: usize, _: &Filter) -> bool {
+                false
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                CanonicalPageIdentity {
+                    object: std::borrow::Cow::Borrowed(&self.page_ref),
+                    watermark: 10,
+                    first: "a",
+                    last: "z",
+                    bytes: 128,
+                    summary: Some([0; 4]),
+                }
+            }
+            fn clusters(&self) -> Option<&[Cluster]> {
+                None
+            }
+            fn compact_encoding(&self) -> Option<Encoding> {
+                Some(Encoding::Int8)
+            }
+            fn hierarchical_l0_centers(&self) -> Option<&[Vec<f64>]> {
+                Some(&self.l0_centers)
+            }
+            fn hierarchical_l0_count(&self) -> usize {
+                self.l0_centers.len()
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+
+        let id = IndexId {
+            tenant: "tenant-overlay".into(),
+            index: "idx-overlay".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let manifest = ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 10,
+            object: ObjectRef {
+                key: "manifest-zero-match".into(),
+                sha256: "d".repeat(64),
+                bytes: 128,
+            },
+        };
+        let key = CheckpointKey::new(id.clone(), schema.clone(), manifest.clone());
+        let snapshot = Snapshot {
+            schema: schema.clone(),
+            manifest: Some(manifest),
+            wal_floor: 10,
+            cursor: 10,
+            slot_cut: None,
+            wal: Vec::new(),
+        };
+        let observer: Arc<dyn SnapshotObserver> = Arc::new(UnitObserver);
+        let cache =
+            SnapshotCache::new(4 * 1024 * 1024, Arc::new(DeferredHierNoopFactory), observer);
+        let view = Arc::new(ZeroMatchHierView {
+            l0_centers: vec![vec![0.0, 0.0]],
+            page_ref: ObjectRef {
+                key: "packed-page-0".into(),
+                sha256: "e".repeat(64),
+                bytes: 128,
+            },
+        });
+        cache.centroid_directories.remember(
+            key.clone(),
+            view as Arc<dyn ProtectedCheckpointView>,
+            256,
+        );
+
+        let mut records = Records::new();
+        let mut changed = BTreeSet::new();
+        for (doc_key, x, seq) in [("ov-0", 0.1_f32, 11), ("ov-1", 0.2, 12), ("ov-2", 0.3, 13)] {
+            changed.insert(doc_key.to_owned());
+            let mut doc = make_hier_doc(doc_key, x, 100, seq);
+            doc.document
+                .metadata
+                .insert("tag".into(), serde_json::Value::String("needle".into()));
+            records.insert(doc_key.to_owned(), doc);
+        }
+        cache.delta_overlays.remember(
+            key.clone(),
+            crate::snapshot::replay_cache::ReplayOverlay { changed, records },
+            1024,
+        );
+        let wal_budget = SharedWalBatchBudget::new(Arc::new(UnitObserver));
+        let ws =
+            SharedCompactWorkspaceBudget::with_capacity(4 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let cpu = Arc::new(Semaphore::new(2));
+        let filter = Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::Value::String("needle".into()),
+        };
+        let qvec = [0.0_f32, 0.0];
+        let request = CentroidQuery {
+            vector: &qvec,
+            top_k: 1,
+            probes: 1,
+            filter: Some(&filter),
+        };
+        let collector = Arc::new(crate::snapshot::QueryExplainCollector::new());
+        let output = crate::snapshot::explain::scope(
+            Arc::clone(&collector),
+            search_hierarchical_snapshot(
+                &DeferredHierNoopStore,
+                &id,
+                &snapshot,
+                &cache,
+                &wal_budget,
+                cpu,
+                &ws,
+                Some(2),
+                request,
+                1,
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(output.0.len(), 1, "top_k=1 must truncate returned hits");
+        assert_eq!(
+            collector.finish().observed.scored_rows,
+            3,
+            "overlay-only exit must record all 3 eligible scored rows before top_k truncation"
+        );
     }
 }

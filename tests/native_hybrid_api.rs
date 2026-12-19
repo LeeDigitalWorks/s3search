@@ -5468,3 +5468,139 @@ fn openapi_disallows_batch_explain_and_documents_disk_cache_hits() {
         "ExplainIoCounters must require and define disk_cache_hits"
     );
 }
+
+#[tokio::test]
+async fn native_http_strong_and_hybrid_explain_match_backend_gets_and_initial_shards() {
+    let token = "s3s_live_hybexp_synthetic-secret-hybrid-0001";
+    let backing = Arc::new(TestStore::new());
+    let store: Arc<dyn object_store::ObjectStore> = backing.clone();
+    let metadata = Arc::new(
+        ObjectMetadata::new(store.clone(), "hybrid-explain-test", None)
+            .unwrap()
+            .with_collapsed_direct_wal(true),
+    );
+    let catalog = Arc::new(
+        ObjectCatalog::new(store.clone(), "hybrid-explain-test", None, metadata.clone()).unwrap(),
+    );
+    let blobs = Arc::new(ObjectStoreBlob::new(store).with_conditional_blobs());
+    let engine = Arc::new(Engine::new(metadata, blobs));
+    let api = Arc::new(
+        Api::new(
+            engine,
+            catalog,
+            ApiConfig {
+                region: REGION.into(),
+                account_id: ACCOUNT_ID.into(),
+                writer_owner: "hybrid-explain-writer".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let verifier = Arc::new(
+        SigV4Verifier::new_with_sessions(
+            REGION.into(),
+            vec![LocalCredential {
+                access_key: ACCESS_KEY.into(),
+                secret_key: SECRET_KEY.into(),
+                tenant: "hybrid-explain-tenant".into(),
+            }],
+            vec![],
+        )
+        .unwrap()
+        .with_bearer_credentials(vec![BearerCredential::new(
+            "hybexp".into(),
+            token.into(),
+            "hybrid-explain-tenant".into(),
+        )])
+        .unwrap(),
+    );
+    let server = NativeApiServer::bind("127.0.0.1:0".parse().unwrap(), true, api.clone(), verifier)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let client = reqwest::Client::new();
+
+    let create_body = serde_json::to_vec(&json!({
+        "vector": { "dimension": 2, "metric": "cosine" },
+        "shard_count": 2
+    }))
+    .unwrap();
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        token,
+        "PUT",
+        "/v1/namespaces/hybrid-explain-ns",
+        Some(&create_body),
+    )
+    .await;
+    assert_eq!(status, 201, "create hybrid namespace: {err:?}");
+
+    let upsert_body = serde_json::to_vec(&json!({
+        "documents": [
+            { "key": "d1", "vector": [1.0, 0.0], "text": "alpha beta", "metadata": { "tag": "a" } },
+            { "key": "d2", "vector": [0.9, 0.1], "text": "alpha gamma", "metadata": { "tag": "a" } },
+            { "key": "d3", "vector": [0.8, 0.2], "text": "alpha delta", "metadata": { "tag": "a" } },
+            { "key": "d4", "vector": [0.0, 1.0], "text": "alpha epsilon", "metadata": { "tag": "b" } },
+            { "key": "d5", "vector": [0.1, 0.9], "text": "alpha zeta", "metadata": { "tag": "b" } },
+            { "key": "d6", "vector": [0.2, 0.8], "text": "alpha eta", "metadata": { "tag": "b" } }
+        ]
+    }))
+    .unwrap();
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        token,
+        "POST",
+        "/v1/namespaces/hybrid-explain-ns/documents",
+        Some(&upsert_body),
+    )
+    .await;
+    assert_eq!(status, 200, "upsert hybrid docs: {err:?}");
+
+    backing.track_gets_containing("v1/");
+    let hybrid_body = serde_json::to_vec(&json!({
+        "mode": "hybrid",
+        "vector": [1.0, 0.0],
+        "text_query": "alpha",
+        "top_k": 2,
+        "consistency": "strong",
+        "explain": true
+    }))
+    .unwrap();
+    let (status, err, resp) = send_bearer(
+        &client,
+        addr,
+        token,
+        "POST",
+        "/v1/namespaces/hybrid-explain-ns/query",
+        Some(&hybrid_body),
+    )
+    .await;
+    assert_eq!(status, 200, "strong hybrid explain: {err:?}");
+    let observed_gets = resp["explain"]["observed"]["io"]["physical_gets"]
+        .as_u64()
+        .unwrap();
+    let observed_bytes = resp["explain"]["observed"]["io"]["stored_bytes_read"]
+        .as_u64()
+        .unwrap();
+    let backend_gets = backing.tracked_get_calls("v1/") as u64;
+    assert_eq!(
+        observed_gets, backend_gets,
+        "strong hybrid EXPLAIN physical_gets must match actual backend GETs (including conditional control reads)"
+    );
+    assert!(
+        observed_gets >= 2,
+        "expected conditional/data GETs, got {observed_gets}"
+    );
+    assert!(observed_bytes > 0, "expected positive stored_bytes_read");
+    assert_eq!(resp["explain"]["observed"]["eligible_shards"], 2);
+    assert_eq!(resp["explain"]["observed"]["probed_shards"], 2);
+    assert!(
+        resp["explain"]["observed"]["scored_rows"].as_u64().unwrap() >= 6,
+        "expected scored_rows >= 6, got {}",
+        resp["explain"]["observed"]["scored_rows"]
+    );
+
+    server.shutdown().await.unwrap();
+}

@@ -79,10 +79,14 @@ impl ReadContext {
     pub(crate) async fn scope<T>(self, future: impl Future<Output = T> + Send) -> T {
         match (self.deadline, self.explain) {
             (Some(deadline), Some(explain)) => {
-                Box::pin(scope_explain(
+                scope_explain(
                     explain,
-                    VECTOR_QUERY_REQUEST_DEADLINE.scope(deadline, self.io.scope(future)),
-                ))
+                    Box::pin(async move {
+                        VECTOR_QUERY_REQUEST_DEADLINE
+                            .scope(deadline, self.io.scope(future))
+                            .await
+                    }),
+                )
                 .await
             }
             (Some(deadline), None) => {
@@ -90,7 +94,13 @@ impl ReadContext {
                     .scope(deadline, self.io.scope(future))
                     .await
             }
-            (None, Some(explain)) => Box::pin(scope_explain(explain, self.io.scope(future))).await,
+            (None, Some(explain)) => {
+                scope_explain(
+                    explain,
+                    Box::pin(async move { self.io.scope(future).await }),
+                )
+                .await
+            }
             (None, None) => self.io.scope(future).await,
         }
     }

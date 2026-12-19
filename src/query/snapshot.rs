@@ -201,12 +201,47 @@ fn has_anchored_throttle_status(text: &str) -> bool {
     false
 }
 
+fn is_throttle_token_boundary(ch: char) -> bool {
+    !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_' && ch != '/'
+}
+
+fn has_delimited_throttle_token(text: &str, token: &str) -> bool {
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find(token) {
+        let start = offset + rel;
+        let end = start + token.len();
+        offset = end;
+        let left_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(is_throttle_token_boundary);
+        let right_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(is_throttle_token_boundary);
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_throttle_error_message(raw: &str) -> bool {
+    const TOKENS: [&str; 9] = [
+        "slowdown",
+        "slow down",
+        "too many requests",
+        "throttled",
+        "throttling",
+        "requestthrottled",
+        "throttlingexception",
+        "slowdownexception",
+        "serviceunavailable",
+    ];
     let text = raw.to_ascii_lowercase();
-    text.contains("slowdown")
-        || text.contains("slow down")
-        || text.contains("too many requests")
-        || text.contains("throttl")
+    TOKENS
+        .iter()
+        .any(|token| has_delimited_throttle_token(&text, token))
         || has_anchored_throttle_status(&text)
 }
 
@@ -1564,11 +1599,65 @@ mod backend_error_tests {
                 true,
             ),
             (
+                "negative_unthrottled_index",
+                "backend_error",
+                object_store::Error::Generic {
+                    store: "s3",
+                    source: Box::new(std::io::Error::other("missing unthrottled-index")),
+                },
+                false,
+            ),
+            (
+                "negative_slowdown_history",
+                "backend_error",
+                object_store::Error::Generic {
+                    store: "s3",
+                    source: Box::new(std::io::Error::other("corrupt slowdown-history")),
+                },
+                false,
+            ),
+            (
+                "negative_my_throttling_bucket",
+                "backend_error",
+                object_store::Error::Generic {
+                    store: "s3",
+                    source: Box::new(std::io::Error::other("failed my_throttling_bucket")),
+                },
+                false,
+            ),
+            (
                 "positive_slowdown_text",
                 "backend_error",
                 object_store::Error::Generic {
                     store: "s3",
                     source: Box::new(std::io::Error::other("503 SlowDown")),
+                },
+                true,
+            ),
+            (
+                "positive_slow_down_phrase",
+                "backend_error",
+                object_store::Error::Generic {
+                    store: "s3",
+                    source: Box::new(std::io::Error::other("503 Slow Down")),
+                },
+                true,
+            ),
+            (
+                "positive_throttling_exception",
+                "backend_error",
+                object_store::Error::Generic {
+                    store: "s3",
+                    source: Box::new(std::io::Error::other("ThrottlingException: rate exceeded")),
+                },
+                true,
+            ),
+            (
+                "positive_too_many_requests",
+                "backend_error",
+                object_store::Error::Generic {
+                    store: "s3",
+                    source: Box::new(std::io::Error::other("Too Many Requests")),
                 },
                 true,
             ),
