@@ -5323,6 +5323,30 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         charge: usize,
         should_commit: impl Fn() -> bool,
     ) -> bool {
+        self.try_remember_if_inner(key, value, charge, should_commit)
+            .is_ok()
+    }
+
+    pub(super) fn remember_if(
+        &self,
+        key: K,
+        value: V,
+        charge: usize,
+        should_commit: impl Fn() -> bool,
+    ) -> TrackedArc<V> {
+        match self.try_remember_if_inner(key, value, charge, should_commit) {
+            Ok(tracked) => tracked,
+            Err(value) => TrackedArc::from(value),
+        }
+    }
+
+    fn try_remember_if_inner(
+        &self,
+        key: K,
+        value: V,
+        charge: usize,
+        should_commit: impl Fn() -> bool,
+    ) -> Result<TrackedArc<V>, Arc<V>> {
         let hash = cache_key_hash(&key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         if charge > self.budget
@@ -5336,7 +5360,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                 .is_some_and(|cap| charge > cap || cap == 0)
             || !should_commit()
         {
-            return false;
+            return Err(Arc::new(value));
         }
         if let Some(pool) = &self.byte_pool
             && !pool.has_room(charge)
@@ -5345,7 +5369,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                     == PoolRoomOutcome::BlockedByTierCeiling)
         {
             self.record_policy_rejection(idx, hash, key.tenant(), charge);
-            return false;
+            return Err(Arc::new(value));
         }
         let tenant_owned = key.tenant().to_owned();
         let mut pending_key = key;
@@ -5356,7 +5380,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             let outcome = {
                 let _evict = self.evict_lock.acquire();
                 if !should_commit() {
-                    return false;
+                    return Err(pending_value);
                 }
                 self.evicting.store(true, SeqCst);
                 let _reset = ResetEvictingFlag(&self.evicting);
@@ -5374,18 +5398,18 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             drop(evicted_entries);
             drop(tenant_evicted);
             match outcome {
-                Ok((_, inserted)) => {
+                Ok((tracked, inserted)) => {
                     if inserted {
                         #[cfg(test)]
                         self.fire_after_insert_unlock_hook();
                     }
-                    return true;
+                    return Ok(tracked);
                 }
                 Err((ret_key, ret_val)) => {
                     pending_key = ret_key;
                     pending_value = ret_val;
                     if !should_commit() {
-                        return false;
+                        return Err(pending_value);
                     }
                     let room = self
                         .byte_pool
@@ -5400,7 +5424,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             }
         }
         self.record_policy_rejection(idx, hash, &tenant_owned, charge);
-        false
+        Err(pending_value)
     }
 
     pub(super) fn remember_with_budget_locked(

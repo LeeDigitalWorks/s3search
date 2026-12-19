@@ -39,7 +39,9 @@ pub const DEFAULT_EVENTUAL_MAX_STALENESS_MS: u64 = 2_000;
 pub const MIN_EVENTUAL_MAX_STALENESS_MS: u64 = 100;
 pub const MAX_EVENTUAL_MAX_STALENESS_MS: u64 = 30_000;
 const EVENTUAL_SNAPSHOT_CACHE_ENTRIES: usize = 2048;
-const EVENTUAL_SNAPSHOT_BG_CONCURRENCY: usize = 32;
+// Size background SWR refreshes for 512-shard indexes across striped buckets so
+// half-TTL refreshes can progress without over-subscribing foreground metadata I/O.
+const EVENTUAL_SNAPSHOT_BG_CONCURRENCY: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReadConsistency {

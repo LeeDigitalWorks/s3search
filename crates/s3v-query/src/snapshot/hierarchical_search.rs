@@ -329,27 +329,33 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
         } else {
             base_rerank
         };
-        let (mut best_output, initial_truncated, globally_pruned) =
-            compact_search::search_compact_pages_deferred_with_truncation(
-                blobs,
-                cache,
-                cpu.clone(),
-                workspace,
-                key,
-                directory,
-                encoding,
-                &initial_selection.clusters,
-                &initial_selection.rotations,
-                &initial_selection.centers,
-                initial_selection.distances.as_deref().unwrap_or(&[]),
-                &initial_selection.posting_filters,
-                request,
-                rerank_limit,
-                overlay.clone(),
-                timing.as_deref_mut(),
-            )
-            .await?;
+        let compact_search::CompactDeferredSearchOutcome {
+            output: mut best_output,
+            truncated: initial_truncated,
+            globally_pruned,
+            proven_before_prune,
+        } = compact_search::search_compact_pages_deferred_with_truncation(
+            blobs,
+            cache,
+            cpu.clone(),
+            workspace,
+            key,
+            directory,
+            encoding,
+            &initial_selection.clusters,
+            &initial_selection.rotations,
+            &initial_selection.centers,
+            initial_selection.distances.as_deref().unwrap_or(&[]),
+            &initial_selection.posting_filters,
+            request,
+            rerank_limit,
+            overlay.clone(),
+            timing.as_deref_mut(),
+        )
+        .await?;
 
+        let mut any_globally_pruned = globally_pruned;
+        let mut cumulative_proven = proven_before_prune;
         if request.filter.is_some() && best_output.len() < request.top_k {
             let expanded_rerank = Some(
                 rerank_limit
@@ -364,7 +370,7 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
                 && !initial_selection.clusters.is_empty()
                 && expanded_rerank != rerank_limit
             {
-                let retry_output = compact_search::search_compact_pages_deferred(
+                let retry_outcome = compact_search::search_compact_pages_deferred_with_truncation(
                     blobs,
                     cache,
                     cpu.clone(),
@@ -383,9 +389,23 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
                     timing.as_deref_mut(),
                 )
                 .await?;
-                merge_search_output(&mut best_output, retry_output, request.top_k);
+                merge_search_output(&mut best_output, retry_outcome.output, request.top_k);
+                // The retry re-scores the same initial selection with a wider rerank cap, so
+                // overlapping proven candidates must replace rather than sum.
+                cumulative_proven = cumulative_proven.max(retry_outcome.proven_before_prune);
+                any_globally_pruned |= retry_outcome.globally_pruned;
             }
-            if best_output.len() < request.top_k && next_l0 < l0_order.len() {
+            // Filter-underfill invariant: extra-L0 expansion only exists to recover `top_k`
+            // metadata-eligible rows when the initial `l0_probes` partitions underfilled. Once
+            // explored L0 partitions have already yielded at least `top_k` filter-proven matches
+            // and the global coordinator pruned them against closer proven siblings, match
+            // unfiltered `l0_probes` ANN semantics instead of scanning all remaining L0s.
+            let saturated_before_global_prune =
+                any_globally_pruned && cumulative_proven >= request.top_k;
+            if !saturated_before_global_prune
+                && best_output.len() < request.top_k
+                && next_l0 < l0_order.len()
+            {
                 let empty_overlay = TrackedArc::untracked(ReplayOverlay {
                     changed: overlay.changed.clone(),
                     records: Records::new(),
@@ -426,26 +446,33 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
                         probes: request.probes.max(request.top_k),
                         ..request
                     };
-                    let extra_output = compact_search::search_compact_pages_deferred(
-                        blobs,
-                        cache,
-                        cpu.clone(),
-                        workspace,
-                        key,
-                        directory,
-                        encoding,
-                        &extra_selection.clusters,
-                        &extra_selection.rotations,
-                        &extra_selection.centers,
-                        extra_selection.distances.as_deref().unwrap_or(&[]),
-                        &extra_selection.posting_filters,
-                        extra_request,
-                        expanded_rerank,
-                        empty_overlay.clone(),
-                        timing.as_deref_mut(),
-                    )
-                    .await?;
-                    merge_search_output(&mut best_output, extra_output, request.top_k);
+                    let extra_outcome =
+                        compact_search::search_compact_pages_deferred_with_truncation(
+                            blobs,
+                            cache,
+                            cpu.clone(),
+                            workspace,
+                            key,
+                            directory,
+                            encoding,
+                            &extra_selection.clusters,
+                            &extra_selection.rotations,
+                            &extra_selection.centers,
+                            extra_selection.distances.as_deref().unwrap_or(&[]),
+                            &extra_selection.posting_filters,
+                            extra_request,
+                            expanded_rerank,
+                            empty_overlay.clone(),
+                            timing.as_deref_mut(),
+                        )
+                        .await?;
+                    merge_search_output(&mut best_output, extra_outcome.output, request.top_k);
+                    cumulative_proven =
+                        cumulative_proven.saturating_add(extra_outcome.proven_before_prune);
+                    any_globally_pruned |= extra_outcome.globally_pruned;
+                    if any_globally_pruned && cumulative_proven >= request.top_k {
+                        break;
+                    }
                 }
             }
         }
@@ -2851,6 +2878,7 @@ mod tests {
         }
 
         struct TestBatch {
+            member: usize,
             page: s3v_index::compact_candidates::OwnedPage,
         }
         #[async_trait::async_trait]
@@ -2859,11 +2887,12 @@ mod tests {
                 &self,
                 member: usize,
             ) -> Result<Option<super::super::CandidateFrame<'_>>> {
-                Ok((member == 0).then(|| super::super::CandidateFrame::from_decoded(&self.page)))
+                Ok((member == self.member)
+                    .then(|| super::super::CandidateFrame::from_decoded(&self.page)))
             }
             fn frames(&self, _: usize) -> Result<Vec<(usize, super::super::CandidateFrame<'_>)>> {
                 Ok(vec![(
-                    0,
+                    self.member,
                     super::super::CandidateFrame::from_decoded(&self.page),
                 )])
             }
@@ -2983,9 +3012,10 @@ mod tests {
         }
 
         let make_custom_part = |case: &str, l0: usize, docs: Vec<VersionedDocument>| {
+            let center = vec![if l0 == 0 { 0.0 } else { 5.0 }, 0.0];
             let payload = s3v_index::compact_candidates::encode(
                 s3v_index::Encoding::Int8,
-                &[0.0, 0.0],
+                &center,
                 2,
                 docs.iter().map(|d| (0u32, d)),
             )
@@ -2996,7 +3026,7 @@ mod tests {
             let cand_key = format!("cand-{l0}-{case}");
             let rerank_key = format!("rerank-{l0}-{case}");
             let cluster = Cluster {
-                center: vec![if l0 == 0 { 0.0 } else { 5.0 }, 0.0],
+                center,
                 pages: vec![ObjectRef {
                     key: cand_key.clone(),
                     bytes: 1,
@@ -3025,7 +3055,7 @@ mod tests {
                 cand_key,
                 rerank_key,
                 part,
-                Arc::new(TestBatch { page }),
+                Arc::new(TestBatch { member: 0, page }),
                 docs,
             )
         };
@@ -3260,6 +3290,626 @@ mod tests {
                 1,
                 "{case} L0[1] must fetch its canonical rerank page"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn hierarchical_search_proven_saturation_and_repeat_slot_cutoff_table() {
+        use crate::snapshot::{ProtectedCheckpointFactory, SnapshotRead, SnapshotReadRef};
+        use bytes::Bytes;
+        use s3v_proto::{
+            Document, IndexId, IndexSchema, ManifestRef, Metric, ObjectRef, Snapshot,
+            VersionedDocument,
+        };
+        use std::{
+            collections::{BTreeMap, BTreeSet, HashMap},
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        struct NoopStore;
+        #[async_trait::async_trait]
+        impl SnapshotRead for NoopStore {
+            async fn get(&self, _: &ObjectRef) -> Result<Bytes> {
+                unreachable!()
+            }
+            async fn get_plaintext_ranges(
+                &self,
+                _: &ObjectRef,
+                _: &[std::ops::Range<u64>],
+            ) -> Result<Vec<Bytes>> {
+                unreachable!()
+            }
+        }
+        struct EmptyFactory;
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointFactory for EmptyFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, Option<super::super::TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<super::super::ProtectedView> {
+                unreachable!()
+            }
+        }
+        struct TestBatch {
+            member: usize,
+            page: s3v_index::compact_candidates::OwnedPage,
+        }
+        #[async_trait::async_trait]
+        impl super::super::ProtectedCandidateBatch for TestBatch {
+            fn frame_for_member(
+                &self,
+                member: usize,
+            ) -> Result<Option<super::super::CandidateFrame<'_>>> {
+                Ok((member == self.member)
+                    .then(|| super::super::CandidateFrame::from_decoded(&self.page)))
+            }
+            fn frames(&self, _: usize) -> Result<Vec<(usize, super::super::CandidateFrame<'_>)>> {
+                Ok(vec![(
+                    self.member,
+                    super::super::CandidateFrame::from_decoded(&self.page),
+                )])
+            }
+            fn resident_bytes_estimate(&self) -> usize {
+                1024
+            }
+        }
+        struct ExpandView {
+            l0_centers: Vec<Vec<f64>>,
+            partitions: Vec<Arc<HierarchicalL1Partition>>,
+            batches: HashMap<String, Arc<dyn super::super::ProtectedCandidateBatch>>,
+            docs: Vec<VersionedDocument>,
+            cand_reads: Arc<HashMap<String, AtomicUsize>>,
+            rerank_reads: Arc<HashMap<String, AtomicUsize>>,
+            partition_loads: Arc<Vec<AtomicUsize>>,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for ExpandView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                self.partitions.len()
+            }
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                true
+            }
+            fn page_identity(&self, _: usize) -> super::super::CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[Cluster]> {
+                None
+            }
+            fn hierarchical_l0_centers(&self) -> Option<&[Vec<f64>]> {
+                Some(&self.l0_centers)
+            }
+            async fn load_hierarchical_l1_partition(
+                &self,
+                _: SnapshotReadRef<'_>,
+                l0_idx: usize,
+            ) -> Result<Arc<HierarchicalL1Partition>> {
+                self.partition_loads[l0_idx].fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::clone(&self.partitions[l0_idx]))
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                Some(s3v_index::Encoding::Int8)
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<super::super::CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &super::super::SharedDecodedCentroidPageBudget,
+            ) -> Result<super::super::CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &super::super::SharedCompactWorkspaceBudget,
+            ) -> Result<super::super::CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                reference: &ObjectRef,
+                workspace: &super::super::SharedCompactWorkspaceBudget,
+            ) -> Result<super::super::CompactPageRecords> {
+                self.rerank_reads[&reference.key].fetch_add(1, Ordering::SeqCst);
+                let map: Records = self
+                    .docs
+                    .iter()
+                    .filter(|d| d.document.key.starts_with(reference.key.as_str()))
+                    .map(|d| (d.document.key.clone(), d.clone()))
+                    .collect();
+                let res = workspace.retain_page_records(
+                    s3v_format::checkpoint::PackedRecordsStats {
+                        record_count: map.len(),
+                        header_bytes: 64,
+                    },
+                    map.len(),
+                    super::super::CompactPageKind::Canonical,
+                )?;
+                Ok(super::super::CompactPageRecords::new(map, res))
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                reference: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn super::super::ProtectedCandidateBatch>> {
+                self.cand_reads[&reference.key].fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::clone(&self.batches[&reference.key]))
+            }
+        }
+
+        let build_cluster = |cand_key: &str,
+                             rerank_key: &str,
+                             member: usize,
+                             center: Vec<f64>,
+                             docs: &[VersionedDocument]| {
+            let payload = s3v_index::compact_candidates::encode(
+                s3v_index::Encoding::Int8,
+                &center,
+                2,
+                docs.iter().map(|d| (0u32, d)),
+            )
+            .unwrap();
+            let page =
+                s3v_index::compact_candidates::decode_owned(&payload, s3v_index::Encoding::Int8, 2)
+                    .unwrap();
+            let hints = s3v_index::centroid_blocks::summarize_hints(docs);
+            let cluster = Cluster {
+                center,
+                pages: vec![ObjectRef {
+                    key: cand_key.to_owned(),
+                    bytes: 1,
+                    sha256: String::new(),
+                }],
+                encoding: Some(s3v_index::Encoding::Int8),
+                rerank_pages: vec![ObjectRef {
+                    key: rerank_key.to_owned(),
+                    bytes: 1,
+                    sha256: String::new(),
+                }],
+                filter_terms: s3v_index::centroid_blocks::summarize(docs),
+                filter_hints: Some(hints),
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
+                rerank_range_descriptors: Vec::new(),
+            };
+            (
+                cluster,
+                Arc::new(TestBatch { member, page })
+                    as Arc<dyn super::super::ProtectedCandidateBatch>,
+            )
+        };
+        let mk_doc = |key: &str, seq: u64, x: f32| VersionedDocument {
+            sequence: seq,
+            document: Document {
+                key: key.into(),
+                vector: vec![x, 0.0],
+                metadata: BTreeMap::from([("tag".into(), serde_json::json!(1))]),
+                text: None,
+            },
+        };
+
+        struct Case {
+            name: &'static str,
+            p0_docs: Vec<VersionedDocument>,
+            p1_near_x: f32,
+            p1_near_count: usize,
+            include_p1_far: bool,
+            include_ten_l0: bool,
+            expected_hits: Vec<&'static str>,
+            expected_c1_near_reads: usize,
+            expected_c1_near_reranks: usize,
+            expected_c1_far_reranks: usize,
+            expected_p1_loads: usize,
+            expected_p9_loads: usize,
+            expected_c9_reads: usize,
+        }
+
+        let mk_doc_with_tag = |key: &str, seq: u64, x: f32, tag: i64| VersionedDocument {
+            sequence: seq,
+            document: Document {
+                key: key.into(),
+                vector: vec![x, 0.0],
+                metadata: BTreeMap::from([("tag".into(), serde_json::json!(tag))]),
+                text: None,
+            },
+        };
+
+        let cases = [
+            Case {
+                name: "proven_saturated_global_prune_skips_extra_l0",
+                p0_docs: vec![
+                    mk_doc("rk0", 1, 0.80), // dist 0.64 > 0.25 cutoff
+                    mk_doc("rk0", 2, 0.90), // dist 0.81 > 0.25 cutoff
+                ],
+                p1_near_x: 4.90, // realistic L0[1] point near [5.0, 0.0] (dist 24.01)
+                p1_near_count: 1,
+                include_p1_far: true,
+                include_ten_l0: false,
+                expected_hits: vec![],
+                expected_c1_near_reads: 0,
+                expected_c1_near_reranks: 0,
+                expected_c1_far_reranks: 0,
+                expected_p1_loads: 0,
+                expected_p9_loads: 0,
+                expected_c9_reads: 0,
+            },
+            Case {
+                name: "proven_underfilled_expands_extra_l0_and_prunes_distant_l1",
+                p0_docs: vec![
+                    mk_doc("rk0", 1, 0.80), // only 1 proven < top_k=2 -> must expand L0[1]
+                ],
+                p1_near_x: 0.10, // dist 0.01 <= 0.25 cutoff
+                p1_near_count: 1,
+                include_p1_far: true,
+                include_ten_l0: false,
+                expected_hits: vec!["rk1-near-0"],
+                expected_c1_near_reads: 1,
+                expected_c1_near_reranks: 1,
+                expected_c1_far_reranks: 0,
+                expected_p1_loads: 1,
+                expected_p9_loads: 0,
+                expected_c9_reads: 0,
+            },
+            Case {
+                name: "underfilled_l0_stops_after_l1_saturates_proven_above_cutoff",
+                p0_docs: vec![
+                    mk_doc_with_tag("rk0", 1, 0.10, 99), // non-matching tag -> 0 proven
+                ],
+                p1_near_x: 1.90, // dist 3.61 > 0.25 cutoff; L0[1] supplies 2 proven matches
+                p1_near_count: 2,
+                include_p1_far: true,
+                include_ten_l0: true,
+                expected_hits: vec![],
+                expected_c1_near_reads: 1,
+                expected_c1_near_reranks: 0,
+                expected_c1_far_reranks: 0,
+                expected_p1_loads: 1,
+                expected_p9_loads: 0,
+                expected_c9_reads: 0,
+            },
+            Case {
+                name: "mixed_pruning_cross_batch_saturation_stops_before_second_extra_batch",
+                p0_docs: vec![
+                    mk_doc("rk0", 1, 0.80), // 1 proven > 0.25 cutoff -> initial globally_pruned
+                ],
+                p1_near_x: 0.10, // 1 proven <= 0.25 cutoff -> survives, extra globally_pruned=false
+                p1_near_count: 1,
+                include_p1_far: false,
+                include_ten_l0: true,
+                expected_hits: vec!["rk1-near-0"],
+                expected_c1_near_reads: 1,
+                expected_c1_near_reranks: 1,
+                expected_c1_far_reranks: 0,
+                expected_p1_loads: 1,
+                expected_p9_loads: 0,
+                expected_c9_reads: 0,
+            },
+        ];
+
+        let store = NoopStore;
+        let filter = s3v_filter::Filter::NumericEq {
+            field: "tag".into(),
+            value: serde_json::Number::from(1),
+        };
+        let req = crate::CentroidQuery {
+            vector: &[0.0, 0.0],
+            top_k: 2,
+            probes: 1,
+            filter: Some(&filter),
+        };
+        let budget = super::super::SharedWalBatchBudget::with_capacity(
+            4 * 1024 * 1024,
+            Arc::new(super::super::UnitObserver),
+        )
+        .unwrap();
+        let cpu = Arc::new(Semaphore::new(2));
+        let workspace = super::super::SharedCompactWorkspaceBudget::with_capacity(
+            super::super::DEFAULT_COMPACT_WORKSPACE_BYTES,
+            Arc::new(super::super::UnitObserver),
+        )
+        .unwrap();
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let manifest = ManifestRef {
+            format_version: 1,
+            generation: 1,
+            indexed_through: 256,
+            object: ObjectRef {
+                key: "hier-sat-manifest".into(),
+                sha256: "c".repeat(64),
+                bytes: 64,
+            },
+        };
+        let snap = Snapshot {
+            wal_floor: 256,
+            schema: schema.clone(),
+            manifest: Some(manifest.clone()),
+            wal: Vec::new(),
+            cursor: 256,
+            slot_cut: None,
+        };
+
+        for case in cases {
+            let p1_near: Vec<VersionedDocument> = (0..case.p1_near_count)
+                .map(|i| mk_doc("rk1-near", 10 + i as u64, case.p1_near_x + 0.10 * i as f32))
+                .collect();
+            let p1_far = vec![mk_doc("rk1-far", 15, 2.00)]; // dist 4.00 > 0.25 cutoff
+            // Ensure unique document keys inside each rerank page prefix.
+            let mut p0_unique = case.p0_docs;
+            for (i, d) in p0_unique.iter_mut().enumerate() {
+                d.document.key = format!("rk0-{i}");
+            }
+            let mut p1_near_unique = p1_near;
+            for (i, d) in p1_near_unique.iter_mut().enumerate() {
+                d.document.key = format!("rk1-near-{i}");
+            }
+            let mut p1_far_unique = p1_far;
+            p1_far_unique[0].document.key = "rk1-far-0".into();
+
+            let l1_center = if case.include_ten_l0 {
+                vec![2.0, 0.0]
+            } else {
+                vec![5.0, 0.0]
+            };
+            let (c0, b0) = build_cluster("c0", "rk0", 0, vec![0.0, 0.0], &p0_unique);
+            let (c1n, b1n) =
+                build_cluster("c1-near", "rk1-near", 0, l1_center.clone(), &p1_near_unique);
+            let (c1f, b1f) = build_cluster(
+                "c1-far",
+                "rk1-far",
+                1,
+                vec![l1_center[0] + 0.1, 0.0],
+                &p1_far_unique,
+            );
+
+            let p0 = Arc::new(HierarchicalL1Partition::new(
+                0,
+                vec![c0],
+                Some(s3v_index::Encoding::Int8),
+                false,
+            ));
+            let p1_clusters = if case.include_p1_far {
+                vec![c1n, c1f]
+            } else {
+                vec![c1n]
+            };
+            let p1 = Arc::new(HierarchicalL1Partition::new(
+                1,
+                p1_clusters,
+                Some(s3v_index::Encoding::Int8),
+                false,
+            ));
+            let mut l0_centers = vec![vec![0.0, 0.0], l1_center];
+            let mut partitions = vec![p0, p1];
+            let mut docs = p0_unique;
+            docs.extend(p1_near_unique);
+            let mut batches = HashMap::from([("c0".into(), b0), ("c1-near".into(), b1n)]);
+            let mut cand_map = HashMap::from([
+                ("c0".into(), AtomicUsize::new(0)),
+                ("c1-near".into(), AtomicUsize::new(0)),
+            ]);
+            let mut rerank_map = HashMap::from([
+                ("rk0".into(), AtomicUsize::new(0)),
+                ("rk1-near".into(), AtomicUsize::new(0)),
+                ("rk1-far".into(), AtomicUsize::new(0)),
+            ]);
+            if case.include_p1_far {
+                docs.extend(p1_far_unique);
+                batches.insert("c1-far".into(), b1f);
+                cand_map.insert("c1-far".into(), AtomicUsize::new(0));
+            }
+            if case.include_ten_l0 {
+                // First extra batch loads L0[1..9] (L1_PARTITION_FETCH_WIDTH == 8), leaving L0[9]
+                // as the first partition of the second extra batch.
+                for idx in 2..9 {
+                    let x = 3.0 + (idx - 2) as f64 * 0.1;
+                    partitions.push(Arc::new(HierarchicalL1Partition::new(
+                        idx,
+                        Vec::new(),
+                        Some(s3v_index::Encoding::Int8),
+                        false,
+                    )));
+                    l0_centers.push(vec![x, 0.0]);
+                }
+                let mut p9_docs = vec![mk_doc("rk9", 20, 9.90)];
+                p9_docs[0].document.key = "rk9-0".into();
+                let (c9, b9) = build_cluster("c9", "rk9", 0, vec![10.0, 0.0], &p9_docs);
+                partitions.push(Arc::new(HierarchicalL1Partition::new(
+                    9,
+                    vec![c9],
+                    Some(s3v_index::Encoding::Int8),
+                    false,
+                )));
+                l0_centers.push(vec![10.0, 0.0]);
+                docs.extend(p9_docs);
+                batches.insert("c9".into(), b9);
+                cand_map.insert("c9".into(), AtomicUsize::new(0));
+                rerank_map.insert("rk9".into(), AtomicUsize::new(0));
+            }
+            let partition_loads = Arc::new(
+                (0..partitions.len())
+                    .map(|_| AtomicUsize::new(0))
+                    .collect::<Vec<_>>(),
+            );
+            let cand_reads = Arc::new(cand_map);
+            let rerank_reads = Arc::new(rerank_map);
+            let view: super::super::ProtectedView = Arc::new(ExpandView {
+                l0_centers,
+                partitions,
+                batches,
+                docs,
+                cand_reads: Arc::clone(&cand_reads),
+                rerank_reads: Arc::clone(&rerank_reads),
+                partition_loads: Arc::clone(&partition_loads),
+            });
+            let id = IndexId {
+                tenant: "t".into(),
+                index: format!("idx-{}", case.name),
+            };
+            let key =
+                super::super::CheckpointKey::new(id.clone(), schema.clone(), manifest.clone());
+            let cache = SnapshotCache::new(
+                8 * 1024 * 1024,
+                Arc::new(EmptyFactory),
+                Arc::new(super::super::UnitObserver),
+            );
+            cache.centroid_directories.remember(key, view, 1024);
+
+            // Sibling establishes proven cutoff at 0.25 (budget=1).
+            let coord = Arc::new(
+                compact_search::GlobalRerankCoordinator::new_filtered_with_cutoff(2, 1, None),
+            );
+            let ((hits, _), _) = tokio::join!(
+                compact_search::with_global_rerank_shard(coord.clone(), 0, async {
+                    with_hierarchical_l0_probes(1, async {
+                        search_hierarchical_snapshot(
+                            &store,
+                            &id,
+                            &snap,
+                            &cache,
+                            &budget,
+                            Arc::clone(&cpu),
+                            &workspace,
+                            None,
+                            req,
+                            1,
+                            None,
+                        )
+                        .await
+                        .unwrap()
+                        .expect("hierarchical search result")
+                    })
+                    .await
+                }),
+                compact_search::with_global_rerank_shard(coord.clone(), 1, async {
+                    coord
+                        .submit_and_wait(
+                            1,
+                            s3v_index::Encoding::Int8,
+                            vec![compact_search::GlobalRerankCandidate {
+                                distance: 0.25,
+                                sequence: 99,
+                                local_idx: 0,
+                                proven_match: true,
+                            }],
+                        )
+                        .await
+                }),
+            );
+            assert_eq!(
+                hits.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(),
+                case.expected_hits,
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(
+                cand_reads["c1-near"].load(Ordering::SeqCst),
+                case.expected_c1_near_reads,
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(
+                rerank_reads["rk1-near"].load(Ordering::SeqCst),
+                case.expected_c1_near_reranks,
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(
+                rerank_reads["rk1-far"].load(Ordering::SeqCst),
+                case.expected_c1_far_reranks,
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(
+                partition_loads[1].load(Ordering::SeqCst),
+                case.expected_p1_loads,
+                "case '{}' p1 loads",
+                case.name
+            );
+            if case.include_ten_l0 {
+                assert_eq!(
+                    partition_loads[9].load(Ordering::SeqCst),
+                    case.expected_p9_loads,
+                    "case '{}' p9 loads",
+                    case.name
+                );
+                assert_eq!(
+                    cand_reads["c9"].load(Ordering::SeqCst),
+                    case.expected_c9_reads,
+                    "case '{}' c9 reads",
+                    case.name
+                );
+            }
         }
     }
 }

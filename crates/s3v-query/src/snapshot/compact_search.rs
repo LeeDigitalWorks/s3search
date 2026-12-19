@@ -154,13 +154,20 @@ struct GlobalRerankInner {
     quorum_deadline: Option<tokio::time::Instant>,
     quorum_deadline_triggered: bool,
     quorum_watermark: Option<QuorumWatermark>,
+    finalized_watermark: Option<QuorumWatermark>,
     skip_pruning: bool,
     selection: Option<Vec<GlobalRerankSelection>>,
 }
 
 enum GlobalSubmitOutcome {
-    Wait { notify: bool },
-    Ready(Option<GlobalRerankSelection>),
+    Wait {
+        notify: bool,
+    },
+    ReadyNone,
+    SelectWatermark {
+        watermark: QuorumWatermark,
+        candidates: Vec<GlobalRerankCandidate>,
+    },
 }
 
 static NEXT_CUTOFF_ENTRY_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -443,6 +450,7 @@ impl GlobalRerankCoordinator {
                 quorum_deadline: None,
                 quorum_deadline_triggered: false,
                 quorum_watermark: None,
+                finalized_watermark: None,
                 skip_pruning: (expected_shards <= 1 && !has_cutoff) || global_budget == 0,
                 selection: None,
             }),
@@ -668,15 +676,26 @@ impl GlobalRerankCoordinator {
             }
         }
         inner.selection = Some(selection);
-        if is_quorum && let Some(encoding) = expected_encoding {
-            inner.quorum_deadline_triggered = true;
-            inner.quorum_watermark = Some(QuorumWatermark {
+        if let Some(encoding) = expected_encoding {
+            let watermark = QuorumWatermark {
                 encoding,
                 cutoff_distance,
                 global_budget,
                 preserve_cutoff_ties,
-            });
+            };
+            inner.finalized_watermark = Some(watermark);
+            if is_quorum {
+                inner.quorum_deadline_triggered = true;
+                inner.quorum_watermark = Some(watermark);
+            }
         }
+    }
+
+    fn finalized_watermark_locked(inner: &GlobalRerankInner) -> Option<QuorumWatermark> {
+        if inner.skip_pruning {
+            return None;
+        }
+        inner.quorum_watermark.or(inner.finalized_watermark)
     }
 
     fn select_late_against_watermark(
@@ -940,50 +959,72 @@ impl GlobalRerankCoordinator {
                 inner.proven_counts[slot] = proven_count;
                 inner.pending_count = inner.pending_count.saturating_sub(1);
                 inner.left_count += 1;
-                GlobalSubmitOutcome::Ready(None)
+                GlobalSubmitOutcome::ReadyNone
             } else if let Some(watermark) = inner.quorum_watermark {
                 let slot_state = inner.slots.get_mut(slot)?;
                 if !matches!(*slot_state, GlobalSlotState::Pending) {
-                    return None;
+                    match Self::finalized_watermark_locked(&inner) {
+                        Some(watermark) => GlobalSubmitOutcome::SelectWatermark {
+                            watermark,
+                            candidates,
+                        },
+                        None => GlobalSubmitOutcome::ReadyNone,
+                    }
+                } else {
+                    *slot_state = GlobalSlotState::Left;
+                    inner.proven_counts[slot] = proven_count;
+                    inner.pending_count = inner.pending_count.saturating_sub(1);
+                    inner.left_count += 1;
+                    GlobalSubmitOutcome::SelectWatermark {
+                        watermark,
+                        candidates,
+                    }
                 }
-                *slot_state = GlobalSlotState::Left;
-                inner.proven_counts[slot] = proven_count;
-                inner.pending_count = inner.pending_count.saturating_sub(1);
-                inner.left_count += 1;
-                let kept = Self::select_late_against_watermark(&watermark, encoding, candidates);
-                GlobalSubmitOutcome::Ready(kept)
             } else {
                 let slot_state = inner.slots.get_mut(slot)?;
                 if !matches!(*slot_state, GlobalSlotState::Pending) {
-                    return None;
-                }
-                *slot_state = GlobalSlotState::Submitted {
-                    encoding,
-                    candidates,
-                };
-                inner.proven_counts[slot] = proven_count;
-                inner.pending_count = inner.pending_count.saturating_sub(1);
-                inner.submitted_count += 1;
-                if inner.pending_count == 0 {
-                    Self::finalize_locked(
-                        &mut inner,
-                        self.global_budget,
-                        self.cutoff.as_deref(),
-                        self.preserve_cutoff_ties,
-                        false,
-                    );
-                    GlobalSubmitOutcome::Wait { notify: true }
+                    match Self::finalized_watermark_locked(&inner) {
+                        Some(watermark) => GlobalSubmitOutcome::SelectWatermark {
+                            watermark,
+                            candidates,
+                        },
+                        None => GlobalSubmitOutcome::ReadyNone,
+                    }
                 } else {
-                    let prev_deadline = inner.quorum_deadline;
-                    self.maybe_arm_quorum_deadline(&mut inner);
-                    GlobalSubmitOutcome::Wait {
-                        notify: prev_deadline.is_none() && inner.quorum_deadline.is_some(),
+                    *slot_state = GlobalSlotState::Submitted {
+                        encoding,
+                        candidates,
+                    };
+                    inner.proven_counts[slot] = proven_count;
+                    inner.pending_count = inner.pending_count.saturating_sub(1);
+                    inner.submitted_count += 1;
+                    if inner.pending_count == 0 {
+                        Self::finalize_locked(
+                            &mut inner,
+                            self.global_budget,
+                            self.cutoff.as_deref(),
+                            self.preserve_cutoff_ties,
+                            false,
+                        );
+                        GlobalSubmitOutcome::Wait { notify: true }
+                    } else {
+                        let prev_deadline = inner.quorum_deadline;
+                        self.maybe_arm_quorum_deadline(&mut inner);
+                        GlobalSubmitOutcome::Wait {
+                            notify: prev_deadline.is_none() && inner.quorum_deadline.is_some(),
+                        }
                     }
                 }
             }
         };
         let notify_now = match immediate {
-            GlobalSubmitOutcome::Ready(res) => return res,
+            GlobalSubmitOutcome::ReadyNone => return None,
+            GlobalSubmitOutcome::SelectWatermark {
+                watermark,
+                candidates,
+            } => {
+                return Self::select_late_against_watermark(&watermark, encoding, candidates);
+            }
             GlobalSubmitOutcome::Wait { notify } => notify,
         };
         if notify_now {
@@ -3784,7 +3825,7 @@ pub(super) async fn search_compact_pages_deferred(
     overlay: impl Into<TrackedArc<replay_cache::ReplayOverlay>>,
     timing: Option<&mut MaterializationTiming>,
 ) -> Result<SearchOutput> {
-    let (output, _, _) = search_compact_pages_deferred_with_truncation(
+    let outcome = search_compact_pages_deferred_with_truncation(
         blobs,
         cache,
         cpu,
@@ -3803,7 +3844,14 @@ pub(super) async fn search_compact_pages_deferred(
         timing,
     )
     .await?;
-    Ok(output)
+    Ok(outcome.output)
+}
+
+pub(super) struct CompactDeferredSearchOutcome {
+    pub(super) output: SearchOutput,
+    pub(super) truncated: bool,
+    pub(super) globally_pruned: bool,
+    pub(super) proven_before_prune: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3824,7 +3872,7 @@ pub(super) async fn search_compact_pages_deferred_with_truncation(
     rerank: Option<usize>,
     overlay: impl Into<TrackedArc<replay_cache::ReplayOverlay>>,
     timing: Option<&mut MaterializationTiming>,
-) -> Result<(SearchOutput, bool, bool)> {
+) -> Result<CompactDeferredSearchOutcome> {
     let mode = if super::prepared_query::skip_matched_records() {
         RerankCollectionMode::HitsOnly
     } else {
@@ -3876,7 +3924,12 @@ pub(super) async fn search_compact_pages_timed_with_truncation(
     } else {
         RerankCollectionMode::Materialized
     };
-    let (output, truncated, globally_pruned) = search_compact_pages_core(
+    let CompactDeferredSearchOutcome {
+        output,
+        truncated,
+        globally_pruned,
+        ..
+    } = search_compact_pages_core(
         blobs,
         cache,
         cpu,
@@ -3935,7 +3988,7 @@ async fn search_compact_pages_core(
     overlay: impl Into<TrackedArc<replay_cache::ReplayOverlay>>,
     mut timing: Option<&mut MaterializationTiming>,
     mode: RerankCollectionMode,
-) -> Result<(SearchOutput, bool, bool)> {
+) -> Result<CompactDeferredSearchOutcome> {
     use s3v_index::{coordinates, squared_distance};
     let overlay = overlay.into();
     let ownership = super::prepared_query::current_shard_key_ownership();
@@ -4554,20 +4607,24 @@ async fn search_compact_pages_core(
 
     let (candidate_heap, candidate_reservation) = candidates.into_parts();
     let mut candidate_vec = candidate_heap.into_vec();
+    let mut proven_before_prune = 0usize;
     let mut globally_pruned = false;
     if let Ok((coordinator, slot)) =
         GLOBAL_RERANK_SLOT.try_with(|pair| (Arc::clone(&pair.0), pair.1))
     {
-        let scores: Vec<GlobalRerankCandidate> = candidate_vec
-            .iter()
-            .enumerate()
-            .map(|(idx, candidate)| GlobalRerankCandidate {
+        let mut scores = Vec::with_capacity(candidate_vec.len());
+        for (idx, candidate) in candidate_vec.iter().enumerate() {
+            let proven_match = candidate.proven_filter_match();
+            if proven_match {
+                proven_before_prune += 1;
+            }
+            scores.push(GlobalRerankCandidate {
                 distance: candidate.distance,
                 sequence: candidate.sequence,
                 local_idx: idx,
-                proven_match: candidate.proven_filter_match(),
-            })
-            .collect();
+                proven_match,
+            });
+        }
         let selection = coordinator.submit_and_wait(slot, encoding, scores).await;
         if let Some(GlobalRerankSelection {
             mut keep,
@@ -4605,7 +4662,12 @@ async fn search_compact_pages_core(
                     records: Arc::clone(&EMPTY_RECORDS),
                 },
             };
-            return Ok((output, candidates_truncated, globally_pruned));
+            return Ok(CompactDeferredSearchOutcome {
+                output,
+                truncated: candidates_truncated,
+                globally_pruned,
+                proven_before_prune,
+            });
         }
         let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
         let (scored, hits) = crate::score_records_with_count(
@@ -4651,7 +4713,12 @@ async fn search_compact_pages_core(
                 }
             }
         };
-        return Ok((output, candidates_truncated, globally_pruned));
+        return Ok(CompactDeferredSearchOutcome {
+            output,
+            truncated: candidates_truncated,
+            globally_pruned,
+            proven_before_prune,
+        });
     }
 
     let skip_matched = matches!(mode, RerankCollectionMode::HitsOnly)
@@ -5406,11 +5473,12 @@ async fn search_compact_pages_core(
                 request,
             )?
         };
-        return Ok((
-            SearchOutput::HitsOnly(hits),
-            candidates_truncated,
+        return Ok(CompactDeferredSearchOutcome {
+            output: SearchOutput::HitsOnly(hits),
+            truncated: candidates_truncated,
             globally_pruned,
-        ));
+            proven_before_prune,
+        });
     }
 
     let proven_base = cached_hits.len();
@@ -5537,14 +5605,15 @@ async fn search_compact_pages_core(
             hits.push(hit);
         }
         drop(_selected_records);
-        return Ok((
-            SearchOutput::Materialized {
+        return Ok(CompactDeferredSearchOutcome {
+            output: SearchOutput::Materialized {
                 hits,
                 records: Arc::new(records),
             },
-            candidates_truncated,
+            truncated: candidates_truncated,
             globally_pruned,
-        ));
+            proven_before_prune,
+        });
     }
 
     drop(_selected_records);
@@ -5587,11 +5656,12 @@ async fn search_compact_pages_core(
         winners.push(reranked);
     }
 
-    Ok((
-        SearchOutput::Deferred(winners),
-        candidates_truncated,
+    Ok(CompactDeferredSearchOutcome {
+        output: SearchOutput::Deferred(winners),
+        truncated: candidates_truncated,
         globally_pruned,
-    ))
+        proven_before_prune,
+    })
 }
 
 pub(super) fn rerank_records_charge(records: &super::CachedRerankPage) -> usize {
@@ -7480,6 +7550,138 @@ mod global_rerank_tests {
         assert!(res.is_none());
         assert_eq!(skip_coord.slot_proven_count(0), 2);
         assert_eq!(skip_coord.slot_proven_count(1), 0);
+    }
+
+    #[tokio::test]
+    async fn global_rerank_repeat_submit_applies_finalized_watermark_table() {
+        struct Case {
+            name: &'static str,
+            expected_shards: usize,
+            quorum_grace: Duration,
+            skip_pruning: bool,
+            repeat_encoding: s3v_index::Encoding,
+            expected_keep: Option<Vec<usize>>,
+            expected_pruned: bool,
+        }
+
+        let cand =
+            |distance: f64, sequence: u64, local_idx: usize, proven: bool| GlobalRerankCandidate {
+                distance,
+                sequence,
+                local_idx,
+                proven_match: proven,
+            };
+        let cases = [
+            Case {
+                name: "normal_finalize_prunes_above_cutoff_and_keeps_ties",
+                expected_shards: 2,
+                quorum_grace: Duration::from_secs(5),
+                skip_pruning: false,
+                repeat_encoding: s3v_index::Encoding::ExRaBitQ4,
+                expected_keep: Some(vec![0, 1]),
+                expected_pruned: true,
+            },
+            Case {
+                name: "quorum_finalize_prunes_above_cutoff_and_keeps_ties",
+                expected_shards: 3,
+                quorum_grace: Duration::from_millis(5),
+                skip_pruning: false,
+                repeat_encoding: s3v_index::Encoding::ExRaBitQ4,
+                expected_keep: Some(vec![0, 1]),
+                expected_pruned: true,
+            },
+            Case {
+                name: "skip_pruning_returns_none",
+                expected_shards: 2,
+                quorum_grace: Duration::from_secs(5),
+                skip_pruning: true,
+                repeat_encoding: s3v_index::Encoding::ExRaBitQ4,
+                expected_keep: None,
+                expected_pruned: false,
+            },
+            Case {
+                name: "encoding_mismatch_returns_none",
+                expected_shards: 2,
+                quorum_grace: Duration::from_secs(5),
+                skip_pruning: false,
+                repeat_encoding: s3v_index::Encoding::Int8,
+                expected_keep: None,
+                expected_pruned: false,
+            },
+        ];
+
+        for case in cases {
+            let coord = Arc::new(GlobalRerankCoordinator::with_quorum_grace_cutoff_and_ties(
+                case.expected_shards,
+                2,
+                case.quorum_grace,
+                None,
+                true,
+            ));
+            if case.skip_pruning {
+                coord.inner.lock().unwrap().skip_pruning = true;
+                let _ = coord
+                    .submit_and_wait(
+                        0,
+                        s3v_index::Encoding::ExRaBitQ4,
+                        vec![cand(0.20, 1, 0, true)],
+                    )
+                    .await;
+            } else if case.quorum_grace < Duration::from_secs(1) {
+                // effective_quorum(3, 0) == 2; leave slot 2 pending so quorum grace finalizes.
+                let _ = tokio::join!(
+                    coord.submit_and_wait(
+                        0,
+                        s3v_index::Encoding::ExRaBitQ4,
+                        vec![cand(0.20, 1, 0, true)],
+                    ),
+                    coord.submit_and_wait(
+                        1,
+                        s3v_index::Encoding::ExRaBitQ4,
+                        vec![cand(0.40, 2, 0, true)],
+                    ),
+                );
+                assert!(coord.quorum_deadline_triggered());
+            } else {
+                let _ = tokio::join!(
+                    coord.submit_and_wait(
+                        0,
+                        s3v_index::Encoding::ExRaBitQ4,
+                        vec![cand(0.20, 1, 0, true)],
+                    ),
+                    coord.submit_and_wait(
+                        1,
+                        s3v_index::Encoding::ExRaBitQ4,
+                        vec![cand(0.40, 2, 0, true)],
+                    ),
+                );
+            }
+
+            let repeat = coord
+                .submit_and_wait(
+                    0,
+                    case.repeat_encoding,
+                    vec![
+                        cand(0.15, 10, 0, true),
+                        cand(0.40, 11, 1, false),
+                        cand(0.41, 12, 2, true),
+                    ],
+                )
+                .await;
+            match case.expected_keep {
+                None => assert!(repeat.is_none(), "case '{}': expected None", case.name),
+                Some(expected) => {
+                    let sel = repeat
+                        .unwrap_or_else(|| panic!("case '{}': expected Some selection", case.name));
+                    assert_eq!(sel.keep, expected, "case '{}'", case.name);
+                    assert_eq!(
+                        sel.pruned_by_cutoff, case.expected_pruned,
+                        "case '{}'",
+                        case.name
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

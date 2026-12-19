@@ -1619,6 +1619,63 @@ fn centroid_directory_charge(key: &CheckpointKey, directory: &ProtectedView) -> 
         .max(1024 + 2 * key.manifest.object.bytes as usize + directory.external_centroid_bytes())
 }
 
+/// Compact shard-level filter summary retained after a full `centroid_directory`
+/// is evicted, allowing zero-I/O negative pruning across wide shard sets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CachedShardFilterSummary {
+    packed: bool,
+    has_delta_overlay: bool,
+    has_packed_totals: bool,
+    empty_pages: bool,
+    aggregate_page_filter: Option<s3v_format::checkpoint::PageFilter>,
+}
+
+impl CachedShardFilterSummary {
+    pub(super) fn from_view(view: &dyn ProtectedCheckpointView) -> Self {
+        Self {
+            packed: view.packed(),
+            has_delta_overlay: view.has_delta_overlay(),
+            has_packed_totals: view.packed_totals().is_some(),
+            empty_pages: view.page_count() == 0,
+            aggregate_page_filter: view.aggregate_page_filter().cloned(),
+        }
+    }
+
+    pub(super) fn definitely_empty(
+        &self,
+        compiled: &s3v_format::checkpoint::CompiledPageFilter,
+    ) -> bool {
+        if compiled.is_always_true() || !self.packed || self.has_delta_overlay {
+            return false;
+        }
+        if compiled.is_never() {
+            return self.has_packed_totals || self.empty_pages;
+        }
+        if let Some(agg) = self.aggregate_page_filter.as_ref() {
+            return !compiled.may_match(agg);
+        }
+        self.empty_pages
+    }
+
+    pub(super) fn charge(&self) -> usize {
+        size_of::<Self>().max(64)
+    }
+}
+
+fn remember_shard_filter_summary_if(
+    summaries: &ReadCache<CheckpointKey, CachedShardFilterSummary>,
+    key: &CheckpointKey,
+    view: &dyn ProtectedCheckpointView,
+    should_commit: &impl Fn() -> bool,
+) {
+    if summaries.budget == 0 {
+        return;
+    }
+    let summary = CachedShardFilterSummary::from_view(view);
+    let charge = summary.charge();
+    let _ = summaries.try_remember_if(key.clone(), summary, charge, should_commit);
+}
+
 /// Outcome reported by [`SnapshotPrewarmer::prewarm_centroid_directory_if`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CentroidPrewarmOutcome {
@@ -1635,6 +1692,7 @@ pub enum CentroidPrewarmOutcome {
 pub struct SnapshotPrewarmer {
     factory: Arc<dyn ProtectedCheckpointFactory>,
     centroid_directories: ReadCache<CheckpointKey, ProtectedView>,
+    shard_filter_summaries: ReadCache<CheckpointKey, CachedShardFilterSummary>,
 }
 
 impl SnapshotPrewarmer {
@@ -1649,25 +1707,46 @@ impl SnapshotPrewarmer {
         if self.centroid_directories.budget == 0 || !should_commit() {
             return Ok(CentroidPrewarmOutcome::NotRetained);
         }
-        if self.centroid_directories.get(key).is_some() {
-            return Ok(if should_commit() {
-                CentroidPrewarmOutcome::AlreadyResident
-            } else {
-                CentroidPrewarmOutcome::NotRetained
-            });
+        if let Some(directory) = self.centroid_directories.get(key) {
+            if !should_commit() {
+                return Ok(CentroidPrewarmOutcome::NotRetained);
+            }
+            if self.shard_filter_summaries.budget > 0
+                && self.shard_filter_summaries.peek_ref(key).is_none()
+            {
+                let summary = CachedShardFilterSummary::from_view(directory.as_ref().as_ref());
+                let summary_charge = summary.charge();
+                let _ = self.shard_filter_summaries.try_remember_if(
+                    key.clone(),
+                    summary,
+                    summary_charge,
+                    &should_commit,
+                );
+            }
+            return Ok(CentroidPrewarmOutcome::AlreadyResident);
         }
         let directory = self
             .factory
             .open_view(store, &key.index, &key.schema, &key.manifest)
             .await?;
         let charge = centroid_directory_charge(key, &directory);
+        let summary = CachedShardFilterSummary::from_view(directory.as_ref());
+        let summary_charge = summary.charge();
         Ok(
             if self.centroid_directories.try_remember_if(
                 key.clone(),
                 directory,
                 charge,
-                should_commit,
+                &should_commit,
             ) {
+                if self.shard_filter_summaries.budget > 0 {
+                    let _ = self.shard_filter_summaries.try_remember_if(
+                        key.clone(),
+                        summary,
+                        summary_charge,
+                        &should_commit,
+                    );
+                }
                 CentroidPrewarmOutcome::Warmed
             } else {
                 CentroidPrewarmOutcome::NotRetained
@@ -1757,16 +1836,18 @@ impl SnapshotCache {
             schema: &snapshot.schema,
             manifest,
         };
-        let Some(dir) = self.centroid_directories.peek_ref(&key) else {
-            return false;
-        };
-        dir.packed()
-            && !dir.has_delta_overlay()
-            && super::hierarchical_search::all_packed_pages_summarized_zero_match_compiled(
-                dir.as_ref().as_ref(),
-                compiled,
-                filter,
-            )
+        if let Some(dir) = self.centroid_directories.peek_ref(&key) {
+            return dir.packed()
+                && !dir.has_delta_overlay()
+                && super::hierarchical_search::all_packed_pages_summarized_zero_match_compiled(
+                    dir.as_ref().as_ref(),
+                    compiled,
+                    filter,
+                );
+        }
+        self.shard_filter_summaries
+            .peek_ref(&key)
+            .is_some_and(|summary| summary.definitely_empty(compiled))
     }
 
     /// Return `true` without performing I/O when a cached packed checkpoint
@@ -1798,6 +1879,7 @@ impl SnapshotCache {
             .saturating_add(self.replayed.as_ref().map_or(0, ReadCache::pinned_bytes))
             .saturating_add(self.centroids.pinned_bytes())
             .saturating_add(self.centroid_directories.pinned_bytes())
+            .saturating_add(self.shard_filter_summaries.pinned_bytes())
             .saturating_add(self.centroid_pages.pinned_bytes())
             .saturating_add(self.compact_candidates.pinned_bytes())
             .saturating_add(self.compact_rerank_pages.pinned_bytes())
@@ -1847,6 +1929,7 @@ impl SnapshotCache {
         let compact_rerank = self.compact_rerank_pages.total_bytes_handle();
         let derived_filter_bytes = Arc::clone(&self.derived_filter_bytes);
         let centroid_directories = self.centroid_directories.total_bytes_handle();
+        let shard_filter_summaries = self.shard_filter_summaries.total_bytes_handle();
         let packed_manifests = self.packed_manifests.total_bytes_handle();
         let packed_record_manifests = self.packed_record_manifests.total_bytes_handle();
         let hierarchical_l1 = self.hierarchical_l1_partitions.total_bytes_handle();
@@ -1881,6 +1964,7 @@ impl SnapshotCache {
             self.replayed.as_ref().map(|c| c.total_bytes_handle()),
             Some(self.centroids.total_bytes_handle()),
             Some(Arc::clone(&centroid_directories)),
+            Some(Arc::clone(&shard_filter_summaries)),
             Some(self.centroid_pages.total_bytes_handle()),
             Some(Arc::clone(&compact_candidates)),
             Some(Arc::clone(&compact_rerank)),
@@ -1906,6 +1990,7 @@ impl SnapshotCache {
             self.replayed.as_ref().map(|c| c.live_bytes_handle()),
             Some(self.centroids.live_bytes_handle()),
             Some(self.centroid_directories.live_bytes_handle()),
+            Some(self.shard_filter_summaries.live_bytes_handle()),
             Some(self.centroid_pages.live_bytes_handle()),
             Some(self.compact_candidates.live_bytes_handle()),
             Some(self.compact_rerank_pages.live_bytes_handle()),
@@ -1931,6 +2016,7 @@ impl SnapshotCache {
             self.replayed.as_ref().map(|c| c.key_bytes_handle()),
             Some(self.centroids.key_bytes_handle()),
             Some(self.centroid_directories.key_bytes_handle()),
+            Some(self.shard_filter_summaries.key_bytes_handle()),
             Some(self.centroid_pages.key_bytes_handle()),
             Some(self.compact_candidates.key_bytes_handle()),
             Some(self.compact_rerank_pages.key_bytes_handle()),
@@ -1956,6 +2042,7 @@ impl SnapshotCache {
             self.replayed.as_ref().map(|c| c.table_bytes_handle()),
             Some(self.centroids.table_bytes_handle()),
             Some(self.centroid_directories.table_bytes_handle()),
+            Some(self.shard_filter_summaries.table_bytes_handle()),
             Some(self.centroid_pages.table_bytes_handle()),
             Some(self.compact_candidates.table_bytes_handle()),
             Some(self.compact_rerank_pages.table_bytes_handle()),
@@ -2035,7 +2122,9 @@ impl SnapshotCache {
                 hydration_failures_by_stage,
                 compact_candidates_bytes: compact_candidates.load(Acquire),
                 compact_rerank_bytes: compact_rerank.load(Acquire).saturating_add(derived),
-                centroid_directories_bytes: centroid_directories.load(Acquire),
+                centroid_directories_bytes: centroid_directories
+                    .load(Acquire)
+                    .saturating_add(shard_filter_summaries.load(Acquire)),
                 packed_manifests_bytes: packed_manifests
                     .load(Acquire)
                     .saturating_add(packed_record_manifests.load(Acquire)),
@@ -2091,6 +2180,12 @@ impl SnapshotCache {
             &self.centroid_directories,
             "centroid_directories",
             "centroid_directory",
+        );
+        collect_checkpoint_tier(
+            &mut out,
+            &self.shard_filter_summaries,
+            "shard_filter_summaries",
+            "shard_filter_summary",
         );
         collect_checkpoint_tier(
             &mut out,
@@ -2294,6 +2389,14 @@ impl SnapshotCache {
                 MAX_DIRECTORY_CACHE_ENTRIES,
             ),
         );
+        let (summary_budget, summary_entries) = if budget == 0 {
+            (0, 1)
+        } else {
+            let sb = (budget / 256).clamp(64 * 1024, 4 * 1024 * 1024).min(budget);
+            let se = (sb / 128).clamp(64, 16_384);
+            (sb, se)
+        };
+        let mut shard_filter_summaries = ReadCache::with_capacity(summary_budget, summary_entries);
         let mut centroid_pages = ReadCache::new(wal_budget - 2 * (wal_budget / 16));
         let mut compact_candidates = ReadCache::with_capacity(
             compact_candidates_budget,
@@ -2393,6 +2496,11 @@ impl SnapshotCache {
                 Directory,
                 CacheClass::Directory,
             );
+            shard_filter_summaries.attach_byte_pool_with_class(
+                Arc::clone(&byte_pool),
+                Directory,
+                CacheClass::Directory,
+            );
             centroid_pages.attach_byte_pool_with_class(
                 Arc::clone(&byte_pool),
                 Bulk,
@@ -2436,6 +2544,7 @@ impl SnapshotCache {
             configured_budget: budget,
             byte_pool,
             checkpoint_key_interner: super::CheckpointKeyInterner::default(),
+            eviction_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             per_tenant_budget: None,
             checkpoints,
             checkpoint_loads: CoalescedLoads::default(),
@@ -2462,6 +2571,7 @@ impl SnapshotCache {
             replayed,
             centroids,
             centroid_directories,
+            shard_filter_summaries,
             centroid_directory_loads: CoalescedLoads::default(),
             centroid_pages,
             centroid_page_loads: CoalescedLoads::default(),
@@ -2907,6 +3017,8 @@ impl SnapshotCache {
         self.centroids.set_per_tenant_budget(cap);
         let cap = sub_cap(self.centroid_directories.budget);
         self.centroid_directories.set_per_tenant_budget(cap);
+        let cap = sub_cap(self.shard_filter_summaries.budget);
+        self.shard_filter_summaries.set_per_tenant_budget(cap);
         let cap = sub_cap(self.centroid_pages.budget);
         self.centroid_pages.set_per_tenant_budget(cap);
         let cap = sub_cap(self.compact_candidates.budget);
@@ -3179,6 +3291,8 @@ impl SnapshotCache {
 
     /// Evict all cached entries belonging to `tenant` across all resident caches.
     pub fn evict_tenant(&self, tenant: &str) -> usize {
+        self.eviction_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let mut evicted = 0;
         self.rerank_promotion_history.evict_tenant(tenant);
         evicted += self.checkpoints.evict_tenant(tenant);
@@ -3188,6 +3302,7 @@ impl SnapshotCache {
         evicted += self.packed_point_records.evict_tenant(tenant);
         evicted += self.centroids.evict_tenant(tenant);
         evicted += self.centroid_directories.evict_tenant(tenant);
+        evicted += self.shard_filter_summaries.evict_tenant(tenant);
         evicted += self.centroid_pages.evict_tenant(tenant);
         evicted += self.compact_candidates.evict_tenant(tenant);
         evicted += self.compact_rerank_pages.evict_tenant(tenant);
@@ -3212,6 +3327,8 @@ impl SnapshotCache {
 
     /// Evict all cached entries belonging to index `id` across all resident caches.
     pub fn evict_index(&self, id: &IndexId) -> usize {
+        self.eviction_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let mut evicted = 0;
         self.rerank_promotion_history.evict_index(id);
         evicted += self.checkpoints.evict_index(id);
@@ -3221,6 +3338,7 @@ impl SnapshotCache {
         evicted += self.packed_point_records.evict_index(id);
         evicted += self.centroids.evict_index(id);
         evicted += self.centroid_directories.evict_index(id);
+        evicted += self.shard_filter_summaries.evict_index(id);
         evicted += self.centroid_pages.evict_index(id);
         evicted += self.compact_candidates.evict_index(id);
         evicted += self.compact_rerank_pages.evict_index(id);
@@ -3248,6 +3366,8 @@ impl SnapshotCache {
         if ids.is_empty() {
             return 0;
         }
+        self.eviction_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let mut evicted = 0;
         self.rerank_promotion_history.evict_indexes(ids);
         evicted += self.checkpoints.evict_indexes(ids);
@@ -3257,6 +3377,7 @@ impl SnapshotCache {
         evicted += self.packed_point_records.evict_indexes(ids);
         evicted += self.centroids.evict_indexes(ids);
         evicted += self.centroid_directories.evict_indexes(ids);
+        evicted += self.shard_filter_summaries.evict_indexes(ids);
         evicted += self.centroid_pages.evict_indexes(ids);
         evicted += self.compact_candidates.evict_indexes(ids);
         evicted += self.compact_rerank_pages.evict_indexes(ids);
@@ -3857,6 +3978,7 @@ impl SnapshotCache {
             SnapshotPrewarmer {
                 factory: Arc::clone(&self.factory),
                 centroid_directories: self.centroid_directories.clone(),
+                shard_filter_summaries: self.shard_filter_summaries.clone(),
             }
         })
     }
@@ -3887,15 +4009,26 @@ impl SnapshotCache {
             return Ok(directory);
         }
         if let Some(view) = view {
+            let gen_before = self.eviction_generation.load(Acquire);
             let _hydration = self
                 .cold_hydration
                 .acquire_metadata(view.checkpoint_directory_objects_bytes())
                 .await?;
             let directory = view.with_centroid_coordinates(store).await?.unwrap_or(view);
             let charge = centroid_directory_charge(key, &directory);
-            return Ok(self
-                .centroid_directories
-                .remember(key.clone(), directory, charge));
+            let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
+            remember_shard_filter_summary_if(
+                &self.shard_filter_summaries,
+                key,
+                directory.as_ref(),
+                &still_valid,
+            );
+            return Ok(self.centroid_directories.remember_if(
+                key.clone(),
+                directory,
+                charge,
+                still_valid,
+            ));
         }
         self.observe_hydration_result_at(
             HydrationStage::CentroidDir,
@@ -3904,6 +4037,7 @@ impl SnapshotCache {
                     if let Some(directory) = self.centroid_directories.get(key) {
                         return Ok(directory);
                     }
+                    let gen_before = self.eviction_generation.load(Acquire);
                     let hydration = self
                         .cold_hydration
                         .acquire_metadata(key.manifest.object.bytes as usize)
@@ -3925,9 +4059,19 @@ impl SnapshotCache {
                         .await?;
                     let directory = view.with_centroid_coordinates(store).await?.unwrap_or(view);
                     let charge = centroid_directory_charge(key, &directory);
-                    Ok(self
-                        .centroid_directories
-                        .remember(key.clone(), directory, charge))
+                    let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
+                    remember_shard_filter_summary_if(
+                        &self.shard_filter_summaries,
+                        key,
+                        directory.as_ref(),
+                        &still_valid,
+                    );
+                    Ok(self.centroid_directories.remember_if(
+                        key.clone(),
+                        directory,
+                        charge,
+                        still_valid,
+                    ))
                 })
                 .await,
         )

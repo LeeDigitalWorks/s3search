@@ -15420,4 +15420,788 @@ mod adaptive_cache_policy_and_manifest_tests {
             policy.rerank_floor()
         );
     }
+
+    #[tokio::test]
+    async fn shard_filter_summaries_survive_directory_eviction_and_respect_invalidations() {
+        use s3v_filter::Filter;
+        use s3v_format::checkpoint::{CompiledPageFilter, PageFilter};
+        use s3v_proto::{Metric, model::FORMAT_VERSION};
+
+        struct SummaryView {
+            packed: bool,
+            has_delta: bool,
+            has_packed_totals: bool,
+            page_count: usize,
+            agg: Option<PageFilter>,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for SummaryView {
+            fn packed(&self) -> bool {
+                self.packed
+            }
+            fn has_delta_overlay(&self) -> bool {
+                self.has_delta
+            }
+            fn page_count(&self) -> usize {
+                self.page_count
+            }
+            fn page_may_match(&self, _: usize, _: &Filter) -> bool {
+                self.agg.is_none()
+            }
+            fn aggregate_page_filter(&self) -> Option<&PageFilter> {
+                self.agg.as_ref()
+            }
+            fn packed_totals(&self) -> Option<(usize, u64, u64)> {
+                self.has_packed_totals.then_some((self.page_count, 1, 1))
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+                None
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+
+        struct EmptyStore;
+        #[async_trait::async_trait]
+        impl SnapshotRead for EmptyStore {
+            async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
+                unreachable!()
+            }
+            async fn get_plaintext_ranges(
+                &self,
+                _: &ObjectRef,
+                _: &[std::ops::Range<u64>],
+            ) -> Result<Vec<bytes::Bytes>> {
+                unreachable!()
+            }
+        }
+
+        struct FixedFactory {
+            view: ProtectedView,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointFactory for FixedFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, Option<TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<ProtectedView> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::clone(&self.view))
+            }
+        }
+
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let matching_doc = VersionedDocument {
+            sequence: 1,
+            document: s3v_proto::Document {
+                key: "k1".into(),
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                metadata: BTreeMap::from([("shard".into(), serde_json::json!(7))]),
+                text: None,
+            },
+        };
+        let agg_with_7 = PageFilter::from_records(std::iter::once(&matching_doc));
+        let filter_miss = Filter::Eq {
+            field: "shard".into(),
+            value: serde_json::json!(999),
+        };
+        let filter_hit = Filter::Eq {
+            field: "shard".into(),
+            value: serde_json::json!(7),
+        };
+        let filter_never_empty_or = Filter::Or { filters: vec![] };
+
+        let make_snap = |gen_num: u64, cursor: u64, wal_seq: Option<u64>| {
+            let m = ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: gen_num,
+                indexed_through: 100,
+                object: ObjectRef {
+                    key: format!("checkpoints/{gen_num}/manifest"),
+                    sha256: "b".repeat(64),
+                    bytes: 128,
+                },
+            };
+            let wal = wal_seq
+                .into_iter()
+                .map(|seq| {
+                    super::wal_key(
+                        &IndexId {
+                            tenant: "t".into(),
+                            index: "i".into(),
+                        },
+                        &schema,
+                        seq,
+                    )
+                    .reference
+                })
+                .collect();
+            let s = Snapshot {
+                wal_floor: 100,
+                schema: schema.clone(),
+                cursor,
+                wal,
+                manifest: Some(m.clone()),
+                slot_cut: None,
+            };
+            (s, m)
+        };
+
+        struct Case {
+            name: &'static str,
+            view: SummaryView,
+            filter: Filter,
+            cursor: u64,
+            wal_seq: Option<u64>,
+            expected_empty: bool,
+        }
+
+        let cases = [
+            Case {
+                name: "non_matching_filter_proven_empty_after_dir_eviction",
+                view: SummaryView {
+                    packed: true,
+                    has_delta: false,
+                    has_packed_totals: true,
+                    page_count: 2,
+                    agg: Some(agg_with_7.clone()),
+                },
+                filter: filter_miss.clone(),
+                cursor: 100,
+                wal_seq: None,
+                expected_empty: true,
+            },
+            Case {
+                name: "never_filter_proven_empty_with_packed_totals",
+                view: SummaryView {
+                    packed: true,
+                    has_delta: false,
+                    has_packed_totals: true,
+                    page_count: 2,
+                    agg: None,
+                },
+                filter: filter_never_empty_or.clone(),
+                cursor: 100,
+                wal_seq: None,
+                expected_empty: true,
+            },
+            Case {
+                name: "matching_filter_not_empty",
+                view: SummaryView {
+                    packed: true,
+                    has_delta: false,
+                    has_packed_totals: true,
+                    page_count: 2,
+                    agg: Some(agg_with_7.clone()),
+                },
+                filter: filter_hit,
+                cursor: 100,
+                wal_seq: None,
+                expected_empty: false,
+            },
+            Case {
+                name: "wal_cursor_ahead_not_empty",
+                view: SummaryView {
+                    packed: true,
+                    has_delta: false,
+                    has_packed_totals: true,
+                    page_count: 2,
+                    agg: Some(agg_with_7.clone()),
+                },
+                filter: filter_miss.clone(),
+                cursor: 101,
+                wal_seq: None,
+                expected_empty: false,
+            },
+            Case {
+                name: "wal_entry_above_watermark_not_empty",
+                view: SummaryView {
+                    packed: true,
+                    has_delta: false,
+                    has_packed_totals: true,
+                    page_count: 2,
+                    agg: Some(agg_with_7.clone()),
+                },
+                filter: filter_miss.clone(),
+                cursor: 100,
+                wal_seq: Some(101),
+                expected_empty: false,
+            },
+            Case {
+                name: "delta_overlay_not_empty",
+                view: SummaryView {
+                    packed: true,
+                    has_delta: true,
+                    has_packed_totals: true,
+                    page_count: 2,
+                    agg: Some(agg_with_7.clone()),
+                },
+                filter: filter_miss.clone(),
+                cursor: 100,
+                wal_seq: None,
+                expected_empty: false,
+            },
+            Case {
+                name: "unpacked_view_not_empty",
+                view: SummaryView {
+                    packed: false,
+                    has_delta: false,
+                    has_packed_totals: true,
+                    page_count: 2,
+                    agg: Some(agg_with_7),
+                },
+                filter: filter_miss.clone(),
+                cursor: 100,
+                wal_seq: None,
+                expected_empty: false,
+            },
+            Case {
+                name: "missing_aggregate_summary_with_pages_not_empty",
+                view: SummaryView {
+                    packed: true,
+                    has_delta: false,
+                    has_packed_totals: false,
+                    page_count: 2,
+                    agg: None,
+                },
+                filter: filter_miss.clone(),
+                cursor: 100,
+                wal_seq: None,
+                expected_empty: false,
+            },
+        ];
+
+        for (idx, case) in cases.into_iter().enumerate() {
+            let id = IndexId {
+                tenant: format!("t-{idx}"),
+                index: format!("idx-{idx}"),
+            };
+            let (snap, manifest) = make_snap(idx as u64 + 1, case.cursor, case.wal_seq);
+            let key = CheckpointKey::new(id.clone(), schema.clone(), manifest);
+            let factory = Arc::new(FixedFactory {
+                view: Arc::new(case.view),
+                calls: AtomicUsize::new(0),
+            });
+            let cache =
+                SnapshotCache::new(4 * 1024 * 1024, factory.clone(), Arc::new(UnitObserver));
+            let _ = cache
+                .centroid_directory(&EmptyStore, &key)
+                .await
+                .expect("load directory");
+            // Evict only centroid_directories to simulate RAM pressure.
+            cache.centroid_directories.evict_index(&id);
+            assert!(cache.centroid_directories.peek_ref(&key).is_none());
+
+            let compiled = CompiledPageFilter::compile(&case.filter);
+            assert_eq!(
+                cache.cached_shard_filter_definitely_empty_compiled(
+                    &id,
+                    &snap,
+                    &compiled,
+                    &case.filter,
+                ),
+                case.expected_empty,
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(factory.calls.load(Ordering::SeqCst), 1);
+        }
+
+        // Verify evict_index, evict_indexes, and evict_tenant all drop summary entries.
+        let (snap_ev, manifest_ev) = make_snap(90, 100, None);
+        let compiled_miss = CompiledPageFilter::compile(&filter_miss);
+        let view_fn = || {
+            Arc::new(SummaryView {
+                packed: true,
+                has_delta: false,
+                has_packed_totals: true,
+                page_count: 1,
+                agg: Some(PageFilter::default()),
+            }) as ProtectedView
+        };
+        for mode in ["evict_index", "evict_indexes", "evict_tenant"] {
+            let id = IndexId {
+                tenant: format!("tenant-{mode}"),
+                index: format!("idx-{mode}"),
+            };
+            let key = CheckpointKey::new(id.clone(), schema.clone(), manifest_ev.clone());
+            let cache = SnapshotCache::new(
+                4 * 1024 * 1024,
+                Arc::new(FixedFactory {
+                    view: view_fn(),
+                    calls: AtomicUsize::new(0),
+                }),
+                Arc::new(UnitObserver),
+            );
+            let prewarmer = cache.prewarmer().expect("prewarmer");
+            assert_eq!(
+                prewarmer
+                    .prewarm_centroid_directory_if(&EmptyStore, &key, || true)
+                    .await
+                    .unwrap(),
+                CentroidPrewarmOutcome::Warmed
+            );
+            cache.centroid_directories.evict_index(&id);
+            assert!(cache.cached_shard_filter_definitely_empty_compiled(
+                &id,
+                &snap_ev,
+                &compiled_miss,
+                &filter_miss,
+            ));
+            match mode {
+                "evict_index" => {
+                    cache.evict_index(&id);
+                }
+                "evict_indexes" => {
+                    let set = std::collections::HashSet::from([&id]);
+                    cache.evict_indexes(&set);
+                }
+                _ => {
+                    cache.evict_tenant(&id.tenant);
+                }
+            }
+            assert!(
+                !cache.cached_shard_filter_definitely_empty_compiled(
+                    &id,
+                    &snap_ev,
+                    &compiled_miss,
+                    &filter_miss,
+                ),
+                "{mode} must clear shard_filter_summaries"
+            );
+        }
+
+        // Zero-budget cache disables shard_filter_summaries.
+        let zero_cache = SnapshotCache::new(0, Arc::new(NoopFactory), Arc::new(UnitObserver));
+        assert_eq!(zero_cache.shard_filter_summaries.budget, 0);
+    }
+
+    #[tokio::test]
+    async fn shard_filter_summary_charge_excludes_checkpoint_key_bytes() {
+        use s3v_proto::{Metric, model::FORMAT_VERSION};
+
+        let make_cache = |obj_key: String| {
+            let id = IndexId {
+                tenant: "t".into(),
+                index: "idx".into(),
+            };
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 4,
+                metric: Metric::Cosine,
+            };
+            let manifest = ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 10,
+                object: ObjectRef {
+                    key: obj_key,
+                    sha256: "a".repeat(64),
+                    bytes: 64,
+                },
+            };
+            let key = CheckpointKey::new(id, schema, manifest);
+            let cache = SnapshotCache::new(
+                4 * 1024 * 1024,
+                Arc::new(NoopFactory),
+                Arc::new(UnitObserver),
+            );
+            let view = Arc::new(super::TestSummaryView {
+                packed: true,
+                has_delta: Some(false),
+                pages: Vec::new(),
+                obj: ObjectRef {
+                    key: "p0".into(),
+                    sha256: "b".repeat(64),
+                    bytes: 16,
+                },
+            });
+            let summary = cache::CachedShardFilterSummary::from_view(view.as_ref());
+            let charge = summary.charge();
+            assert!(
+                cache
+                    .shard_filter_summaries
+                    .try_remember_if(key, summary, charge, || true)
+            );
+            cache.stats()
+        };
+
+        let short_key = "k".repeat(8);
+        let long_key = "k".repeat(520);
+        let short_stats = make_cache(short_key.clone());
+        let long_stats = make_cache(long_key.clone());
+
+        assert_eq!(
+            short_stats.centroid_directories_bytes, long_stats.centroid_directories_bytes,
+            "summary charge must not double-count checkpoint key heap bytes"
+        );
+        assert_eq!(short_stats.live_bytes, long_stats.live_bytes);
+        assert_eq!(
+            long_stats.key_bytes - short_stats.key_bytes,
+            long_key.capacity() - short_key.capacity(),
+            "key_bytes must capture the exact checkpoint key length delta"
+        );
+    }
+
+    #[tokio::test]
+    async fn foreground_directory_hydration_fenced_against_concurrent_eviction() {
+        use s3v_filter::Filter;
+        use s3v_format::checkpoint::{CompiledPageFilter, PageFilter};
+        use s3v_proto::{Metric, model::FORMAT_VERSION};
+
+        struct EmptyStore;
+        #[async_trait::async_trait]
+        impl SnapshotRead for EmptyStore {
+            async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
+                unreachable!()
+            }
+            async fn get_plaintext_ranges(
+                &self,
+                _: &ObjectRef,
+                _: &[std::ops::Range<u64>],
+            ) -> Result<Vec<bytes::Bytes>> {
+                unreachable!()
+            }
+        }
+
+        struct EmptyAggView {
+            agg: PageFilter,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for EmptyAggView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn has_delta_overlay(&self) -> bool {
+                false
+            }
+            fn page_count(&self) -> usize {
+                1
+            }
+            fn page_may_match(&self, _: usize, _: &Filter) -> bool {
+                false
+            }
+            fn aggregate_page_filter(&self) -> Option<&PageFilter> {
+                Some(&self.agg)
+            }
+            fn packed_totals(&self) -> Option<(usize, u64, u64)> {
+                Some((1, 1, 1))
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+                None
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+
+        struct GatedFactory {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            view: ProtectedView,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointFactory for GatedFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, Option<TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<ProtectedView> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(Arc::clone(&self.view))
+            }
+        }
+
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let filter_miss = Filter::Eq {
+            field: "shard".into(),
+            value: serde_json::json!(999),
+        };
+        let compiled_miss = CompiledPageFilter::compile(&filter_miss);
+
+        for evict_mode in ["evict_index", "evict_tenant"] {
+            let id = IndexId {
+                tenant: format!("fence-{evict_mode}"),
+                index: "idx".into(),
+            };
+            let manifest = ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 50,
+                object: ObjectRef {
+                    key: "checkpoints/1/manifest".into(),
+                    sha256: "c".repeat(64),
+                    bytes: 128,
+                },
+            };
+            let snap = Snapshot {
+                wal_floor: 50,
+                schema: schema.clone(),
+                cursor: 50,
+                wal: Vec::new(),
+                manifest: Some(manifest.clone()),
+                slot_cut: None,
+            };
+            let key = CheckpointKey::new(id.clone(), schema.clone(), manifest);
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let factory = Arc::new(GatedFactory {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                view: Arc::new(EmptyAggView {
+                    agg: PageFilter::default(),
+                }),
+            });
+            let cache = Arc::new(SnapshotCache::new(
+                4 * 1024 * 1024,
+                factory,
+                Arc::new(UnitObserver),
+            ));
+            let cache_task = Arc::clone(&cache);
+            let key_task = key.clone();
+            let handle =
+                tokio::spawn(
+                    async move { cache_task.centroid_directory(&EmptyStore, &key_task).await },
+                );
+
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("hydration entered");
+            match evict_mode {
+                "evict_index" => {
+                    cache.evict_index(&id);
+                }
+                _ => {
+                    cache.evict_tenant(&id.tenant);
+                }
+            }
+            release.notify_one();
+
+            let loaded = tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("hydration task finished")
+                .expect("join ok")
+                .expect("active caller still receives hydrated view");
+            assert!(loaded.packed());
+            assert!(
+                cache.centroid_directories.peek_ref(&key).is_none(),
+                "{evict_mode}: centroid_directories must not be repopulated after eviction"
+            );
+            assert!(
+                cache.shard_filter_summaries.peek_ref(&key).is_none(),
+                "{evict_mode}: shard_filter_summaries must not be repopulated after eviction"
+            );
+            assert!(
+                !cache.cached_shard_filter_definitely_empty_compiled(
+                    &id,
+                    &snap,
+                    &compiled_miss,
+                    &filter_miss,
+                ),
+                "{evict_mode}: evicted summary must not answer pruning lookup"
+            );
+        }
+    }
 }
