@@ -59,6 +59,12 @@ fn flush_retry_backoff(attempt: usize) -> Duration {
     s3v_proto::full_jitter_duration(retry_cap(FLUSH_RETRY_BASE_MS, attempt))
 }
 
+fn add_optional_u64(target: &mut Option<u64>, sample: Option<u64>) {
+    if let Some(value) = sample {
+        *target = Some(target.unwrap_or(0).saturating_add(value));
+    }
+}
+
 fn is_retryable_sink_error(err: &Error) -> bool {
     !matches!(
         err,
@@ -84,13 +90,13 @@ pub struct UsageEvent {
     pub consistency: &'static str,
     pub storage_logical_bytes: Option<u64>,
     #[serde(default)]
-    pub physical_gets: u64,
+    pub physical_gets: Option<u64>,
     #[serde(default)]
-    pub storage_bytes_read: u64,
+    pub storage_bytes_read: Option<u64>,
     #[serde(default)]
-    pub cache_hits: u64,
+    pub cache_hits: Option<u64>,
     #[serde(default)]
-    pub reranked_rows: u64,
+    pub reranked_rows: Option<u64>,
 }
 
 /// Computes a deterministic SHA-256 hex `event_id` scoped to `(request_id, operation, chunk_or_item)`.
@@ -341,6 +347,11 @@ pub struct TenantUsageRollup {
     pub scanned_vectors: u64,
     pub lexical_docs_scored: u64,
     pub latest_storage_logical_bytes: Option<u64>,
+    pub physical_gets: Option<u64>,
+    pub storage_bytes_read: Option<u64>,
+    pub cache_hits: Option<u64>,
+    pub reranked_rows: Option<u64>,
+    pub observed_io_events: u64,
     pub seen_event_ids: BTreeSet<String>,
 }
 
@@ -447,6 +458,20 @@ impl MeteringSink for InMemoryRollupSink {
             if let Some(storage_bytes) = event.storage_logical_bytes {
                 entry.rollup.latest_storage_logical_bytes = Some(storage_bytes);
             }
+            if event.physical_gets.is_some()
+                || event.storage_bytes_read.is_some()
+                || event.cache_hits.is_some()
+                || event.reranked_rows.is_some()
+            {
+                entry.rollup.observed_io_events = entry.rollup.observed_io_events.saturating_add(1);
+            }
+            add_optional_u64(&mut entry.rollup.physical_gets, event.physical_gets);
+            add_optional_u64(
+                &mut entry.rollup.storage_bytes_read,
+                event.storage_bytes_read,
+            );
+            add_optional_u64(&mut entry.rollup.cache_hits, event.cache_hits);
+            add_optional_u64(&mut entry.rollup.reranked_rows, event.reranked_rows);
         }
         Ok(())
     }
@@ -705,10 +730,10 @@ impl UsageMeter {
             lexical_docs_scored: 0,
             consistency: CONSISTENCY_STRONG,
             storage_logical_bytes: Some(usage.logical_bytes),
-            physical_gets: 0,
-            storage_bytes_read: 0,
-            cache_hits: 0,
-            reranked_rows: 0,
+            physical_gets: None,
+            storage_bytes_read: None,
+            cache_hits: None,
+            reranked_rows: None,
         });
     }
 
@@ -1092,10 +1117,10 @@ mod tests {
             lexical_docs_scored: 0,
             consistency: CONSISTENCY_STRONG,
             storage_logical_bytes: None,
-            physical_gets: 0,
-            storage_bytes_read: 0,
-            cache_hits: 0,
-            reranked_rows: 0,
+            physical_gets: None,
+            storage_bytes_read: None,
+            cache_hits: None,
+            reranked_rows: None,
         }
     }
 
@@ -2172,5 +2197,68 @@ mod tests {
             })
             .collect();
         assert_eq!(parsed_ids, vec!["sync-e1", "sync-e2"]);
+    }
+
+    #[tokio::test]
+    async fn rollup_preserves_unobserved_none_vs_zero_and_sums_observed_io_counters() {
+        let sink = InMemoryRollupSink::new();
+
+        // 1. All unobserved events remain None (distinct from Some(0)).
+        let unobs = synthetic_event("t-unobs", "u-1");
+        sink.emit_batch(&[unobs]).await.unwrap();
+        let r_unobs = sink.tenant("t-unobs").unwrap();
+        assert_eq!(r_unobs.physical_gets, None);
+        assert_eq!(r_unobs.storage_bytes_read, None);
+        assert_eq!(r_unobs.cache_hits, None);
+        assert_eq!(r_unobs.reranked_rows, None);
+        assert_eq!(r_unobs.observed_io_events, 0);
+
+        // 2. Explicit zero activity is preserved as Some(0).
+        let zero = UsageEvent {
+            physical_gets: Some(0),
+            storage_bytes_read: Some(0),
+            cache_hits: Some(0),
+            reranked_rows: Some(0),
+            ..synthetic_event("t-zero", "z-1")
+        };
+        sink.emit_batch(&[zero]).await.unwrap();
+        let r_zero = sink.tenant("t-zero").unwrap();
+        assert_eq!(r_zero.physical_gets, Some(0));
+        assert_eq!(r_zero.storage_bytes_read, Some(0));
+        assert_eq!(r_zero.cache_hits, Some(0));
+        assert_eq!(r_zero.reranked_rows, Some(0));
+        assert_eq!(r_zero.observed_io_events, 1);
+
+        // 3. Mixed None + observed events sum only observed values and deduplicate event_id.
+        let m1 = UsageEvent {
+            physical_gets: Some(3),
+            storage_bytes_read: Some(4096),
+            cache_hits: Some(1),
+            reranked_rows: Some(12),
+            ..synthetic_event("t-mix", "m-1")
+        };
+        let m2 = synthetic_event("t-mix", "m-2"); // unobserved None
+        let m3 = UsageEvent {
+            physical_gets: Some(2),
+            storage_bytes_read: Some(1024),
+            cache_hits: Some(4),
+            reranked_rows: Some(8),
+            ..synthetic_event("t-mix", "m-3")
+        };
+        sink.emit_batch(&[m1.clone(), m1, m2, m3]).await.unwrap();
+        let r_mix = sink.tenant("t-mix").unwrap();
+        assert_eq!(r_mix.events, 3);
+        assert_eq!(r_mix.physical_gets, Some(5));
+        assert_eq!(r_mix.storage_bytes_read, Some(5120));
+        assert_eq!(r_mix.cache_hits, Some(5));
+        assert_eq!(r_mix.reranked_rows, Some(20));
+        assert_eq!(r_mix.observed_io_events, 2);
+
+        // Wire JSON preserves null for unobserved None vs 0 for explicit zero.
+        let unobs_json: Value = serde_json::to_value(synthetic_event("t-json", "j-1")).unwrap();
+        assert!(unobs_json["physical_gets"].is_null());
+        assert!(unobs_json["storage_bytes_read"].is_null());
+        assert!(unobs_json["cache_hits"].is_null());
+        assert!(unobs_json["reranked_rows"].is_null());
     }
 }

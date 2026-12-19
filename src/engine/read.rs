@@ -797,6 +797,24 @@ impl Engine {
             .map(|opt| opt.map(EngineVectorOutcome::into_materialized_pair))
     }
 
+    fn record_default_route_for_explain(route: CheckpointQueryRoute, filtered: bool) {
+        let (decision, reason) = match (route, filtered) {
+            (CheckpointQueryRoute::Ann, false) => (
+                s3v_query::snapshot::QueryRouteDecision::UnfilteredAnn,
+                s3v_query::snapshot::QueryRouteChoiceReason::Unfiltered,
+            ),
+            (CheckpointQueryRoute::Ann, true) => (
+                s3v_query::snapshot::QueryRouteDecision::FilteredAnn,
+                s3v_query::snapshot::QueryRouteChoiceReason::MissingStatsFallback,
+            ),
+            (CheckpointQueryRoute::Packed, _) => (
+                s3v_query::snapshot::QueryRouteDecision::PackedExact,
+                s3v_query::snapshot::QueryRouteChoiceReason::MissingStatsFallback,
+            ),
+        };
+        s3v_query::snapshot::explain::record_route_default(decision, reason);
+    }
+
     async fn search_documents_on_snapshot_with_mode(
         &self,
         request: SnapshotVectorSearch<'_>,
@@ -997,6 +1015,9 @@ impl Engine {
                     }),
                 };
                 if let Some(outcome) = outcome {
+                    if plan.is_none() && s3v_query::snapshot::explain::is_active() {
+                        Self::record_default_route_for_explain(route, filter.is_some());
+                    }
                     if time_search {
                         *ctx.scoring = ctx.timing.scoring;
                     }
@@ -1046,11 +1067,16 @@ impl Engine {
             .await?;
             let ownership = query::snapshot::current_shard_key_ownership();
             // Blocking CPU work keeps its permit and TrackedArc allocation guard until scoring ends.
-            let (hits, matched_records) = tokio::task::spawn_blocking(move || {
+            let (scored_rows, hits, matched_records) = tokio::task::spawn_blocking(move || {
                 let _permit = cpu;
                 query::snapshot::with_shard_key_ownership_sync(ownership, || {
-                    let hits =
-                        query::exact_search(&schema, &records, &vector, top_k, filter.as_ref())?;
+                    let (count, hits) = s3v_query::score_records_with_count(
+                        &schema,
+                        records.iter(),
+                        &vector,
+                        top_k,
+                        filter.as_ref(),
+                    )?;
                     let matched_records = if skip_matched {
                         BTreeMap::new()
                     } else {
@@ -1059,11 +1085,12 @@ impl Engine {
                             .map(|(key, record)| (key.clone(), record.clone()))
                             .collect::<BTreeMap<_, _>>()
                     };
-                    Ok::<_, Error>((hits, matched_records))
+                    Ok::<_, Error>((count as u64, hits, matched_records))
                 })
             })
             .await
             .map_err(|_| Error::Dependency("query worker failed".into()))??;
+            s3v_query::snapshot::explain::record_scored_rows(scored_rows);
             if let Some(scoring_started) = scoring_started {
                 *ctx.scoring = scoring_started.elapsed();
             }

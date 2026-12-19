@@ -5366,7 +5366,7 @@ async fn native_http_explain_contracts_isolation_and_redaction() {
             >= 2
     );
 
-    // 6. Concurrent multi-tenant isolation & strict redaction check.
+    // 6. Concurrent asymmetric-tenant exact numerical isolation & strict redaction check.
     let body_a = serde_json::to_vec(&json!({
         "vector": [1.0, 0.0],
         "top_k": 2,
@@ -5375,7 +5375,7 @@ async fn native_http_explain_contracts_isolation_and_redaction() {
     .unwrap();
     let body_b = serde_json::to_vec(&json!({
         "vector": [0.0, 1.0],
-        "top_k": 2,
+        "top_k": 1,
         "explain": true
     }))
     .unwrap();
@@ -5399,6 +5399,15 @@ async fn native_http_explain_contracts_isolation_and_redaction() {
     );
     assert_eq!(res_a.0, 200);
     assert_eq!(res_b.0, 200);
+    assert_eq!(res_a.2["hits"].as_array().unwrap().len(), 2);
+    assert_eq!(res_b.2["hits"].as_array().unwrap().len(), 1);
+    // Exact pre-truncation scored population exceeds top_k for both tenants and stays isolated.
+    assert_eq!(res_a.2["explain"]["observed"]["eligible_shards"], 1);
+    assert_eq!(res_a.2["explain"]["observed"]["probed_shards"], 1);
+    assert_eq!(res_a.2["explain"]["observed"]["scored_rows"], 3);
+    assert_eq!(res_b.2["explain"]["observed"]["eligible_shards"], 1);
+    assert_eq!(res_b.2["explain"]["observed"]["probed_shards"], 1);
+    assert_eq!(res_b.2["explain"]["observed"]["scored_rows"], 2);
     let serialized_a = serde_json::to_string(&res_a.2["explain"]).unwrap();
     let serialized_b = serde_json::to_string(&res_b.2["explain"]).unwrap();
     for (label, text, other_tenant) in [
@@ -5422,4 +5431,40 @@ async fn native_http_explain_contracts_isolation_and_redaction() {
     }
 
     server.shutdown().await.unwrap();
+}
+
+#[test]
+fn openapi_disallows_batch_explain_and_documents_disk_cache_hits() {
+    let spec = std::fs::read_to_string("docs/openapi/native-v1.yaml")
+        .expect("read docs/openapi/native-v1.yaml");
+    assert!(
+        spec.contains("$ref: \"#/components/schemas/QueryBatchItemRequest\""),
+        "QueryBatchRequest.queries.items must reference QueryBatchItemRequest"
+    );
+    let item_start = spec
+        .find("    QueryBatchItemRequest:")
+        .expect("QueryBatchItemRequest schema present");
+    let item_end = spec[item_start..]
+        .find("    QueryBatchRequest:")
+        .expect("QueryBatchRequest follows QueryBatchItemRequest");
+    let item_block = &spec[item_start..item_start + item_end];
+    assert!(
+        item_block.contains("$ref: \"#/components/schemas/QueryRequest\""),
+        "QueryBatchItemRequest must extend QueryRequest (preserving additionalProperties: false)"
+    );
+    assert!(
+        item_block.contains("const: false"),
+        "QueryBatchItemRequest must constrain explain to const: false"
+    );
+    let io_start = spec
+        .find("    ExplainIoCounters:")
+        .expect("ExplainIoCounters schema present");
+    let io_end = spec[io_start..]
+        .find("    ExplainTimingsUs:")
+        .expect("ExplainTimingsUs follows ExplainIoCounters");
+    let io_block = &spec[io_start..io_start + io_end];
+    assert!(
+        io_block.contains("- disk_cache_hits") && io_block.contains("disk_cache_hits:"),
+        "ExplainIoCounters must require and define disk_cache_hits"
+    );
 }

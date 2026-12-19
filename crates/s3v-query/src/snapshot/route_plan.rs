@@ -540,6 +540,16 @@ fn compute_shadow_cost(
 
 /// Inspect only the already bounded, authenticated metadata associated with
 /// the caller's pinned cut. Keep the open directory for the selected reader.
+#[inline]
+fn record_plan_if_active(plan: &FilteredQueryPlan<'_>) {
+    if super::explain::is_active() {
+        let (decision, reason, estimates) = plan.to_explain_snapshot();
+        super::explain::record_plan_and_estimates(decision, reason, estimates);
+    }
+}
+
+/// Inspect only the already bounded, authenticated metadata associated with
+/// the caller's pinned cut. Keep the open directory for the selected reader.
 pub async fn plan_filtered_query<'query>(
     blobs: SnapshotReadRef<'_>,
     id: &IndexId,
@@ -559,8 +569,7 @@ pub async fn plan_filtered_query<'query>(
             chosen_without_ranking: false,
             ranking: None,
         };
-        let (decision, reason, estimates) = plan.to_explain_snapshot();
-        super::explain::record_plan_and_estimates(decision, reason, estimates);
+        record_plan_if_active(&plan);
         return Ok(plan);
     };
     let mut plan = FilteredQueryPlan {
@@ -574,8 +583,7 @@ pub async fn plan_filtered_query<'query>(
         ranking: None,
     };
     let Some(manifest) = &snapshot.manifest else {
-        let (decision, reason, estimates) = plan.to_explain_snapshot();
-        super::explain::record_plan_and_estimates(decision, reason, estimates);
+        record_plan_if_active(&plan);
         return Ok(plan);
     };
     let key = CheckpointKey::new(id.clone(), snapshot.schema.clone(), manifest.clone());
@@ -723,6 +731,7 @@ pub async fn plan_filtered_query<'query>(
         plan.chosen_without_ranking = true;
         plan.shadow_cost = compute_shadow_cost(&plan, directory.as_ref(), request.top_k);
         plan.view = Some((key, directory));
+        record_plan_if_active(&plan);
         return Ok(plan);
     }
     if request.probes > 0
@@ -754,6 +763,7 @@ pub async fn plan_filtered_query<'query>(
                 plan.chosen_without_ranking = true;
                 plan.shadow_cost = compute_shadow_cost(&plan, directory.as_ref(), request.top_k);
                 plan.view = Some((key, directory));
+                record_plan_if_active(&plan);
                 return Ok(plan);
             }
         } else if cheaper_packed(packed, pages, bytes)
@@ -768,6 +778,7 @@ pub async fn plan_filtered_query<'query>(
             plan.chosen_without_ranking = true;
             plan.shadow_cost = compute_shadow_cost(&plan, directory.as_ref(), request.top_k);
             plan.view = Some((key, directory));
+            record_plan_if_active(&plan);
             return Ok(plan);
         }
     }
@@ -794,6 +805,7 @@ pub async fn plan_filtered_query<'query>(
             plan.chosen_without_ranking = true;
             plan.shadow_cost = compute_shadow_cost(&plan, directory.as_ref(), request.top_k);
             plan.view = Some((key, directory));
+            record_plan_if_active(&plan);
             return Ok(plan);
         }
     }
@@ -866,8 +878,7 @@ pub async fn plan_filtered_query<'query>(
     }
     plan.shadow_cost = compute_shadow_cost(&plan, directory.as_ref(), request.top_k);
     plan.view = Some((key, directory.clone()));
-    let (decision, reason, estimates) = plan.to_explain_snapshot();
-    super::explain::record_plan_and_estimates(decision, reason, estimates);
+    record_plan_if_active(&plan);
     Ok(plan)
 }
 
@@ -3056,5 +3067,214 @@ mod tests {
             assert!(!plan.prefer_packed());
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn explain_records_all_early_packed_exits_and_unfiltered_route() {
+        use super::super::UnitObserver;
+        use s3v_proto::{IndexSchema, ManifestRef, Metric};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let id = IndexId {
+            tenant: "t-explain-early".into(),
+            index: "idx-explain-early".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 16,
+            metric: Metric::Euclidean,
+        };
+        let filter = Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("a"),
+        };
+        let query_vec = [0.0_f32; 16];
+        let base_snapshot = Snapshot {
+            wal_floor: 100,
+            schema: schema.clone(),
+            manifest: Some(ManifestRef {
+                format_version: 1,
+                generation: 1,
+                indexed_through: 100,
+                object: make_test_obj("manifest-early", 64),
+            }),
+            wal: Vec::new(),
+            cursor: 100,
+            slot_cut: None,
+        };
+
+        // 1. Unfiltered exit.
+        let c1 = Arc::new(super::super::QueryExplainCollector::new());
+        let cache1 = SnapshotCache::new(
+            1024 * 1024,
+            Arc::new(PlannerMockFactory {
+                view: Arc::new(PlannerMockView {
+                    packed: true,
+                    packed_pages: vec![(make_test_obj("ep-0", 1024), 2048)],
+                    matching_pages: 1,
+                    clusters: None,
+                    l0_centers: None,
+                    compact_encoding: None,
+                    scaled_flat: false,
+                    coord_loads: Arc::new(AtomicUsize::new(0)),
+                }),
+            }),
+            Arc::new(UnitObserver),
+        );
+        let exp1 = super::super::explain::scope(Arc::clone(&c1), async {
+            let _ = plan_filtered_query(
+                &PlannerNoopRead,
+                &id,
+                &base_snapshot,
+                &cache1,
+                CentroidQuery {
+                    vector: &query_vec,
+                    top_k: 5,
+                    probes: 4,
+                    filter: None,
+                },
+            )
+            .await
+            .unwrap();
+            c1.finish()
+        })
+        .await;
+        assert_eq!(exp1.plan.decision, "unfiltered_ann");
+        assert_eq!(exp1.plan.reason, "unfiltered");
+
+        // 2. Zero-page packed early exit.
+        let c2 = Arc::new(super::super::QueryExplainCollector::new());
+        let cache2 = SnapshotCache::new(
+            1024 * 1024,
+            Arc::new(PlannerMockFactory {
+                view: Arc::new(PlannerMockView {
+                    packed: true,
+                    packed_pages: vec![(make_test_obj("ep-z0", 1024), 2048)],
+                    matching_pages: 0,
+                    clusters: None,
+                    l0_centers: None,
+                    compact_encoding: None,
+                    scaled_flat: true,
+                    coord_loads: Arc::new(AtomicUsize::new(0)),
+                }),
+            }),
+            Arc::new(UnitObserver),
+        );
+        let exp2 = super::super::explain::scope(Arc::clone(&c2), async {
+            let _ = plan_filtered_query(
+                &PlannerNoopRead,
+                &id,
+                &base_snapshot,
+                &cache2,
+                CentroidQuery {
+                    vector: &query_vec,
+                    top_k: 5,
+                    probes: 4,
+                    filter: Some(&filter),
+                },
+            )
+            .await
+            .unwrap();
+            c2.finish()
+        })
+        .await;
+        assert_eq!(exp2.plan.decision, "packed_exact");
+        assert_eq!(exp2.plan.reason, "packed_zero_pages");
+        assert_eq!(exp2.estimates.packed.unwrap().pages, 0);
+
+        // 3. Hierarchical fast path (resident small packed <= 2 pages with L0 centers).
+        let c3 = Arc::new(super::super::QueryExplainCollector::new());
+        let pk_obj = make_test_obj("ep-h0", 1024);
+        let cache3 = SnapshotCache::new(
+            1024 * 1024,
+            Arc::new(PlannerMockFactory {
+                view: Arc::new(PlannerMockView {
+                    packed: true,
+                    packed_pages: vec![(pk_obj.clone(), 2048)],
+                    matching_pages: 1,
+                    clusters: None,
+                    l0_centers: Some(vec![vec![0.0; 16], vec![1.0; 16]]),
+                    compact_encoding: Some(s3v_index::Encoding::RaBitQ),
+                    scaled_flat: false,
+                    coord_loads: Arc::new(AtomicUsize::new(0)),
+                }),
+            }),
+            Arc::new(UnitObserver),
+        );
+        let key = CheckpointKey::new(
+            id.clone(),
+            schema.clone(),
+            base_snapshot.manifest.clone().unwrap(),
+        );
+        cache3.packed_pages.remember(
+            CheckpointPageKey {
+                checkpoint: Arc::new(key),
+                object: pk_obj,
+            },
+            crate::snapshot::Records::new(),
+            64,
+        );
+        let exp3 = super::super::explain::scope(Arc::clone(&c3), async {
+            let _ = plan_filtered_query(
+                &PlannerNoopRead,
+                &id,
+                &base_snapshot,
+                &cache3,
+                CentroidQuery {
+                    vector: &query_vec,
+                    top_k: 5,
+                    probes: 4,
+                    filter: Some(&filter),
+                },
+            )
+            .await
+            .unwrap();
+            c3.finish()
+        })
+        .await;
+        assert_eq!(exp3.plan.decision, "packed_exact");
+        assert_eq!(exp3.plan.reason, "packed_resident_exact");
+        assert_eq!(exp3.estimates.packed.unwrap().cold_gets, 0);
+
+        // 4. Hierarchical fast path (cold small packed <= 2 pages with L0 centers > packed.pages).
+        let c4 = Arc::new(super::super::QueryExplainCollector::new());
+        let cache4 = SnapshotCache::new(
+            1024 * 1024,
+            Arc::new(PlannerMockFactory {
+                view: Arc::new(PlannerMockView {
+                    packed: true,
+                    packed_pages: vec![(make_test_obj("ep-hc0", 1024), 2048)],
+                    matching_pages: 1,
+                    clusters: None,
+                    l0_centers: Some(vec![vec![0.0; 16], vec![1.0; 16]]),
+                    compact_encoding: Some(s3v_index::Encoding::RaBitQ),
+                    scaled_flat: false,
+                    coord_loads: Arc::new(AtomicUsize::new(0)),
+                }),
+            }),
+            Arc::new(UnitObserver),
+        );
+        let exp4 = super::super::explain::scope(Arc::clone(&c4), async {
+            let _ = plan_filtered_query(
+                &PlannerNoopRead,
+                &id,
+                &base_snapshot,
+                &cache4,
+                CentroidQuery {
+                    vector: &query_vec,
+                    top_k: 5,
+                    probes: 4,
+                    filter: Some(&filter),
+                },
+            )
+            .await
+            .unwrap();
+            c4.finish()
+        })
+        .await;
+        assert_eq!(exp4.plan.decision, "packed_exact");
+        assert_eq!(exp4.plan.reason, "packed_cheaper_than_ann");
+        assert_eq!(exp4.estimates.packed.unwrap().cold_gets, 1);
     }
 }

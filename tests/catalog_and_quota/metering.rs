@@ -95,10 +95,10 @@ fn synthetic_event(request_id: &str, op: &'static str, chunk: usize, bytes: u64)
         lexical_docs_scored: 0,
         consistency: CONSISTENCY_STRONG,
         storage_logical_bytes: None,
-        physical_gets: 0,
-        storage_bytes_read: 0,
-        cache_hits: 0,
-        reranked_rows: 0,
+        physical_gets: None,
+        storage_bytes_read: None,
+        cache_hits: None,
+        reranked_rows: None,
     }
 }
 

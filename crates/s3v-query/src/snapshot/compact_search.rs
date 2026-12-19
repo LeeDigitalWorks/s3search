@@ -1407,6 +1407,7 @@ pub(super) async fn search_centroid_pages_overlay(
             for (last, count) in counts {
                 eligible += count;
                 group_matches += count;
+                super::explain::record_scored_rows(count as u64);
                 if last {
                     if let Some(work) = work {
                         work.complete_group();
@@ -1434,10 +1435,10 @@ pub(super) async fn search_centroid_pages_overlay(
         .await?;
         let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
         let ownership_overlay = ownership.clone();
-        scores = tokio::task::spawn_blocking(move || {
+        let (updated_scores, overlay_scored) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             super::prepared_query::with_shard_key_ownership_sync(ownership_overlay, || {
-                let (_, ranked) = crate::rank_records(
+                let (overlay_scored, ranked) = crate::rank_records(
                     &schema,
                     &overlay.records,
                     &vector,
@@ -1445,11 +1446,13 @@ pub(super) async fn search_centroid_pages_overlay(
                     filter.as_deref(),
                 )?;
                 scores.merge(ranked, top_k);
-                Ok::<_, Error>(scores)
+                Ok::<_, Error>((scores, overlay_scored))
             })
         })
         .await
         .map_err(|_| Error::Dependency("centroid overlay scoring failed".into()))??;
+        scores = updated_scores;
+        super::explain::record_scored_rows(overlay_scored as u64);
     }
     if super::prepared_query::skip_matched_records() {
         let hits = scores.best.into_iter().map(|(hit, _)| hit).collect();
@@ -3434,10 +3437,12 @@ fn spawn_compact_scoring_worker(
     tokio::task::JoinHandle<()>,
 ) {
     let has_changed = !overlay_ref.changed.is_empty() || ownership.is_some();
+    let explain = super::explain::capture();
     let (reply, receive) = tokio::sync::oneshot::channel();
     let worker = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut batch_truncated = false;
+        let mut batch_scored = 0u64;
         let result = (|| {
             let CompactWaveScratch {
                 scoring,
@@ -3523,6 +3528,15 @@ fn spawn_compact_scoring_worker(
                     )? {
                         wave_nonempty.push(target.index);
                     }
+                    if explain.is_some() {
+                        let rows = target
+                            .eligible_mask
+                            .as_ref()
+                            .map(|_| target.eligible_mask_ones)
+                            .or_else(|| frame.decoded_len())
+                            .unwrap_or_else(|| frame.frame_len(ctx.vector.len()).unwrap_or(0));
+                        batch_scored = batch_scored.saturating_add(rows as u64);
+                    }
                     continue;
                 }
                 let frames = item.batch.0.frames(item_targets[0].member)?;
@@ -3565,6 +3579,15 @@ fn spawn_compact_scoring_worker(
                         )? {
                             wave_nonempty.push(target.index);
                         }
+                        if explain.is_some() {
+                            let rows = target
+                                .eligible_mask
+                                .as_ref()
+                                .map(|_| target.eligible_mask_ones)
+                                .or_else(|| frame.decoded_len())
+                                .unwrap_or_else(|| frame.frame_len(ctx.vector.len()).unwrap_or(0));
+                            batch_scored = batch_scored.saturating_add(rows as u64);
+                        }
                     }
                     if !found {
                         return Err(Error::Corrupt(
@@ -3582,6 +3605,9 @@ fn spawn_compact_scoring_worker(
         let result = workspace.complete_scoring_for_test(result, candidates_in.values.len());
         match result {
             Ok(()) => {
+                if let Some(collector) = &explain {
+                    collector.record_scored_rows(batch_scored);
+                }
                 if let Err(unsent) = reply.send(Ok((
                     candidates_in,
                     worker_scratch,
@@ -4579,13 +4605,14 @@ async fn search_compact_pages_core(
             return Ok((output, candidates_truncated, globally_pruned));
         }
         let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
-        let hits = crate::score_records(
+        let (scored, hits) = crate::score_records_with_count(
             &key.schema,
             overlay.records.iter(),
             request.vector,
             request.top_k,
             request.filter,
         )?;
+        super::explain::record_scored_rows(scored as u64);
         let output = match mode {
             RerankCollectionMode::HitsOnly => SearchOutput::HitsOnly(hits),
             RerankCollectionMode::Deferred => {
@@ -5612,13 +5639,14 @@ fn search_centroids_overlay(
             break;
         }
     }
-    let hits = crate::score_records(
+    let (scored, hits) = crate::score_records_with_count(
         schema,
         candidates.into_iter().chain(overlay),
         vector,
         top_k,
         None,
     )?;
+    super::explain::record_scored_rows(scored as u64);
     let records = hits
         .iter()
         .map(|hit| {

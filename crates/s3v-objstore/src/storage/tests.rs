@@ -5455,3 +5455,299 @@ async fn object_store_blob_descriptor_precheck_rejects_mismatched_identity_with_
     assert!(matches!(err, Error::Corrupt(_)), "got {err:?}");
     assert_eq!(backend.gets.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
+
+#[derive(Default)]
+struct RecordingPhysicalIo {
+    attempts: std::sync::atomic::AtomicU64,
+    successes: std::sync::atomic::AtomicU64,
+    failures: std::sync::atomic::AtomicU64,
+    stored_bytes: std::sync::atomic::AtomicU64,
+    disk_cache_hits: std::sync::atomic::AtomicU64,
+}
+
+impl RecordingPhysicalIo {
+    fn reset(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.attempts.store(0, SeqCst);
+        self.successes.store(0, SeqCst);
+        self.failures.store(0, SeqCst);
+        self.stored_bytes.store(0, SeqCst);
+        self.disk_cache_hits.store(0, SeqCst);
+    }
+
+    fn snapshot(&self) -> (u64, u64, u64, u64, u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (
+            self.attempts.load(SeqCst),
+            self.successes.load(SeqCst),
+            self.failures.load(SeqCst),
+            self.stored_bytes.load(SeqCst),
+            self.disk_cache_hits.load(SeqCst),
+        )
+    }
+}
+
+impl crate::PhysicalIoObserver for RecordingPhysicalIo {
+    fn begin_get(&self, _key: &str) -> u8 {
+        self.attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        1
+    }
+
+    fn add_get_bytes(&self, _tag: u8, bytes: u64) {
+        self.stored_bytes
+            .fetch_add(bytes, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn finish_get(&self, _tag: u8, succeeded: bool) {
+        if succeeded {
+            self.successes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            self.failures
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn record_disk_cache_hit(&self, _key: &str) {
+        self.disk_cache_hits
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn physical_io_observer_tracks_disk_hit_admission_rejection_range_and_stored_bytes() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let backend = Arc::new(CountingRemoteStore {
+        inner: InMemory::new(),
+        gets: AtomicUsize::new(0),
+    });
+    let root = tempfile::tempdir().unwrap();
+    let store = ObjectStoreBlob::with_limits(backend.clone(), 4, Duration::from_secs(5))
+        .unwrap()
+        .with_encryption(Arc::new(ChunkedTestCipher))
+        .with_checkpoint_disk_cache_limits(
+            root.path(),
+            CheckpointDiskCacheLimits {
+                capacity_bytes: 8 * 1024 * 1024,
+                minimum_available_bytes: 0,
+            },
+        )
+        .unwrap();
+    let key = "v1/tenants/synthetic/indexes/index/checkpoints/phys-io-1mib";
+    let plaintext = Bytes::from(
+        (0..1024 * 1024)
+            .map(|i| ((i * 17 + 3) & 0xff) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let reference = store.put(key, plaintext.clone()).await.unwrap();
+    let rec = Arc::new(RecordingPhysicalIo::default());
+
+    // 1. Cold encrypted sparse range read attributes actual stored ciphertext bytes (> plaintext length).
+    backend.gets.store(0, SeqCst);
+    let slices = crate::with_physical_io_observer(
+        rec.clone(),
+        store.get_plaintext_ranges(&reference, &[0..16, 1024..1040]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(slices[0].len(), 16);
+    assert_eq!(slices[1].len(), 16);
+    let (attempts, successes, failures, stored_bytes, disk_hits) = rec.snapshot();
+    assert_eq!(attempts, backend.gets.load(SeqCst) as u64);
+    assert!(attempts >= 1, "cold range read must record backend GETs");
+    assert_eq!(successes, attempts);
+    assert_eq!(failures, 0);
+    assert_eq!(disk_hits, 0);
+    // Requested plaintext was only 32 bytes; encrypted chunk framing transfers strictly more.
+    assert!(
+        stored_bytes > 32,
+        "expected encrypted stored_bytes > 32, got {stored_bytes}"
+    );
+
+    // 2. Cold whole-object read warms disk cache and records exact reference.bytes.
+    rec.reset();
+    backend.gets.store(0, SeqCst);
+    assert_eq!(
+        crate::with_physical_io_observer(rec.clone(), store.get(&reference))
+            .await
+            .unwrap(),
+        plaintext
+    );
+    store.checkpoint_disk_cache_idle().await;
+    assert_eq!(
+        rec.snapshot(),
+        (1, 1, 0, reference.bytes, 0),
+        "cold whole-object read must record 1 GET and exact stored object bytes"
+    );
+
+    // 3. Verified disk-cache hit reports 0 backend GETs, 0 stored bytes, 1 disk_cache_hit.
+    rec.reset();
+    backend.gets.store(0, SeqCst);
+    let cached_slices = crate::with_physical_io_observer(
+        rec.clone(),
+        store.get_plaintext_ranges(&reference, std::slice::from_ref(&(0..16))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cached_slices[0], &plaintext[0..16]);
+    assert_eq!(backend.gets.load(SeqCst), 0);
+    assert_eq!(rec.snapshot(), (0, 0, 0, 0, 1));
+
+    // 4. Admission rejection reports 0 backend GETs, 0 failures, 0 stored bytes.
+    rec.reset();
+    backend.gets.store(0, SeqCst);
+    let _held = store
+        .admission
+        .acquire_many(store.admission.available_permits() as u32)
+        .await
+        .unwrap();
+    let err = crate::with_physical_io_observer(
+        rec.clone(),
+        store.get_plaintext_ranges(&reference, std::slice::from_ref(&(0..16))),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::Capacity(_)), "got {err:?}");
+    assert_eq!(backend.gets.load(SeqCst), 0);
+    assert_eq!(rec.snapshot(), (0, 0, 0, 0, 0));
+}
+
+#[tokio::test]
+async fn physical_io_observer_counts_both_hedged_backend_gets() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    struct StallingFirstGetStore {
+        inner: InMemory,
+        armed: std::sync::atomic::AtomicBool,
+        calls: AtomicUsize,
+        release_first: Arc<tokio::sync::Notify>,
+    }
+
+    impl std::fmt::Display for StallingFirstGetStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "StallingFirstGetStore")
+        }
+    }
+
+    impl std::fmt::Debug for StallingFirstGetStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("StallingFirstGetStore").finish()
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for StallingFirstGetStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: object_store::PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if self.armed.load(SeqCst) {
+                let call = self.calls.fetch_add(1, SeqCst);
+                if call == 0 {
+                    self.release_first.notified().await;
+                }
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list_with_offset(prefix, offset)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::RenameOptions,
+        ) -> object_store::Result<()> {
+            self.inner.rename_opts(from, to, options).await
+        }
+    }
+
+    let backend = Arc::new(StallingFirstGetStore {
+        inner: InMemory::new(),
+        armed: std::sync::atomic::AtomicBool::new(false),
+        calls: AtomicUsize::new(0),
+        release_first: Arc::new(tokio::sync::Notify::new()),
+    });
+    let store = ObjectStoreBlob::with_limits(backend.clone(), 4, Duration::from_secs(5))
+        .unwrap()
+        .with_immutable_get_hedge(Some(Duration::from_millis(20)));
+    let payload = Bytes::from_static(b"hedged-read-payload");
+    let reference = store
+        .put(
+            "v1/tenants/synthetic/indexes/index/wal/hedge-test",
+            payload.clone(),
+        )
+        .await
+        .unwrap();
+    backend.armed.store(true, SeqCst);
+    let rec = Arc::new(RecordingPhysicalIo::default());
+    let got = crate::with_physical_io_observer(
+        rec.clone(),
+        crate::with_io_owner(IoOwner::HotQuery, store.get(&reference)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got, payload);
+    assert_eq!(backend.calls.load(SeqCst), 2);
+    assert_eq!(
+        rec.snapshot(),
+        (2, 1, 1, reference.bytes, 0),
+        "hedged read must count 2 backend GET attempts, 1 winner success, 1 cancelled loser"
+    );
+}

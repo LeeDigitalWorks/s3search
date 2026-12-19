@@ -45,6 +45,26 @@ impl IoFamily {
             _ => Self::Other,
         }
     }
+
+    #[inline]
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::Wal => 0,
+            Self::Posting => 1,
+            Self::Checkpoint => 2,
+            Self::Other => 3,
+        }
+    }
+
+    #[inline]
+    pub const fn from_tag(tag: u8) -> Self {
+        match tag {
+            0 => Self::Wal,
+            1 => Self::Posting,
+            2 => Self::Checkpoint,
+            _ => Self::Other,
+        }
+    }
 }
 
 /// Shared non-atomic I/O counters reused by both `read_trace` and `query_explain`.
@@ -144,6 +164,8 @@ pub struct ExplainIoCounters {
     pub failed_gets: u64,
     pub stored_bytes_read: u64,
     pub returned_bytes: u64,
+    #[serde(default)]
+    pub disk_cache_hits: u64,
     pub by_family: ExplainIoFamilyBreakdown,
 }
 
@@ -180,12 +202,18 @@ impl AtomicFamilyCounters {
         self.attempts.fetch_add(1, Relaxed);
     }
 
-    fn finish(&self, bytes: Option<(u64, u64)>) {
-        if let Some((stored, returned)) = bytes {
+    fn add_stored_bytes(&self, bytes: u64) {
+        self.stored_bytes.fetch_add(bytes, Relaxed);
+    }
+
+    fn finish_attempt(&self, succeeded: bool) {
+        if succeeded {
             self.successes.fetch_add(1, Relaxed);
-            self.stored_bytes.fetch_add(stored, Relaxed);
-            self.returned_bytes.fetch_add(returned, Relaxed);
         }
+    }
+
+    fn add_returned_bytes(&self, bytes: u64) {
+        self.returned_bytes.fetch_add(bytes, Relaxed);
     }
 
     fn snapshot(&self) -> IoFamilyCounters {
@@ -198,12 +226,15 @@ impl AtomicFamilyCounters {
     }
 }
 
+struct ShardPlanRecord {
+    plan: ExplainShardPlan,
+    estimates: ExplainEstimates,
+}
+
 #[derive(Default)]
 struct ExplainMeta {
-    decision: Option<&'static str>,
-    reason: Option<&'static str>,
-    estimates: ExplainEstimates,
-    shard_decisions: Vec<ExplainShardPlan>,
+    top_level_override: Option<(&'static str, &'static str, ExplainEstimates)>,
+    shard_records: Vec<ShardPlanRecord>,
 }
 
 /// Request-scoped accumulator installed only when `options.explain == true`.
@@ -224,6 +255,7 @@ pub struct QueryExplainCollector {
     hit_compact_candidates: AtomicU64,
     hit_compact_rerank_pages: AtomicU64,
     hit_replay_cache: AtomicU64,
+    disk_cache_hits: AtomicU64,
     io_wal: AtomicFamilyCounters,
     io_posting: AtomicFamilyCounters,
     io_checkpoint: AtomicFamilyCounters,
@@ -262,6 +294,7 @@ impl QueryExplainCollector {
             hit_compact_candidates: AtomicU64::new(0),
             hit_compact_rerank_pages: AtomicU64::new(0),
             hit_replay_cache: AtomicU64::new(0),
+            disk_cache_hits: AtomicU64::new(0),
             io_wal: AtomicFamilyCounters::default(),
             io_posting: AtomicFamilyCounters::default(),
             io_checkpoint: AtomicFamilyCounters::default(),
@@ -289,8 +322,30 @@ impl QueryExplainCollector {
         self.family(family).begin();
     }
 
-    pub fn record_io_result(&self, family: IoFamily, bytes: Option<(u64, u64)>) {
-        self.family(family).finish(bytes);
+    pub fn record_io_stored_bytes(&self, family: IoFamily, bytes: u64) {
+        if bytes > 0 {
+            self.family(family).add_stored_bytes(bytes);
+        }
+    }
+
+    pub fn record_io_finish(&self, family: IoFamily, succeeded: bool) {
+        self.family(family).finish_attempt(succeeded);
+    }
+
+    pub fn record_returned_bytes(&self, family: IoFamily, bytes: u64) {
+        if bytes > 0 {
+            self.family(family).add_returned_bytes(bytes);
+        }
+    }
+
+    pub fn record_disk_cache_hit(&self) {
+        self.disk_cache_hits.fetch_add(1, Relaxed);
+    }
+
+    pub fn record_scored_rows(&self, n: u64) {
+        if n > 0 {
+            self.scored_rows.fetch_add(n, Relaxed);
+        }
     }
 
     pub fn finish(&self) -> QueryExplain {
@@ -321,18 +376,41 @@ impl QueryExplainCollector {
             .saturating_add(other.returned_bytes);
 
         let mut meta = self.meta.lock().expect("explain meta lock");
-        let mut shard_decisions = std::mem::take(&mut meta.shard_decisions);
-        shard_decisions.sort_by_key(|entry| (entry.routed_round, entry.shard_index));
-        let decision = meta
-            .decision
-            .unwrap_or_else(|| QueryRouteDecision::FallbackSafe.as_str())
-            .to_owned();
-        let reason = meta
-            .reason
-            .unwrap_or_else(|| QueryRouteChoiceReason::MissingStatsFallback.as_str())
-            .to_owned();
-        let estimates = meta.estimates.clone();
+        let mut shard_records = std::mem::take(&mut meta.shard_records);
+        shard_records.sort_by(|a, b| {
+            (
+                a.plan.routed_round,
+                a.plan.shard_index,
+                a.plan.decision.as_str(),
+                a.plan.reason.as_str(),
+            )
+                .cmp(&(
+                    b.plan.routed_round,
+                    b.plan.shard_index,
+                    b.plan.decision.as_str(),
+                    b.plan.reason.as_str(),
+                ))
+        });
+        let (decision, reason, estimates) =
+            if let Some((d, r, est)) = meta.top_level_override.take() {
+                (d.to_owned(), r.to_owned(), est)
+            } else if let Some(primary) = shard_records.first() {
+                (
+                    primary.plan.decision.clone(),
+                    primary.plan.reason.clone(),
+                    primary.estimates.clone(),
+                )
+            } else {
+                (
+                    QueryRouteDecision::FallbackSafe.as_str().to_owned(),
+                    QueryRouteChoiceReason::MissingStatsFallback
+                        .as_str()
+                        .to_owned(),
+                    ExplainEstimates::default(),
+                )
+            };
         drop(meta);
+        let shard_decisions = shard_records.into_iter().map(|entry| entry.plan).collect();
 
         QueryExplain {
             schema_version: EXPLAIN_SCHEMA_VERSION,
@@ -364,6 +442,7 @@ impl QueryExplainCollector {
                     failed_gets: physical_gets.saturating_sub(successes),
                     stored_bytes_read,
                     returned_bytes,
+                    disk_cache_hits: self.disk_cache_hits.load(Relaxed),
                     by_family: ExplainIoFamilyBreakdown {
                         wal,
                         posting,
@@ -426,13 +505,10 @@ pub fn start_timer() -> Option<Instant> {
 }
 
 #[inline]
-pub fn record_io_attempt(family: IoFamily) {
-    let _ = ACTIVE_EXPLAIN.try_with(|c| c.record_io_attempt(family));
-}
-
-#[inline]
-pub fn record_io_result(family: IoFamily, bytes: Option<(u64, u64)>) {
-    let _ = ACTIVE_EXPLAIN.try_with(|c| c.record_io_result(family, bytes));
+pub fn record_returned_bytes(family: IoFamily, bytes: u64) {
+    if bytes > 0 {
+        let _ = ACTIVE_EXPLAIN.try_with(|c| c.record_returned_bytes(family, bytes));
+    }
 }
 
 pub fn record_plan_and_estimates(
@@ -445,29 +521,17 @@ pub fn record_plan_and_estimates(
         let decision_str = decision.as_str();
         let reason_str = reason.as_str();
         if let Ok(ctx) = ACTIVE_SHARD_CTX.try_with(|ctx| *ctx) {
-            meta.shard_decisions.push(ExplainShardPlan {
-                shard_index: ctx.shard_index,
-                decision: decision_str.to_owned(),
-                reason: reason_str.to_owned(),
-                routed_round: ctx.routed_round,
+            meta.shard_records.push(ShardPlanRecord {
+                plan: ExplainShardPlan {
+                    shard_index: ctx.shard_index,
+                    decision: decision_str.to_owned(),
+                    reason: reason_str.to_owned(),
+                    routed_round: ctx.routed_round,
+                },
+                estimates,
             });
-            if meta.decision.is_none() {
-                meta.decision = Some(decision_str);
-                meta.reason = Some(reason_str);
-            }
-            if meta.estimates.packed.is_none() && estimates.packed.is_some() {
-                meta.estimates.packed = estimates.packed;
-            }
-            if meta.estimates.ann.is_none() && estimates.ann.is_some() {
-                meta.estimates.ann = estimates.ann;
-            }
-            if meta.estimates.shadow_cost.is_none() && estimates.shadow_cost.is_some() {
-                meta.estimates.shadow_cost = estimates.shadow_cost;
-            }
         } else {
-            meta.decision = Some(decision_str);
-            meta.reason = Some(reason_str);
-            meta.estimates = estimates;
+            meta.top_level_override = Some((decision_str, reason_str, estimates));
         }
     });
 }
@@ -475,9 +539,26 @@ pub fn record_plan_and_estimates(
 pub fn record_route_default(decision: QueryRouteDecision, reason: QueryRouteChoiceReason) {
     let _ = ACTIVE_EXPLAIN.try_with(|c| {
         let mut meta = c.meta.lock().expect("explain meta lock");
-        if meta.decision.is_none() {
-            meta.decision = Some(decision.as_str());
-            meta.reason = Some(reason.as_str());
+        let decision_str = decision.as_str();
+        let reason_str = reason.as_str();
+        if let Ok(ctx) = ACTIVE_SHARD_CTX.try_with(|ctx| *ctx) {
+            let exists = meta.shard_records.iter().any(|entry| {
+                entry.plan.routed_round == ctx.routed_round
+                    && entry.plan.shard_index == ctx.shard_index
+            });
+            if !exists {
+                meta.shard_records.push(ShardPlanRecord {
+                    plan: ExplainShardPlan {
+                        shard_index: ctx.shard_index,
+                        decision: decision_str.to_owned(),
+                        reason: reason_str.to_owned(),
+                        routed_round: ctx.routed_round,
+                    },
+                    estimates: ExplainEstimates::default(),
+                });
+            }
+        } else if meta.top_level_override.is_none() {
+            meta.top_level_override = Some((decision_str, reason_str, ExplainEstimates::default()));
         }
     });
 }
@@ -617,8 +698,7 @@ mod tests {
         assert!(capture().is_none());
         assert!(start_timer().is_none());
         // All recording calls are safe no-ops when disabled.
-        record_io_attempt(IoFamily::Wal);
-        record_io_result(IoFamily::Wal, Some((100, 100)));
+        record_returned_bytes(IoFamily::Wal, 100);
         record_wal_cache_hit(1);
         record_scored_rows(5);
         record_reranked_rows(2);
@@ -630,10 +710,12 @@ mod tests {
         let b = Arc::new(QueryExplainCollector::new());
         let (ea, eb) = tokio::join!(
             scope(Arc::clone(&a), async {
-                record_io_attempt(IoFamily::Posting);
-                record_io_result(IoFamily::Posting, Some((200, 400)));
-                record_io_attempt(IoFamily::Wal);
-                record_io_result(IoFamily::Wal, None);
+                a.record_io_attempt(IoFamily::Posting);
+                a.record_io_stored_bytes(IoFamily::Posting, 200);
+                a.record_io_finish(IoFamily::Posting, true);
+                record_returned_bytes(IoFamily::Posting, 400);
+                a.record_io_attempt(IoFamily::Wal);
+                a.record_io_finish(IoFamily::Wal, false);
                 record_scored_rows(120);
                 record_reranked_rows(12);
                 record_wave_quorum_gap_us(50);
@@ -662,6 +744,7 @@ mod tests {
                 a.finish()
             }),
             scope(Arc::clone(&b), async {
+                b.record_disk_cache_hit();
                 record_wal_cache_hit(3);
                 record_compact_candidate_cache_hit();
                 record_compact_rerank_cache_hit();
@@ -680,12 +763,14 @@ mod tests {
         assert_eq!(ea.observed.io.failed_gets, 1);
         assert_eq!(ea.observed.io.stored_bytes_read, 200);
         assert_eq!(ea.observed.io.returned_bytes, 400);
+        assert_eq!(ea.observed.io.disk_cache_hits, 0);
         assert_eq!(ea.observed.cache_hits.total(), 0);
         assert_eq!(ea.observed.scored_rows, 120);
         assert_eq!(ea.observed.reranked_rows, 12);
         assert_eq!(ea.observed.timings_us.wave_quorum_gap_max, 125);
 
         assert_eq!(eb.observed.io.physical_gets, 0);
+        assert_eq!(eb.observed.io.disk_cache_hits, 1);
         assert_eq!(eb.observed.cache_hits.wal, 3);
         assert_eq!(eb.observed.cache_hits.compact_candidates, 1);
         assert_eq!(eb.observed.cache_hits.compact_rerank_pages, 1);
@@ -693,5 +778,92 @@ mod tests {
         assert_eq!(eb.observed.cache_hits.replay_cache, 1);
         assert_eq!(eb.observed.cache_hits.total(), 7);
         assert!(eb.estimates.ann.is_none());
+    }
+
+    #[tokio::test]
+    async fn sharded_plan_aggregation_is_deterministic_and_keeps_estimates_coherent() {
+        let estimate = |pages: usize, bytes: u64| QueryRouteEstimate {
+            eligible_rows_upper_bound: pages as u64 * 10,
+            pages,
+            bytes,
+            object_gets: pages,
+            object_bytes: bytes,
+            resident_pages: 0,
+            cold_gets: pages,
+            estimated_score_work: pages as u64 * 100,
+        };
+        let run = |order: [(
+            usize,
+            usize,
+            QueryRouteDecision,
+            QueryRouteChoiceReason,
+            ExplainEstimates,
+        ); 3]| {
+            let collector = Arc::new(QueryExplainCollector::new());
+            async move {
+                scope(Arc::clone(&collector), async {
+                    for (shard_index, routed_round, decision, reason, estimates) in order {
+                        scope_shard(shard_index, routed_round, async {
+                            record_plan_and_estimates(decision, reason, estimates);
+                        })
+                        .await;
+                    }
+                    collector.finish()
+                })
+                .await
+            }
+        };
+
+        let s0 = (
+            0,
+            0,
+            QueryRouteDecision::PackedExact,
+            QueryRouteChoiceReason::PackedZeroPages,
+            ExplainEstimates {
+                packed: Some(estimate(0, 0)),
+                ann: None,
+                shadow_cost: None,
+            },
+        );
+        let s2 = (
+            2,
+            0,
+            QueryRouteDecision::FilteredAnn,
+            QueryRouteChoiceReason::AnnResidentOrCheaper,
+            ExplainEstimates {
+                packed: None,
+                ann: Some(estimate(5, 500)),
+                shadow_cost: None,
+            },
+        );
+        let s1_r1 = (
+            1,
+            1,
+            QueryRouteDecision::FilteredAnn,
+            QueryRouteChoiceReason::AnnResidentOrCheaper,
+            ExplainEstimates {
+                packed: Some(estimate(9, 900)),
+                ann: Some(estimate(3, 300)),
+                shadow_cost: None,
+            },
+        );
+
+        let forward = run([s0.clone(), s2.clone(), s1_r1.clone()]).await;
+        let reversed = run([s1_r1, s2, s0]).await;
+
+        assert_eq!(forward.plan, reversed.plan);
+        assert_eq!(forward.estimates, reversed.estimates);
+        assert_eq!(forward.plan.decision, "packed_exact");
+        assert_eq!(forward.plan.reason, "packed_zero_pages");
+        // Must NOT borrow ann estimate from shard 2 or shard 1 round 1.
+        assert_eq!(forward.estimates.packed, Some(estimate(0, 0)));
+        assert!(forward.estimates.ann.is_none());
+        let ordinals: Vec<_> = forward
+            .plan
+            .shard_decisions
+            .iter()
+            .map(|d| (d.routed_round, d.shard_index))
+            .collect();
+        assert_eq!(ordinals, vec![(0, 0), (0, 2), (1, 1)]);
     }
 }

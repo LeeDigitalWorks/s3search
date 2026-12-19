@@ -99,8 +99,7 @@ impl FamilyReads {
 
 pub(crate) struct ObjectRead {
     family: s3v_query::snapshot::IoFamily,
-    start: Option<Instant>,
-    explain_active: bool,
+    start: Instant,
     bytes: Option<(u64, u64)>,
 }
 impl ObjectRead {
@@ -110,50 +109,34 @@ impl ObjectRead {
 }
 impl Drop for ObjectRead {
     fn drop(&mut self) {
-        if self.explain_active {
-            s3v_query::snapshot::explain::record_io_result(self.family, self.bytes);
-        }
-        if let Some(start) = self.start {
-            let now = Instant::now();
-            let _ = TRACE.try_with(|scope| {
-                scope
-                    .trace
-                    .borrow_mut()
-                    .read_families
-                    .get_mut(self.family)
-                    .finish(start, now, self.bytes);
-            });
-        }
-    }
-}
-pub(crate) fn start_object_read(key: &str) -> Option<ObjectRead> {
-    let trace_active = active();
-    let explain_active = s3v_query::snapshot::explain::is_active();
-    if !trace_active && !explain_active {
-        return None;
-    }
-    let family = s3v_query::snapshot::IoFamily::from_label(object_family(key));
-    if explain_active {
-        s3v_query::snapshot::explain::record_io_attempt(family);
-    }
-    let start = if trace_active {
         let now = Instant::now();
         let _ = TRACE.try_with(|scope| {
             scope
                 .trace
                 .borrow_mut()
                 .read_families
-                .get_mut(family)
-                .begin(now);
+                .get_mut(self.family)
+                .finish(self.start, now, self.bytes);
         });
-        Some(now)
-    } else {
-        None
-    };
+    }
+}
+pub(crate) fn start_object_read(key: &str) -> Option<ObjectRead> {
+    if !active() {
+        return None;
+    }
+    let family = s3v_query::snapshot::IoFamily::from_label(object_family(key));
+    let start = Instant::now();
+    let _ = TRACE.try_with(|scope| {
+        scope
+            .trace
+            .borrow_mut()
+            .read_families
+            .get_mut(family)
+            .begin(start);
+    });
     Some(ObjectRead {
         family,
         start,
-        explain_active,
         bytes: None,
     })
 }

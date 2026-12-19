@@ -607,15 +607,29 @@ pub fn score_records<'a>(
     top_k: usize,
     filter: Option<&s3v_filter::Filter>,
 ) -> Result<Vec<SearchHit>> {
-    Ok(rank_records(schema, records, vector, top_k, filter)?
-        .1
+    Ok(score_records_with_count(schema, records, vector, top_k, filter)?.1)
+}
+
+/// Like [`score_records`], also returning the exact count of eligible rows scored
+/// before `top_k` truncation.
+#[doc(hidden)]
+pub fn score_records_with_count<'a>(
+    schema: &IndexSchema,
+    records: impl IntoIterator<Item = (&'a String, &'a VersionedDocument)>,
+    vector: &[f32],
+    top_k: usize,
+    filter: Option<&s3v_filter::Filter>,
+) -> Result<(usize, Vec<SearchHit>)> {
+    let (eligible, ranked) = rank_records(schema, records, vector, top_k, filter)?;
+    let hits = ranked
         .into_iter()
         .map(|(record, distance)| SearchHit {
             key: record.document.key.clone(),
             distance,
             sequence: record.sequence,
         })
-        .collect())
+        .collect();
+    Ok((eligible, hits))
 }
 
 #[inline]

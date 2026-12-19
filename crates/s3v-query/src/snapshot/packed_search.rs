@@ -212,22 +212,24 @@ pub async fn search_packed_snapshot_planned(
         )
         .await?;
         let superseded = (ordinal != page_count).then(|| changed.clone());
-        let (page_hits, page_matches) = tokio::task::spawn_blocking(move || {
+        let (page_scored, page_hits, page_matches) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _filtered_page = filtered_page;
             let live = records
                 .iter()
                 .filter(|(key, _)| superseded.as_ref().is_none_or(|keys| !keys.contains(*key)));
-            let page_hits = crate::score_records(&schema, live, &vector, top_k, filter.as_deref())?;
+            let (page_scored, page_hits) =
+                crate::score_records_with_count(&schema, live, &vector, top_k, filter.as_deref())?;
             let page_matches = page_hits
                 .iter()
                 .filter_map(|hit| records.get_key_value(&hit.key))
                 .map(|(key, record)| (key.clone(), record.clone()))
                 .collect::<Records>();
-            Ok::<_, Error>((page_hits, page_matches))
+            Ok::<_, Error>((page_scored, page_hits, page_matches))
         })
         .await
         .map_err(|_| Error::Dependency("packed query worker failed".into()))??;
+        super::explain::record_scored_rows(page_scored as u64);
         hits.extend(page_hits);
         hits.sort_unstable_by(|a, b| {
             a.distance

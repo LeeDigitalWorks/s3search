@@ -7,7 +7,7 @@ use super::{
     checked_path, checksum, ciphertext_cache, current_io_owner, current_snapshot_pending_wait,
     decode_envelope, deletion_path, dependency, encode_envelope, encryption_context,
     hedge::{HedgeOutcome, SLOWDOWN_COOLDOWN, is_slowdown_error},
-    validate_orphan_key, with_active_io_context,
+    physical_io, validate_orphan_key, with_active_io_context,
 };
 use crate::provider_timing::{ProviderCall, ProviderTimer, immutable_write_lock};
 use async_trait::async_trait;
@@ -54,6 +54,39 @@ impl std::fmt::Display for CountingReadStore {
     }
 }
 
+struct TrackedByteStream {
+    inner: BoxStream<'static, object_store::Result<Bytes>>,
+    bytes_read: Arc<AtomicU64>,
+    io_guard: physical_io::BackendGetGuard,
+}
+
+impl futures::Stream for TrackedByteStream {
+    type Item = object_store::Result<Bytes>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        match self.inner.poll_next_unpin(cx) {
+            std::task::Poll::Ready(Some(Ok(bytes))) => {
+                let len = bytes.len() as u64;
+                self.bytes_read.fetch_add(len, Ordering::Relaxed);
+                self.io_guard.add_bytes(len);
+                std::task::Poll::Ready(Some(Ok(bytes)))
+            }
+            std::task::Poll::Ready(Some(Err(err))) => {
+                self.io_guard.finish(false);
+                std::task::Poll::Ready(Some(Err(err)))
+            }
+            std::task::Poll::Ready(None) => {
+                self.io_guard.finish(true);
+                std::task::Poll::Ready(None)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
 #[async_trait]
 impl ObjectStore for CountingReadStore {
     async fn put_opts(
@@ -79,26 +112,35 @@ impl ObjectStore for CountingReadStore {
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
         let is_head = options.head;
-        let mut res = self.inner.get_opts(location, options).await?;
+        let mut io_guard = if is_head {
+            physical_io::BackendGetGuard::inactive()
+        } else {
+            physical_io::begin_get(location.as_ref())
+        };
+        let mut res = match self.inner.get_opts(location, options).await {
+            Ok(res) => res,
+            Err(err) => {
+                io_guard.finish(false);
+                return Err(err);
+            }
+        };
         if !is_head {
             match res.payload {
                 GetResultPayload::Stream(body) => {
-                    let bytes_read = Arc::clone(&self.bytes_read);
                     res.payload = GetResultPayload::Stream(
-                        body.map(move |chunk| {
-                            if let Ok(bytes) = &chunk {
-                                bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                            }
-                            chunk
-                        })
+                        TrackedByteStream {
+                            inner: body,
+                            bytes_read: Arc::clone(&self.bytes_read),
+                            io_guard,
+                        }
                         .boxed(),
                     );
                 }
                 GetResultPayload::File(_, _) => {
-                    self.bytes_read.fetch_add(
-                        res.range.end.saturating_sub(res.range.start),
-                        Ordering::Relaxed,
-                    );
+                    let len = res.range.end.saturating_sub(res.range.start);
+                    self.bytes_read.fetch_add(len, Ordering::Relaxed);
+                    io_guard.add_bytes(len);
+                    io_guard.finish(true);
                 }
             }
         }
@@ -110,6 +152,17 @@ impl ObjectStore for CountingReadStore {
         location: &Path,
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        if physical_io::is_physical_io_observer_active() {
+            return object_store::coalesce_ranges(
+                ranges,
+                |range| self.get_range(location, range),
+                object_store::OBJECT_STORE_COALESCE_DEFAULT,
+            )
+            .await;
+        }
         let chunks = self.inner.get_ranges(location, ranges).await?;
         let total: u64 = chunks.iter().map(|chunk| chunk.len() as u64).sum();
         self.bytes_read.fetch_add(total, Ordering::Relaxed);
@@ -570,10 +623,15 @@ impl ObjectStoreBlob {
         path: &Path,
     ) -> Result<Option<Bytes>> {
         let mut timer = ProviderTimer::at(ProviderCall::ImmutableRead, path.as_ref());
+        let mut io_guard = physical_io::begin_get(path.as_ref());
         let response = match backend.get(path).await {
             Ok(response) => response,
-            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(object_store::Error::NotFound { .. }) => {
+                io_guard.finish(true);
+                return Ok(None);
+            }
             Err(error) => {
+                io_guard.finish(false);
                 if is_slowdown_error(&error) {
                     self.hedge_policy.trigger_slowdown(SLOWDOWN_COOLDOWN);
                 }
@@ -581,24 +639,30 @@ impl ObjectStoreBlob {
             }
         };
         if response.meta.size > MAX_OBJECT_BYTES as u64 {
+            io_guard.finish(false);
             return Err(Error::Corrupt("object exceeds format size limit".into()));
         }
         let mut output = Vec::with_capacity(response.meta.size as usize);
         let mut stream = response.into_stream();
         while let Some(chunk) = stream.try_next().await.map_err(|error| {
+            io_guard.finish(false);
             if is_slowdown_error(&error) {
                 self.hedge_policy.trigger_slowdown(SLOWDOWN_COOLDOWN);
             }
             dependency(error)
         })? {
-            ProviderTimer::add_bytes(&mut timer, chunk.len());
-            if chunk.len() > MAX_OBJECT_BYTES.saturating_sub(output.len()) {
+            let chunk_len = chunk.len();
+            ProviderTimer::add_bytes(&mut timer, chunk_len);
+            io_guard.add_bytes(chunk_len as u64);
+            if chunk_len > MAX_OBJECT_BYTES.saturating_sub(output.len()) {
+                io_guard.finish(false);
                 return Err(Error::Corrupt(
                     "object stream exceeds format size limit".into(),
                 ));
             }
             output.extend_from_slice(&chunk);
         }
+        io_guard.finish(true);
         drop(timer);
         let bytes = Bytes::from(output);
         if let Some(observer) = &self.read_observer {
@@ -750,6 +814,7 @@ impl ObjectStoreBlob {
                     resident_id,
                 } => {
                     self.promote_verified_resident(disk, reference, resident_id, &encoded);
+                    physical_io::record_disk_cache_hit(&reference.key);
                     if let Some(metrics) = &self.metrics {
                         metrics.observe_checkpoint_storage_read("disk", reference.bytes);
                     }
@@ -1363,6 +1428,7 @@ impl ObjectStoreBlob {
                                         "decrypted range count mismatch".into(),
                                     ));
                                 }
+                                physical_io::record_disk_cache_hit(&reference.key);
                                 if let Some(metrics) = &self.metrics {
                                     metrics.observe_checkpoint_storage_read(
                                         "disk",
@@ -1468,6 +1534,7 @@ impl ObjectStoreBlob {
                         if let Some(desc) = descriptor {
                             self.validate_whole_object_descriptor(reference, desc, &encoded)?;
                         }
+                        physical_io::record_disk_cache_hit(&reference.key);
                         if let Some(metrics) = &self.metrics {
                             metrics.observe_checkpoint_storage_read("disk", reference.bytes);
                         }

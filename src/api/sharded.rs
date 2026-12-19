@@ -2909,6 +2909,37 @@ async fn probe_vector_snapshots(
     .await
 }
 
+tokio::task_local! {
+    static EXPLAIN_SHARD_ORDINALS: Arc<std::collections::HashMap<IndexId, usize>>;
+}
+
+fn with_explain_shard_ordinals<'a, F>(
+    shards: &[IndexId],
+    fut: F,
+) -> futures::future::Either<F, std::pin::Pin<Box<dyn Future<Output = F::Output> + Send + 'a>>>
+where
+    F: Future + Send + 'a,
+{
+    if !s3v_query::snapshot::explain::is_active() {
+        return futures::future::Either::Left(fut);
+    }
+    let map: std::collections::HashMap<IndexId, usize> = shards
+        .iter()
+        .enumerate()
+        .map(|(idx, id)| (id.clone(), idx))
+        .collect();
+    futures::future::Either::Right(Box::pin(EXPLAIN_SHARD_ORDINALS.scope(Arc::new(map), fut)))
+}
+
+#[inline]
+fn explain_shard_ordinal(shard_id: &IndexId, fallback_slot: usize) -> usize {
+    EXPLAIN_SHARD_ORDINALS
+        .try_with(|map| map.get(shard_id).copied())
+        .ok()
+        .flatten()
+        .unwrap_or(fallback_slot)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn probe_vector_snapshots_with_owner(
     engine: &Engine,
@@ -2946,9 +2977,16 @@ async fn probe_vector_snapshots_with_owner(
     if target_len == 0 {
         return Ok(VectorProbeOutcome::default());
     }
-    let explain_probe_started = s3v_query::snapshot::explain::start_timer();
-    let explain_round = s3v_query::snapshot::explain::current_expansion_round();
-    s3v_query::snapshot::explain::add_probed_shards(target_len);
+    let explain_active = s3v_query::snapshot::explain::is_active();
+    let explain_probe_started = explain_active.then(std::time::Instant::now);
+    let explain_round = if explain_active {
+        s3v_query::snapshot::explain::current_expansion_round()
+    } else {
+        0
+    };
+    if explain_active {
+        s3v_query::snapshot::explain::add_probed_shards(target_len);
+    }
     let hedge_policy = active_hedge_policy(engine, consistency);
     let fanout = shard_cpu_fanout(engine);
     let base_deferred_len = deferred_contexts.len();
@@ -2979,28 +3017,34 @@ async fn probe_vector_snapshots_with_owner(
             base_deferred_len,
             |slot, (shard_id, cut), coordinator| {
                 let owner = owner_map.and_then(|m| m.ownership_for_shard(&shard_id));
-                s3v_query::snapshot::explain::scope_shard(
-                    base_deferred_len.saturating_add(slot),
-                    explain_round,
-                    s3v_query::snapshot::with_shard_key_ownership(
-                        owner,
-                        run_snapshot_shard_with_optional_hedge(
-                            engine,
-                            shard_id,
-                            cut,
-                            vector,
-                            top_k,
-                            filter,
-                            deadline,
-                            Some(per_shard_gather),
-                            Some((slot, coordinator)),
-                            Some((plan_ref, filtered)),
-                            hedge_ref,
-                            budget_ref,
-                        ),
+                let shard_index = if explain_active {
+                    explain_shard_ordinal(&shard_id, slot)
+                } else {
+                    0
+                };
+                let inner = s3v_query::snapshot::with_shard_key_ownership(
+                    owner,
+                    run_snapshot_shard_with_optional_hedge(
+                        engine,
+                        shard_id,
+                        cut,
+                        vector,
+                        top_k,
+                        filter,
+                        deadline,
+                        Some(per_shard_gather),
+                        Some((slot, coordinator)),
+                        Some((plan_ref, filtered)),
+                        hedge_ref,
+                        budget_ref,
                     ),
-                )
-                .boxed()
+                );
+                if explain_active {
+                    s3v_query::snapshot::explain::scope_shard(shard_index, explain_round, inner)
+                        .boxed()
+                } else {
+                    inner.boxed()
+                }
             },
         )
         .await?;
@@ -3011,28 +3055,33 @@ async fn probe_vector_snapshots_with_owner(
         let budget_ref = request_hedge_budget;
         let results = run_work_stealing_fanout(engine, targets, fanout, |slot, (shard_id, cut)| {
             let owner = owner_map.and_then(|m| m.ownership_for_shard(&shard_id));
-            s3v_query::snapshot::explain::scope_shard(
-                base_deferred_len.saturating_add(slot),
-                explain_round,
-                s3v_query::snapshot::with_shard_key_ownership(
-                    owner,
-                    run_snapshot_shard_with_optional_hedge(
-                        engine,
-                        shard_id,
-                        cut,
-                        vector,
-                        top_k,
-                        filter,
-                        deadline,
-                        per_shard_rerank,
-                        None,
-                        None,
-                        hedge_ref,
-                        budget_ref,
-                    ),
+            let shard_index = if explain_active {
+                explain_shard_ordinal(&shard_id, slot)
+            } else {
+                0
+            };
+            let inner = s3v_query::snapshot::with_shard_key_ownership(
+                owner,
+                run_snapshot_shard_with_optional_hedge(
+                    engine,
+                    shard_id,
+                    cut,
+                    vector,
+                    top_k,
+                    filter,
+                    deadline,
+                    per_shard_rerank,
+                    None,
+                    None,
+                    hedge_ref,
+                    budget_ref,
                 ),
-            )
-            .boxed()
+            );
+            if explain_active {
+                s3v_query::snapshot::explain::scope_shard(shard_index, explain_round, inner).boxed()
+            } else {
+                inner.boxed()
+            }
         })
         .await?;
         let slowest_shard = results
@@ -3242,142 +3291,149 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
         vector,
     ));
     let (merged_payloads, mut deferred_contexts, scanned_vectors, snapshot_age_ms) =
-        s3v_query::snapshot::with_skip_matched_records(
-            !need_docs,
-            s3v_query::snapshot::with_prepared_vector_query(
-                Arc::clone(&prepared),
-                async {
-                    let prepared_vector = prepared.vector();
-                    let initial_probed = targets.len();
-                    let mut deferred_contexts = Vec::new();
-                    let initial = {
-                        let admit_started = std::time::Instant::now();
-                        let _engine_permit = engine.admit_operation()?;
-                        let admit_elapsed = admit_started.elapsed();
-                        s3v_query::snapshot::explain::record_admit_wait_us(
-                            s3v_query::snapshot::explain::saturating_u64_us(
-                                admit_elapsed.as_micros(),
-                            ),
-                        );
-                        engine
-                            .metrics()
-                            .observe_sharded_admission_wait(admit_elapsed);
-                        probe_vector_snapshots_with_owner(
-                            engine,
-                            targets,
-                            prepared_vector,
-                            request.top_k,
-                            request.filter.as_ref(),
-                            consistency,
-                            deadline,
-                            owner_map.as_ref(),
-                            &mut deferred_contexts,
-                            request_hedge_budget,
-                        )
-                        .boxed()
-                        .await?
-                    };
-                    let mut scanned_vectors = initial.scanned;
-                    let initial_raw_hits = initial.effective_raw_hits;
-                    let mut merged_payloads =
-                        merge_sharded_hit_payloads(initial.payloads, request.top_k);
-                    prune_unreferenced_deferred_contexts(&mut deferred_contexts, &merged_payloads);
-
-                    if request.filter.is_some()
-                        && let Some(routed) = routed_indices.as_deref()
-                    {
-                        let expand_plan_started = std::time::Instant::now();
-                        let mut planner = FilteredExpansionPlanner::new(
-                            api,
-                            record,
-                            routed_tree.as_deref(),
-                            prepared_vector,
-                            routed,
-                            request.filter.as_ref(),
-                            eligibility.as_ref(),
-                            consistency,
-                            &mut snapshot_age_ms,
-                            initial_probed,
-                            initial_raw_hits,
-                        )
-                        .await?;
-                        engine
-                            .metrics()
-                            .observe_sharded_plan(expand_plan_started.elapsed());
-                        while let Some(batch_indices) =
-                            planner.next_batch(&merged_payloads, request.top_k)
-                        {
-                            s3v_query::snapshot::explain::record_expansion_round();
-                            let select_started = s3v_query::snapshot::explain::start_timer();
-                            let (extra_snapshots, extra_age) = select_sharded_query_snapshots_for(
+        with_explain_shard_ordinals(
+            shards,
+            s3v_query::snapshot::with_skip_matched_records(
+                !need_docs,
+                s3v_query::snapshot::with_prepared_vector_query(
+                    Arc::clone(&prepared),
+                    async {
+                        let prepared_vector = prepared.vector();
+                        let initial_probed = targets.len();
+                        let mut deferred_contexts = Vec::new();
+                        let initial = {
+                            let admit_started = std::time::Instant::now();
+                            let _engine_permit = engine.admit_operation()?;
+                            let admit_elapsed = admit_started.elapsed();
+                            s3v_query::snapshot::explain::record_admit_wait_us(
+                                s3v_query::snapshot::explain::saturating_u64_us(
+                                    admit_elapsed.as_micros(),
+                                ),
+                            );
+                            engine
+                                .metrics()
+                                .observe_sharded_admission_wait(admit_elapsed);
+                            probe_vector_snapshots_with_owner(
                                 engine,
-                                principal,
-                                record,
+                                targets,
+                                prepared_vector,
+                                request.top_k,
+                                request.filter.as_ref(),
                                 consistency,
-                                Some(&batch_indices),
+                                deadline,
+                                owner_map.as_ref(),
+                                &mut deferred_contexts,
+                                request_hedge_budget,
+                            )
+                            .boxed()
+                            .await?
+                        };
+                        let mut scanned_vectors = initial.scanned;
+                        let initial_raw_hits = initial.effective_raw_hits;
+                        let mut merged_payloads =
+                            merge_sharded_hit_payloads(initial.payloads, request.top_k);
+                        prune_unreferenced_deferred_contexts(
+                            &mut deferred_contexts,
+                            &merged_payloads,
+                        );
+
+                        if request.filter.is_some()
+                            && let Some(routed) = routed_indices.as_deref()
+                        {
+                            let expand_plan_started = std::time::Instant::now();
+                            let mut planner = FilteredExpansionPlanner::new(
+                                api,
+                                record,
+                                routed_tree.as_deref(),
+                                prepared_vector,
+                                routed,
+                                request.filter.as_ref(),
+                                eligibility.as_ref(),
+                                consistency,
+                                &mut snapshot_age_ms,
+                                initial_probed,
+                                initial_raw_hits,
                             )
                             .await?;
-                            if let Some(started) = select_started {
-                                s3v_query::snapshot::explain::record_snapshot_select_us(
-                                    s3v_query::snapshot::explain::saturating_u64_us(
-                                        started.elapsed().as_micros(),
-                                    ),
-                                );
-                            }
-                            snapshot_age_ms = snapshot_age_ms.max(extra_age);
-                            probed_indices.extend(extra_snapshots.keys().copied());
-                            let batch_probed = extra_snapshots.len();
-                            let extra_targets: Vec<(IndexId, Snapshot)> = extra_snapshots
-                                .into_iter()
-                                .map(|(idx, cut)| (shards[idx].clone(), cut))
-                                .collect();
-                            let extra = {
-                                let admit_started = std::time::Instant::now();
-                                let _engine_permit = engine.admit_operation()?;
-                                let admit_elapsed = admit_started.elapsed();
-                                s3v_query::snapshot::explain::record_admit_wait_us(
-                                    s3v_query::snapshot::explain::saturating_u64_us(
-                                        admit_elapsed.as_micros(),
-                                    ),
-                                );
-                                engine
-                                    .metrics()
-                                    .observe_sharded_admission_wait(admit_elapsed);
-                                probe_vector_snapshots_with_owner(
-                                    engine,
-                                    extra_targets,
-                                    prepared_vector,
-                                    request.top_k,
-                                    request.filter.as_ref(),
-                                    consistency,
-                                    deadline,
-                                    owner_map.as_ref(),
+                            engine
+                                .metrics()
+                                .observe_sharded_plan(expand_plan_started.elapsed());
+                            while let Some(batch_indices) =
+                                planner.next_batch(&merged_payloads, request.top_k)
+                            {
+                                s3v_query::snapshot::explain::record_expansion_round();
+                                let select_started = s3v_query::snapshot::explain::start_timer();
+                                let (extra_snapshots, extra_age) =
+                                    select_sharded_query_snapshots_for(
+                                        engine,
+                                        principal,
+                                        record,
+                                        consistency,
+                                        Some(&batch_indices),
+                                    )
+                                    .await?;
+                                if let Some(started) = select_started {
+                                    s3v_query::snapshot::explain::record_snapshot_select_us(
+                                        s3v_query::snapshot::explain::saturating_u64_us(
+                                            started.elapsed().as_micros(),
+                                        ),
+                                    );
+                                }
+                                snapshot_age_ms = snapshot_age_ms.max(extra_age);
+                                probed_indices.extend(extra_snapshots.keys().copied());
+                                let batch_probed = extra_snapshots.len();
+                                let extra_targets: Vec<(IndexId, Snapshot)> = extra_snapshots
+                                    .into_iter()
+                                    .map(|(idx, cut)| (shards[idx].clone(), cut))
+                                    .collect();
+                                let extra = {
+                                    let admit_started = std::time::Instant::now();
+                                    let _engine_permit = engine.admit_operation()?;
+                                    let admit_elapsed = admit_started.elapsed();
+                                    s3v_query::snapshot::explain::record_admit_wait_us(
+                                        s3v_query::snapshot::explain::saturating_u64_us(
+                                            admit_elapsed.as_micros(),
+                                        ),
+                                    );
+                                    engine
+                                        .metrics()
+                                        .observe_sharded_admission_wait(admit_elapsed);
+                                    probe_vector_snapshots_with_owner(
+                                        engine,
+                                        extra_targets,
+                                        prepared_vector,
+                                        request.top_k,
+                                        request.filter.as_ref(),
+                                        consistency,
+                                        deadline,
+                                        owner_map.as_ref(),
+                                        &mut deferred_contexts,
+                                        request_hedge_budget,
+                                    )
+                                    .boxed()
+                                    .await?
+                                };
+                                let batch_raw_hits = extra.effective_raw_hits;
+                                scanned_vectors = scanned_vectors.saturating_add(extra.scanned);
+                                merged_payloads.extend(extra.payloads);
+                                merged_payloads =
+                                    merge_sharded_hit_payloads(merged_payloads, request.top_k);
+                                prune_unreferenced_deferred_contexts(
                                     &mut deferred_contexts,
-                                    request_hedge_budget,
-                                )
-                                .boxed()
-                                .await?
-                            };
-                            let batch_raw_hits = extra.effective_raw_hits;
-                            scanned_vectors = scanned_vectors.saturating_add(extra.scanned);
-                            merged_payloads.extend(extra.payloads);
-                            merged_payloads =
-                                merge_sharded_hit_payloads(merged_payloads, request.top_k);
-                            prune_unreferenced_deferred_contexts(
-                                &mut deferred_contexts,
-                                &merged_payloads,
-                            );
-                            planner.record_round(batch_probed, batch_raw_hits);
+                                    &merged_payloads,
+                                );
+                                planner.record_round(batch_probed, batch_raw_hits);
+                            }
                         }
+                        Ok::<_, Error>((
+                            merged_payloads,
+                            deferred_contexts,
+                            scanned_vectors,
+                            snapshot_age_ms,
+                        ))
                     }
-                    Ok::<_, Error>((
-                        merged_payloads,
-                        deferred_contexts,
-                        scanned_vectors,
-                        snapshot_age_ms,
-                    ))
-                }
-                .boxed(),
+                    .boxed(),
+                ),
             ),
         )
         .await?;
@@ -3413,7 +3469,6 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
             s3v_query::snapshot::explain::saturating_u64_us(started.elapsed().as_micros()),
         );
     }
-    s3v_query::snapshot::explain::record_scored_rows(scanned_vectors);
 
     Ok((
         NativeQueryResponse {
@@ -3581,93 +3636,105 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                 .map(|idx| (shards[idx].clone(), snapshots[idx].clone()))
                 .collect();
             let (merged_payloads, mut deferred_contexts, scanned_vectors) =
-                s3v_query::snapshot::with_skip_matched_records(
-                    !need_docs,
-                    s3v_query::snapshot::with_prepared_vector_query(
-                        Arc::clone(&prepared),
-                        async {
-                            let prepared_vector = prepared.vector();
-                            let initial_probed = targets.len();
-                            let mut deferred_contexts = Vec::new();
-                            let initial = probe_vector_snapshots_with_owner(
-                                engine,
-                                targets,
-                                prepared_vector,
-                                request.top_k,
-                                request.filter.as_ref(),
-                                consistency,
-                                deadline,
-                                owner_map.as_ref(),
-                                &mut deferred_contexts,
-                                request_hedge_budget,
-                            )
-                            .boxed()
-                            .await?;
-                            let mut scanned_vectors = initial.scanned;
-                            let initial_raw_hits = initial.effective_raw_hits;
-                            let mut merged_payloads =
-                                merge_sharded_hit_payloads(initial.payloads, request.top_k);
-                            prune_unreferenced_deferred_contexts(
-                                &mut deferred_contexts,
-                                &merged_payloads,
-                            );
-
-                            if request.filter.is_some()
-                                && let Some(routed) = routed_indices.as_deref()
-                            {
-                                let mut ignored_age = 0u64;
-                                let mut planner = FilteredExpansionPlanner::new(
-                                    api,
-                                    record,
-                                    routed_tree.as_deref(),
+                with_explain_shard_ordinals(
+                    shards,
+                    s3v_query::snapshot::with_skip_matched_records(
+                        !need_docs,
+                        s3v_query::snapshot::with_prepared_vector_query(
+                            Arc::clone(&prepared),
+                            async {
+                                let prepared_vector = prepared.vector();
+                                let initial_probed = targets.len();
+                                let mut deferred_contexts = Vec::new();
+                                let initial = probe_vector_snapshots_with_owner(
+                                    engine,
+                                    targets,
                                     prepared_vector,
-                                    routed,
+                                    request.top_k,
                                     request.filter.as_ref(),
-                                    eligibility.as_ref(),
                                     consistency,
-                                    &mut ignored_age,
-                                    initial_probed,
-                                    initial_raw_hits,
+                                    deadline,
+                                    owner_map.as_ref(),
+                                    &mut deferred_contexts,
+                                    request_hedge_budget,
                                 )
+                                .boxed()
                                 .await?;
-                                while let Some(batch_indices) =
-                                    planner.next_batch(&merged_payloads, request.top_k)
+                                let mut scanned_vectors = initial.scanned;
+                                let initial_raw_hits = initial.effective_raw_hits;
+                                let mut merged_payloads =
+                                    merge_sharded_hit_payloads(initial.payloads, request.top_k);
+                                prune_unreferenced_deferred_contexts(
+                                    &mut deferred_contexts,
+                                    &merged_payloads,
+                                );
+
+                                if request.filter.is_some()
+                                    && let Some(routed) = routed_indices.as_deref()
                                 {
-                                    s3v_query::snapshot::explain::record_expansion_round();
-                                    let batch_probed = batch_indices.len();
-                                    let extra_targets: Vec<(IndexId, Snapshot)> = batch_indices
-                                        .iter()
-                                        .map(|&idx| (shards[idx].clone(), snapshots[idx].clone()))
-                                        .collect();
-                                    let extra = probe_vector_snapshots_with_owner(
-                                        engine,
-                                        extra_targets,
+                                    let mut ignored_age = 0u64;
+                                    let mut planner = FilteredExpansionPlanner::new(
+                                        api,
+                                        record,
+                                        routed_tree.as_deref(),
                                         prepared_vector,
-                                        request.top_k,
+                                        routed,
                                         request.filter.as_ref(),
+                                        eligibility.as_ref(),
                                         consistency,
-                                        deadline,
-                                        owner_map.as_ref(),
-                                        &mut deferred_contexts,
-                                        request_hedge_budget,
+                                        &mut ignored_age,
+                                        initial_probed,
+                                        initial_raw_hits,
                                     )
-                                    .boxed()
                                     .await?;
-                                    let batch_raw_hits = extra.effective_raw_hits;
-                                    scanned_vectors = scanned_vectors.saturating_add(extra.scanned);
-                                    merged_payloads.extend(extra.payloads);
-                                    merged_payloads =
-                                        merge_sharded_hit_payloads(merged_payloads, request.top_k);
-                                    prune_unreferenced_deferred_contexts(
-                                        &mut deferred_contexts,
-                                        &merged_payloads,
-                                    );
-                                    planner.record_round(batch_probed, batch_raw_hits);
+                                    while let Some(batch_indices) =
+                                        planner.next_batch(&merged_payloads, request.top_k)
+                                    {
+                                        s3v_query::snapshot::explain::record_expansion_round();
+                                        let batch_probed = batch_indices.len();
+                                        let extra_targets: Vec<(IndexId, Snapshot)> = batch_indices
+                                            .iter()
+                                            .map(|&idx| {
+                                                (shards[idx].clone(), snapshots[idx].clone())
+                                            })
+                                            .collect();
+                                        let extra = probe_vector_snapshots_with_owner(
+                                            engine,
+                                            extra_targets,
+                                            prepared_vector,
+                                            request.top_k,
+                                            request.filter.as_ref(),
+                                            consistency,
+                                            deadline,
+                                            owner_map.as_ref(),
+                                            &mut deferred_contexts,
+                                            request_hedge_budget,
+                                        )
+                                        .boxed()
+                                        .await?;
+                                        let batch_raw_hits = extra.effective_raw_hits;
+                                        scanned_vectors =
+                                            scanned_vectors.saturating_add(extra.scanned);
+                                        merged_payloads.extend(extra.payloads);
+                                        merged_payloads = merge_sharded_hit_payloads(
+                                            merged_payloads,
+                                            request.top_k,
+                                        );
+                                        prune_unreferenced_deferred_contexts(
+                                            &mut deferred_contexts,
+                                            &merged_payloads,
+                                        );
+                                        planner.record_round(batch_probed, batch_raw_hits);
+                                    }
                                 }
+                                Ok::<_, Error>((
+                                    merged_payloads,
+                                    deferred_contexts,
+                                    scanned_vectors,
+                                ))
                             }
-                            Ok::<_, Error>((merged_payloads, deferred_contexts, scanned_vectors))
-                        }
-                        .boxed(),
+                            .boxed(),
+                        ),
                     ),
                 )
                 .await?;
@@ -3865,11 +3932,13 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                     merged_vector_payloads,
                     mut deferred_contexts,
                     lex_docs_by_shard,
-                ) = s3v_query::snapshot::with_skip_matched_records(
-                    !need_docs,
-                    s3v_query::snapshot::with_prepared_vector_query(
-                        Arc::clone(&prepared),
-                        async {
+                ) = with_explain_shard_ordinals(
+                    shards,
+                    s3v_query::snapshot::with_skip_matched_records(
+                        !need_docs,
+                        s3v_query::snapshot::with_prepared_vector_query(
+                            Arc::clone(&prepared),
+                            async {
                             let prepared_vector = prepared.vector();
                             let owner_ref = owner_map.as_ref();
                             let mut stream = futures::stream::iter((0..shard_len).map(|idx| {
@@ -3914,27 +3983,37 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                         }
                                         Ok::<_, Error>((lex_res, lex_docs))
                                     };
-                                    let vec_fut = async move {
+                                    let vec_fut = Box::pin(async move {
                                         if !run_vec {
                                             return Ok(None);
                                         }
                                         let mut stage = VectorReadStage::default();
-                                        let outcome =
-                                            s3v_query::snapshot::with_shard_key_ownership(
-                                                vec_owner,
-                                                engine.query_vector_documents_deferred_on_snapshot(
-                                                    &shard_id_vec,
-                                                    cut_vec,
-                                                    prepared_vector,
-                                                    request.top_k,
-                                                    filter,
-                                                    Some(deadline),
-                                                    &mut stage,
+                                        let inner = s3v_query::snapshot::with_shard_key_ownership(
+                                            vec_owner,
+                                            engine.query_vector_documents_deferred_on_snapshot(
+                                                &shard_id_vec,
+                                                cut_vec,
+                                                prepared_vector,
+                                                request.top_k,
+                                                filter,
+                                                Some(deadline),
+                                                &mut stage,
+                                            ),
+                                        );
+                                        let outcome = if s3v_query::snapshot::explain::is_active() {
+                                            let round =
+                                                s3v_query::snapshot::explain::current_expansion_round();
+                                            futures::future::Either::Right(Box::pin(
+                                                s3v_query::snapshot::explain::scope_shard(
+                                                    idx, round, inner,
                                                 ),
-                                            )
-                                            .await?;
+                                            ))
+                                        } else {
+                                            futures::future::Either::Left(inner)
+                                        }
+                                        .await?;
                                         Ok::<_, Error>(Some(outcome))
-                                    };
+                                    });
                                     let ((lex_res, lex_docs), vec_outcome) =
                                         tokio::try_join!(lex_fut, vec_fut)?;
                                     Ok::<_, Error>((
@@ -4011,6 +4090,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                 while let Some(batch_indices) =
                                     planner.next_batch(&merged_vector_payloads, request.top_k)
                                 {
+                                    s3v_query::snapshot::explain::record_expansion_round();
                                     let batch_probed = batch_indices.len();
                                     let extra_targets: Vec<(IndexId, Snapshot)> = batch_indices
                                         .iter()
@@ -4052,6 +4132,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                         }
                         .boxed(),
                     ),
+                ),
                 )
                 .await?;
                 let merged_lexical: Vec<crate::text::TextHit> = merged_lexical_with_source
@@ -4199,7 +4280,6 @@ pub(super) async fn execute_native_query_sharded_with_budget(
             s3v_query::snapshot::explain::saturating_u64_us(started.elapsed().as_micros()),
         );
     }
-    s3v_query::snapshot::explain::record_scored_rows(stats.scanned_vectors);
 
     Ok((
         NativeQueryResponse {
@@ -13567,5 +13647,49 @@ mod tests {
                 "passing Some(tree) must not trigger a cache fetch/insert"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn explain_shard_ordinals_skips_wrap_when_disabled_and_maps_logical_ids_when_active() {
+        let shards = vec![
+            IndexId {
+                tenant: "t-ord".into(),
+                index: "s0".into(),
+            },
+            IndexId {
+                tenant: "t-ord".into(),
+                index: "s1".into(),
+            },
+            IndexId {
+                tenant: "t-ord".into(),
+                index: "s2".into(),
+            },
+        ];
+
+        // Disabled path returns Either::Left without allocating/boxing a shard ordinal map.
+        let disabled = with_explain_shard_ordinals(&shards, async { 7usize });
+        assert!(matches!(disabled, futures::future::Either::Left(_)));
+        assert_eq!(disabled.await, 7);
+
+        // Active path preserves stable logical shard ordinals regardless of probe slot.
+        let collector = Arc::new(s3v_query::snapshot::QueryExplainCollector::new());
+        let (ord2, ord0, fallback) = s3v_query::snapshot::explain::scope(collector, async {
+            with_explain_shard_ordinals(&shards, async {
+                (
+                    explain_shard_ordinal(&shards[2], 0),
+                    explain_shard_ordinal(&shards[0], 9),
+                    explain_shard_ordinal(
+                        &IndexId {
+                            tenant: "t-ord".into(),
+                            index: "unknown".into(),
+                        },
+                        5,
+                    ),
+                )
+            })
+            .await
+        })
+        .await;
+        assert_eq!((ord2, ord0, fallback), (2, 0, 5));
     }
 }

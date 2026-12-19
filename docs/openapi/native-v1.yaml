@@ -1320,6 +1320,17 @@ components:
           type: boolean
           default: false
           description: Opt-in tenant-scoped query execution plan, planner estimates, and observed I/O/cache/timing telemetry. Not supported on batch queries.
+    QueryBatchItemRequest:
+      description: "Batch query item schema. Identical to `QueryRequest`, except `explain: true` is rejected."
+      allOf:
+        - $ref: "#/components/schemas/QueryRequest"
+        - type: object
+          properties:
+            explain:
+              type: boolean
+              const: false
+              default: false
+              description: "`explain` is not supported on batch queries and must be omitted or `false`."
     QueryBatchRequest:
       type: object
       additionalProperties: false
@@ -1338,7 +1349,7 @@ components:
           maxItems: 64
           description: Mixed queries sharing one snapshot cut; default max 16 (`native_api.max_query_batch` / `S3SEARCH_NATIVE_MAX_QUERY_BATCH`, configurable 1..=64). Each batch item inherits top-level `consistency`/`max_staleness_ms` and must omit its own consistency fields.
           items:
-            $ref: "#/components/schemas/QueryRequest"
+            $ref: "#/components/schemas/QueryBatchItemRequest"
     FacetBucket:
       type: object
       additionalProperties: false
@@ -1616,6 +1627,7 @@ components:
         - failed_gets
         - stored_bytes_read
         - returned_bytes
+        - disk_cache_hits
         - by_family
       properties:
         physical_gets:
@@ -1628,6 +1640,9 @@ components:
           type: integer
           minimum: 0
         returned_bytes:
+          type: integer
+          minimum: 0
+        disk_cache_hits:
           type: integer
           minimum: 0
         by_family:

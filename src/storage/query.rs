@@ -24,6 +24,49 @@ pub(crate) struct ReadContext {
     pub(crate) explain: Option<std::sync::Arc<s3v_query::snapshot::QueryExplainCollector>>,
 }
 
+struct ExplainPhysicalIoObserver(std::sync::Arc<s3v_query::snapshot::QueryExplainCollector>);
+
+impl s3v_objstore::PhysicalIoObserver for ExplainPhysicalIoObserver {
+    #[inline]
+    fn begin_get(&self, key: &str) -> u8 {
+        let family =
+            s3v_query::snapshot::IoFamily::from_label(crate::read_trace::object_family(key));
+        self.0.record_io_attempt(family);
+        family.tag()
+    }
+
+    #[inline]
+    fn add_get_bytes(&self, tag: u8, bytes: u64) {
+        self.0
+            .record_io_stored_bytes(s3v_query::snapshot::IoFamily::from_tag(tag), bytes);
+    }
+
+    #[inline]
+    fn finish_get(&self, tag: u8, succeeded: bool) {
+        self.0
+            .record_io_finish(s3v_query::snapshot::IoFamily::from_tag(tag), succeeded);
+    }
+
+    #[inline]
+    fn record_disk_cache_hit(&self, _key: &str) {
+        self.0.record_disk_cache_hit();
+    }
+}
+
+/// Scope both query `EXPLAIN` collection and physical backend I/O attribution to `fut`.
+pub(crate) async fn scope_explain<F: Future>(
+    collector: std::sync::Arc<s3v_query::snapshot::QueryExplainCollector>,
+    fut: F,
+) -> F::Output {
+    let observer: std::sync::Arc<dyn s3v_objstore::PhysicalIoObserver> =
+        std::sync::Arc::new(ExplainPhysicalIoObserver(std::sync::Arc::clone(&collector)));
+    s3v_objstore::with_physical_io_observer(
+        observer,
+        s3v_query::snapshot::explain::scope(collector, fut),
+    )
+    .await
+}
+
 impl ReadContext {
     pub(crate) fn capture() -> Self {
         Self {
@@ -36,10 +79,10 @@ impl ReadContext {
     pub(crate) async fn scope<T>(self, future: impl Future<Output = T> + Send) -> T {
         match (self.deadline, self.explain) {
             (Some(deadline), Some(explain)) => {
-                s3v_query::snapshot::explain::scope(
+                Box::pin(scope_explain(
                     explain,
                     VECTOR_QUERY_REQUEST_DEADLINE.scope(deadline, self.io.scope(future)),
-                )
+                ))
                 .await
             }
             (Some(deadline), None) => {
@@ -47,9 +90,7 @@ impl ReadContext {
                     .scope(deadline, self.io.scope(future))
                     .await
             }
-            (None, Some(explain)) => {
-                s3v_query::snapshot::explain::scope(explain, self.io.scope(future)).await
-            }
+            (None, Some(explain)) => Box::pin(scope_explain(explain, self.io.scope(future))).await,
             (None, None) => self.io.scope(future).await,
         }
     }
@@ -113,6 +154,12 @@ impl BlobStore for DeadlineQueryStore<'_> {
         if let Some(trace) = traced.as_mut() {
             trace.success(reference.bytes, bytes.len());
         }
+        if s3v_query::snapshot::explain::is_active() {
+            let family = s3v_query::snapshot::IoFamily::from_label(
+                crate::read_trace::object_family(&reference.key),
+            );
+            s3v_query::snapshot::explain::record_returned_bytes(family, bytes.len() as u64);
+        }
         Ok(bytes)
     }
 
@@ -131,13 +178,6 @@ impl BlobStore for DeadlineQueryStore<'_> {
         ranges: &[std::ops::Range<u64>],
     ) -> Result<Vec<Bytes>> {
         check_query_deadline(self.deadline)?;
-        let explain_family = s3v_query::snapshot::explain::is_active().then(|| {
-            let family = s3v_query::snapshot::IoFamily::from_label(
-                crate::read_trace::object_family(&target.reference.key),
-            );
-            s3v_query::snapshot::explain::record_io_attempt(family);
-            family
-        });
         let result = timeout_at(
             self.deadline,
             self.store
@@ -148,9 +188,6 @@ impl BlobStore for DeadlineQueryStore<'_> {
         let slices = match result {
             Ok(Ok(slices)) => slices,
             Ok(Err(error)) => {
-                if let Some(family) = explain_family {
-                    s3v_query::snapshot::explain::record_io_result(family, None);
-                }
                 if matches!(&error, Error::Capacity(reason) if reason == "storage pending operation limit")
                 {
                     crate::read_trace::pending_get(&target.reference.key);
@@ -158,20 +195,17 @@ impl BlobStore for DeadlineQueryStore<'_> {
                 return Err(error);
             }
             Err(error) => {
-                if let Some(family) = explain_family {
-                    s3v_query::snapshot::explain::record_io_result(family, None);
-                }
                 return Err(error);
             }
         };
-        if let Some(family) = explain_family {
+        if s3v_query::snapshot::explain::is_active() {
+            let family = s3v_query::snapshot::IoFamily::from_label(
+                crate::read_trace::object_family(&target.reference.key),
+            );
             let returned = slices
                 .iter()
                 .fold(0u64, |acc, s| acc.saturating_add(s.len() as u64));
-            let requested = ranges.iter().fold(0u64, |acc, r| {
-                acc.saturating_add(r.end.saturating_sub(r.start))
-            });
-            s3v_query::snapshot::explain::record_io_result(family, Some((requested, returned)));
+            s3v_query::snapshot::explain::record_returned_bytes(family, returned);
         }
         check_query_deadline(self.deadline)?;
         Ok(slices)

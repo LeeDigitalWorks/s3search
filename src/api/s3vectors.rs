@@ -602,10 +602,10 @@ impl Api {
                 lexical_docs_scored: 0,
                 consistency: CONSISTENCY_STRONG,
                 storage_logical_bytes: None,
-                physical_gets: 0,
-                storage_bytes_read: 0,
-                cache_hits: 0,
-                reranked_rows: 0,
+                physical_gets: None,
+                storage_bytes_read: None,
+                cache_hits: None,
+                reranked_rows: None,
             });
             return Ok(json!({}));
         }
@@ -642,10 +642,10 @@ impl Api {
                 lexical_docs_scored: 0,
                 consistency: CONSISTENCY_STRONG,
                 storage_logical_bytes: None,
-                physical_gets: 0,
-                storage_bytes_read: 0,
-                cache_hits: 0,
-                reranked_rows: 0,
+                physical_gets: None,
+                storage_bytes_read: None,
+                cache_hits: None,
+                reranked_rows: None,
             });
             return Ok(json!({}));
         }
@@ -683,10 +683,10 @@ impl Api {
                 lexical_docs_scored: 0,
                 consistency: CONSISTENCY_STRONG,
                 storage_logical_bytes: None,
-                physical_gets: 0,
-                storage_bytes_read: 0,
-                cache_hits: 0,
-                reranked_rows: 0,
+                physical_gets: None,
+                storage_bytes_read: None,
+                cache_hits: None,
+                reranked_rows: None,
             });
         }
         Ok(json!({}))
@@ -752,10 +752,10 @@ impl Api {
                 lexical_docs_scored: 0,
                 consistency: CONSISTENCY_STRONG,
                 storage_logical_bytes: None,
-                physical_gets: 0,
-                storage_bytes_read: 0,
-                cache_hits: 0,
-                reranked_rows: 0,
+                physical_gets: None,
+                storage_bytes_read: None,
+                cache_hits: None,
+                reranked_rows: None,
             });
             return Ok(json!({}));
         }
@@ -791,10 +791,10 @@ impl Api {
                 lexical_docs_scored: 0,
                 consistency: CONSISTENCY_STRONG,
                 storage_logical_bytes: None,
-                physical_gets: 0,
-                storage_bytes_read: 0,
-                cache_hits: 0,
-                reranked_rows: 0,
+                physical_gets: None,
+                storage_bytes_read: None,
+                cache_hits: None,
+                reranked_rows: None,
             });
         } else {
             for (chunk_idx, chunk) in keys.chunks(MAX_MUTATIONS).enumerate() {
@@ -835,10 +835,10 @@ impl Api {
                     lexical_docs_scored: 0,
                     consistency: CONSISTENCY_STRONG,
                     storage_logical_bytes: None,
-                    physical_gets: 0,
-                    storage_bytes_read: 0,
-                    cache_hits: 0,
-                    reranked_rows: 0,
+                    physical_gets: None,
+                    storage_bytes_read: None,
+                    cache_hits: None,
+                    reranked_rows: None,
                 });
             }
         }
@@ -969,10 +969,10 @@ impl Api {
             lexical_docs_scored: 0,
             consistency: CONSISTENCY_STRONG,
             storage_logical_bytes: None,
-            physical_gets: 0,
-            storage_bytes_read: 0,
-            cache_hits: 0,
-            reranked_rows: 0,
+            physical_gets: None,
+            storage_bytes_read: None,
+            cache_hits: None,
+            reranked_rows: None,
         });
         Ok(json!({
             "vectors": keys
@@ -1196,10 +1196,10 @@ impl Api {
             lexical_docs_scored: 0,
             consistency: CONSISTENCY_STRONG,
             storage_logical_bytes: None,
-            physical_gets: 0,
-            storage_bytes_read: 0,
-            cache_hits: 0,
-            reranked_rows: 0,
+            physical_gets: None,
+            storage_bytes_read: None,
+            cache_hits: None,
+            reranked_rows: None,
         });
         Ok(json!({
             "vectors": vectors,
@@ -1449,10 +1449,10 @@ impl Api {
             lexical_docs_scored: 0,
             consistency: CONSISTENCY_STRONG,
             storage_logical_bytes: None,
-            physical_gets: 0,
-            storage_bytes_read: 0,
-            cache_hits: 0,
-            reranked_rows: 0,
+            physical_gets: None,
+            storage_bytes_read: None,
+            cache_hits: None,
+            reranked_rows: None,
         });
         Ok(page)
     }

@@ -295,10 +295,10 @@ pub(super) struct QueryMeterStats {
     pub(super) scanned_vectors: u64,
     pub(super) lexical_docs_scored: u64,
     pub(super) queried_bytes: u64,
-    pub(super) physical_gets: u64,
-    pub(super) storage_bytes_read: u64,
-    pub(super) cache_hits: u64,
-    pub(super) reranked_rows: u64,
+    pub(super) physical_gets: Option<u64>,
+    pub(super) storage_bytes_read: Option<u64>,
+    pub(super) cache_hits: Option<u64>,
+    pub(super) reranked_rows: Option<u64>,
 }
 
 fn consistency_label(consistency: ReadConsistency) -> &'static str {
@@ -736,10 +736,10 @@ impl NativeApi {
                 lexical_docs_scored: 0,
                 consistency: CONSISTENCY_STRONG,
                 storage_logical_bytes: None,
-                physical_gets: 0,
-                storage_bytes_read: 0,
-                cache_hits: 0,
-                reranked_rows: 0,
+                physical_gets: None,
+                storage_bytes_read: None,
+                cache_hits: None,
+                reranked_rows: None,
             });
             return Ok(());
         }
@@ -779,10 +779,10 @@ impl NativeApi {
                 lexical_docs_scored: 0,
                 consistency: CONSISTENCY_STRONG,
                 storage_logical_bytes: None,
-                physical_gets: 0,
-                storage_bytes_read: 0,
-                cache_hits: 0,
-                reranked_rows: 0,
+                physical_gets: None,
+                storage_bytes_read: None,
+                cache_hits: None,
+                reranked_rows: None,
             });
             return Ok(());
         }
@@ -823,10 +823,10 @@ impl NativeApi {
                 lexical_docs_scored: 0,
                 consistency: CONSISTENCY_STRONG,
                 storage_logical_bytes: None,
-                physical_gets: 0,
-                storage_bytes_read: 0,
-                cache_hits: 0,
-                reranked_rows: 0,
+                physical_gets: None,
+                storage_bytes_read: None,
+                cache_hits: None,
+                reranked_rows: None,
             });
         }
         Ok(())
@@ -895,10 +895,10 @@ impl NativeApi {
                 lexical_docs_scored: 0,
                 consistency: CONSISTENCY_STRONG,
                 storage_logical_bytes: None,
-                physical_gets: 0,
-                storage_bytes_read: 0,
-                cache_hits: 0,
-                reranked_rows: 0,
+                physical_gets: None,
+                storage_bytes_read: None,
+                cache_hits: None,
+                reranked_rows: None,
             });
             return Ok(());
         }
@@ -940,10 +940,10 @@ impl NativeApi {
                 lexical_docs_scored: 0,
                 consistency: CONSISTENCY_STRONG,
                 storage_logical_bytes: None,
-                physical_gets: 0,
-                storage_bytes_read: 0,
-                cache_hits: 0,
-                reranked_rows: 0,
+                physical_gets: None,
+                storage_bytes_read: None,
+                cache_hits: None,
+                reranked_rows: None,
             });
             return Ok(());
         }
@@ -988,10 +988,10 @@ impl NativeApi {
                 lexical_docs_scored: 0,
                 consistency: CONSISTENCY_STRONG,
                 storage_logical_bytes: None,
-                physical_gets: 0,
-                storage_bytes_read: 0,
-                cache_hits: 0,
-                reranked_rows: 0,
+                physical_gets: None,
+                storage_bytes_read: None,
+                cache_hits: None,
+                reranked_rows: None,
             });
         }
         Ok(())
@@ -1062,10 +1062,10 @@ impl NativeApi {
             lexical_docs_scored: 0,
             consistency: CONSISTENCY_STRONG,
             storage_logical_bytes: None,
-            physical_gets: 0,
-            storage_bytes_read: 0,
-            cache_hits: 0,
-            reranked_rows: 0,
+            physical_gets: None,
+            storage_bytes_read: None,
+            cache_hits: None,
+            reranked_rows: None,
         });
         Ok(request
             .keys
@@ -1212,20 +1212,22 @@ impl NativeApi {
         let consistency = options.consistency;
         let request_hedge_budget =
             super::sharded::new_request_hedge_budget(&self.engine, consistency);
-        let (response, meter_stats) = if from_cache {
+        let mut verify_catalog = from_cache;
+        let (response, meter_stats) = loop {
             match self
                 .execute_query_with_optional_explain(
                     principal,
                     &record,
                     request.clone(),
                     options.clone(),
-                    true,
+                    verify_catalog,
                     &request_hedge_budget,
                 )
                 .await
             {
-                Ok(outcome) => outcome,
-                Err(error @ (Error::NotFound | Error::Corrupt(_))) => {
+                Ok(outcome) => break outcome,
+                Err(error @ (Error::NotFound | Error::Corrupt(_))) if verify_catalog => {
+                    verify_catalog = false;
                     let (fresh, changed) = self
                         .refresh_read_index(principal.tenant(), &request.namespace, &record)
                         .await?;
@@ -1239,28 +1241,9 @@ impl NativeApi {
                         request.filter.as_ref(),
                         &options.facets,
                     )?;
-                    self.execute_query_with_optional_explain(
-                        principal,
-                        &record,
-                        request,
-                        options,
-                        false,
-                        &request_hedge_budget,
-                    )
-                    .await?
                 }
                 Err(error) => return Err(error),
             }
-        } else {
-            self.execute_query_with_optional_explain(
-                principal,
-                &record,
-                request,
-                options,
-                false,
-                &request_hedge_budget,
-            )
-            .await?
         };
         let request_id = Uuid::new_v4().to_string();
         self.api.record_usage(UsageEvent {
@@ -1412,10 +1395,10 @@ impl NativeApi {
                 lexical_docs_scored: stats.lexical_docs_scored,
                 consistency: consistency_label(consistency),
                 storage_logical_bytes: None,
-                physical_gets: 0,
-                storage_bytes_read: 0,
-                cache_hits: 0,
-                reranked_rows: 0,
+                physical_gets: None,
+                storage_bytes_read: None,
+                cache_hits: None,
+                reranked_rows: None,
             });
             results.push(response);
         }
@@ -1518,7 +1501,6 @@ impl NativeApi {
                         ),
                     );
                 }
-                s3v_query::snapshot::explain::record_scored_rows(scanned_vectors);
                 (
                     hits,
                     facets,
@@ -1702,7 +1684,6 @@ impl NativeApi {
                             ),
                         );
                     }
-                    s3v_query::snapshot::explain::record_scored_rows(scanned_vectors);
                     (
                         hits,
                         facets,
@@ -1800,6 +1781,44 @@ impl NativeApi {
         }
     }
 
+    #[inline(never)]
+    async fn execute_query_with_options_explain(
+        &self,
+        principal: &Principal,
+        record: &IndexRecord,
+        request: NativeQueryRequest,
+        options: NativeQueryOptions,
+        verify_catalog: bool,
+        request_hedge_budget: &std::sync::atomic::AtomicUsize,
+    ) -> Result<(NativeQueryResponse, QueryMeterStats)> {
+        let collector = Arc::new(s3v_query::snapshot::QueryExplainCollector::new());
+        let (mut response, mut meter_stats) = Box::pin(crate::storage::query::scope_explain(
+            Arc::clone(&collector),
+            self.execute_query_with_options_attempt(
+                principal,
+                record,
+                request,
+                options,
+                verify_catalog,
+                request_hedge_budget,
+            ),
+        ))
+        .await?;
+        let explain = collector.finish();
+        meter_stats.physical_gets = Some(explain.observed.io.physical_gets);
+        meter_stats.storage_bytes_read = Some(explain.observed.io.stored_bytes_read);
+        meter_stats.cache_hits = Some(
+            explain
+                .observed
+                .cache_hits
+                .total()
+                .saturating_add(explain.observed.io.disk_cache_hits),
+        );
+        meter_stats.reranked_rows = Some(explain.observed.reranked_rows);
+        response.explain = Some(Box::new(explain));
+        Ok((response, meter_stats))
+    }
+
     async fn execute_query_with_optional_explain(
         &self,
         principal: &Principal,
@@ -1809,9 +1828,9 @@ impl NativeApi {
         verify_catalog: bool,
         request_hedge_budget: &std::sync::atomic::AtomicUsize,
     ) -> Result<(NativeQueryResponse, QueryMeterStats)> {
-        if !options.explain {
+        if options.explain {
             return self
-                .execute_query_with_options_attempt(
+                .execute_query_with_options_explain(
                     principal,
                     record,
                     request,
@@ -1822,27 +1841,15 @@ impl NativeApi {
                 .boxed()
                 .await;
         }
-        let collector = Arc::new(s3v_query::snapshot::QueryExplainCollector::new());
-        let (mut response, mut meter_stats) = s3v_query::snapshot::explain::scope(
-            Arc::clone(&collector),
-            self.execute_query_with_options_attempt(
-                principal,
-                record,
-                request,
-                options,
-                verify_catalog,
-                request_hedge_budget,
-            ),
+        self.execute_query_with_options_attempt(
+            principal,
+            record,
+            request,
+            options,
+            verify_catalog,
+            request_hedge_budget,
         )
-        .boxed()
-        .await?;
-        let explain = collector.finish();
-        meter_stats.physical_gets = explain.observed.io.physical_gets;
-        meter_stats.storage_bytes_read = explain.observed.io.stored_bytes_read;
-        meter_stats.cache_hits = explain.observed.cache_hits.total();
-        meter_stats.reranked_rows = explain.observed.reranked_rows;
-        response.explain = Some(Box::new(explain));
-        Ok((response, meter_stats))
+        .await
     }
 
     async fn execute_query_with_options_attempt(
