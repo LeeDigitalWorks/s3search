@@ -2167,14 +2167,22 @@ async fn share_checkpoint_loads_defaults_to_manifest_only_and_preserves_explicit
         .unwrap();
     assert_eq!(manifest.generation, 1);
 
-    // When shared checkpoint loads are enabled (`None`, `"manifest"`, `"1"`), the initial ANN
-    // probe caches the validated view in `centroid_directories`, so falling back to packed reads
-    // reuses it with zero duplicate `packed_manifest_fetch` calls; `Some("0")` disables sharing.
-    for (mode, expected_manifests_after_two, expect_pages_cached) in [
-        (None, 0u64, false),
-        (Some("manifest"), 0, false),
-        (Some("0"), 2, false),
-        (Some("1"), 0, true),
+    // All canonical manifest opens share one acquisition boundary that records
+    // `packed_manifest_fetch` once per cold `open_canonical_view`. When shared
+    // checkpoint loads are enabled (`None`, `"manifest"`, `"1"`), the initial
+    // ANN probe caches the validated view in `centroid_directories`, so packed
+    // fallback and the second query reuse it with zero extra fetches (1 total).
+    // `Some("0")` disables sharing (2 fetches on the first query, 3 after two).
+    for (
+        mode,
+        expected_manifests_after_first,
+        expected_manifests_after_second,
+        expect_pages_cached,
+    ) in [
+        (None, 1u64, 1u64, false),
+        (Some("manifest"), 1, 1, false),
+        (Some("0"), 2, 3, false),
+        (Some("1"), 1, 1, true),
     ] {
         let metrics = Arc::new(Metrics::default());
         let reader = Engine::with_metrics(metadata.clone(), blobs.clone(), metrics.clone())
@@ -2201,6 +2209,11 @@ async fn share_checkpoint_loads_defaults_to_manifest_only_and_preserves_explicit
             .await
             .unwrap();
         assert_eq!(first.hits.len(), 1);
+        let manifests_after_first = checkpoint_load_count(&metrics, "packed_manifest_fetch");
+        assert_eq!(
+            manifests_after_first, expected_manifests_after_first,
+            "mode {mode:?} packed_manifest_fetch count mismatch after first query"
+        );
         let pages_after_first = checkpoint_load_count(&metrics, "packed_page_fetch");
         assert!(
             pages_after_first > 0,
@@ -2215,8 +2228,8 @@ async fn share_checkpoint_loads_defaults_to_manifest_only_and_preserves_explicit
         let manifests_after_second = checkpoint_load_count(&metrics, "packed_manifest_fetch");
         let pages_after_second = checkpoint_load_count(&metrics, "packed_page_fetch");
         assert_eq!(
-            manifests_after_second, expected_manifests_after_two,
-            "mode {mode:?} packed_manifest_fetch count mismatch"
+            manifests_after_second, expected_manifests_after_second,
+            "mode {mode:?} packed_manifest_fetch count mismatch after second query"
         );
         if expect_pages_cached {
             assert_eq!(

@@ -519,6 +519,19 @@ impl AdaptivePoolPolicy {
         self.class_resident_bytes[class.index()].load(Acquire)
     }
 
+    #[cfg(test)]
+    pub(crate) fn class_hit_stats(&self, class: CacheClass) -> (u64, u64, u64) {
+        let idx = class.index();
+        self.shards.iter().fold((0u64, 0u64, 0u64), |acc, shard| {
+            let c = &shard.classes[idx];
+            (
+                acc.0.saturating_add(c.hits.load(Relaxed)),
+                acc.1.saturating_add(c.hit_work_us.load(Relaxed)),
+                acc.2.saturating_add(c.hit_bytes.load(Relaxed)),
+            )
+        })
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn snapshot(&self) -> CachePolicySnapshot {
         let guard = self.state.lock();

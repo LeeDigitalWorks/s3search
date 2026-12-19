@@ -6023,18 +6023,80 @@ pub async fn search_centroid_snapshot_observed_deferred(
         schema: snapshot.schema.clone(),
         manifest: manifest.clone(),
     };
-    let directory_load = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.checkpoint_load));
     let loaded;
-    let directory_arc: Arc<dyn ProtectedCheckpointView> =
+    let mut zero_match_manifest: Option<(
+        super::ProtectedView,
+        Option<super::cache::FilteredProbeGuard>,
+    )> = None;
+    let directory_arc: Arc<dyn ProtectedCheckpointView> = {
+        let _directory_load =
+            PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.checkpoint_load));
         match plan.and_then(|plan| plan.centroid_view(&key)) {
             Some(view) => Arc::clone(view),
-            None => {
-                loaded = cache.centroid_directory_tracked(blobs, &key).await?;
-                Arc::clone(loaded.as_ref())
-            }
-        };
+            None => match cache.cached_centroid_directory(&key) {
+                Some(loaded_dir) => {
+                    loaded = loaded_dir;
+                    Arc::clone(loaded.as_ref())
+                }
+                None => match request.filter {
+                    Some(filter) => match cache
+                        .open_canonical_view_for_filtered_probe(blobs, &key)
+                        .await?
+                    {
+                        super::cache::FilteredProbeView::Full(loaded_dir) => {
+                            loaded = loaded_dir;
+                            Arc::clone(loaded.as_ref())
+                        }
+                        super::cache::FilteredProbeView::ManifestOnly(
+                            view,
+                            gen_before,
+                            manifest_guard,
+                        ) => {
+                            if super::hierarchical_search::is_manifest_only_zero_match(
+                                &view, filter,
+                            ) {
+                                let arc = Arc::clone(&view);
+                                zero_match_manifest = Some((view, manifest_guard));
+                                arc
+                            } else {
+                                loaded = Box::pin(cache.upgrade_filtered_probe_to_directory(
+                                    blobs,
+                                    &key,
+                                    view,
+                                    gen_before,
+                                    manifest_guard,
+                                ))
+                                .await?;
+                                Arc::clone(loaded.as_ref())
+                            }
+                        }
+                    },
+                    None => {
+                        loaded = cache.centroid_directory_tracked(blobs, &key).await?;
+                        Arc::clone(loaded.as_ref())
+                    }
+                },
+            },
+        }
+    };
+    if let (Some((view, _manifest_guard)), Some(filter)) = (zero_match_manifest, request.filter) {
+        return Ok(Some(
+            super::hierarchical_search::finish_manifest_only_zero_match(
+                blobs,
+                &snapshot,
+                cache,
+                budget,
+                workspace,
+                &key,
+                &view,
+                request,
+                filter,
+                timing.as_deref_mut(),
+            )
+            .await?,
+        ));
+    }
     let directory = directory_arc.as_ref();
-    drop(directory_load);
     let planned_rank = plan.and_then(|plan| plan.ranked_ordinals(&key, request));
     if directory.has_hierarchical_l0_centers() {
         let request = crate::CentroidQuery {

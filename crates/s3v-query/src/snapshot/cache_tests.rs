@@ -9353,10 +9353,24 @@ fn snapshot_cache_borrowed_residency_and_filter_empty_table_driven() {
         compiled: &'a s3v_format::checkpoint::CompiledPageFilter,
         expected: bool,
     }
+    let id_c = IndexId {
+        tenant: "tenant-c".into(),
+        index: "idx-c".into(),
+    };
     let empty_cases = [
         EmptyCompiledCase {
             name: "tenant-a-cached-empty-hit",
             index: &id_a,
+            manifest_present: true,
+            cursor: 100,
+            wal: Vec::new(),
+            filter: &filter_eq,
+            compiled: &compiled_eq,
+            expected: true,
+        },
+        EmptyCompiledCase {
+            name: "tenant-b-packed-manifest-empty-hit",
+            index: &id_b,
             manifest_present: true,
             cursor: 100,
             wal: Vec::new(),
@@ -9415,8 +9429,8 @@ fn snapshot_cache_borrowed_residency_and_filter_empty_table_driven() {
             expected: false,
         },
         EmptyCompiledCase {
-            name: "tenant-b-cross-tenant-no-directory-leak",
-            index: &id_b,
+            name: "tenant-c-cross-tenant-no-directory-leak",
+            index: &id_c,
             manifest_present: true,
             cursor: 100,
             wal: Vec::new(),
@@ -12044,7 +12058,11 @@ async fn cold_hydration_accounts_l1_delta_and_directory_object_bytes_without_dea
     assert_eq!(cache.cold_hydration.encoded_bytes.used(), 0);
 
     // 4. centroid_directory_from_view(Some(view)) reserves checkpoint_directory_objects_bytes().
-    let dir_fut = cache.centroid_directory_from_view(&blobs, &ckpt, Some(Arc::clone(&view)));
+    let dir_fut = cache.centroid_directory_from_view_at_gen(
+        &blobs,
+        &ckpt,
+        Some((Arc::clone(&view), cache.eviction_generation())),
+    );
     let mut dir_fut = Box::pin(dir_fut);
     assert!(futures::poll!(&mut dir_fut).is_pending());
     assert_eq!(cache.cold_hydration.encoded_bytes.used(), 1_024);
@@ -12135,7 +12153,7 @@ async fn cold_hydration_accounts_l1_delta_and_directory_object_bytes_without_dea
         Arc::new(UnitObserver),
     );
     let mut cold_dir_fut =
-        Box::pin(two_phase_cache.centroid_directory_from_view(&blobs, &ckpt, None));
+        Box::pin(two_phase_cache.centroid_directory_from_view_at_gen(&blobs, &ckpt, None));
     assert!(futures::poll!(&mut cold_dir_fut).is_pending());
     assert_eq!(two_phase_cache.cold_hydration.encoded_bytes.used(), 256);
     assert_eq!(
@@ -12309,7 +12327,7 @@ async fn cold_hydration_accounts_l1_delta_and_directory_object_bytes_without_dea
         release: Arc::clone(&chunk_release),
     };
     let mut chunk_fut =
-        Box::pin(chunk_cache.centroid_directory_from_view(&chunk_store, &chunk_ckpt, None));
+        Box::pin(chunk_cache.centroid_directory_from_view_at_gen(&chunk_store, &chunk_ckpt, None));
     assert!(futures::poll!(&mut chunk_fut).is_pending());
     assert_eq!(chunk_cache.cold_hydration.encoded_bytes.used(), 500);
     assert_eq!(
@@ -16202,6 +16220,4255 @@ mod adaptive_cache_policy_and_manifest_tests {
                 ),
                 "{evict_mode}: evicted summary must not answer pruning lookup"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn l0_filter_summaries_lifecycle_eviction_accounting_and_race_fence() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use tokio::sync::Notify;
+
+        struct EmptyStore;
+        #[async_trait::async_trait]
+        impl SnapshotRead for EmptyStore {
+            async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
+                unreachable!()
+            }
+            async fn get_plaintext_ranges(
+                &self,
+                _: &ObjectRef,
+                _: &[std::ops::Range<u64>],
+            ) -> Result<Vec<bytes::Bytes>> {
+                unreachable!()
+            }
+        }
+
+        struct L0Factory {
+            view: Arc<dyn ProtectedCheckpointView>,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointFactory for L0Factory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, Option<TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _store: SnapshotReadRef<'_>,
+                _id: &IndexId,
+                _schema: &IndexSchema,
+                _manifest: &ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _store: SnapshotReadRef<'_>,
+                _id: &IndexId,
+                _schema: &IndexSchema,
+                _manifest: &ManifestRef,
+                _keys: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _store: SnapshotReadRef<'_>,
+                _id: &IndexId,
+                _schema: &IndexSchema,
+                _manifest: &ManifestRef,
+                _after: &str,
+                _limit: usize,
+                _changed: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _store: SnapshotReadRef<'_>,
+                _id: &IndexId,
+                _schema: &IndexSchema,
+                _manifest: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                Ok(Arc::clone(&self.view))
+            }
+            async fn open_canonical_view(
+                &self,
+                _store: SnapshotReadRef<'_>,
+                _id: &IndexId,
+                _schema: &IndexSchema,
+                _manifest: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                Ok(Arc::clone(&self.view))
+            }
+        }
+
+        struct L0View {
+            loads: AtomicUsize,
+            entered: Option<Arc<Notify>>,
+            release: Option<Arc<Notify>>,
+            cluster_val: i64,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for L0View {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                0
+            }
+            fn page_may_match(&self, _ordinal: usize, _filter: &s3v_filter::Filter) -> bool {
+                false
+            }
+            fn page_identity(&self, _ordinal: usize) -> CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn page_key_bounds(&self, _ordinal: usize) -> (&str, &str) {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+                None
+            }
+            fn hierarchical_l0_count(&self) -> usize {
+                2
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            async fn load_hierarchical_l1_partition(
+                &self,
+                _store: SnapshotReadRef<'_>,
+                l0: usize,
+            ) -> Result<Arc<HierarchicalL1Partition>> {
+                self.loads.fetch_add(1, SeqCst);
+                if let (Some(entered), Some(release)) = (&self.entered, &self.release) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                let val = if l0 == 0 { self.cluster_val } else { 99 };
+                let mut hints = s3v_index::centroid_blocks::ClusterFilterHints::default();
+                let meta = BTreeMap::from([("cluster".into(), serde_json::json!(val))]);
+                hints.observe_metadata(&meta);
+                let term = s3v_format::checkpoint::term("cluster", &serde_json::json!(val));
+                Ok(Arc::new(HierarchicalL1Partition::new(
+                    l0,
+                    vec![s3v_index::centroid_blocks::Cluster {
+                        center: vec![0.0, 0.0],
+                        pages: Vec::new(),
+                        encoding: None,
+                        rerank_pages: Vec::new(),
+                        filter_terms: Some(vec![term]),
+                        filter_hints: Some(hints),
+                        colocated_rerank: false,
+                        columnar_rerank_meta: Vec::new(),
+                        posting_row_offsets: Vec::new(),
+                        rerank_range_descriptors: Vec::new(),
+                    }],
+                    None,
+                    false,
+                )))
+            }
+            async fn read_page(
+                &self,
+                _store: SnapshotReadRef<'_>,
+                _ordinal: usize,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _store: SnapshotReadRef<'_>,
+                _reference: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+
+        let id = IndexId {
+            tenant: "t-l0".into(),
+            index: "idx-l0".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: s3v_proto::Metric::Euclidean,
+        };
+        let manifest = ManifestRef {
+            format_version: s3v_proto::FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 0,
+            object: ObjectRef {
+                key: "m-l0".into(),
+                sha256: "a".repeat(64),
+                bytes: 64,
+            },
+        };
+        let key = CheckpointKey::new(id.clone(), schema, manifest);
+        let view = Arc::new(L0View {
+            loads: AtomicUsize::new(0),
+            entered: None,
+            release: None,
+            cluster_val: 7,
+        });
+        let cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(L0Factory {
+                view: Arc::clone(&view) as Arc<dyn ProtectedCheckpointView>,
+            }),
+            Arc::new(UnitObserver),
+        );
+        let f_match = s3v_filter::Filter::Eq {
+            field: "cluster".into(),
+            value: serde_json::json!(7),
+        };
+        let f_miss = s3v_filter::Filter::Eq {
+            field: "cluster".into(),
+            value: serde_json::json!(42),
+        };
+        let c_match = s3v_format::checkpoint::CompiledPageFilter::compile(&f_match);
+        let c_miss = s3v_format::checkpoint::CompiledPageFilter::compile(&f_miss);
+
+        let f_99 = s3v_filter::Filter::Eq {
+            field: "cluster".into(),
+            value: serde_json::json!(99),
+        };
+        let c_99 = s3v_format::checkpoint::CompiledPageFilter::compile(&f_99);
+
+        // Extra-filter load: l0=1 misses filter -> summary stored, L1 partition NOT cached.
+        let _ = cache
+            .hierarchical_l1_partition_for_extra_filter(
+                &EmptyStore,
+                view.as_ref(),
+                &key,
+                1,
+                &f_match,
+            )
+            .await
+            .unwrap();
+        assert!(cache.cached_hierarchical_l1_partition(&key, 1).is_none());
+        assert!(cache.cached_l0_filter_definitely_empty(&key, 1, &c_match, &f_match));
+        assert!(!cache.cached_l0_filter_definitely_empty(&key, 1, &c_99, &f_99));
+
+        // Extra-filter load: l0=0 matches filter -> BOTH summary and L1 partition cached.
+        let _ = cache
+            .hierarchical_l1_partition_for_extra_filter(
+                &EmptyStore,
+                view.as_ref(),
+                &key,
+                0,
+                &f_match,
+            )
+            .await
+            .unwrap();
+        assert!(cache.cached_hierarchical_l1_partition(&key, 0).is_some());
+        assert!(!cache.cached_l0_filter_definitely_empty(&key, 0, &c_match, &f_match));
+        assert!(cache.cached_l0_filter_definitely_empty(&key, 0, &c_miss, &f_miss));
+
+        // Stats and resident_inventory account for l0_filter_summaries.
+        let stats = cache.stats();
+        assert!(stats.total_bytes > 0 && stats.live_bytes >= stats.total_bytes);
+        assert!(
+            cache
+                .resident_inventory()
+                .iter()
+                .any(|e| e.tier == "l0_filter_summaries")
+        );
+
+        // Surviving hierarchical_l1_partitions eviction.
+        assert_eq!(cache.hierarchical_l1_partitions.evict_index(&id), 1);
+        assert!(cache.cached_hierarchical_l1_partition(&key, 0).is_none());
+        assert!(cache.cached_l0_filter_definitely_empty(&key, 0, &c_miss, &f_miss));
+
+        // Eviction modes clear l0_filter_summaries.
+        for mode in ["evict_index", "evict_indexes", "evict_tenant"] {
+            let _ = cache
+                .hierarchical_l1_partition(&EmptyStore, view.as_ref(), &key, 0)
+                .await
+                .unwrap();
+            assert!(cache.cached_l0_filter_definitely_empty(&key, 0, &c_miss, &f_miss));
+            match mode {
+                "evict_index" => {
+                    cache.evict_index(&id);
+                }
+                "evict_indexes" => {
+                    let set = std::collections::HashSet::from([&id]);
+                    cache.evict_indexes(&set);
+                }
+                _ => {
+                    cache.evict_tenant(&id.tenant);
+                }
+            }
+            assert!(
+                !cache.cached_l0_filter_definitely_empty(&key, 0, &c_miss, &f_miss),
+                "{mode} must clear l0_filter_summaries"
+            );
+        }
+
+        // Zero-budget cache disables l0_filter_summaries; per-tenant budget sets cap.
+        let zero = SnapshotCache::new(
+            0,
+            Arc::new(L0Factory {
+                view: Arc::clone(&view) as Arc<dyn ProtectedCheckpointView>,
+            }),
+            Arc::new(UnitObserver),
+        );
+        assert_eq!(zero.l0_filter_summaries.budget, 0);
+        let mut tenant_cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(L0Factory {
+                view: Arc::clone(&view) as Arc<dyn ProtectedCheckpointView>,
+            }),
+            Arc::new(UnitObserver),
+        );
+        assert_eq!(tenant_cache.l0_filter_summaries.per_tenant_budget, None);
+        tenant_cache.set_per_tenant_budget(512 * 1024);
+        let l0_tenant_cap = tenant_cache
+            .l0_filter_summaries
+            .per_tenant_budget
+            .expect("per-tenant cap set");
+        assert!(l0_tenant_cap > 0 && l0_tenant_cap < tenant_cache.l0_filter_summaries.budget);
+        let noisy_id = IndexId {
+            tenant: "noisy".into(),
+            index: "idx".into(),
+        };
+        let quiet_id = IndexId {
+            tenant: "quiet".into(),
+            index: "idx".into(),
+        };
+        let noisy_ckpt = Arc::new(CheckpointKey::new(
+            noisy_id,
+            key.schema.clone(),
+            key.manifest.clone(),
+        ));
+        let quiet_ckpt = Arc::new(CheckpointKey::new(
+            quiet_id,
+            key.schema.clone(),
+            key.manifest.clone(),
+        ));
+        let part_match = cache
+            .hierarchical_l1_partition(&EmptyStore, view.as_ref(), &key, 0)
+            .await
+            .unwrap();
+        let summary_sample = super::cache::CachedL0FilterSummary::from_partition(&part_match);
+        let entry_charge = (l0_tenant_cap / 2).max(summary_sample.charge());
+        let quiet_key = HierarchicalPartitionKey {
+            checkpoint: quiet_ckpt,
+            l0: 0,
+        };
+        tenant_cache.l0_filter_summaries.remember(
+            quiet_key.clone(),
+            summary_sample.clone(),
+            entry_charge,
+        );
+        let noisy_keys: Vec<_> = (0..4usize)
+            .map(|l0| {
+                let pk = HierarchicalPartitionKey {
+                    checkpoint: Arc::clone(&noisy_ckpt),
+                    l0,
+                };
+                tenant_cache.l0_filter_summaries.remember(
+                    pk.clone(),
+                    summary_sample.clone(),
+                    entry_charge,
+                );
+                pk
+            })
+            .collect();
+        assert!(tenant_cache.l0_filter_summaries.tenant_bytes("noisy") <= l0_tenant_cap);
+        assert!(
+            tenant_cache
+                .l0_filter_summaries
+                .peek_ref(&noisy_keys[0])
+                .is_none(),
+            "oldest noisy L0 summary must be evicted under per-tenant budget"
+        );
+        assert!(
+            tenant_cache
+                .l0_filter_summaries
+                .peek_ref(&quiet_key)
+                .is_some(),
+            "quiet tenant L0 summary must survive noisy tenant eviction"
+        );
+
+        // In-flight eviction race fence prevents repopulating l0_filter_summaries.
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let gated_view = Arc::new(L0View {
+            loads: AtomicUsize::new(0),
+            entered: Some(Arc::clone(&entered)),
+            release: Some(Arc::clone(&release)),
+            cluster_val: 7,
+        });
+        let race_cache = Arc::new(SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(L0Factory {
+                view: Arc::clone(&gated_view) as Arc<dyn ProtectedCheckpointView>,
+            }),
+            Arc::new(UnitObserver),
+        ));
+        let rc = Arc::clone(&race_cache);
+        let gv = Arc::clone(&gated_view);
+        let rk = key.clone();
+        let handle = tokio::spawn(async move {
+            rc.hierarchical_l1_partition(&EmptyStore, gv.as_ref(), &rk, 0)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("l1 load entered");
+        race_cache.evict_index(&id);
+        release.notify_one();
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("join finished")
+            .expect("join ok")
+            .expect("load ok");
+        assert!(
+            race_cache
+                .cached_hierarchical_l1_partition(&key, 0)
+                .is_none()
+        );
+        assert!(!race_cache.cached_l0_filter_definitely_empty(&key, 0, &c_miss, &f_miss));
+
+        // Explicit eviction clears source caches before derived summaries and bumps generation
+        // after source eviction across all three entry points and both derived summary caches.
+        let part_key = HierarchicalPartitionKey {
+            checkpoint: Arc::new(key.clone()),
+            l0: 0,
+        };
+        let l0_part = part_match.as_ref().clone();
+        for mode in ["evict_index", "evict_indexes", "evict_tenant"] {
+            let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            let resume_rx = std::sync::Mutex::new(resume_rx);
+            let mut order_cache = SnapshotCache::new(
+                4 * 1024 * 1024,
+                Arc::new(L0Factory {
+                    view: Arc::clone(&view) as Arc<dyn ProtectedCheckpointView>,
+                }),
+                Arc::new(UnitObserver),
+            );
+            order_cache.after_source_evict_hook = Some(Arc::new(move || {
+                let _ = paused_tx.send(());
+                let _ = resume_rx
+                    .lock()
+                    .expect("resume lock")
+                    .recv_timeout(Duration::from_secs(5));
+            }));
+            let order_cache = Arc::new(order_cache);
+            order_cache.hierarchical_l1_partitions.remember(
+                part_key.clone(),
+                l0_part.clone(),
+                1024,
+            );
+            order_cache.centroid_directories.remember(
+                key.clone(),
+                Arc::clone(&view) as ProtectedView,
+                1024,
+            );
+            order_cache
+                .l0_filter_summaries
+                .invalidate_key_if(&part_key, || true);
+            order_cache
+                .shard_filter_summaries
+                .invalidate_key_if(&key, || true);
+            let oc = Arc::clone(&order_cache);
+            let evict_id = id.clone();
+            let evict_thread = std::thread::spawn(move || match mode {
+                "evict_index" => oc.evict_index(&evict_id),
+                "evict_indexes" => {
+                    let set = std::collections::HashSet::from([&evict_id]);
+                    oc.evict_indexes(&set)
+                }
+                _ => oc.evict_tenant(&evict_id.tenant),
+            });
+            paused_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("{mode} paused after source eviction"));
+            assert!(
+                order_cache
+                    .hierarchical_l1_partitions
+                    .peek_ref(&part_key)
+                    .is_none(),
+                "{mode}: source L1 partition must be evicted before derived summaries"
+            );
+            assert!(
+                order_cache.centroid_directories.peek_ref(&key).is_none(),
+                "{mode}: source centroid directory must be evicted before derived summaries"
+            );
+            let gen_mid = order_cache.eviction_generation();
+            let mid_valid = || order_cache.eviction_generation() == gen_mid;
+            order_cache.remember_l0_filter_summary_if(part_key.clone(), &l0_part, gen_mid);
+            super::cache::remember_shard_filter_summary_if(
+                &order_cache.shard_filter_summaries,
+                &key,
+                view.as_ref(),
+                &mid_valid,
+            );
+            assert!(
+                order_cache
+                    .l0_filter_summaries
+                    .peek_ref(&part_key)
+                    .is_some(),
+                "{mode}: L0 summary must be admitted during pause before eviction resumes"
+            );
+            assert!(
+                order_cache.shard_filter_summaries.peek_ref(&key).is_some(),
+                "{mode}: shard summary must be admitted during pause before eviction resumes"
+            );
+            resume_tx.send(()).expect("resume eviction");
+            let _ = evict_thread.join().expect("eviction joined");
+            assert!(
+                order_cache
+                    .l0_filter_summaries
+                    .peek_ref(&part_key)
+                    .is_none(),
+                "{mode}: L0 summary published during eviction pause must be cleared"
+            );
+            assert!(
+                order_cache.shard_filter_summaries.peek_ref(&key).is_none(),
+                "{mode}: shard summary published during eviction pause must be cleared"
+            );
+            order_cache.remember_l0_filter_summary_if(part_key.clone(), &l0_part, gen_mid);
+            super::cache::remember_shard_filter_summary_if(
+                &order_cache.shard_filter_summaries,
+                &key,
+                view.as_ref(),
+                &mid_valid,
+            );
+            assert!(
+                order_cache
+                    .l0_filter_summaries
+                    .peek_ref(&part_key)
+                    .is_none(),
+                "{mode}: intermediate generation must fence L0 summary after second bump"
+            );
+            assert!(
+                order_cache.shard_filter_summaries.peek_ref(&key).is_none(),
+                "{mode}: intermediate generation must fence shard summary after second bump"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn open_canonical_view_for_filtered_probe_coalesces_and_avoids_dir_bloat() {
+        use super::cache::FilteredProbeView;
+        use s3v_format::checkpoint::PageFilter;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use tokio::sync::Notify;
+
+        struct EmptyStore;
+        #[async_trait::async_trait]
+        impl SnapshotRead for EmptyStore {
+            async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
+                unreachable!()
+            }
+            async fn get_plaintext_ranges(
+                &self,
+                _: &ObjectRef,
+                _: &[std::ops::Range<u64>],
+            ) -> Result<Vec<bytes::Bytes>> {
+                unreachable!()
+            }
+        }
+
+        struct ProbeView {
+            agg: PageFilter,
+            coord_calls: AtomicUsize,
+            l0_count: usize,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for ProbeView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn has_delta_overlay(&self) -> bool {
+                false
+            }
+            fn page_count(&self) -> usize {
+                1
+            }
+            fn page_may_match(&self, _ordinal: usize, filter: &s3v_filter::Filter) -> bool {
+                self.agg.may_match(filter)
+            }
+            fn aggregate_page_filter(&self) -> Option<&PageFilter> {
+                Some(&self.agg)
+            }
+            fn page_filter_bits(&self, _ordinal: usize) -> Option<&PageFilter> {
+                Some(&self.agg)
+            }
+            fn page_identity(&self, _ordinal: usize) -> CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn page_key_bounds(&self, _ordinal: usize) -> (&str, &str) {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+                None
+            }
+            fn hierarchical_l0_count(&self) -> usize {
+                self.l0_count
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            async fn with_centroid_coordinates(
+                &self,
+                _store: SnapshotReadRef<'_>,
+            ) -> Result<Option<Arc<dyn ProtectedCheckpointView>>> {
+                self.coord_calls.fetch_add(1, SeqCst);
+                Ok(None)
+            }
+            async fn read_page(
+                &self,
+                _store: SnapshotReadRef<'_>,
+                _ordinal: usize,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _store: SnapshotReadRef<'_>,
+                _reference: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+
+        struct ProbeFactory {
+            view: Arc<ProbeView>,
+            open_calls: AtomicUsize,
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointFactory for ProbeFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, Option<TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _store: SnapshotReadRef<'_>,
+                _id: &IndexId,
+                _schema: &IndexSchema,
+                _manifest: &ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _store: SnapshotReadRef<'_>,
+                _id: &IndexId,
+                _schema: &IndexSchema,
+                _manifest: &ManifestRef,
+                _keys: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _store: SnapshotReadRef<'_>,
+                _id: &IndexId,
+                _schema: &IndexSchema,
+                _manifest: &ManifestRef,
+                _after: &str,
+                _limit: usize,
+                _changed: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _store: SnapshotReadRef<'_>,
+                _id: &IndexId,
+                _schema: &IndexSchema,
+                _manifest: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                self.open_calls.fetch_add(1, SeqCst);
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(Arc::clone(&self.view) as Arc<dyn ProtectedCheckpointView>)
+            }
+            async fn open_canonical_view(
+                &self,
+                _store: SnapshotReadRef<'_>,
+                _id: &IndexId,
+                _schema: &IndexSchema,
+                _manifest: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                self.open_calls.fetch_add(1, SeqCst);
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(Arc::clone(&self.view) as Arc<dyn ProtectedCheckpointView>)
+            }
+        }
+
+        let id = IndexId {
+            tenant: "t-probe".into(),
+            index: "idx-probe".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: s3v_proto::Metric::Euclidean,
+        };
+        let manifest = ManifestRef {
+            format_version: s3v_proto::FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 0,
+            object: ObjectRef {
+                key: "m-probe".into(),
+                sha256: "b".repeat(64),
+                bytes: 64,
+            },
+        };
+        let key = CheckpointKey::new(id.clone(), schema.clone(), manifest.clone());
+        let snap = Snapshot {
+            schema,
+            manifest: Some(manifest),
+            wal_floor: 0,
+            cursor: 0,
+            slot_cut: None,
+            wal: Vec::new(),
+        };
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let view = Arc::new(ProbeView {
+            agg: PageFilter::default(),
+            coord_calls: AtomicUsize::new(0),
+            l0_count: 4,
+        });
+        let factory = Arc::new(ProbeFactory {
+            view: Arc::clone(&view),
+            open_calls: AtomicUsize::new(0),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let mut cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::clone(&factory) as Arc<dyn ProtectedCheckpointFactory>,
+            Arc::new(UnitObserver),
+        );
+        cache.share_checkpoint_loads = true;
+        let cache = Arc::new(cache);
+
+        let c1 = Arc::clone(&cache);
+        let k1 = key.clone();
+        let h1 = tokio::spawn(async move {
+            c1.open_canonical_view_for_filtered_probe(&EmptyStore, &k1)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("first open entered");
+        let c2 = Arc::clone(&cache);
+        let k2 = key.clone();
+        let h2 = tokio::spawn(async move {
+            c2.open_canonical_view_for_filtered_probe(&EmptyStore, &k2)
+                .await
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            cache.canonical_manifest_loads.wait_for_overlaps(1),
+        )
+        .await
+        .expect("timed out waiting for filtered probe flight overlap");
+        release.notify_one();
+        let r1 = tokio::time::timeout(Duration::from_secs(5), h1)
+            .await
+            .expect("h1 finished")
+            .expect("h1 join ok")
+            .expect("h1 ok");
+        let r2 = tokio::time::timeout(Duration::from_secs(5), h2)
+            .await
+            .expect("h2 finished")
+            .expect("h2 join ok")
+            .expect("h2 ok");
+        assert!(matches!(r1, FilteredProbeView::ManifestOnly(_, _, _)));
+        assert!(matches!(r2, FilteredProbeView::ManifestOnly(_, _, _)));
+        drop(r2);
+        assert_eq!(
+            factory.open_calls.load(SeqCst),
+            1,
+            "must coalesce concurrent probes"
+        );
+        assert_eq!(
+            view.coord_calls.load(SeqCst),
+            0,
+            "probe must never hydrate coords"
+        );
+        assert_eq!(cache.centroid_directories.bytes(), 0);
+        assert_eq!(cache.packed_manifests.bytes(), 0);
+        assert!(cache.shard_filter_summaries.peek_ref(&key).is_some());
+
+        let f_miss = s3v_filter::Filter::Eq {
+            field: "shard".into(),
+            value: serde_json::json!(1),
+        };
+        let c_miss = s3v_format::checkpoint::CompiledPageFilter::compile(&f_miss);
+        assert!(cache.cached_shard_filter_definitely_empty_compiled(&id, &snap, &c_miss, &f_miss));
+
+        // Upgrading a matching probe view preserves its generation and does not re-open manifest.
+        let FilteredProbeView::ManifestOnly(manifest_view, gen_before, manifest_lease) = r1 else {
+            unreachable!()
+        };
+        let _ = cache
+            .upgrade_filtered_probe_to_directory(
+                &EmptyStore,
+                &key,
+                manifest_view,
+                gen_before,
+                manifest_lease,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            factory.open_calls.load(SeqCst),
+            1,
+            "upgrade must reuse manifest view"
+        );
+        assert_eq!(view.coord_calls.load(SeqCst), 1);
+        assert!(cache.cached_centroid_directory(&key).is_some());
+
+        // Mixed concurrent filtered + ordinary cold loads share one open_canonical_view call.
+        cache.evict_index(&id);
+        factory.open_calls.store(0, SeqCst);
+        view.coord_calls.store(0, SeqCst);
+        let overlaps_before = cache.canonical_manifest_loads.telemetry().overlaps;
+        let cm1 = Arc::clone(&cache);
+        let km1 = key.clone();
+        let hm1 = tokio::spawn(async move {
+            cm1.open_canonical_view_for_filtered_probe(&EmptyStore, &km1)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("mixed filtered open entered");
+        let cm2 = Arc::clone(&cache);
+        let km2 = key.clone();
+        let hm2 =
+            tokio::spawn(async move { cm2.centroid_directory_tracked(&EmptyStore, &km2).await });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            cache
+                .canonical_manifest_loads
+                .wait_for_overlaps(overlaps_before + 1),
+        )
+        .await
+        .expect("timed out waiting for mixed manifest flight overlap");
+        release.notify_one();
+        let rm1 = tokio::time::timeout(Duration::from_secs(5), hm1)
+            .await
+            .expect("hm1 finished")
+            .expect("hm1 join ok")
+            .expect("hm1 ok");
+        let _rm2 = tokio::time::timeout(Duration::from_secs(5), hm2)
+            .await
+            .expect("hm2 finished")
+            .expect("hm2 join ok")
+            .expect("hm2 ok");
+        assert!(matches!(rm1, FilteredProbeView::ManifestOnly(_, _, _)));
+        drop(rm1);
+        assert_eq!(
+            factory.open_calls.load(SeqCst),
+            1,
+            "mixed callers share manifest load"
+        );
+        assert_eq!(view.coord_calls.load(SeqCst), 1);
+
+        // Eviction during filtered probe blocks both summary and subsequent upgrade admission.
+        cache.evict_index(&id);
+        factory.open_calls.store(0, SeqCst);
+        view.coord_calls.store(0, SeqCst);
+        let ce = Arc::clone(&cache);
+        let ke = key.clone();
+        let he = tokio::spawn(async move {
+            ce.open_canonical_view_for_filtered_probe(&EmptyStore, &ke)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("eviction probe open entered");
+        cache.evict_index(&id);
+        release.notify_one();
+        let re = tokio::time::timeout(Duration::from_secs(5), he)
+            .await
+            .expect("he finished")
+            .expect("he join ok")
+            .expect("he ok");
+        let FilteredProbeView::ManifestOnly(stale_view, stale_gen, stale_lease) = re else {
+            unreachable!()
+        };
+        assert!(cache.shard_filter_summaries.peek_ref(&key).is_none());
+        let _ = cache
+            .upgrade_filtered_probe_to_directory(
+                &EmptyStore,
+                &key,
+                stale_view,
+                stale_gen,
+                stale_lease,
+            )
+            .await
+            .unwrap();
+        assert!(
+            cache.centroid_directories.peek_ref(&key).is_none(),
+            "stale upgraded view must not repopulate centroid_directories after eviction"
+        );
+        assert!(
+            cache.shard_filter_summaries.peek_ref(&key).is_none(),
+            "stale upgraded view must not repopulate shard_filter_summaries after eviction"
+        );
+
+        // Eviction during packed_manifest_tracked and canonical_view_for_planning fences both caches.
+        for mode in ["packed_manifest_tracked", "canonical_view_for_planning"] {
+            cache.evict_index(&id);
+            let cp = Arc::clone(&cache);
+            let kp = key.clone();
+            let hp = tokio::spawn(async move {
+                match mode {
+                    "packed_manifest_tracked" => cp
+                        .packed_manifest_tracked(&EmptyStore, kp)
+                        .await
+                        .map(|_| ()),
+                    _ => cp
+                        .canonical_view_for_planning(&EmptyStore, &kp)
+                        .await
+                        .map(|_| ()),
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("manifest load entered");
+            cache.evict_index(&id);
+            release.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), hp)
+                .await
+                .expect("hp finished")
+                .expect("hp join ok")
+                .expect("hp ok");
+            assert!(
+                cache.packed_manifests.peek_ref(&key).is_none(),
+                "{mode}: evicted packed_manifests must not be repopulated"
+            );
+            assert!(
+                cache.shard_filter_summaries.peek_ref(&key).is_none(),
+                "{mode}: evicted shard_filter_summaries must not be repopulated"
+            );
+        }
+
+        // Direct probe path when share_checkpoint_loads == false populates summary without
+        // directory bloat and enforces eviction fencing.
+        let mut unshared_cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::clone(&factory) as Arc<dyn ProtectedCheckpointFactory>,
+            Arc::new(UnitObserver),
+        );
+        unshared_cache.share_checkpoint_loads = false;
+        let unshared = Arc::new(unshared_cache);
+        let u1 = Arc::clone(&unshared);
+        let ku1 = key.clone();
+        factory.open_calls.store(0, SeqCst);
+        let hu1 = tokio::spawn(async move {
+            u1.open_canonical_view_for_filtered_probe(&EmptyStore, &ku1)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("unshared probe entered");
+        release.notify_one();
+        let ru1 = tokio::time::timeout(Duration::from_secs(5), hu1)
+            .await
+            .expect("hu1 finished")
+            .expect("hu1 join ok")
+            .expect("hu1 ok");
+        assert!(matches!(ru1, FilteredProbeView::ManifestOnly(_, _, _)));
+        assert_eq!(unshared.centroid_directories.bytes(), 0);
+        assert_eq!(unshared.packed_manifests.bytes(), 0);
+        assert!(unshared.shard_filter_summaries.peek_ref(&key).is_some());
+
+        unshared.evict_index(&id);
+        let u2 = Arc::clone(&unshared);
+        let ku2 = key.clone();
+        let hu2 = tokio::spawn(async move {
+            u2.open_canonical_view_for_filtered_probe(&EmptyStore, &ku2)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("unshared evicted probe entered");
+        unshared.evict_index(&id);
+        release.notify_one();
+        let _ = tokio::time::timeout(Duration::from_secs(5), hu2)
+            .await
+            .expect("hu2 finished")
+            .expect("hu2 join ok")
+            .expect("hu2 ok");
+        assert!(unshared.shard_filter_summaries.peek_ref(&key).is_none());
+
+        // Concurrent planning + filtered probe share one open_canonical_view call.
+        cache.evict_index(&id);
+        factory.open_calls.store(0, SeqCst);
+        let plan_overlaps_before = cache.canonical_manifest_loads.telemetry().overlaps;
+        let cp1 = Arc::clone(&cache);
+        let kp1 = key.clone();
+        let hp1 = tokio::spawn(async move {
+            cp1.open_canonical_view_for_filtered_probe(&EmptyStore, &kp1)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("planning+probe open entered");
+        let cp2 = Arc::clone(&cache);
+        let kp2 = key.clone();
+        let hp2 = tokio::spawn(async move {
+            cp2.canonical_view_for_planning_at_gen(&EmptyStore, &kp2)
+                .await
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            cache
+                .canonical_manifest_loads
+                .wait_for_overlaps(plan_overlaps_before + 1),
+        )
+        .await
+        .expect("timed out waiting for planning+probe manifest flight overlap");
+        release.notify_one();
+        let _ = tokio::time::timeout(Duration::from_secs(5), hp1)
+            .await
+            .expect("hp1 finished")
+            .expect("hp1 join ok")
+            .expect("hp1 ok");
+        let _ = tokio::time::timeout(Duration::from_secs(5), hp2)
+            .await
+            .expect("hp2 finished")
+            .expect("hp2 join ok")
+            .expect("hp2 ok");
+        assert_eq!(
+            factory.open_calls.load(SeqCst),
+            1,
+            "planning + filtered probe must share one canonical manifest load"
+        );
+
+        // Post-eviction planning waiter inherits leader's originating generation and cannot
+        // republish directory or summary after upgrading.
+        cache.evict_index(&id);
+        let gen_a = cache.eviction_generation();
+        let waiter_overlaps_before = cache.canonical_manifest_loads.telemetry().overlaps;
+        let wa = Arc::clone(&cache);
+        let ka = key.clone();
+        let ha = tokio::spawn(async move {
+            wa.canonical_view_for_planning_at_gen(&EmptyStore, &ka)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("leader planning open entered");
+        cache.evict_index(&id);
+        assert!(cache.eviction_generation() > gen_a);
+        let wb = Arc::clone(&cache);
+        let kb = key.clone();
+        let hb = tokio::spawn(async move {
+            wb.canonical_view_for_planning_at_gen(&EmptyStore, &kb)
+                .await
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            cache
+                .canonical_manifest_loads
+                .wait_for_overlaps(waiter_overlaps_before + 1),
+        )
+        .await
+        .expect("timed out waiting for post-eviction planning waiter overlap");
+        release.notify_one();
+        let (_, leader_gen) = tokio::time::timeout(Duration::from_secs(5), ha)
+            .await
+            .expect("ha finished")
+            .expect("ha join ok")
+            .expect("ha ok");
+        let (waiter_view, waiter_gen) = tokio::time::timeout(Duration::from_secs(5), hb)
+            .await
+            .expect("hb finished")
+            .expect("hb join ok")
+            .expect("hb ok");
+        assert_eq!(leader_gen, gen_a);
+        assert_eq!(waiter_gen, gen_a);
+        let _ = cache
+            .centroid_directory_from_view_at_gen(&EmptyStore, &key, Some((waiter_view, waiter_gen)))
+            .await
+            .unwrap();
+        assert!(cache.packed_manifests.peek_ref(&key).is_none());
+        assert!(cache.centroid_directories.peek_ref(&key).is_none());
+        assert!(cache.shard_filter_summaries.peek_ref(&key).is_none());
+
+        // invalidate_key_if checks predicate under the stripe lock before removal.
+        cache
+            .packed_record_manifests
+            .remember(key.clone(), None, 1024);
+        assert!(
+            !cache
+                .packed_record_manifests
+                .invalidate_key_if(&key, || false)
+        );
+        assert!(cache.packed_record_manifests.peek_ref(&key).is_some());
+        assert!(
+            cache
+                .packed_record_manifests
+                .invalidate_key_if(&key, || true)
+        );
+        assert!(cache.packed_record_manifests.peek_ref(&key).is_none());
+
+        // Manifest failure during centroid_directory_tracked records only HydrationStage::Manifest.
+        struct FailManifestFactory;
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointFactory for FailManifestFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, Option<TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                Err(crate::QueryError::Dependency("manifest down".into()))
+            }
+            async fn open_canonical_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                Err(crate::QueryError::Dependency("manifest down".into()))
+            }
+        }
+        let fail_cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(FailManifestFactory),
+            Arc::new(UnitObserver),
+        );
+        let err = fail_cache
+            .centroid_directory_tracked(&EmptyStore, &key)
+            .await;
+        assert!(matches!(err, Err(crate::QueryError::Dependency(_))));
+        let fail_stats = fail_cache.stats().hydration_failures_by_stage;
+        assert_eq!(
+            fail_stats.counts[HydrationStage::Manifest as usize]
+                [HydrationFailureReason::Dependency as usize],
+            1
+        );
+        assert_eq!(
+            fail_stats.counts[HydrationStage::CentroidDir as usize]
+                [HydrationFailureReason::Dependency as usize],
+            0
+        );
+
+        // Non-packed directory waiter after eviction inherits originating generation.
+        struct GatedCoordView {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+            gate_once: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for GatedCoordView {
+            fn packed(&self) -> bool {
+                false
+            }
+            fn has_delta_overlay(&self) -> bool {
+                false
+            }
+            fn page_count(&self) -> usize {
+                0
+            }
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                false
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn page_key_bounds(&self, _: usize) -> (&str, &str) {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+                None
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            async fn with_centroid_coordinates(
+                &self,
+                _: SnapshotReadRef<'_>,
+            ) -> Result<Option<Arc<dyn ProtectedCheckpointView>>> {
+                if self.gate_once.swap(false, SeqCst) {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(None)
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+        struct SimpleFactory {
+            view: ProtectedView,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointFactory for SimpleFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, Option<TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                Ok(Arc::clone(&self.view))
+            }
+            async fn open_canonical_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                Ok(Arc::clone(&self.view))
+            }
+        }
+        let c_entered = Arc::new(Notify::new());
+        let c_release = Arc::new(Notify::new());
+        let coord_view = Arc::new(GatedCoordView {
+            entered: Arc::clone(&c_entered),
+            release: Arc::clone(&c_release),
+            gate_once: std::sync::atomic::AtomicBool::new(true),
+        });
+        let mut dir_cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(SimpleFactory {
+                view: coord_view as ProtectedView,
+            }),
+            Arc::new(UnitObserver),
+        );
+        dir_cache.share_checkpoint_loads = true;
+        dir_cache.packed_manifests.remember(key.clone(), None, 1024);
+        let dir_cache = Arc::new(dir_cache);
+        let dir_gen_a = dir_cache.eviction_generation();
+        let d_overlaps_before = dir_cache.centroid_directory_loads.telemetry().overlaps;
+        let da = Arc::clone(&dir_cache);
+        let dka = key.clone();
+        let dha = tokio::spawn(async move {
+            da.canonical_view_for_planning_at_gen(&EmptyStore, &dka)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), c_entered.notified())
+            .await
+            .expect("coord hydration entered");
+        dir_cache.evict_index(&id);
+        assert!(dir_cache.eviction_generation() > dir_gen_a);
+        // Re-insert None marker so waiter takes the directory-flight path.
+        dir_cache.packed_manifests.remember(key.clone(), None, 1024);
+        let db = Arc::clone(&dir_cache);
+        let dkb = key.clone();
+        let dhb = tokio::spawn(async move {
+            db.canonical_view_for_planning_at_gen(&EmptyStore, &dkb)
+                .await
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            dir_cache
+                .centroid_directory_loads
+                .wait_for_overlaps(d_overlaps_before + 1),
+        )
+        .await
+        .expect("timed out waiting for directory flight overlap");
+        c_release.notify_one();
+        let (_, d_leader_gen) = tokio::time::timeout(Duration::from_secs(5), dha)
+            .await
+            .expect("dha finished")
+            .expect("dha join ok")
+            .expect("dha ok");
+        let (d_waiter_view, d_waiter_gen) = tokio::time::timeout(Duration::from_secs(5), dhb)
+            .await
+            .expect("dhb finished")
+            .expect("dhb join ok")
+            .expect("dhb ok");
+        assert_eq!(d_leader_gen, dir_gen_a);
+        assert_eq!(d_waiter_gen, dir_gen_a);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            dir_cache.centroid_directory_from_view_at_gen(
+                &EmptyStore,
+                &key,
+                Some((d_waiter_view, d_waiter_gen)),
+            ),
+        )
+        .await
+        .expect("post-eviction directory upgrade finished")
+        .unwrap();
+        assert!(dir_cache.centroid_directories.peek_ref(&key).is_none());
+        assert!(dir_cache.shard_filter_summaries.peek_ref(&key).is_none());
+
+        // Counting observer checks fetch/overlap symmetry across caller orderings,
+        // warm hits, and unshared planning (and cross-path coalescing with packed reads).
+        #[derive(Default)]
+        struct ManifestObserver {
+            fetches: std::sync::atomic::AtomicUsize,
+            overlaps: std::sync::atomic::AtomicUsize,
+        }
+        impl ManifestObserver {
+            fn reset(&self) {
+                self.fetches.store(0, SeqCst);
+                self.overlaps.store(0, SeqCst);
+            }
+            fn counts(&self) -> (usize, usize) {
+                (self.fetches.load(SeqCst), self.overlaps.load(SeqCst))
+            }
+        }
+        impl SnapshotObserver for ManifestObserver {
+            fn observe_checkpoint_load(&self, event: &'static str) {
+                match event {
+                    "packed_manifest_fetch" => {
+                        self.fetches.fetch_add(1, SeqCst);
+                    }
+                    "packed_manifest_overlap" => {
+                        self.overlaps.fetch_add(1, SeqCst);
+                    }
+                    _ => {}
+                }
+            }
+            fn observe_centroid_page_lookup(&self, _: bool) {}
+            fn observe_centroid_page_read(&self, _: usize) {}
+            fn observe_compact_page_read(&self, _: &'static str) {}
+            fn observe_filtered_page_lookup(&self, _: bool) {}
+            fn observe_centroid_query_route(&self, _: &'static str) {}
+        }
+
+        let obs = Arc::new(ManifestObserver::default());
+        let mut sym_cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::clone(&factory) as Arc<dyn ProtectedCheckpointFactory>,
+            Arc::clone(&obs) as Arc<dyn SnapshotObserver>,
+        );
+        sym_cache.share_checkpoint_loads = true;
+        let sym_cache = Arc::new(sym_cache);
+
+        // Case table: (name, leader, waiter, expect_packed_cached)
+        for (case, leader, waiter, expect_packed) in [
+            ("probe-leads-planning-waits", "probe", "plan", true),
+            ("planning-leads-probe-waits", "plan", "probe", true),
+            ("planning-leads-packed-waits", "plan", "packed", true),
+            ("packed-leads-planning-waits", "packed", "plan", true),
+        ] {
+            sym_cache.evict_index(&id);
+            factory.open_calls.store(0, SeqCst);
+            obs.reset();
+            let before = sym_cache.canonical_manifest_loads.telemetry().overlaps;
+            let c1 = Arc::clone(&sym_cache);
+            let k1 = key.clone();
+            let h1 = tokio::spawn(async move {
+                match leader {
+                    "probe" => c1
+                        .open_canonical_view_for_filtered_probe(&EmptyStore, &k1)
+                        .await
+                        .map(|_| ()),
+                    "plan" => c1
+                        .canonical_view_for_planning_at_gen(&EmptyStore, &k1)
+                        .await
+                        .map(|_| ()),
+                    _ => c1
+                        .packed_manifest_tracked(&EmptyStore, k1)
+                        .await
+                        .map(|_| ()),
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .unwrap_or_else(|_| panic!("{case}: leader entered"));
+            let c2 = Arc::clone(&sym_cache);
+            let k2 = key.clone();
+            let h2 = tokio::spawn(async move {
+                match waiter {
+                    "probe" => c2
+                        .open_canonical_view_for_filtered_probe(&EmptyStore, &k2)
+                        .await
+                        .map(|_| ()),
+                    "plan" => c2
+                        .canonical_view_for_planning_at_gen(&EmptyStore, &k2)
+                        .await
+                        .map(|_| ()),
+                    _ => c2
+                        .packed_manifest_tracked(&EmptyStore, k2)
+                        .await
+                        .map(|_| ()),
+                }
+            });
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                sym_cache
+                    .canonical_manifest_loads
+                    .wait_for_overlaps(before + 1),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{case}: waiter overlapped"));
+            release.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), h1)
+                .await
+                .unwrap_or_else(|_| panic!("{case}: leader finished"))
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), h2)
+                .await
+                .unwrap_or_else(|_| panic!("{case}: waiter finished"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(factory.open_calls.load(SeqCst), 1, "{case}: single open");
+            assert_eq!(obs.counts(), (1, 1), "{case}: fetch/overlap telemetry");
+            assert_eq!(
+                sym_cache.packed_manifests.peek_ref(&key).is_some(),
+                expect_packed,
+                "{case}: packed_manifests presence"
+            );
+        }
+
+        // Warm hits across all three callers emit zero fetches and zero overlaps.
+        obs.reset();
+        factory.open_calls.store(0, SeqCst);
+        let _ = sym_cache
+            .canonical_view_for_planning_at_gen(&EmptyStore, &key)
+            .await
+            .unwrap();
+        let _ = sym_cache
+            .open_canonical_view_for_filtered_probe(&EmptyStore, &key)
+            .await
+            .unwrap();
+        let _ = sym_cache
+            .packed_manifest_tracked(&EmptyStore, key.clone())
+            .await
+            .unwrap();
+        assert_eq!(factory.open_calls.load(SeqCst), 0);
+        assert_eq!(obs.counts(), (0, 0));
+
+        // Planning with share_checkpoint_loads == false does not publish packed_manifests
+        // and records packed_manifest_fetch telemetry with zero overlaps.
+        let unshared_obs = Arc::new(ManifestObserver::default());
+        let mut unshared_plan = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(SimpleFactory {
+                view: Arc::clone(&view) as ProtectedView,
+            }),
+            Arc::clone(&unshared_obs) as Arc<dyn SnapshotObserver>,
+        );
+        unshared_plan.share_checkpoint_loads = false;
+        let _ = unshared_plan
+            .canonical_view_for_planning_at_gen(&EmptyStore, &key)
+            .await
+            .unwrap();
+        let _ = unshared_plan
+            .canonical_view_for_planning_at_gen(&EmptyStore, &key)
+            .await
+            .unwrap();
+        assert!(unshared_plan.packed_manifests.peek_ref(&key).is_none());
+        assert_eq!(unshared_obs.counts(), (2, 0));
+
+        // Coalesced planning waiters on a nearly-full shared pool do not evict an unrelated
+        // resident entry via duplicate packed_manifests publication.
+        #[derive(Clone, Eq, Hash, PartialEq)]
+        struct PoolKey {
+            id: IndexId,
+            tag: u8,
+        }
+        impl CacheScope for PoolKey {
+            fn tenant(&self) -> &str {
+                &self.id.tenant
+            }
+            fn index_id(&self) -> &IndexId {
+                &self.id
+            }
+        }
+        impl super::read_cache::CacheKeyCharge for PoolKey {
+            fn heap_bytes(&self) -> usize {
+                self.id.tenant.capacity() + self.id.index.capacity()
+            }
+        }
+
+        let tight_manifest_charge = 1024 + 4 * key.manifest.object.bytes as usize;
+        let summary_charge =
+            super::cache::CachedShardFilterSummary::from_view(view.as_ref()).charge();
+        let tight_budget = 64 * 1024;
+        let mut tight_cache = SnapshotCache::new(
+            tight_budget,
+            Arc::clone(&factory) as Arc<dyn ProtectedCheckpointFactory>,
+            Arc::new(UnitObserver),
+        );
+        tight_cache.share_checkpoint_loads = true;
+        let tight_cache = Arc::new(tight_cache);
+        let unrelated_id = IndexId {
+            tenant: "t".into(),
+            index: "unrelated".into(),
+        };
+        let unrelated_key = CheckpointKey::new(
+            unrelated_id.clone(),
+            key.schema.clone(),
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 1,
+                object: ObjectRef {
+                    key: "unrelated/manifest".into(),
+                    sha256: "b".into(),
+                    bytes: 128,
+                },
+            },
+        );
+        let page_key = CheckpointPageKey {
+            checkpoint: Arc::new(unrelated_key),
+            object: ObjectRef {
+                key: "unrelated/page".into(),
+                sha256: "c".into(),
+                bytes: 128,
+            },
+        };
+        let page_charge = 1024usize;
+        tight_cache
+            .packed_pages
+            .remember(page_key.clone(), Records::new(), page_charge);
+        assert!(tight_cache.packed_pages.peek_ref(&page_key).is_some());
+        // Leave room in the pool for exactly one manifest + summary insertion.
+        let pool_limit = tight_cache.byte_pool.limit();
+        let filler_charge = pool_limit
+            .saturating_sub(tight_manifest_charge)
+            .saturating_sub(summary_charge)
+            .saturating_sub(page_charge);
+        let mut filler_cache = ReadCache::<PoolKey, u64>::with_capacity(pool_limit, 8);
+        filler_cache.attach_byte_pool(
+            Arc::clone(&tight_cache.byte_pool),
+            super::read_cache::PoolEvictionTier::Bulk,
+        );
+        let filler_key = PoolKey {
+            id: unrelated_id,
+            tag: 99,
+        };
+        filler_cache.remember(filler_key.clone(), 1, filler_charge);
+        assert!(filler_cache.peek_ref(&filler_key).is_some());
+        factory.open_calls.store(0, SeqCst);
+        let tight_before = tight_cache.canonical_manifest_loads.telemetry().overlaps;
+        let mut waiters = Vec::new();
+        let tl = Arc::clone(&tight_cache);
+        let tk = key.clone();
+        waiters.push(tokio::spawn(async move {
+            tl.canonical_view_for_planning_at_gen(&EmptyStore, &tk)
+                .await
+        }));
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("tight leader entered");
+        for _ in 0..3 {
+            let tc = Arc::clone(&tight_cache);
+            let tk = key.clone();
+            waiters.push(tokio::spawn(async move {
+                tc.canonical_view_for_planning_at_gen(&EmptyStore, &tk)
+                    .await
+            }));
+        }
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tight_cache
+                .canonical_manifest_loads
+                .wait_for_overlaps(tight_before + 3),
+        )
+        .await
+        .expect("three coalesced planning waiters joined");
+        release.notify_one();
+        for h in waiters {
+            tokio::time::timeout(Duration::from_secs(5), h)
+                .await
+                .expect("tight waiter finished")
+                .expect("tight join ok")
+                .expect("tight ok");
+        }
+        assert_eq!(factory.open_calls.load(SeqCst), 1);
+        assert!(tight_cache.packed_manifests.peek_ref(&key).is_some());
+        assert!(
+            tight_cache.packed_pages.peek_ref(&page_key).is_some(),
+            "unrelated resident must survive coalesced duplicate publication"
+        );
+        assert!(
+            filler_cache.peek_ref(&filler_key).is_some(),
+            "pool filler must survive coalesced duplicate publication"
+        );
+
+        // Direct ReadCache::remember_if on a full shared byte pool checks existing key
+        // before triggering cross-cache pool eviction.
+        let pool = super::read_cache::SharedSnapshotBytePool::new(2048);
+        let mut c_meta = ReadCache::<PoolKey, u64>::with_capacity(2048, 8);
+        c_meta.attach_byte_pool(
+            Arc::clone(&pool),
+            super::read_cache::PoolEvictionTier::Directory,
+        );
+        let mut c_data = ReadCache::<PoolKey, u64>::with_capacity(2048, 8);
+        c_data.attach_byte_pool(Arc::clone(&pool), super::read_cache::PoolEvictionTier::Bulk);
+        let pk1 = PoolKey {
+            id: id.clone(),
+            tag: 1,
+        };
+        let pk2 = PoolKey {
+            id: id.clone(),
+            tag: 2,
+        };
+        c_meta.remember(pk1.clone(), 10, 1024);
+        c_data.remember(pk2.clone(), 20, 1024);
+        assert_eq!(pool.used_bytes(), 2048);
+        let dup = c_meta.remember_if(pk1.clone(), 99, 1024, || true);
+        assert_eq!(*dup, 10);
+        assert!(
+            c_data.peek_ref(&pk2).is_some(),
+            "duplicate remember_if must not evict unrelated resident from full pool"
+        );
+
+        // Non-packed planning publishes packed_manifests before coordinate hydration and retains
+        // the canonical flight lease until hydration finishes, so concurrent packed reads and
+        // filtered probes observe exactly one open_canonical_view call.
+        struct CountingCoordFactory {
+            view: ProtectedView,
+            open_calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointFactory for CountingCoordFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, Option<TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                self.open_calls.fetch_add(1, SeqCst);
+                Ok(Arc::clone(&self.view))
+            }
+            async fn open_canonical_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                self.open_calls.fetch_add(1, SeqCst);
+                Ok(Arc::clone(&self.view))
+            }
+        }
+
+        let lease_entered = Arc::new(Notify::new());
+        let lease_release = Arc::new(Notify::new());
+        let lease_view = Arc::new(GatedCoordView {
+            entered: Arc::clone(&lease_entered),
+            release: Arc::clone(&lease_release),
+            gate_once: std::sync::atomic::AtomicBool::new(true),
+        });
+        let lease_factory = Arc::new(CountingCoordFactory {
+            view: lease_view as ProtectedView,
+            open_calls: AtomicUsize::new(0),
+        });
+        let mut lease_cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::clone(&lease_factory) as Arc<dyn ProtectedCheckpointFactory>,
+            Arc::new(UnitObserver),
+        );
+        lease_cache.share_checkpoint_loads = true;
+        let lease_cache = Arc::new(lease_cache);
+        let lc = Arc::clone(&lease_cache);
+        let lk = key.clone();
+        let lh = tokio::spawn(async move {
+            lc.canonical_view_for_planning_at_gen(&EmptyStore, &lk)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), lease_entered.notified())
+            .await
+            .expect("planning coord hydration entered");
+        let packed_during = lease_cache
+            .packed_manifest_tracked(&EmptyStore, key.clone())
+            .await
+            .unwrap();
+        assert!(packed_during.as_ref().is_none());
+        assert_eq!(lease_factory.open_calls.load(SeqCst), 1);
+        let probe_during = lease_cache
+            .open_canonical_view_for_filtered_probe(&EmptyStore, &key)
+            .await
+            .unwrap();
+        assert!(matches!(
+            probe_during,
+            FilteredProbeView::ManifestOnly(_, _, _)
+        ));
+        assert_eq!(lease_factory.open_calls.load(SeqCst), 1);
+        lease_release.notify_one();
+        let _ = tokio::time::timeout(Duration::from_secs(5), lh)
+            .await
+            .expect("planning leader finished")
+            .expect("planning leader join ok")
+            .expect("planning leader ok");
+        assert_eq!(lease_factory.open_calls.load(SeqCst), 1);
+        assert!(lease_cache.centroid_directories.peek_ref(&key).is_some());
+
+        // Directory-flight participant exhaustion records CentroidDir Capacity without blaming Manifest.
+        let exhaust_entered = Arc::new(Notify::new());
+        let exhaust_release = Arc::new(Notify::new());
+        let exhaust_view = Arc::new(GatedCoordView {
+            entered: Arc::clone(&exhaust_entered),
+            release: Arc::clone(&exhaust_release),
+            gate_once: std::sync::atomic::AtomicBool::new(true),
+        });
+        let mut exhaust_cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(SimpleFactory {
+                view: exhaust_view as ProtectedView,
+            }),
+            Arc::new(UnitObserver),
+        );
+        exhaust_cache.share_checkpoint_loads = true;
+        exhaust_cache.centroid_directory_loads = CoalescedLoads::new(1, Duration::from_secs(5));
+        let exhaust_cache = Arc::new(exhaust_cache);
+        let ec = Arc::clone(&exhaust_cache);
+        let ek = key.clone();
+        let eh = tokio::spawn(async move { ec.centroid_directory_tracked(&EmptyStore, &ek).await });
+        tokio::time::timeout(Duration::from_secs(5), exhaust_entered.notified())
+            .await
+            .expect("exhaust leader entered");
+        let exhaust_err = exhaust_cache
+            .centroid_directory_tracked(&EmptyStore, &key)
+            .await;
+        assert!(matches!(exhaust_err, Err(crate::QueryError::Capacity(_))));
+        let exhaust_stats = exhaust_cache.stats().hydration_failures_by_stage;
+        assert_eq!(
+            exhaust_stats.counts[HydrationStage::CentroidDir as usize]
+                [HydrationFailureReason::Capacity as usize],
+            1
+        );
+        assert_eq!(
+            exhaust_stats.counts[HydrationStage::Manifest as usize]
+                [HydrationFailureReason::Capacity as usize],
+            0
+        );
+        exhaust_release.notify_one();
+        let _ = tokio::time::timeout(Duration::from_secs(5), eh)
+            .await
+            .expect("exhaust leader finished")
+            .expect("exhaust leader join ok")
+            .expect("exhaust leader ok");
+
+        // Directory-flight waiter timeout records CentroidDir Capacity and timeout telemetry
+        // without blaming Manifest.
+        let timeout_entered = Arc::new(Notify::new());
+        let timeout_release = Arc::new(Notify::new());
+        let timeout_view = Arc::new(GatedCoordView {
+            entered: Arc::clone(&timeout_entered),
+            release: Arc::clone(&timeout_release),
+            gate_once: std::sync::atomic::AtomicBool::new(true),
+        });
+        let mut timeout_cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(SimpleFactory {
+                view: timeout_view as ProtectedView,
+            }),
+            Arc::new(UnitObserver),
+        );
+        timeout_cache.share_checkpoint_loads = true;
+        timeout_cache.centroid_directory_loads = CoalescedLoads::new(2, Duration::from_millis(20));
+        let timeout_cache = Arc::new(timeout_cache);
+        let tc = Arc::clone(&timeout_cache);
+        let tk = key.clone();
+        let th = tokio::spawn(async move { tc.centroid_directory_tracked(&EmptyStore, &tk).await });
+        tokio::time::timeout(Duration::from_secs(5), timeout_entered.notified())
+            .await
+            .expect("timeout leader entered");
+        let timeout_err = timeout_cache
+            .centroid_directory_tracked(&EmptyStore, &key)
+            .await;
+        assert!(matches!(timeout_err, Err(crate::QueryError::Capacity(_))));
+        let timeout_stats = timeout_cache.stats();
+        assert_eq!(timeout_stats.hydration_flight_timeouts, 1);
+        assert_eq!(
+            timeout_stats.hydration_failures_by_stage.counts[HydrationStage::CentroidDir as usize]
+                [HydrationFailureReason::Capacity as usize],
+            1
+        );
+        assert_eq!(
+            timeout_stats.hydration_failures_by_stage.counts[HydrationStage::Manifest as usize]
+                [HydrationFailureReason::Capacity as usize],
+            0
+        );
+        timeout_release.notify_one();
+        let _ = tokio::time::timeout(Duration::from_secs(5), th)
+            .await
+            .expect("timeout leader finished")
+            .expect("timeout leader join ok")
+            .expect("timeout leader ok");
+
+        // Filtered-probe leader retains canonical flight lease through coordinate hydration
+        // for both packed == false and packed == true.
+        struct GatedPackedCoordView {
+            packed_flag: bool,
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+            gate_once: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for GatedPackedCoordView {
+            fn packed(&self) -> bool {
+                self.packed_flag
+            }
+            fn has_delta_overlay(&self) -> bool {
+                false
+            }
+            fn page_count(&self) -> usize {
+                0
+            }
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                false
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn page_key_bounds(&self, _: usize) -> (&str, &str) {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+                None
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            async fn with_centroid_coordinates(
+                &self,
+                _: SnapshotReadRef<'_>,
+            ) -> Result<Option<Arc<dyn ProtectedCheckpointView>>> {
+                if self.gate_once.swap(false, SeqCst) {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(None)
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+        for packed_flag in [false, true] {
+            let fp_entered = Arc::new(Notify::new());
+            let fp_release = Arc::new(Notify::new());
+            let fp_view = Arc::new(GatedPackedCoordView {
+                packed_flag,
+                entered: Arc::clone(&fp_entered),
+                release: Arc::clone(&fp_release),
+                gate_once: std::sync::atomic::AtomicBool::new(true),
+            });
+            let fp_factory = Arc::new(CountingCoordFactory {
+                view: fp_view as ProtectedView,
+                open_calls: AtomicUsize::new(0),
+            });
+            let mut fp_cache = SnapshotCache::new(
+                4 * 1024 * 1024,
+                Arc::clone(&fp_factory) as Arc<dyn ProtectedCheckpointFactory>,
+                Arc::new(UnitObserver),
+            );
+            fp_cache.share_checkpoint_loads = true;
+            let fp_cache = Arc::new(fp_cache);
+            let fpc = Arc::clone(&fp_cache);
+            let fpk = key.clone();
+            let fph = tokio::spawn(async move {
+                let probe = fpc
+                    .open_canonical_view_for_filtered_probe(&EmptyStore, &fpk)
+                    .await?;
+                match probe {
+                    FilteredProbeView::Full(dir) => Ok(dir),
+                    FilteredProbeView::ManifestOnly(view, gen_before, lease) => {
+                        fpc.upgrade_filtered_probe_to_directory(
+                            &EmptyStore,
+                            &fpk,
+                            view,
+                            gen_before,
+                            lease,
+                        )
+                        .await
+                    }
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), fp_entered.notified())
+                .await
+                .expect("filtered probe upgrade coord hydration entered");
+            let packed_res = fp_cache
+                .packed_manifest_tracked(&EmptyStore, key.clone())
+                .await
+                .unwrap();
+            assert_eq!(packed_res.as_ref().is_some(), packed_flag);
+            assert_eq!(fp_factory.open_calls.load(SeqCst), 1);
+            let probe_res = fp_cache
+                .open_canonical_view_for_filtered_probe(&EmptyStore, &key)
+                .await
+                .unwrap();
+            assert!(matches!(
+                probe_res,
+                FilteredProbeView::ManifestOnly(_, _, _)
+            ));
+            assert_eq!(fp_factory.open_calls.load(SeqCst), 1);
+            fp_release.notify_one();
+            let _ = tokio::time::timeout(Duration::from_secs(5), fph)
+                .await
+                .expect("filtered probe leader finished")
+                .expect("filtered probe leader join ok")
+                .expect("filtered probe leader ok");
+            assert_eq!(fp_factory.open_calls.load(SeqCst), 1);
+            assert!(fp_cache.centroid_directories.peek_ref(&key).is_some());
+        }
+
+        // Concurrent callers sharing one failed physical hydration record exactly one failure
+        // per failed attempt for both Manifest and CentroidDir stages.
+        struct GatedFailManifestFactory {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointFactory for GatedFailManifestFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, Option<TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Err(crate::QueryError::Dependency("manifest down".into()))
+            }
+            async fn open_canonical_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Err(crate::QueryError::Dependency("manifest down".into()))
+            }
+        }
+        let mf_entered = Arc::new(Notify::new());
+        let mf_release = Arc::new(Notify::new());
+        let mut mf_cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(GatedFailManifestFactory {
+                entered: Arc::clone(&mf_entered),
+                release: Arc::clone(&mf_release),
+            }),
+            Arc::new(UnitObserver),
+        );
+        mf_cache.share_checkpoint_loads = true;
+        let mf_cache = Arc::new(mf_cache);
+        let mc1 = Arc::clone(&mf_cache);
+        let mk1 = key.clone();
+        let mh1 = tokio::spawn(async move {
+            mc1.open_canonical_view_for_filtered_probe(&EmptyStore, &mk1)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), mf_entered.notified())
+            .await
+            .expect("manifest fail leader entered");
+        let mc2 = Arc::clone(&mf_cache);
+        let mk2 = key.clone();
+        let mh2 = tokio::spawn(async move {
+            mc2.open_canonical_view_for_filtered_probe(&EmptyStore, &mk2)
+                .await
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            mf_cache.canonical_manifest_loads.wait_for_overlaps(1),
+        )
+        .await
+        .expect("manifest fail waiter joined");
+        mf_release.notify_one();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), mh1)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(crate::QueryError::Dependency(_))
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), mh2)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(crate::QueryError::Dependency(_))
+        ));
+        let mf_stats = mf_cache.stats().hydration_failures_by_stage;
+        assert_eq!(
+            mf_stats.counts[HydrationStage::Manifest as usize]
+                [HydrationFailureReason::Dependency as usize],
+            1
+        );
+        assert_eq!(
+            mf_stats.counts[HydrationStage::CentroidDir as usize]
+                [HydrationFailureReason::Dependency as usize],
+            0
+        );
+
+        struct GatedFailCoordView {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for GatedFailCoordView {
+            fn packed(&self) -> bool {
+                false
+            }
+            fn has_delta_overlay(&self) -> bool {
+                false
+            }
+            fn page_count(&self) -> usize {
+                0
+            }
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                false
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn page_key_bounds(&self, _: usize) -> (&str, &str) {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+                None
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            async fn with_centroid_coordinates(
+                &self,
+                _: SnapshotReadRef<'_>,
+            ) -> Result<Option<Arc<dyn ProtectedCheckpointView>>> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Err(crate::QueryError::Dependency("coords down".into()))
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+        let cf_entered = Arc::new(Notify::new());
+        let cf_release = Arc::new(Notify::new());
+        let cf_view = Arc::new(GatedFailCoordView {
+            entered: Arc::clone(&cf_entered),
+            release: Arc::clone(&cf_release),
+        });
+        let mut cf_cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(SimpleFactory {
+                view: cf_view as ProtectedView,
+            }),
+            Arc::new(UnitObserver),
+        );
+        cf_cache.share_checkpoint_loads = true;
+        let cf_cache = Arc::new(cf_cache);
+        let cc1 = Arc::clone(&cf_cache);
+        let ck1 = key.clone();
+        let ch1 =
+            tokio::spawn(async move { cc1.centroid_directory_tracked(&EmptyStore, &ck1).await });
+        tokio::time::timeout(Duration::from_secs(5), cf_entered.notified())
+            .await
+            .expect("coord fail leader entered");
+        let cc2 = Arc::clone(&cf_cache);
+        let ck2 = key.clone();
+        let ch2 =
+            tokio::spawn(async move { cc2.centroid_directory_tracked(&EmptyStore, &ck2).await });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            cf_cache.centroid_directory_loads.wait_for_overlaps(1),
+        )
+        .await
+        .expect("coord fail waiter joined");
+        cf_release.notify_one();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), ch1)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(crate::QueryError::Dependency(_))
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), ch2)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(crate::QueryError::Dependency(_))
+        ));
+        let cf_stats = cf_cache.stats().hydration_failures_by_stage;
+        assert_eq!(
+            cf_stats.counts[HydrationStage::CentroidDir as usize]
+                [HydrationFailureReason::Dependency as usize],
+            1
+        );
+        assert_eq!(
+            cf_stats.counts[HydrationStage::Manifest as usize]
+                [HydrationFailureReason::Dependency as usize],
+            0
+        );
+
+        // Concurrent record-only manifest failures record exactly one Manifest failure.
+        struct GatedFailRecordFactory {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointFactory for GatedFailRecordFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, Option<TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                unreachable!()
+            }
+            async fn open_record_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Err(crate::QueryError::Dependency("record manifest down".into()))
+            }
+            async fn open_canonical_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                unreachable!()
+            }
+        }
+        let rf_entered = Arc::new(Notify::new());
+        let rf_release = Arc::new(Notify::new());
+        let mut rf_cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(GatedFailRecordFactory {
+                entered: Arc::clone(&rf_entered),
+                release: Arc::clone(&rf_release),
+            }),
+            Arc::new(UnitObserver),
+        );
+        rf_cache.share_checkpoint_loads = true;
+        let rf_cache = Arc::new(rf_cache);
+        let rc1 = Arc::clone(&rf_cache);
+        let rk1 = key.clone();
+        let rh1 =
+            tokio::spawn(async move { rc1.packed_record_manifest_tracked(&EmptyStore, rk1).await });
+        tokio::time::timeout(Duration::from_secs(5), rf_entered.notified())
+            .await
+            .expect("record fail leader entered");
+        let rc2 = Arc::clone(&rf_cache);
+        let rk2 = key.clone();
+        let rh2 =
+            tokio::spawn(async move { rc2.packed_record_manifest_tracked(&EmptyStore, rk2).await });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            rf_cache.packed_manifest_loads.wait_for_overlaps(1),
+        )
+        .await
+        .expect("record fail waiter joined");
+        rf_release.notify_one();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), rh1)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(crate::QueryError::Dependency(_))
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), rh2)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(crate::QueryError::Dependency(_))
+        ));
+        let rf_stats = rf_cache.stats().hydration_failures_by_stage;
+        assert_eq!(
+            rf_stats.counts[HydrationStage::Manifest as usize]
+                [HydrationFailureReason::Dependency as usize],
+            1
+        );
+        assert_eq!(
+            rf_stats.counts[HydrationStage::CentroidDir as usize]
+                [HydrationFailureReason::Dependency as usize],
+            0
+        );
+
+        // Cached packed_manifests filtered probe retains TrackedArc live/pinned bytes across
+        // eviction until the probe is dropped.
+        let mut live_cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(SimpleFactory {
+                view: Arc::clone(&view) as ProtectedView,
+            }),
+            Arc::new(UnitObserver),
+        );
+        live_cache.share_checkpoint_loads = true;
+        let _ = live_cache
+            .packed_manifest_tracked(&EmptyStore, key.clone())
+            .await
+            .unwrap();
+        let manifest_charge = live_cache.packed_manifests.bytes();
+        assert!(manifest_charge > 0);
+        let probe_held = live_cache
+            .open_canonical_view_for_filtered_probe(&EmptyStore, &key)
+            .await
+            .unwrap();
+        assert!(matches!(
+            probe_held,
+            FilteredProbeView::ManifestOnly(_, _, Some(_))
+        ));
+        live_cache.evict_index(&id);
+        assert_eq!(live_cache.packed_manifests.bytes(), 0);
+        let evicted_stats = live_cache.stats();
+        assert!(evicted_stats.live_bytes >= manifest_charge);
+        assert!(evicted_stats.pinned_bytes >= manifest_charge);
+        drop(probe_held);
+        let dropped_stats = live_cache.stats();
+        assert_eq!(dropped_stats.live_bytes, 0);
+        assert_eq!(dropped_stats.pinned_bytes, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_canonical_and_record_only_publication_never_retains_duplicates() {
+        use std::sync::mpsc;
+
+        struct EmptyStore;
+        #[async_trait::async_trait]
+        impl SnapshotRead for EmptyStore {
+            async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
+                unreachable!()
+            }
+        }
+        struct MinimalView(usize);
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for MinimalView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                0
+            }
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                false
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn page_key_bounds(&self, _: usize) -> (&str, &str) {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+                None
+            }
+            fn hierarchical_l0_count(&self) -> usize {
+                self.0
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+        struct DualFactory {
+            record_view: ProtectedView,
+            canonical_view: ProtectedView,
+            can_opened_tx: std::sync::Mutex<Option<mpsc::Sender<()>>>,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointFactory for DualFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, Option<TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                unreachable!()
+            }
+            async fn open_record_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                Ok(Arc::clone(&self.record_view))
+            }
+            async fn open_canonical_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                if let Some(tx) = self.can_opened_tx.lock().expect("tx lock").take() {
+                    let _ = tx.send(());
+                }
+                Ok(Arc::clone(&self.canonical_view))
+            }
+        }
+
+        let id = IndexId {
+            tenant: "t".into(),
+            index: "pub-race".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let key = CheckpointKey::new(
+            id,
+            schema,
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 10,
+                object: ObjectRef {
+                    key: "pub-race/manifest".into(),
+                    sha256: "a".into(),
+                    bytes: 128,
+                },
+            },
+        );
+        let (hook_entered_tx, hook_entered_rx) = mpsc::channel();
+        let (hook_release_tx, hook_release_rx) = mpsc::channel();
+        let hook_release_rx = std::sync::Mutex::new(hook_release_rx);
+        let (can_opened_tx, can_opened_rx) = mpsc::channel();
+        let (can_done_tx, can_done_rx) = mpsc::channel();
+        let cache_weak = Arc::new(std::sync::OnceLock::<std::sync::Weak<SnapshotCache>>::new());
+        let rec_saw_locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let can_saw_locked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let can_saw_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(DualFactory {
+                record_view: Arc::new(MinimalView(1)),
+                canonical_view: Arc::new(MinimalView(2)),
+                can_opened_tx: std::sync::Mutex::new(Some(can_opened_tx)),
+            }),
+            Arc::new(UnitObserver),
+        );
+        cache.share_checkpoint_loads = true;
+        {
+            let weak = Arc::clone(&cache_weak);
+            let rec_saw_locked = Arc::clone(&rec_saw_locked);
+            cache.after_record_canonical_check_hook = Some(Arc::new(move || {
+                let locked = weak
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                    .is_some_and(|c| c.packed_manifest_publish_lock.is_locked());
+                rec_saw_locked.store(locked, std::sync::atomic::Ordering::SeqCst);
+                let _ = hook_entered_tx.send(());
+                let _ = hook_release_rx
+                    .lock()
+                    .expect("hook release lock")
+                    .recv_timeout(Duration::from_secs(5));
+            }));
+        }
+        {
+            let weak = Arc::clone(&cache_weak);
+            let can_saw_locked = Arc::clone(&can_saw_locked);
+            let can_saw_released = Arc::clone(&can_saw_released);
+            let released = Arc::clone(&released);
+            cache.on_canonical_publish_locked_hook = Some(Arc::new(move || {
+                let locked = weak
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                    .is_some_and(|c| c.packed_manifest_publish_lock.is_locked());
+                can_saw_locked.store(locked, std::sync::atomic::Ordering::SeqCst);
+                can_saw_released.store(
+                    released.load(std::sync::atomic::Ordering::SeqCst),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }));
+        }
+        let cache = Arc::new(cache);
+        let _ = cache_weak.set(Arc::downgrade(&cache));
+
+        let rec_cache = Arc::clone(&cache);
+        let rec_key = key.clone();
+        let rec_task = tokio::spawn(async move {
+            rec_cache
+                .packed_record_manifest_tracked(&EmptyStore, rec_key)
+                .await
+        });
+        hook_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("record-only paused inside publish lock");
+
+        let can_cache = Arc::clone(&cache);
+        let can_key = key.clone();
+        let can_task = tokio::spawn(async move {
+            let res = can_cache
+                .packed_manifest_tracked(&EmptyStore, can_key)
+                .await;
+            let _ = can_done_tx.send(());
+            res
+        });
+        can_opened_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("canonical open completed");
+
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
+        hook_release_tx.send(()).expect("release record-only hook");
+        let _ = tokio::time::timeout(Duration::from_secs(5), rec_task)
+            .await
+            .expect("rec_task finished")
+            .expect("rec_task join ok")
+            .expect("rec_task ok");
+        let _ = tokio::time::timeout(Duration::from_secs(5), can_task)
+            .await
+            .expect("can_task finished")
+            .expect("can_task join ok")
+            .expect("can_task ok");
+        assert!(can_done_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+        assert!(
+            rec_saw_locked.load(std::sync::atomic::Ordering::SeqCst),
+            "record-only check must hold packed_manifest_publish_lock"
+        );
+        assert!(
+            can_saw_locked.load(std::sync::atomic::Ordering::SeqCst),
+            "canonical publication must hold packed_manifest_publish_lock"
+        );
+        assert!(
+            can_saw_released.load(std::sync::atomic::Ordering::SeqCst),
+            "canonical publication must enter only after record-only releases publish lock"
+        );
+        assert!(cache.packed_manifests.peek_ref(&key).is_some());
+        assert!(
+            cache.packed_record_manifests.peek_ref(&key).is_none(),
+            "canonical publication must clear record-only entry without duplicate residency"
+        );
+
+        // Unrelated eviction between canonical insertion and record-only invalidation must
+        // still clear the superseded record-only entry.
+        let id_a = IndexId {
+            tenant: "t".into(),
+            index: "idx-a".into(),
+        };
+        let id_b = IndexId {
+            tenant: "t".into(),
+            index: "idx-b".into(),
+        };
+        let key_a = CheckpointKey::new(
+            id_a,
+            IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 2,
+                metric: Metric::Euclidean,
+            },
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 10,
+                object: ObjectRef {
+                    key: "idx-a/manifest".into(),
+                    sha256: "a".into(),
+                    bytes: 128,
+                },
+            },
+        );
+        let key_b = CheckpointKey::new(
+            id_b.clone(),
+            IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 2,
+                metric: Metric::Euclidean,
+            },
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 10,
+                object: ObjectRef {
+                    key: "idx-b/manifest".into(),
+                    sha256: "b".into(),
+                    bytes: 128,
+                },
+            },
+        );
+        let ev_cache = Arc::new({
+            let mut c = SnapshotCache::new(
+                4 * 1024 * 1024,
+                Arc::new(DualFactory {
+                    record_view: Arc::new(MinimalView(1)),
+                    canonical_view: Arc::new(MinimalView(2)),
+                    can_opened_tx: std::sync::Mutex::new(None),
+                }),
+                Arc::new(UnitObserver),
+            );
+            c.share_checkpoint_loads = true;
+            c
+        });
+        ev_cache.packed_record_manifests.remember(
+            key_a.clone(),
+            Some(Arc::new(MinimalView(1))),
+            1024,
+        );
+        ev_cache
+            .packed_manifests
+            .remember(key_b.clone(), Some(Arc::new(MinimalView(3))), 1024);
+        let gen_before_ev = ev_cache.eviction_generation();
+        let ev_hook_cache = Arc::clone(&ev_cache);
+        let ev_id_b = id_b.clone();
+        ev_cache
+            .packed_manifests
+            .set_after_insert_unlock_hook(move || {
+                ev_hook_cache.evict_index(&ev_id_b);
+            });
+        let _ = ev_cache
+            .packed_manifest_tracked(&EmptyStore, key_a.clone())
+            .await
+            .unwrap();
+        assert!(
+            ev_cache.eviction_generation() > gen_before_ev,
+            "unrelated eviction hook must have fired"
+        );
+        assert!(ev_cache.packed_manifests.peek_ref(&key_a).is_some());
+        assert!(
+            ev_cache.packed_record_manifests.peek_ref(&key_a).is_none(),
+            "superseded record-only entry must be removed despite unrelated eviction"
+        );
+
+        // Retained canonical FlightLeases consume participant permits and recover on drop.
+        let mut bound_cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(DualFactory {
+                record_view: Arc::new(MinimalView(1)),
+                canonical_view: Arc::new(MinimalView(2)),
+                can_opened_tx: std::sync::Mutex::new(None),
+            }),
+            Arc::new(UnitObserver),
+        );
+        bound_cache.share_checkpoint_loads = true;
+        bound_cache.canonical_manifest_loads = CoalescedLoads::new(2, Duration::from_secs(5));
+        let make_key = |name: &str| {
+            CheckpointKey::new(
+                IndexId {
+                    tenant: "t".into(),
+                    index: name.into(),
+                },
+                IndexSchema {
+                    version: FORMAT_VERSION,
+                    dimension: 2,
+                    metric: Metric::Euclidean,
+                },
+                ManifestRef {
+                    format_version: FORMAT_VERSION,
+                    generation: 1,
+                    indexed_through: 10,
+                    object: ObjectRef {
+                        key: format!("{name}/manifest"),
+                        sha256: "c".into(),
+                        bytes: 128,
+                    },
+                },
+            )
+        };
+        let k1 = make_key("lease-1");
+        let k2 = make_key("lease-2");
+        let k3 = make_key("lease-3");
+        let p1 = bound_cache
+            .open_canonical_view_for_filtered_probe(&EmptyStore, &k1)
+            .await
+            .unwrap();
+        let p2 = bound_cache
+            .open_canonical_view_for_filtered_probe(&EmptyStore, &k2)
+            .await
+            .unwrap();
+        assert!(matches!(
+            p1,
+            super::cache::FilteredProbeView::ManifestOnly(_, _, Some(_))
+        ));
+        assert!(matches!(
+            p2,
+            super::cache::FilteredProbeView::ManifestOnly(_, _, Some(_))
+        ));
+        let overflow = bound_cache
+            .open_canonical_view_for_filtered_probe(&EmptyStore, &k3)
+            .await;
+        assert!(matches!(overflow, Err(crate::QueryError::Capacity(_))));
+        assert_eq!(
+            bound_cache.canonical_manifest_loads.telemetry().overflows,
+            1
+        );
+        assert_eq!(
+            bound_cache.stats().hydration_failures_by_stage.counts
+                [HydrationStage::Manifest as usize][HydrationFailureReason::Capacity as usize],
+            1
+        );
+        drop(p1);
+        let p3 = bound_cache
+            .open_canonical_view_for_filtered_probe(&EmptyStore, &k3)
+            .await
+            .unwrap();
+        assert!(matches!(
+            p3,
+            super::cache::FilteredProbeView::ManifestOnly(_, _, Some(_))
+        ));
+        drop(p2);
+        drop(p3);
+        assert_eq!(
+            bound_cache
+                .canonical_manifest_loads
+                .participants
+                .available_permits(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn upgrading_cached_packed_manifest_preserves_single_charge_and_evicts_cleanly() {
+        use s3v_proto::{Metric, model::FORMAT_VERSION};
+
+        struct EmptyStore;
+        #[async_trait::async_trait]
+        impl SnapshotRead for EmptyStore {
+            async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
+                unreachable!()
+            }
+        }
+        struct NoCoordPackedView {
+            estimate: usize,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for NoCoordPackedView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                0
+            }
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                false
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn page_key_bounds(&self, _: usize) -> (&str, &str) {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+                None
+            }
+            fn hierarchical_l0_count(&self) -> usize {
+                0
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            fn resident_bytes_estimate(&self) -> usize {
+                self.estimate
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+        struct SingleViewFactory(ProtectedView);
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointFactory for SingleViewFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, Option<TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<ProtectedView> {
+                Ok(Arc::clone(&self.0))
+            }
+            async fn open_canonical_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<ProtectedView> {
+                Ok(Arc::clone(&self.0))
+            }
+        }
+
+        struct PromoteCase {
+            name: &'static str,
+            estimate: usize,
+            object_bytes: u64,
+            expected_manifest_charge: usize,
+            expected_dir_charge: usize,
+        }
+        let cases = [
+            PromoteCase {
+                name: "equal-charge",
+                estimate: 4096,
+                object_bytes: 256,
+                expected_manifest_charge: 4096,
+                expected_dir_charge: 4096,
+            },
+            PromoteCase {
+                name: "differing-charge",
+                estimate: 0,
+                object_bytes: 512,
+                expected_manifest_charge: 1024 + 4 * 512,
+                expected_dir_charge: 1024 + 2 * 512,
+            },
+        ];
+
+        for case in cases {
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 8,
+                metric: Metric::Cosine,
+            };
+            let manifest = ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 10,
+                object: ObjectRef {
+                    key: format!("checkpoints/promote-{}/manifest", case.name),
+                    sha256: "f".repeat(64),
+                    bytes: case.object_bytes,
+                },
+            };
+            let id = IndexId {
+                tenant: "t".into(),
+                index: format!("promote-{}", case.name),
+            };
+            let key = CheckpointKey::new(id.clone(), schema.clone(), manifest.clone());
+            let view: ProtectedView = Arc::new(NoCoordPackedView {
+                estimate: case.estimate,
+            });
+            let mut cache = SnapshotCache::new(
+                4 * 1024 * 1024,
+                Arc::new(SingleViewFactory(Arc::clone(&view))),
+                Arc::new(UnitObserver),
+            );
+            cache.share_checkpoint_loads(true);
+
+            // Retain the original packed manifest handle across promotion, eviction, and dir drop.
+            let seeded = cache
+                .packed_manifest_tracked(&EmptyStore, key.clone())
+                .await
+                .unwrap();
+            assert!(seeded.is_some(), "case '{}'", case.name);
+            let manifest_charge = cache.packed_manifests.bytes();
+            assert_eq!(
+                manifest_charge, case.expected_manifest_charge,
+                "case '{}'",
+                case.name
+            );
+            let summary_charge = cache.shard_filter_summaries.bytes();
+            assert!(summary_charge > 0, "case '{}'", case.name);
+            assert_eq!(
+                cache.centroid_directories.bytes(),
+                0,
+                "case '{}'",
+                case.name
+            );
+
+            // Filtered probe hits the cached packed manifest; upgrading invokes default
+            // with_centroid_coordinates() -> Ok(None), preserving the same Arc.
+            let probe = cache
+                .open_canonical_view_for_filtered_probe(&EmptyStore, &key)
+                .await
+                .unwrap();
+            let (probe_view, probe_gen, probe_guard) = match probe {
+                super::cache::FilteredProbeView::ManifestOnly(v, g, guard) => {
+                    assert!(guard.is_some(), "case '{}'", case.name);
+                    (v, g, guard)
+                }
+                super::cache::FilteredProbeView::Full(_) => {
+                    panic!(
+                        "expected ManifestOnly before directory promotion in case '{}'",
+                        case.name
+                    )
+                }
+            };
+            assert!(Arc::ptr_eq(&probe_view, &view), "case '{}'", case.name);
+            let dir = cache
+                .upgrade_filtered_probe_to_directory(
+                    &EmptyStore,
+                    &key,
+                    probe_view,
+                    probe_gen,
+                    probe_guard,
+                )
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(dir.as_ref(), &view), "case '{}'", case.name);
+
+            // While BOTH `seeded` and `dir` are alive, only one allocation charge must remain.
+            assert_eq!(cache.packed_manifests.bytes(), 0, "case '{}'", case.name);
+            assert_eq!(
+                cache.packed_manifests.live_bytes(),
+                0,
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(
+                cache.packed_manifests.pinned_bytes(),
+                0,
+                "case '{}'",
+                case.name
+            );
+            assert!(
+                cache.packed_manifests.peek_ref(&key).is_none(),
+                "case '{}'",
+                case.name
+            );
+            assert!(
+                cache.packed_record_manifests.peek_ref(&key).is_none(),
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(
+                cache.centroid_directories.bytes(),
+                case.expected_dir_charge,
+                "case '{}'",
+                case.name
+            );
+            let stats = cache.stats();
+            assert_eq!(
+                stats.total_bytes,
+                case.expected_dir_charge + summary_charge,
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(
+                stats.live_bytes,
+                case.expected_dir_charge + summary_charge,
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(stats.pinned_bytes, 0, "case '{}'", case.name);
+
+            let snap = Snapshot {
+                schema,
+                manifest: Some(manifest),
+                wal: Vec::new(),
+                cursor: 10,
+                wal_floor: 0,
+                slot_cut: None,
+            };
+            assert!(cache.packed_residency(&id, &snap).0, "case '{}'", case.name);
+
+            // Evict while BOTH `seeded` and `dir` remain alive.
+            cache.evict_index(&id);
+            assert_eq!(
+                cache.centroid_directories.bytes(),
+                0,
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(
+                cache.shard_filter_summaries.bytes(),
+                0,
+                "case '{}'",
+                case.name
+            );
+            let evicted = cache.stats();
+            assert_eq!(evicted.total_bytes, 0, "case '{}'", case.name);
+            assert_eq!(
+                evicted.live_bytes, case.expected_dir_charge,
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(
+                evicted.pinned_bytes, case.expected_dir_charge,
+                "case '{}'",
+                case.name
+            );
+
+            // Dropping `dir` while `seeded` is still held keeps the shared allocation live.
+            drop(dir);
+            let dir_dropped = cache.stats();
+            assert_eq!(dir_dropped.total_bytes, 0, "case '{}'", case.name);
+            assert_eq!(
+                dir_dropped.live_bytes, case.expected_dir_charge,
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(
+                dir_dropped.pinned_bytes, case.expected_dir_charge,
+                "case '{}'",
+                case.name
+            );
+
+            drop(seeded);
+            let dropped = cache.stats();
+            assert_eq!(dropped.total_bytes, 0, "case '{}'", case.name);
+            assert_eq!(dropped.live_bytes, 0, "case '{}'", case.name);
+            assert_eq!(dropped.pinned_bytes, 0, "case '{}'", case.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_directory_hydration_does_not_fabricate_adaptive_policy_hits() {
+        use super::cache_policy::CacheClass;
+        use s3v_proto::{Metric, model::FORMAT_VERSION};
+
+        struct EmptyStore;
+        #[async_trait::async_trait]
+        impl SnapshotRead for EmptyStore {
+            async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
+                unreachable!()
+            }
+        }
+        struct ColdPackedView;
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for ColdPackedView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                0
+            }
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                false
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn page_key_bounds(&self, _: usize) -> (&str, &str) {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+                None
+            }
+            fn hierarchical_l0_count(&self) -> usize {
+                0
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            fn resident_bytes_estimate(&self) -> usize {
+                2048
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+        struct SingleFactory(ProtectedView);
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointFactory for SingleFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, Option<TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<ProtectedView> {
+                Ok(Arc::clone(&self.0))
+            }
+            async fn open_canonical_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<ProtectedView> {
+                Ok(Arc::clone(&self.0))
+            }
+        }
+
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+        let manifest = ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 10,
+            object: ObjectRef {
+                key: "checkpoints/cold/manifest".into(),
+                sha256: "d".repeat(64),
+                bytes: 128,
+            },
+        };
+        let key = CheckpointKey::new(
+            IndexId {
+                tenant: "t".into(),
+                index: "cold".into(),
+            },
+            schema,
+            manifest,
+        );
+        let view: ProtectedView = Arc::new(ColdPackedView);
+        let mut cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(SingleFactory(Arc::clone(&view))),
+            Arc::new(UnitObserver),
+        );
+        cache.share_checkpoint_loads(true);
+        let policy = Arc::clone(cache.byte_pool.policy());
+        assert_eq!(policy.class_hit_stats(CacheClass::Directory), (0, 0, 0));
+
+        // Cold directory hydration opens canonical manifest (publishes summary),
+        // hydrates directory, and attempts summary publish again.
+        let dir = cache
+            .centroid_directory_tracked(&EmptyStore, &key)
+            .await
+            .unwrap();
+        assert_eq!(policy.class_hit_stats(CacheClass::Directory), (0, 0, 0));
+
+        // Duplicate admissions (helper and direct try_remember_if) must not record hits.
+        super::cache::remember_shard_filter_summary_if(
+            &cache.shard_filter_summaries,
+            &key,
+            view.as_ref(),
+            &|| true,
+        );
+        let dup_summary = super::cache::CachedShardFilterSummary::from_view(view.as_ref());
+        let dup_charge = dup_summary.charge();
+        assert!(cache.shard_filter_summaries.try_remember_if(
+            key.clone(),
+            dup_summary,
+            dup_charge,
+            || true
+        ));
+        assert_eq!(policy.class_hit_stats(CacheClass::Directory), (0, 0, 0));
+
+        // A genuine lookup must still record exactly one hit with positive work and bytes.
+        assert!(cache.shard_filter_summaries.get(&key).is_some());
+        let (hits, hit_work_us, hit_bytes) = policy.class_hit_stats(CacheClass::Directory);
+        assert_eq!(hits, 1);
+        assert!(hit_work_us > 0);
+        assert!(hit_bytes > 0);
+        drop(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_duplicate_try_remember_if_does_not_promote_frequency_or_policy() {
+        use super::cache_policy::CacheClass;
+        use crate::snapshot::cache_tests::TestSummaryView;
+        use s3v_proto::{Metric, model::FORMAT_VERSION};
+        use std::sync::mpsc;
+
+        let cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+        );
+        let summaries = cache.shard_filter_summaries.clone();
+        let policy = Arc::clone(cache.byte_pool.policy());
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+        let make_key = |name: &str| {
+            CheckpointKey::new(
+                IndexId {
+                    tenant: "t".into(),
+                    index: name.into(),
+                },
+                schema.clone(),
+                ManifestRef {
+                    format_version: FORMAT_VERSION,
+                    generation: 1,
+                    indexed_through: 10,
+                    object: ObjectRef {
+                        key: format!("checkpoints/{name}/manifest"),
+                        sha256: "a".repeat(64),
+                        bytes: 128,
+                    },
+                },
+            )
+        };
+        let target_key = make_key("dup-target");
+        let target_hash = super::read_cache::cache_key_hash(&target_key);
+        let target_stripe = (target_hash as usize) & (super::read_cache::READ_CACHE_STRIPES - 1);
+
+        // Seed an unrelated key in the same stripe so the read-lock fast path executes and misses.
+        let mut seed_key = None;
+        for i in 0..4096 {
+            let candidate = make_key(&format!("stripe-seed-{i}"));
+            let h = super::read_cache::cache_key_hash(&candidate);
+            if ((h as usize) & (super::read_cache::READ_CACHE_STRIPES - 1)) == target_stripe {
+                seed_key = Some(candidate);
+                break;
+            }
+        }
+        let seed_key = seed_key.expect("found key in same stripe");
+        let seed_view = TestSummaryView {
+            packed: true,
+            has_delta: Some(false),
+            pages: Vec::new(),
+            obj: ObjectRef {
+                key: "checkpoints/seed/manifest".into(),
+                sha256: "b".repeat(64),
+                bytes: 64,
+            },
+        };
+        let seed_summary = super::cache::CachedShardFilterSummary::from_view(&seed_view);
+        let seed_charge = seed_summary.charge();
+        assert!(summaries.try_remember_if(seed_key, seed_summary, seed_charge, || true));
+
+        let view_first = TestSummaryView {
+            packed: true,
+            has_delta: Some(false),
+            pages: Vec::new(),
+            obj: ObjectRef {
+                key: "checkpoints/first/manifest".into(),
+                sha256: "c".repeat(64),
+                bytes: 64,
+            },
+        };
+        let first_summary = super::cache::CachedShardFilterSummary::from_view(&view_first);
+        let first_charge = first_summary.charge();
+        let view_second = TestSummaryView {
+            packed: true,
+            has_delta: Some(true),
+            pages: Vec::new(),
+            obj: ObjectRef {
+                key: "checkpoints/second/manifest".into(),
+                sha256: "d".repeat(64),
+                bytes: 64,
+            },
+        };
+        let second_summary = super::cache::CachedShardFilterSummary::from_view(&view_second);
+        let second_charge = second_summary.charge();
+        assert_ne!(first_summary, second_summary);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        summaries.set_before_evict_lock_hook(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let s_thread = summaries.clone();
+        let k_thread = target_key.clone();
+        let thread_b = std::thread::spawn(move || {
+            s_thread.try_remember_if(k_thread, second_summary, second_charge, || true)
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("thread B missed fast path and paused before evict_lock");
+
+        assert!(summaries.try_remember_if(
+            target_key.clone(),
+            first_summary.clone(),
+            first_charge,
+            || true
+        ));
+        let initial = summaries
+            .entry_freq_and_seq(&target_key)
+            .expect("target inserted by thread A");
+        assert_eq!(initial.0, 0, "fresh insertion must start cold");
+
+        release_tx.send(()).expect("release thread B");
+        assert!(thread_b.join().expect("thread B joined"));
+
+        // Thread B took the write-lock duplicate recheck without promoting frequency, recency, or hits.
+        assert_eq!(
+            summaries.entry_freq_and_seq(&target_key),
+            Some(initial),
+            "concurrent duplicate admission must not promote freq or access_seq"
+        );
+        assert_eq!(
+            summaries.peek_ref(&target_key).as_deref(),
+            Some(&first_summary),
+            "first writer's value must be retained"
+        );
+        assert_eq!(policy.class_hit_stats(CacheClass::Directory), (0, 0, 0));
+
+        // A genuine lookup promotes frequency and records a policy hit.
+        assert!(summaries.get(&target_key).is_some());
+        assert_eq!(
+            summaries.entry_freq_and_seq(&target_key).map(|(f, _)| f),
+            Some(1)
+        );
+        let (hits, hit_work_us, hit_bytes) = policy.class_hit_stats(CacheClass::Directory);
+        assert_eq!(hits, 1);
+        assert!(hit_work_us > 0);
+        assert!(hit_bytes > 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_flight_probe_promotion_after_capacity_eviction_preserves_single_charge() {
+        use s3v_proto::{Metric, model::FORMAT_VERSION};
+
+        struct EmptyStore;
+        #[async_trait::async_trait]
+        impl SnapshotRead for EmptyStore {
+            async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
+                unreachable!()
+            }
+        }
+        struct NoCoordPackedView {
+            estimate: usize,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for NoCoordPackedView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                0
+            }
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                false
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn page_key_bounds(&self, _: usize) -> (&str, &str) {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+                None
+            }
+            fn hierarchical_l0_count(&self) -> usize {
+                0
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            fn resident_bytes_estimate(&self) -> usize {
+                self.estimate
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+        struct GatedCanonicalFactory {
+            view: ProtectedView,
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointFactory for GatedCanonicalFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, Option<TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<ProtectedView> {
+                Ok(Arc::clone(&self.view))
+            }
+            async fn open_canonical_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<ProtectedView> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(Arc::clone(&self.view))
+            }
+        }
+
+        struct Case {
+            name: &'static str,
+            estimate: usize,
+            object_bytes: u64,
+            expected_manifest_charge: usize,
+            expected_dir_charge: usize,
+        }
+        let cases = [
+            Case {
+                name: "equal-charge",
+                estimate: 4096,
+                object_bytes: 256,
+                expected_manifest_charge: 4096,
+                expected_dir_charge: 4096,
+            },
+            Case {
+                name: "differing-charge",
+                estimate: 0,
+                object_bytes: 512,
+                expected_manifest_charge: 1024 + 4 * 512,
+                expected_dir_charge: 1024 + 2 * 512,
+            },
+        ];
+
+        for case in cases {
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 8,
+                metric: Metric::Cosine,
+            };
+            let id = IndexId {
+                tenant: "t".into(),
+                index: format!("shared-flight-{}", case.name),
+            };
+            let manifest = ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 10,
+                object: ObjectRef {
+                    key: format!("checkpoints/shared-flight-{}/manifest", case.name),
+                    sha256: "e".repeat(64),
+                    bytes: case.object_bytes,
+                },
+            };
+            let key = CheckpointKey::new(id.clone(), schema, manifest);
+            let view: ProtectedView = Arc::new(NoCoordPackedView {
+                estimate: case.estimate,
+            });
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let cache = Arc::new({
+                let mut c = SnapshotCache::new(
+                    4 * 1024 * 1024,
+                    Arc::new(GatedCanonicalFactory {
+                        view: Arc::clone(&view),
+                        entered: Arc::clone(&entered),
+                        release: Arc::clone(&release),
+                    }),
+                    Arc::new(UnitObserver),
+                );
+                c.share_checkpoint_loads(true);
+                c
+            });
+            let gen_before = cache.eviction_generation();
+
+            let c_probe = Arc::clone(&cache);
+            let k_probe = key.clone();
+            let probe_task = tokio::spawn(async move {
+                c_probe
+                    .open_canonical_view_for_filtered_probe(&EmptyStore, &k_probe)
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("filtered probe entered canonical flight");
+
+            let c_manifest = Arc::clone(&cache);
+            let k_manifest = key.clone();
+            let manifest_task = tokio::spawn(async move {
+                c_manifest
+                    .packed_manifest_tracked(&EmptyStore, k_manifest)
+                    .await
+            });
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                cache.canonical_manifest_loads.wait_for_overlaps(1),
+            )
+            .await
+            .expect("packed_manifest caller joined filtered probe's flight");
+
+            release.notify_one();
+            let probe = tokio::time::timeout(Duration::from_secs(5), probe_task)
+                .await
+                .expect("probe finished")
+                .expect("probe join")
+                .expect("probe ok");
+            let manifest_handle = tokio::time::timeout(Duration::from_secs(5), manifest_task)
+                .await
+                .expect("manifest finished")
+                .expect("manifest join")
+                .expect("manifest ok");
+            assert!(manifest_handle.is_some(), "case '{}'", case.name);
+            let (probe_view, probe_gen, probe_guard) = match probe {
+                super::cache::FilteredProbeView::ManifestOnly(v, g, Some(guard)) => {
+                    assert!(
+                        matches!(guard, super::cache::FilteredProbeGuard::Flight(_)),
+                        "expected Flight guard in case '{}'",
+                        case.name
+                    );
+                    (v, g, guard)
+                }
+                _ => panic!(
+                    "expected ManifestOnly with Flight guard in case '{}'",
+                    case.name
+                ),
+            };
+            assert!(Arc::ptr_eq(&probe_view, &view), "case '{}'", case.name);
+            assert_eq!(
+                cache.packed_manifests.bytes(),
+                case.expected_manifest_charge,
+                "case '{}'",
+                case.name
+            );
+            let summary_charge = cache.shard_filter_summaries.bytes();
+            assert!(summary_charge > 0, "case '{}'", case.name);
+
+            // Simulate capacity eviction without bumping eviction_generation.
+            assert!(
+                cache.packed_manifests.invalidate_key(&key),
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(
+                cache.eviction_generation(),
+                gen_before,
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(cache.packed_manifests.bytes(), 0, "case '{}'", case.name);
+            assert_eq!(
+                cache.packed_manifests.live_bytes(),
+                case.expected_manifest_charge,
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(
+                cache.packed_manifests.pinned_bytes(),
+                case.expected_manifest_charge,
+                "case '{}'",
+                case.name
+            );
+
+            // Upgrade while `manifest_handle` is still retained.
+            let dir = cache
+                .upgrade_filtered_probe_to_directory(
+                    &EmptyStore,
+                    &key,
+                    probe_view,
+                    probe_gen,
+                    Some(probe_guard),
+                )
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(dir.as_ref(), &view), "case '{}'", case.name);
+
+            assert_eq!(cache.packed_manifests.bytes(), 0, "case '{}'", case.name);
+            assert_eq!(
+                cache.packed_manifests.live_bytes(),
+                0,
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(
+                cache.packed_manifests.pinned_bytes(),
+                0,
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(
+                cache.centroid_directories.bytes(),
+                case.expected_dir_charge,
+                "case '{}'",
+                case.name
+            );
+            let stats = cache.stats();
+            assert_eq!(
+                stats.total_bytes,
+                case.expected_dir_charge + summary_charge,
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(
+                stats.live_bytes,
+                case.expected_dir_charge + summary_charge,
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(stats.pinned_bytes, 0, "case '{}'", case.name);
+
+            cache.evict_index(&id);
+            let evicted = cache.stats();
+            assert_eq!(evicted.total_bytes, 0, "case '{}'", case.name);
+            assert_eq!(
+                evicted.live_bytes, case.expected_dir_charge,
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(
+                evicted.pinned_bytes, case.expected_dir_charge,
+                "case '{}'",
+                case.name
+            );
+
+            drop(dir);
+            let dir_dropped = cache.stats();
+            assert_eq!(dir_dropped.total_bytes, 0, "case '{}'", case.name);
+            assert_eq!(
+                dir_dropped.live_bytes, case.expected_dir_charge,
+                "case '{}'",
+                case.name
+            );
+            assert_eq!(
+                dir_dropped.pinned_bytes, case.expected_dir_charge,
+                "case '{}'",
+                case.name
+            );
+
+            drop(manifest_handle);
+            let final_stats = cache.stats();
+            assert_eq!(final_stats.total_bytes, 0, "case '{}'", case.name);
+            assert_eq!(final_stats.live_bytes, 0, "case '{}'", case.name);
+            assert_eq!(final_stats.pinned_bytes, 0, "case '{}'", case.name);
         }
     }
 }

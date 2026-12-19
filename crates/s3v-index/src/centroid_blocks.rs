@@ -80,6 +80,194 @@ impl ClusterFilterHints {
         }
     }
 
+    /// Merge valid, non-truncated cluster filter hints across clusters.
+    ///
+    /// Fails closed (returns `None`) if any cluster lacks hints, has invalid or truncated hints,
+    /// overflows counts, exceeds `MAX_FILTER_HINT_FIELDS`, or contains incomparable numbers.
+    pub fn merge_from_clusters<'a>(
+        clusters: impl IntoIterator<Item = &'a Cluster>,
+    ) -> Option<Self> {
+        let mut merged = Self::default();
+        for cluster in clusters {
+            let hints = cluster.filter_hints.as_ref()?;
+            if !hints.is_valid() || hints.fields_truncated {
+                return None;
+            }
+            merged.row_count = merged.row_count.checked_add(hints.row_count)?;
+            for (field, ch) in &hints.fields {
+                if !merged.fields.contains_key(field)
+                    && merged.fields.len() >= MAX_FILTER_HINT_FIELDS
+                {
+                    return None;
+                }
+                let dst = merged.fields.entry(field.clone()).or_default();
+                dst.present_count = dst.present_count.checked_add(ch.present_count)?;
+                dst.numeric_count = dst.numeric_count.checked_add(ch.numeric_count)?;
+                if ch.numeric_count > 0 {
+                    let cmin = ch.min_number.as_ref()?;
+                    let cmax = ch.max_number.as_ref()?;
+                    match &dst.min_number {
+                        None => dst.min_number = Some(cmin.clone()),
+                        Some(dmin) => match compare_numbers(cmin, dmin)? {
+                            Ordering::Less => dst.min_number = Some(cmin.clone()),
+                            Ordering::Equal | Ordering::Greater => {}
+                        },
+                    }
+                    match &dst.max_number {
+                        None => dst.max_number = Some(cmax.clone()),
+                        Some(dmax) => match compare_numbers(cmax, dmax)? {
+                            Ordering::Greater => dst.max_number = Some(cmax.clone()),
+                            Ordering::Equal | Ordering::Less => {}
+                        },
+                    }
+                }
+            }
+        }
+        merged.is_valid().then_some(merged)
+    }
+
+    /// Estimate resident heap bytes owned by this summary, conservatively upper-bounding
+    /// `BTreeMap` allocation (`B = 6`, min half-full occupancy `5`, internal child pointers)
+    /// plus key heap buffers.
+    pub fn heap_bytes(&self) -> usize {
+        let n = self.fields.len();
+        if n == 0 {
+            return 0;
+        }
+        const BTREE_NODE_CAPACITY: usize = 11;
+        const BTREE_MIN_OCCUPANCY: usize = 5;
+        const BTREE_NODE_CHILDREN: usize = 12;
+        const BTREE_NODE_OVERHEAD: usize = 64;
+        let entry_bytes = size_of::<String>().saturating_add(size_of::<ClusterFieldHint>());
+        let leaf_bytes =
+            BTREE_NODE_OVERHEAD.saturating_add(BTREE_NODE_CAPACITY.saturating_mul(entry_bytes));
+        let internal_bytes =
+            leaf_bytes.saturating_add(BTREE_NODE_CHILDREN.saturating_mul(size_of::<usize>()));
+        let node_bytes = if n <= BTREE_NODE_CAPACITY {
+            leaf_bytes
+        } else {
+            let leaves = n.div_ceil(BTREE_MIN_OCCUPANCY);
+            let mut internals = 0usize;
+            let mut level = leaves;
+            while level > 1 {
+                let next = level.div_ceil(BTREE_MIN_OCCUPANCY + 1);
+                internals = internals.saturating_add(next);
+                level = next;
+            }
+            leaves
+                .saturating_mul(leaf_bytes)
+                .saturating_add(internals.saturating_mul(internal_bytes))
+        };
+        let string_heap = self
+            .fields
+            .keys()
+            .fold(0usize, |acc, k| acc.saturating_add(k.capacity()));
+        node_bytes.saturating_add(string_heap)
+    }
+
+    /// Recursively test whether rows summarized by these hints may satisfy `filter`.
+    pub fn may_match_filter(&self, filter: &Filter) -> bool {
+        if self.row_count == 0 {
+            return false;
+        }
+        match filter {
+            Filter::And { filters } => filters.iter().all(|f| self.may_match_filter(f)),
+            Filter::Or { filters } => filters.iter().any(|f| self.may_match_filter(f)),
+            _ => self.may_match_leaf(filter),
+        }
+    }
+
+    fn may_match_leaf(&self, filter: &Filter) -> bool {
+        if self.row_count == 0 {
+            return false;
+        }
+        let lookup = |field: &str| -> Option<Option<&ClusterFieldHint>> {
+            match self.fields.get(field) {
+                Some(hint) => Some(Some(hint)),
+                None if self.fields_truncated => None,
+                None => Some(None),
+            }
+        };
+        match filter {
+            Filter::Exists { field, exists } => match lookup(field) {
+                None => true,
+                Some(None) => !*exists,
+                Some(Some(hint)) => {
+                    if *exists {
+                        hint.present_count > 0
+                    } else {
+                        hint.present_count < self.row_count
+                    }
+                }
+            },
+            Filter::Gt { field, value } => match lookup(field) {
+                None => true,
+                Some(None) => false,
+                Some(Some(hint)) => hint.max_number.as_ref().is_some_and(|max| {
+                    matches!(compare_numbers(max, value), None | Some(Ordering::Greater))
+                }),
+            },
+            Filter::Gte { field, value } => match lookup(field) {
+                None => true,
+                Some(None) => false,
+                Some(Some(hint)) => hint.max_number.as_ref().is_some_and(|max| {
+                    matches!(
+                        compare_numbers(max, value),
+                        None | Some(Ordering::Greater | Ordering::Equal)
+                    )
+                }),
+            },
+            Filter::Lt { field, value } => match lookup(field) {
+                None => true,
+                Some(None) => false,
+                Some(Some(hint)) => hint.min_number.as_ref().is_some_and(|min| {
+                    matches!(compare_numbers(min, value), None | Some(Ordering::Less))
+                }),
+            },
+            Filter::Lte { field, value } => match lookup(field) {
+                None => true,
+                Some(None) => false,
+                Some(Some(hint)) => hint.min_number.as_ref().is_some_and(|min| {
+                    matches!(
+                        compare_numbers(min, value),
+                        None | Some(Ordering::Less | Ordering::Equal)
+                    )
+                }),
+            },
+            Filter::NumericEq { field, value } => match lookup(field) {
+                None => true,
+                Some(None) => false,
+                Some(Some(hint)) => hint_number_in_range(hint, value),
+            },
+            Filter::Eq { field, value } => match lookup(field) {
+                None => true,
+                Some(None) => false,
+                Some(Some(hint)) => hint_scalar_may_match(hint, value),
+            },
+            Filter::In { field, values } => match lookup(field) {
+                None => !values.is_empty(),
+                Some(None) => false,
+                Some(Some(hint)) => values.iter().any(|v| hint_scalar_may_match(hint, v)),
+            },
+            Filter::NumericNe { field, value } => match lookup(field) {
+                None | Some(None) => true,
+                Some(Some(hint)) => {
+                    if hint.present_count < self.row_count
+                        || hint.numeric_count < hint.present_count
+                    {
+                        return true;
+                    }
+                    let (Some(min), Some(max)) = (&hint.min_number, &hint.max_number) else {
+                        return true;
+                    };
+                    !(compare_numbers(min, value) == Some(Ordering::Equal)
+                        && compare_numbers(max, value) == Some(Ordering::Equal))
+                }
+            },
+            Filter::Ne { .. } | Filter::Nin { .. } | Filter::And { .. } | Filter::Or { .. } => true,
+        }
+    }
+
     pub fn is_valid(&self) -> bool {
         if self.fields.len() > MAX_FILTER_HINT_FIELDS {
             return false;
@@ -394,97 +582,9 @@ impl Cluster {
     }
 
     fn may_match_hints(&self, filter: &Filter) -> bool {
-        let Some(hints) = &self.filter_hints else {
-            return true;
-        };
-        if hints.row_count == 0 {
-            return false;
-        }
-        let lookup = |field: &str| -> Option<Option<&ClusterFieldHint>> {
-            match hints.fields.get(field) {
-                Some(hint) => Some(Some(hint)),
-                None if hints.fields_truncated => None,
-                None => Some(None),
-            }
-        };
-        match filter {
-            Filter::Exists { field, exists } => match lookup(field) {
-                None => true,
-                Some(None) => !*exists,
-                Some(Some(hint)) => {
-                    if *exists {
-                        hint.present_count > 0
-                    } else {
-                        hint.present_count < hints.row_count
-                    }
-                }
-            },
-            Filter::Gt { field, value } => match lookup(field) {
-                None => true,
-                Some(None) => false,
-                Some(Some(hint)) => hint.max_number.as_ref().is_some_and(|max| {
-                    matches!(compare_numbers(max, value), None | Some(Ordering::Greater))
-                }),
-            },
-            Filter::Gte { field, value } => match lookup(field) {
-                None => true,
-                Some(None) => false,
-                Some(Some(hint)) => hint.max_number.as_ref().is_some_and(|max| {
-                    matches!(
-                        compare_numbers(max, value),
-                        None | Some(Ordering::Greater | Ordering::Equal)
-                    )
-                }),
-            },
-            Filter::Lt { field, value } => match lookup(field) {
-                None => true,
-                Some(None) => false,
-                Some(Some(hint)) => hint.min_number.as_ref().is_some_and(|min| {
-                    matches!(compare_numbers(min, value), None | Some(Ordering::Less))
-                }),
-            },
-            Filter::Lte { field, value } => match lookup(field) {
-                None => true,
-                Some(None) => false,
-                Some(Some(hint)) => hint.min_number.as_ref().is_some_and(|min| {
-                    matches!(
-                        compare_numbers(min, value),
-                        None | Some(Ordering::Less | Ordering::Equal)
-                    )
-                }),
-            },
-            Filter::NumericEq { field, value } => match lookup(field) {
-                None => true,
-                Some(None) => false,
-                Some(Some(hint)) => hint_number_in_range(hint, value),
-            },
-            Filter::Eq { field, value } => match lookup(field) {
-                None => true,
-                Some(None) => false,
-                Some(Some(hint)) => hint_scalar_may_match(hint, value),
-            },
-            Filter::In { field, values } => match lookup(field) {
-                None => !values.is_empty(),
-                Some(None) => false,
-                Some(Some(hint)) => values.iter().any(|v| hint_scalar_may_match(hint, v)),
-            },
-            Filter::NumericNe { field, value } => match lookup(field) {
-                None | Some(None) => true,
-                Some(Some(hint)) => {
-                    if hint.present_count < hints.row_count
-                        || hint.numeric_count < hint.present_count
-                    {
-                        return true;
-                    }
-                    let (Some(min), Some(max)) = (&hint.min_number, &hint.max_number) else {
-                        return true;
-                    };
-                    !(compare_numbers(min, value) == Some(Ordering::Equal)
-                        && compare_numbers(max, value) == Some(Ordering::Equal))
-                }
-            },
-            Filter::Ne { .. } | Filter::Nin { .. } | Filter::And { .. } | Filter::Or { .. } => true,
-        }
+        self.filter_hints
+            .as_ref()
+            .is_none_or(|hints| hints.may_match_leaf(filter))
     }
 }
 
@@ -1965,5 +2065,352 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cluster_filter_hints_merge_and_may_match_table() {
+        let make_hints = |rows: &[BTreeMap<String, serde_json::Value>]| {
+            let mut h = ClusterFilterHints::default();
+            for meta in rows {
+                h.observe_metadata(meta);
+            }
+            h
+        };
+        let make_cluster_with_hints = |hints: Option<ClusterFilterHints>| Cluster {
+            center: vec![0.0],
+            pages: Vec::new(),
+            encoding: None,
+            rerank_pages: Vec::new(),
+            filter_terms: None,
+            filter_hints: hints,
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
+        };
+        let doc = |pairs: Vec<(&str, serde_json::Value)>| {
+            pairs
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect::<BTreeMap<_, _>>()
+        };
+
+        // Empty cluster list merges to valid zero-row summary.
+        let empty = ClusterFilterHints::merge_from_clusters(std::iter::empty()).expect("empty");
+        assert_eq!(empty.row_count, 0);
+        assert_eq!(empty.heap_bytes(), 0);
+        assert!(!empty.may_match_filter(&Filter::Exists {
+            field: "cluster".into(),
+            exists: false,
+        }));
+
+        // Conservative node-aware heap accounting including internal nodes & child pointers.
+        let entry_bytes = size_of::<String>() + size_of::<ClusterFieldHint>();
+        let leaf_bytes = 64 + 11 * entry_bytes;
+        let internal_bytes = leaf_bytes + 12 * size_of::<usize>();
+        let one_field = make_hints(&[doc(vec![("a", json!(1))])]);
+        let one_key_cap: usize = one_field.fields.keys().map(|k| k.capacity()).sum();
+        assert_eq!(one_field.heap_bytes(), leaf_bytes + one_key_cap);
+
+        let mut twelve_meta = BTreeMap::new();
+        for i in 0..12 {
+            twelve_meta.insert(format!("f{i}"), json!(i));
+        }
+        let twelve_fields = make_hints(&[twelve_meta]);
+        let twelve_key_cap: usize = twelve_fields.fields.keys().map(|k| k.capacity()).sum();
+        assert!(
+            twelve_fields.heap_bytes() >= 2 * leaf_bytes + internal_bytes + twelve_key_cap,
+            "12-entry BTreeMap must account for at least 2 leaves + 1 internal root"
+        );
+
+        let mut full_meta = BTreeMap::new();
+        for i in 0..MAX_FILTER_HINT_FIELDS {
+            full_meta.insert(format!("k{i}"), json!(i));
+        }
+        let full_fields = make_hints(&[full_meta]);
+        let full_key_cap: usize = full_fields.fields.keys().map(|k| k.capacity()).sum();
+        // 64 entries at min occupancy 5 -> 13 leaves, ceil(13/6)=3 + ceil(3/6)=1 internal nodes.
+        assert_eq!(
+            full_fields.heap_bytes(),
+            13 * leaf_bytes + 4 * internal_bytes + full_key_cap
+        );
+
+        // Disjoint + overlapping numeric ranges, mixed string+number, and field absent in one cluster.
+        let c1_rows = vec![
+            doc(vec![("cluster", json!(0)), ("tag", json!("a"))]),
+            doc(vec![("cluster", json!(2)), ("mixed", json!(5))]),
+        ];
+        let c2_rows = vec![
+            doc(vec![("cluster", json!(10)), ("only_c2", json!(1))]),
+            doc(vec![("cluster", json!(12)), ("mixed", json!("s"))]),
+        ];
+        let all_rows: Vec<_> = c1_rows.iter().chain(c2_rows.iter()).cloned().collect();
+        let c1 = make_cluster_with_hints(Some(make_hints(&c1_rows)));
+        let c2 = make_cluster_with_hints(Some(make_hints(&c2_rows)));
+        let merged = ClusterFilterHints::merge_from_clusters([&c1, &c2]).expect("merge valid");
+        assert_eq!(merged.row_count, 4);
+        assert!(merged.heap_bytes() > 0);
+        assert_eq!(
+            merged.fields["cluster"]
+                .min_number
+                .as_ref()
+                .and_then(|n| n.as_i64()),
+            Some(0)
+        );
+        assert_eq!(
+            merged.fields["cluster"]
+                .max_number
+                .as_ref()
+                .and_then(|n| n.as_i64()),
+            Some(12)
+        );
+        assert_eq!(merged.fields["only_c2"].present_count, 1);
+        assert_eq!(merged.fields["mixed"].present_count, 2);
+        assert_eq!(merged.fields["mixed"].numeric_count, 1);
+
+        let filters = [
+            (
+                "gt_above_max",
+                Filter::Gt {
+                    field: "cluster".into(),
+                    value: json!(12).as_number().unwrap().clone(),
+                },
+                false,
+            ),
+            (
+                "gte_at_max",
+                Filter::Gte {
+                    field: "cluster".into(),
+                    value: json!(12).as_number().unwrap().clone(),
+                },
+                true,
+            ),
+            (
+                "lt_below_min",
+                Filter::Lt {
+                    field: "cluster".into(),
+                    value: json!(0).as_number().unwrap().clone(),
+                },
+                false,
+            ),
+            (
+                "lte_at_min",
+                Filter::Lte {
+                    field: "cluster".into(),
+                    value: json!(0).as_number().unwrap().clone(),
+                },
+                true,
+            ),
+            (
+                "num_eq_in_range",
+                Filter::NumericEq {
+                    field: "cluster".into(),
+                    value: json!(5).as_number().unwrap().clone(),
+                },
+                true,
+            ),
+            (
+                "num_eq_out_range",
+                Filter::NumericEq {
+                    field: "cluster".into(),
+                    value: json!(13).as_number().unwrap().clone(),
+                },
+                false,
+            ),
+            (
+                "num_ne_varies",
+                Filter::NumericNe {
+                    field: "cluster".into(),
+                    value: json!(0).as_number().unwrap().clone(),
+                },
+                true,
+            ),
+            (
+                "eq_absent_field",
+                Filter::Eq {
+                    field: "missing".into(),
+                    value: json!(1),
+                },
+                false,
+            ),
+            (
+                "in_one_present",
+                Filter::In {
+                    field: "cluster".into(),
+                    values: vec![json!(99), json!(12)],
+                },
+                true,
+            ),
+            (
+                "in_none_in_range",
+                Filter::In {
+                    field: "cluster".into(),
+                    values: vec![json!(99), json!(-1)],
+                },
+                false,
+            ),
+            (
+                "exists_only_c2_true",
+                Filter::Exists {
+                    field: "only_c2".into(),
+                    exists: true,
+                },
+                true,
+            ),
+            (
+                "exists_only_c2_false",
+                Filter::Exists {
+                    field: "only_c2".into(),
+                    exists: false,
+                },
+                true,
+            ),
+            (
+                "exists_cluster_false",
+                Filter::Exists {
+                    field: "cluster".into(),
+                    exists: false,
+                },
+                false,
+            ),
+            (
+                "exists_missing_false",
+                Filter::Exists {
+                    field: "missing".into(),
+                    exists: false,
+                },
+                true,
+            ),
+            (
+                "mixed_eq_string",
+                Filter::Eq {
+                    field: "mixed".into(),
+                    value: json!("x"),
+                },
+                true,
+            ),
+            (
+                "mixed_gt_num",
+                Filter::Gt {
+                    field: "mixed".into(),
+                    value: json!(5).as_number().unwrap().clone(),
+                },
+                false,
+            ),
+            (
+                "and_one_false",
+                Filter::And {
+                    filters: vec![
+                        Filter::Gte {
+                            field: "cluster".into(),
+                            value: json!(0).as_number().unwrap().clone(),
+                        },
+                        Filter::Gt {
+                            field: "cluster".into(),
+                            value: json!(12).as_number().unwrap().clone(),
+                        },
+                    ],
+                },
+                false,
+            ),
+            (
+                "or_one_true",
+                Filter::Or {
+                    filters: vec![
+                        Filter::Gt {
+                            field: "cluster".into(),
+                            value: json!(12).as_number().unwrap().clone(),
+                        },
+                        Filter::Eq {
+                            field: "only_c2".into(),
+                            value: json!(1),
+                        },
+                    ],
+                },
+                true,
+            ),
+        ];
+        for (name, filter, expected) in &filters {
+            let actual = merged.may_match_filter(filter);
+            assert_eq!(actual, *expected, "case {name}");
+            let any_match = all_rows
+                .iter()
+                .any(|meta| s3v_filter::matches(filter, meta));
+            if any_match {
+                assert!(actual, "case {name}: false negative against matching row");
+            }
+        }
+
+        // Fail-closed cases: missing hints, invalid hints, truncated cluster, > MAX_FILTER_HINT_FIELDS, count overflow.
+        let missing = make_cluster_with_hints(None);
+        assert!(ClusterFilterHints::merge_from_clusters([&c1, &missing]).is_none());
+
+        let invalid = make_cluster_with_hints(Some(ClusterFilterHints {
+            row_count: 1,
+            fields: BTreeMap::from([(
+                "bad".into(),
+                ClusterFieldHint {
+                    present_count: 2,
+                    numeric_count: 0,
+                    min_number: None,
+                    max_number: None,
+                },
+            )]),
+            fields_truncated: false,
+        }));
+        assert!(ClusterFilterHints::merge_from_clusters([&c1, &invalid]).is_none());
+
+        let truncated = make_cluster_with_hints(Some(ClusterFilterHints {
+            row_count: 1,
+            fields: BTreeMap::new(),
+            fields_truncated: true,
+        }));
+        assert!(ClusterFilterHints::merge_from_clusters([&c1, &truncated]).is_none());
+
+        let mut f1 = BTreeMap::new();
+        let mut f2 = BTreeMap::new();
+        for i in 0..MAX_FILTER_HINT_FIELDS {
+            f1.insert(
+                format!("a{i}"),
+                ClusterFieldHint {
+                    present_count: 1,
+                    numeric_count: 0,
+                    min_number: None,
+                    max_number: None,
+                },
+            );
+        }
+        f2.insert(
+            "overflow".into(),
+            ClusterFieldHint {
+                present_count: 1,
+                numeric_count: 0,
+                min_number: None,
+                max_number: None,
+            },
+        );
+        let full_a = make_cluster_with_hints(Some(ClusterFilterHints {
+            row_count: 1,
+            fields: f1,
+            fields_truncated: false,
+        }));
+        let extra_b = make_cluster_with_hints(Some(ClusterFilterHints {
+            row_count: 1,
+            fields: f2,
+            fields_truncated: false,
+        }));
+        assert!(ClusterFilterHints::merge_from_clusters([&full_a, &extra_b]).is_none());
+
+        let max_rows_a = make_cluster_with_hints(Some(ClusterFilterHints {
+            row_count: u64::MAX,
+            fields: BTreeMap::new(),
+            fields_truncated: false,
+        }));
+        let one_row_b = make_cluster_with_hints(Some(ClusterFilterHints {
+            row_count: 1,
+            fields: BTreeMap::new(),
+            fields_truncated: false,
+        }));
+        assert!(ClusterFilterHints::merge_from_clusters([&max_rows_a, &one_row_b]).is_none());
     }
 }

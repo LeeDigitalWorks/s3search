@@ -587,7 +587,9 @@ pub async fn plan_filtered_query<'query>(
         return Ok(plan);
     };
     let key = CheckpointKey::new(id.clone(), snapshot.schema.clone(), manifest.clone());
-    let directory = cache.canonical_view_for_planning(blobs, &key).await?;
+    let (directory, dir_gen_before) = cache
+        .canonical_view_for_planning_at_gen(blobs, &key)
+        .await?;
     let mut wal_gets = 0;
     let mut wal_bytes = 0_u64;
     for wal in snapshot
@@ -810,7 +812,7 @@ pub async fn plan_filtered_query<'query>(
         }
     }
     let directory = cache
-        .centroid_directory_from_view(blobs, &key, Some(directory))
+        .centroid_directory_from_view_at_gen(blobs, &key, Some((directory, dir_gen_before)))
         .await?;
     let directory = directory.as_ref();
     if request.probes > 0

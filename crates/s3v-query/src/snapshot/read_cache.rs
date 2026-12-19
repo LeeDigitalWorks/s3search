@@ -53,15 +53,49 @@ pub(super) trait CacheKeyCharge {
     fn heap_bytes(&self) -> usize;
 }
 
-pub(super) struct LiveAllocationGuard {
+struct LiveGuardOwner {
     live_bytes: Arc<AtomicUsize>,
     charge: usize,
 }
 
+pub(super) struct LiveAllocationGuard {
+    owner: ParkingMutex<LiveGuardOwner>,
+}
+
+impl LiveAllocationGuard {
+    fn new(live_bytes: &Arc<AtomicUsize>, charge: usize) -> Arc<Self> {
+        if charge > 0 {
+            live_bytes.fetch_add(charge, Release);
+        }
+        Arc::new(Self {
+            owner: ParkingMutex::new(LiveGuardOwner {
+                live_bytes: Arc::clone(live_bytes),
+                charge,
+            }),
+        })
+    }
+
+    fn transfer_to(&self, new_live_bytes: &Arc<AtomicUsize>, new_charge: usize) {
+        let mut owner = self.owner.lock();
+        if Arc::ptr_eq(&owner.live_bytes, new_live_bytes) && owner.charge == new_charge {
+            return;
+        }
+        if new_charge > 0 {
+            new_live_bytes.fetch_add(new_charge, Release);
+        }
+        if owner.charge > 0 {
+            owner.live_bytes.fetch_sub(owner.charge, Release);
+        }
+        owner.live_bytes = Arc::clone(new_live_bytes);
+        owner.charge = new_charge;
+    }
+}
+
 impl Drop for LiveAllocationGuard {
     fn drop(&mut self) {
-        if self.charge > 0 {
-            self.live_bytes.fetch_sub(self.charge, Release);
+        let owner = self.owner.get_mut();
+        if owner.charge > 0 {
+            owner.live_bytes.fetch_sub(owner.charge, Release);
         }
     }
 }
@@ -147,6 +181,16 @@ impl<V> TrackedArc<V> {
     #[inline]
     pub(super) fn ptr_eq(a: &Self, b: &Self) -> bool {
         Arc::ptr_eq(&a.value, &b.value)
+    }
+
+    #[inline]
+    pub(super) fn guard(&self) -> Option<Arc<LiveAllocationGuard>> {
+        self.guard.clone()
+    }
+
+    #[inline]
+    pub(super) fn shares_guard(&self, other: &Arc<LiveAllocationGuard>) -> bool {
+        self.guard.as_ref().is_some_and(|g| Arc::ptr_eq(g, other))
     }
 }
 
@@ -909,6 +953,8 @@ pub(super) struct ReadCache<K, V> {
     policy_class: Option<CacheClass>,
     #[cfg(test)]
     after_insert_unlock_hook: InsertUnlockHook,
+    #[cfg(test)]
+    before_evict_lock_hook: InsertUnlockHook,
 }
 
 impl<K, V> Clone for ReadCache<K, V> {
@@ -932,6 +978,8 @@ impl<K, V> Clone for ReadCache<K, V> {
             policy_class: self.policy_class,
             #[cfg(test)]
             after_insert_unlock_hook: Arc::clone(&self.after_insert_unlock_hook),
+            #[cfg(test)]
+            before_evict_lock_hook: Arc::clone(&self.before_evict_lock_hook),
         }
     }
 }
@@ -4280,6 +4328,8 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             policy_class: None,
             #[cfg(test)]
             after_insert_unlock_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            before_evict_lock_hook: Arc::new(ParkingMutex::new(None)),
         }
     }
 
@@ -4294,6 +4344,34 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         if let Some(hook) = hook {
             hook();
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_before_evict_lock_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_evict_lock_hook.lock() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn fire_before_evict_lock_hook(&self) {
+        let hook = self.before_evict_lock_hook.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn entry_freq_and_seq(&self, key: &K) -> Option<(u8, u64)> {
+        let hash = cache_key_hash(key);
+        let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
+        let stripe_slot = &self.stripes[idx];
+        if stripe_slot.is_empty_hint() {
+            return None;
+        }
+        stripe_slot
+            .read()
+            .entries
+            .peek_slot_hashed(hash, key)
+            .map(|slot| (slot.freq.load(Relaxed), slot.entry.access_seq))
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -4545,6 +4623,22 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             .map(|entry| f(entry.value.as_ref()))
     }
 
+    pub(super) fn peek_guard_if(
+        &self,
+        key: &K,
+        predicate: impl FnOnce(&V) -> bool,
+    ) -> Option<Arc<LiveAllocationGuard>> {
+        let hash = cache_key_hash(key);
+        let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
+        let stripe_slot = &self.stripes[idx];
+        if stripe_slot.is_empty_hint() {
+            return None;
+        }
+        let stripe = stripe_slot.read();
+        let entry = stripe.entries.peek_hashed(hash, key)?;
+        predicate(entry.value.as_ref()).then(|| entry.value.guard())?
+    }
+
     #[cfg(test)]
     pub(super) fn peek_clone(&self, key: &K) -> Option<TrackedArc<V>> {
         self.peek_ref(key)
@@ -4622,7 +4716,20 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn invalidate_key(&self, key: &K) -> bool {
+        self.invalidate_key_if(key, || true)
+    }
+
+    pub(super) fn invalidate_key_if(&self, key: &K, predicate: impl FnOnce() -> bool) -> bool {
+        self.invalidate_key_if_entry(key, |_| predicate())
+    }
+
+    pub(super) fn invalidate_key_if_entry(
+        &self,
+        key: &K,
+        predicate: impl FnOnce(&TrackedArc<V>) -> bool,
+    ) -> bool {
         let mut evicted_entries = Vec::new();
         let removed = {
             let _evict = self.evict_lock.acquire();
@@ -4630,6 +4737,12 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
             let entry = {
                 let mut stripe = self.stripes[idx].write();
+                let Some(existing) = stripe.entries.peek_hashed(hash, key) else {
+                    return false;
+                };
+                if !predicate(&existing.value) {
+                    return false;
+                }
                 let entry = stripe.remove_key(key);
                 if let Some(entry) = &entry {
                     self.record_policy_sub(entry.charge);
@@ -5233,8 +5346,16 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             {
                 let seq = self.next_seq();
                 let tenant_owned = key.tenant().to_owned();
-                let (tracked, replaced) =
-                    stripe.insert_prepared(hash, key, value, charge, seq, false, &self.live_bytes);
+                let (tracked, replaced) = stripe.insert_prepared(
+                    hash,
+                    key,
+                    value,
+                    charge,
+                    seq,
+                    false,
+                    &self.live_bytes,
+                    None,
+                );
                 self.record_policy_insert(charge);
                 if let Some(old) = &replaced {
                     self.record_policy_sub(old.charge);
@@ -5280,6 +5401,8 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                     trace.as_deref_mut(),
                     &mut evicted_entries,
                     &mut tenant_evicted,
+                    None,
+                    true,
                 )
             };
             self.record_policy_evictions(&evicted_entries);
@@ -5323,7 +5446,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         charge: usize,
         should_commit: impl Fn() -> bool,
     ) -> bool {
-        self.try_remember_if_inner(key, value, charge, should_commit)
+        self.try_remember_if_inner(key, value, charge, should_commit, None)
             .is_ok()
     }
 
@@ -5334,7 +5457,18 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         charge: usize,
         should_commit: impl Fn() -> bool,
     ) -> TrackedArc<V> {
-        match self.try_remember_if_inner(key, value, charge, should_commit) {
+        self.remember_if_reusing_guard(key, value, charge, should_commit, None)
+    }
+
+    pub(super) fn remember_if_reusing_guard(
+        &self,
+        key: K,
+        value: V,
+        charge: usize,
+        should_commit: impl Fn() -> bool,
+        existing_guard: Option<&Arc<LiveAllocationGuard>>,
+    ) -> TrackedArc<V> {
+        match self.try_remember_if_inner(key, value, charge, should_commit, existing_guard) {
             Ok(tracked) => tracked,
             Err(value) => TrackedArc::from(value),
         }
@@ -5346,6 +5480,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         value: V,
         charge: usize,
         should_commit: impl Fn() -> bool,
+        existing_guard: Option<&Arc<LiveAllocationGuard>>,
     ) -> Result<TrackedArc<V>, Arc<V>> {
         let hash = cache_key_hash(&key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
@@ -5362,6 +5497,18 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         {
             return Err(Arc::new(value));
         }
+        {
+            let stripe_slot = &self.stripes[idx];
+            if !stripe_slot.is_empty_hint() {
+                let stripe = stripe_slot.read();
+                if !should_commit() {
+                    return Err(Arc::new(value));
+                }
+                if let Some(slot) = stripe.entries.peek_slot_hashed(hash, &key) {
+                    return Ok(slot.entry.value.clone());
+                }
+            }
+        }
         if let Some(pool) = &self.byte_pool
             && !pool.has_room(charge)
             && (!should_commit()
@@ -5375,6 +5522,10 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         let mut pending_key = key;
         let mut pending_value = Arc::new(value);
         for attempt in 0..8 {
+            if attempt == 0 {
+                #[cfg(test)]
+                self.fire_before_evict_lock_hook();
+            }
             let mut evicted_entries = Vec::new();
             let mut tenant_evicted = Vec::new();
             let outcome = {
@@ -5392,6 +5543,8 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                     None,
                     &mut evicted_entries,
                     &mut tenant_evicted,
+                    existing_guard,
+                    false,
                 )
             };
             self.record_policy_evictions(&evicted_entries);
@@ -5473,6 +5626,8 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             trace.as_deref_mut(),
             &mut evicted_entries,
             &mut tenant_evicted,
+            None,
+            true,
         );
         self.record_policy_evictions(&evicted_entries);
         drop(evicted_entries);
@@ -5504,13 +5659,25 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         trace: Option<&mut WalRetentionTiming>,
         evicted_entries: &mut Vec<CacheEntry<K, V>>,
         tenant_evicted: &mut Vec<CacheEntry<K, V>>,
+        existing_guard: Option<&Arc<LiveAllocationGuard>>,
+        promote_existing: bool,
     ) -> Result<(TrackedArc<V>, bool), (K, Arc<V>)> {
         let hash = cache_key_hash(&key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
         let track_tenant = self.per_tenant_budget.is_some();
         {
             let mut stripe = self.stripes[idx].write();
-            if let Some(existing) = stripe.entries.get_mut_hashed(hash, &key) {
+            if !promote_existing {
+                if let Some(slot) = stripe.entries.peek_slot_hashed(hash, &key) {
+                    let existing_val = slot.entry.value.clone();
+                    if let Some(t) = trace {
+                        t.already_present += 1;
+                    }
+                    drop(stripe);
+                    drop(value);
+                    return Ok((existing_val, false));
+                }
+            } else if let Some(existing) = stripe.entries.get_mut_hashed(hash, &key) {
                 let seq = if track_tenant {
                     self.next_seq()
                 } else {
@@ -5586,6 +5753,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                 seq,
                 track_tenant,
                 &self.live_bytes,
+                existing_guard,
             );
             self.record_policy_insert(charge);
             if let Some(old) = &replaced {
@@ -6360,6 +6528,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> CacheStripe<K, V> {
         seq: u64,
         track_tenant: bool,
         live_bytes: &Arc<AtomicUsize>,
+        existing_guard: Option<&Arc<LiveAllocationGuard>>,
     ) -> (TrackedArc<V>, Option<CacheEntry<K, V>>) {
         debug_assert!(self.entries.peek_hashed(hash, &key).is_none());
         let tenant = key.tenant().to_owned();
@@ -6367,12 +6536,12 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> CacheStripe<K, V> {
         let key_arc = Arc::new(key);
         self.add_charge(&tenant, charge);
         self.key_bytes = self.key_bytes.saturating_add(key_charge);
-        let guard = (charge > 0).then(|| {
-            live_bytes.fetch_add(charge, Release);
-            Arc::new(LiveAllocationGuard {
-                live_bytes: Arc::clone(live_bytes),
-                charge,
-            })
+        let guard = (charge > 0).then(|| match existing_guard {
+            Some(guard) => {
+                guard.transfer_to(live_bytes, charge);
+                Arc::clone(guard)
+            }
+            None => LiveAllocationGuard::new(live_bytes, charge),
         });
         let tracked = TrackedArc { value, guard };
         let replaced = self.entries.put_hashed(

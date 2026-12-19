@@ -164,8 +164,8 @@ pub struct SnapshotCache {
     cache_packed_pages: bool,
     packed_manifests: ReadCache<CheckpointKey, Option<ProtectedView>>,
     packed_record_manifests: ReadCache<CheckpointKey, Option<ProtectedView>>,
-    packed_manifest_loads:
-        CoalescedLoads<(CheckpointKey, cache::PackedViewKind), TrackedArc<Option<ProtectedView>>>,
+    packed_manifest_publish_lock: Arc<parking_lot::Mutex<()>>,
+    packed_manifest_loads: CoalescedLoads<CheckpointKey, TrackedArc<Option<ProtectedView>>>,
     packed_pages: ReadCache<CheckpointPageKey, Records>,
     packed_page_loads: CoalescedLoads<CheckpointPageKey, TrackedArc<Records>>,
     packed_point_records: ReadCache<CheckpointPointKey, Option<Arc<VersionedDocument>>>,
@@ -183,7 +183,9 @@ pub struct SnapshotCache {
     centroids: ReadCache<CheckpointKey, s3v_index::Centroids>,
     centroid_directories: ReadCache<CheckpointKey, ProtectedView>,
     shard_filter_summaries: ReadCache<CheckpointKey, cache::CachedShardFilterSummary>,
-    centroid_directory_loads: CoalescedLoads<CheckpointKey, TrackedArc<ProtectedView>>,
+    l0_filter_summaries: ReadCache<HierarchicalPartitionKey, cache::CachedL0FilterSummary>,
+    centroid_directory_loads: CoalescedLoads<CheckpointKey, (TrackedArc<ProtectedView>, u64)>,
+    canonical_manifest_loads: CoalescedLoads<CheckpointKey, cache::CanonicalManifestFlightResult>,
     centroid_pages: ReadCache<CheckpointPageKey, CentroidPageData>,
     centroid_page_loads: CoalescedLoads<CheckpointPageKey, TrackedArc<CentroidPageData>>,
     compact_candidates: ReadCache<CheckpointPageKey, CachedCandidateBatch>,
@@ -222,6 +224,12 @@ pub struct SnapshotCache {
     posting_cpu_wait_budget: Option<Duration>,
     #[cfg(test)]
     centroid_scoring_gate: Option<CentroidScoringGate>,
+    #[cfg(test)]
+    after_source_evict_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    after_record_canonical_check_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    on_canonical_publish_locked_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     filtered_pages: ReadCache<FilteredPageKey, FilteredPage>,
     filtered_reads: Semaphore,
 }

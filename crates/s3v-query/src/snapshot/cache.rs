@@ -498,12 +498,6 @@ impl ColdHydrationBudget {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum PackedViewKind {
-    Canonical,
-    RecordsOnly,
-}
-
 #[derive(Clone, Debug)]
 struct RerankPromotionEntry {
     accrued_sparse_cost_us: u64,
@@ -1662,13 +1656,153 @@ impl CachedShardFilterSummary {
     }
 }
 
-fn remember_shard_filter_summary_if(
+/// Compact per-`L0` filter summary retained independently of full `HierarchicalL1Partition`
+/// entries so proven-empty `L0` partitions are pruned before `L1` loads.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct CachedL0FilterSummary {
+    empty: bool,
+    terms_filter: Option<s3v_format::checkpoint::PageFilter>,
+    merged_hints: Option<s3v_index::centroid_blocks::ClusterFilterHints>,
+}
+
+impl CachedL0FilterSummary {
+    pub(super) fn from_partition(partition: &HierarchicalL1Partition) -> Self {
+        if partition.clusters.is_empty() {
+            return Self {
+                empty: true,
+                terms_filter: Some(s3v_format::checkpoint::PageFilter::default()),
+                merged_hints: Some(s3v_index::centroid_blocks::ClusterFilterHints::default()),
+            };
+        }
+        let terms_filter = partition
+            .clusters
+            .iter()
+            .all(|cluster| cluster.filter_terms.is_some())
+            .then(|| {
+                let mut filter_bits = s3v_format::checkpoint::PageFilter::default();
+                for cluster in &partition.clusters {
+                    if let Some(terms) = cluster.filter_terms.as_ref() {
+                        for &term in terms {
+                            filter_bits.insert_term(term);
+                        }
+                    }
+                }
+                filter_bits
+            });
+        let merged_hints = s3v_index::centroid_blocks::ClusterFilterHints::merge_from_clusters(
+            &partition.clusters,
+        );
+        let empty = merged_hints.as_ref().is_some_and(|h| h.row_count == 0);
+        Self {
+            empty,
+            terms_filter,
+            merged_hints,
+        }
+    }
+
+    pub(super) fn definitely_empty(
+        &self,
+        compiled: &s3v_format::checkpoint::CompiledPageFilter,
+        filter: &s3v_filter::Filter,
+    ) -> bool {
+        if self.empty || compiled.is_never() {
+            return true;
+        }
+        if !compiled.is_always_true()
+            && self
+                .terms_filter
+                .as_ref()
+                .is_some_and(|terms| !compiled.may_match(terms))
+        {
+            return true;
+        }
+        self.merged_hints
+            .as_ref()
+            .is_some_and(|hints| !hints.may_match_filter(filter))
+    }
+
+    pub(super) fn charge(&self) -> usize {
+        size_of::<Self>()
+            .saturating_add(self.merged_hints.as_ref().map_or(
+                0,
+                s3v_index::centroid_blocks::ClusterFilterHints::heap_bytes,
+            ))
+            .max(64)
+    }
+}
+
+/// Retains live-allocation accounting or the originating canonical flight while a
+/// filtered manifest probe is in flight or upgrading to a centroid directory.
+pub(super) enum FilteredProbeGuard {
+    Flight(#[allow(dead_code)] super::flights::FlightLease<CanonicalManifestFlightResult>),
+    Manifest(#[allow(dead_code)] TrackedArc<Option<ProtectedView>>),
+}
+
+/// View returned by [`SnapshotCache::open_canonical_view_for_filtered_probe`].
+pub(super) enum FilteredProbeView {
+    Full(TrackedArc<ProtectedView>),
+    ManifestOnly(ProtectedView, u64, Option<FilteredProbeGuard>),
+}
+
+/// Shared result of opening a canonical manifest checkpoint across planning,
+/// filtered probe, directory hydration, and packed-manifest callers.
+#[derive(Clone)]
+pub(super) struct CanonicalManifestFlightResult {
+    pub(super) view: ProtectedView,
+    pub(super) gen_before: u64,
+    packed_publish: Arc<std::sync::OnceLock<TrackedArc<Option<ProtectedView>>>>,
+    #[allow(dead_code)]
+    tracked_directory: Option<TrackedArc<ProtectedView>>,
+}
+
+impl CanonicalManifestFlightResult {
+    fn fresh(view: ProtectedView, gen_before: u64) -> Self {
+        Self {
+            view,
+            gen_before,
+            packed_publish: Arc::new(std::sync::OnceLock::new()),
+            tracked_directory: None,
+        }
+    }
+
+    fn prepublished(
+        view: ProtectedView,
+        gen_before: u64,
+        cached: TrackedArc<Option<ProtectedView>>,
+        tracked_directory: Option<TrackedArc<ProtectedView>>,
+    ) -> Self {
+        let cell = std::sync::OnceLock::new();
+        let _ = cell.set(cached);
+        Self {
+            view,
+            gen_before,
+            packed_publish: Arc::new(cell),
+            tracked_directory,
+        }
+    }
+}
+
+enum FallbackManifestSource<'a> {
+    Manifest(&'a TrackedArc<Option<ProtectedView>>),
+    Flight(&'a CanonicalManifestFlightResult),
+}
+
+impl<'a> FallbackManifestSource<'a> {
+    fn get(&self) -> Option<&'a TrackedArc<Option<ProtectedView>>> {
+        match self {
+            Self::Manifest(manifest) => Some(manifest),
+            Self::Flight(flight) => flight.packed_publish.get(),
+        }
+    }
+}
+
+pub(super) fn remember_shard_filter_summary_if(
     summaries: &ReadCache<CheckpointKey, CachedShardFilterSummary>,
     key: &CheckpointKey,
     view: &dyn ProtectedCheckpointView,
     should_commit: &impl Fn() -> bool,
 ) {
-    if summaries.budget == 0 {
+    if summaries.budget == 0 || summaries.peek_ref(key).is_some() {
         return;
     }
     let summary = CachedShardFilterSummary::from_view(view);
@@ -1693,6 +1827,10 @@ pub struct SnapshotPrewarmer {
     factory: Arc<dyn ProtectedCheckpointFactory>,
     centroid_directories: ReadCache<CheckpointKey, ProtectedView>,
     shard_filter_summaries: ReadCache<CheckpointKey, CachedShardFilterSummary>,
+    packed_manifests: ReadCache<CheckpointKey, Option<ProtectedView>>,
+    packed_record_manifests: ReadCache<CheckpointKey, Option<ProtectedView>>,
+    packed_manifest_publish_lock: Arc<parking_lot::Mutex<()>>,
+    share_checkpoint_loads: bool,
 }
 
 impl SnapshotPrewarmer {
@@ -1711,47 +1849,50 @@ impl SnapshotPrewarmer {
             if !should_commit() {
                 return Ok(CentroidPrewarmOutcome::NotRetained);
             }
-            if self.shard_filter_summaries.budget > 0
-                && self.shard_filter_summaries.peek_ref(key).is_none()
-            {
-                let summary = CachedShardFilterSummary::from_view(directory.as_ref().as_ref());
-                let summary_charge = summary.charge();
-                let _ = self.shard_filter_summaries.try_remember_if(
-                    key.clone(),
-                    summary,
-                    summary_charge,
-                    &should_commit,
-                );
-            }
+            remember_shard_filter_summary_if(
+                &self.shard_filter_summaries,
+                key,
+                directory.as_ref().as_ref(),
+                &should_commit,
+            );
             return Ok(CentroidPrewarmOutcome::AlreadyResident);
         }
         let directory = self
             .factory
             .open_view(store, &key.index, &key.schema, &key.manifest)
             .await?;
+        let is_packed = directory.packed();
         let charge = centroid_directory_charge(key, &directory);
-        let summary = CachedShardFilterSummary::from_view(directory.as_ref());
-        let summary_charge = summary.charge();
-        Ok(
-            if self.centroid_directories.try_remember_if(
+        let summary_view = Arc::clone(&directory);
+        let retained = {
+            let _pub_guard = self.packed_manifest_publish_lock.lock();
+            let retained = self.centroid_directories.try_remember_if(
                 key.clone(),
                 directory,
                 charge,
                 &should_commit,
-            ) {
-                if self.shard_filter_summaries.budget > 0 {
-                    let _ = self.shard_filter_summaries.try_remember_if(
-                        key.clone(),
-                        summary,
-                        summary_charge,
-                        &should_commit,
-                    );
-                }
-                CentroidPrewarmOutcome::Warmed
-            } else {
-                CentroidPrewarmOutcome::NotRetained
-            },
-        )
+            );
+            if retained && is_packed && self.share_checkpoint_loads {
+                let _ = self
+                    .packed_manifests
+                    .invalidate_key_if(key, || self.centroid_directories.peek_ref(key).is_some());
+                let _ = self
+                    .packed_record_manifests
+                    .invalidate_key_if(key, || self.centroid_directories.peek_ref(key).is_some());
+            }
+            retained
+        };
+        Ok(if retained {
+            remember_shard_filter_summary_if(
+                &self.shard_filter_summaries,
+                key,
+                summary_view.as_ref(),
+                &should_commit,
+            );
+            CentroidPrewarmOutcome::Warmed
+        } else {
+            CentroidPrewarmOutcome::NotRetained
+        })
     }
 }
 
@@ -1764,9 +1905,15 @@ impl SnapshotCache {
                 schema: &snapshot.schema,
                 manifest,
             };
-            self.packed_manifests
-                .peek_with_ref(&key, |manifest| manifest.is_some())
-                .unwrap_or(false)
+            (self.share_checkpoint_loads
+                && self
+                    .centroid_directories
+                    .peek_with_ref(&key, |dir| dir.packed())
+                    .unwrap_or(false))
+                || self
+                    .packed_manifests
+                    .peek_with_ref(&key, |manifest| manifest.is_some())
+                    .unwrap_or(false)
                 || self
                     .packed_record_manifests
                     .peek_with_ref(&key, |manifest| manifest.is_some())
@@ -1845,6 +1992,17 @@ impl SnapshotCache {
                     filter,
                 );
         }
+        if let Some(manifest) = self.packed_manifests.peek_ref(&key)
+            && let Some(dir) = manifest.as_ref().as_ref()
+        {
+            return dir.packed()
+                && !dir.has_delta_overlay()
+                && super::hierarchical_search::all_packed_pages_summarized_zero_match_compiled(
+                    dir.as_ref(),
+                    compiled,
+                    filter,
+                );
+        }
         self.shard_filter_summaries
             .peek_ref(&key)
             .is_some_and(|summary| summary.definitely_empty(compiled))
@@ -1880,6 +2038,7 @@ impl SnapshotCache {
             .saturating_add(self.centroids.pinned_bytes())
             .saturating_add(self.centroid_directories.pinned_bytes())
             .saturating_add(self.shard_filter_summaries.pinned_bytes())
+            .saturating_add(self.l0_filter_summaries.pinned_bytes())
             .saturating_add(self.centroid_pages.pinned_bytes())
             .saturating_add(self.compact_candidates.pinned_bytes())
             .saturating_add(self.compact_rerank_pages.pinned_bytes())
@@ -1930,6 +2089,7 @@ impl SnapshotCache {
         let derived_filter_bytes = Arc::clone(&self.derived_filter_bytes);
         let centroid_directories = self.centroid_directories.total_bytes_handle();
         let shard_filter_summaries = self.shard_filter_summaries.total_bytes_handle();
+        let l0_filter_summaries = self.l0_filter_summaries.total_bytes_handle();
         let packed_manifests = self.packed_manifests.total_bytes_handle();
         let packed_record_manifests = self.packed_record_manifests.total_bytes_handle();
         let hierarchical_l1 = self.hierarchical_l1_partitions.total_bytes_handle();
@@ -1965,6 +2125,7 @@ impl SnapshotCache {
             Some(self.centroids.total_bytes_handle()),
             Some(Arc::clone(&centroid_directories)),
             Some(Arc::clone(&shard_filter_summaries)),
+            Some(Arc::clone(&l0_filter_summaries)),
             Some(self.centroid_pages.total_bytes_handle()),
             Some(Arc::clone(&compact_candidates)),
             Some(Arc::clone(&compact_rerank)),
@@ -1991,6 +2152,7 @@ impl SnapshotCache {
             Some(self.centroids.live_bytes_handle()),
             Some(self.centroid_directories.live_bytes_handle()),
             Some(self.shard_filter_summaries.live_bytes_handle()),
+            Some(self.l0_filter_summaries.live_bytes_handle()),
             Some(self.centroid_pages.live_bytes_handle()),
             Some(self.compact_candidates.live_bytes_handle()),
             Some(self.compact_rerank_pages.live_bytes_handle()),
@@ -2017,6 +2179,7 @@ impl SnapshotCache {
             Some(self.centroids.key_bytes_handle()),
             Some(self.centroid_directories.key_bytes_handle()),
             Some(self.shard_filter_summaries.key_bytes_handle()),
+            Some(self.l0_filter_summaries.key_bytes_handle()),
             Some(self.centroid_pages.key_bytes_handle()),
             Some(self.compact_candidates.key_bytes_handle()),
             Some(self.compact_rerank_pages.key_bytes_handle()),
@@ -2043,6 +2206,7 @@ impl SnapshotCache {
             Some(self.centroids.table_bytes_handle()),
             Some(self.centroid_directories.table_bytes_handle()),
             Some(self.shard_filter_summaries.table_bytes_handle()),
+            Some(self.l0_filter_summaries.table_bytes_handle()),
             Some(self.centroid_pages.table_bytes_handle()),
             Some(self.compact_candidates.table_bytes_handle()),
             Some(self.compact_rerank_pages.table_bytes_handle()),
@@ -2063,6 +2227,7 @@ impl SnapshotCache {
             self.packed_manifest_loads.timeouts_handle(),
             self.packed_page_loads.timeouts_handle(),
             self.centroid_directory_loads.timeouts_handle(),
+            self.canonical_manifest_loads.timeouts_handle(),
             self.centroid_page_loads.timeouts_handle(),
             self.compact_candidate_loads.timeouts_handle(),
             self.compact_rerank_loads.timeouts_handle(),
@@ -2124,7 +2289,8 @@ impl SnapshotCache {
                 compact_rerank_bytes: compact_rerank.load(Acquire).saturating_add(derived),
                 centroid_directories_bytes: centroid_directories
                     .load(Acquire)
-                    .saturating_add(shard_filter_summaries.load(Acquire)),
+                    .saturating_add(shard_filter_summaries.load(Acquire))
+                    .saturating_add(l0_filter_summaries.load(Acquire)),
                 packed_manifests_bytes: packed_manifests
                     .load(Acquire)
                     .saturating_add(packed_record_manifests.load(Acquire)),
@@ -2187,6 +2353,20 @@ impl SnapshotCache {
             "shard_filter_summaries",
             "shard_filter_summary",
         );
+        self.l0_filter_summaries.for_each_resident(|key, bytes| {
+            out.push(ResidentCacheEntry {
+                tier: "l0_filter_summaries",
+                tenant: key.checkpoint.index.tenant.clone(),
+                object_key: format!(
+                    "{}#l0-summary:{}",
+                    key.checkpoint.manifest.object.key, key.l0
+                ),
+                object_sha256: key.checkpoint.manifest.object.sha256.clone(),
+                byte_interval: (0, key.checkpoint.manifest.object.bytes),
+                representation: "l0_filter_summary",
+                bytes,
+            });
+        });
         collect_checkpoint_tier(
             &mut out,
             &self.packed_manifests,
@@ -2397,6 +2577,17 @@ impl SnapshotCache {
             (sb, se)
         };
         let mut shard_filter_summaries = ReadCache::with_capacity(summary_budget, summary_entries);
+        let (l0_summary_budget, l0_summary_entries) = if budget == 0 {
+            (0, 1)
+        } else {
+            let lb = (budget / 128)
+                .clamp(64 * 1024, 32 * 1024 * 1024)
+                .min(budget);
+            let le = (lb / 256).clamp(64, 65_536);
+            (lb, le)
+        };
+        let mut l0_filter_summaries =
+            ReadCache::with_capacity(l0_summary_budget, l0_summary_entries);
         let mut centroid_pages = ReadCache::new(wal_budget - 2 * (wal_budget / 16));
         let mut compact_candidates = ReadCache::with_capacity(
             compact_candidates_budget,
@@ -2501,6 +2692,11 @@ impl SnapshotCache {
                 Directory,
                 CacheClass::Directory,
             );
+            l0_filter_summaries.attach_byte_pool_with_class(
+                Arc::clone(&byte_pool),
+                Directory,
+                CacheClass::Directory,
+            );
             centroid_pages.attach_byte_pool_with_class(
                 Arc::clone(&byte_pool),
                 Bulk,
@@ -2552,6 +2748,7 @@ impl SnapshotCache {
             cache_packed_pages: false,
             packed_manifests,
             packed_record_manifests,
+            packed_manifest_publish_lock: Arc::new(parking_lot::Mutex::new(())),
             packed_manifest_loads: CoalescedLoads::default(),
             packed_pages,
             packed_page_loads: CoalescedLoads::default(),
@@ -2572,7 +2769,9 @@ impl SnapshotCache {
             centroids,
             centroid_directories,
             shard_filter_summaries,
+            l0_filter_summaries,
             centroid_directory_loads: CoalescedLoads::default(),
+            canonical_manifest_loads: CoalescedLoads::default(),
             centroid_pages,
             centroid_page_loads: CoalescedLoads::default(),
             compact_candidates,
@@ -2604,6 +2803,12 @@ impl SnapshotCache {
             candidate_decode_limit: 4,
             #[cfg(test)]
             centroid_scoring_gate: None,
+            #[cfg(test)]
+            after_source_evict_hook: None,
+            #[cfg(test)]
+            after_record_canonical_check_hook: None,
+            #[cfg(test)]
+            on_canonical_publish_locked_hook: None,
             filtered_pages,
             filtered_reads: Semaphore::new(FILTERED_PAGE_READS),
         }
@@ -3019,6 +3224,8 @@ impl SnapshotCache {
         self.centroid_directories.set_per_tenant_budget(cap);
         let cap = sub_cap(self.shard_filter_summaries.budget);
         self.shard_filter_summaries.set_per_tenant_budget(cap);
+        let cap = sub_cap(self.l0_filter_summaries.budget);
+        self.l0_filter_summaries.set_per_tenant_budget(cap);
         let cap = sub_cap(self.centroid_pages.budget);
         self.centroid_pages.set_per_tenant_budget(cap);
         let cap = sub_cap(self.compact_candidates.budget);
@@ -3179,64 +3386,68 @@ impl SnapshotCache {
         self.observe_hydration_result_at(HydrationStage::Checkpoint, result)
     }
 
+    fn observe_hydration_error_at(&self, stage: HydrationStage, err: &Error) {
+        let reason = match err {
+            Error::Capacity(_) => Some(HydrationFailureReason::Capacity),
+            Error::Corrupt(_) => Some(HydrationFailureReason::Corrupt),
+            Error::Dependency(msg) => Some(if is_worker_failure_message(msg) {
+                HydrationFailureReason::WorkerError
+            } else {
+                HydrationFailureReason::Dependency
+            }),
+            Error::Backend(src) => {
+                if matches!(
+                    src.downcast_ref::<s3v_format::layout::LayoutError>(),
+                    Some(s3v_format::layout::LayoutError::Capacity(_))
+                ) || self
+                    .backend_capacity_classifier
+                    .is_some_and(|is_capacity| is_capacity(src.as_ref()))
+                {
+                    Some(HydrationFailureReason::Capacity)
+                } else if let Some(classify) = self.backend_failure_classifier {
+                    Some(classify(src.as_ref()))
+                } else if matches!(
+                    src.downcast_ref::<s3v_format::layout::LayoutError>(),
+                    Some(s3v_format::layout::LayoutError::Corrupt(_))
+                ) {
+                    Some(HydrationFailureReason::Corrupt)
+                } else if is_throttle_error_text(src.as_ref()) {
+                    Some(HydrationFailureReason::S3Throttle)
+                } else {
+                    Some(HydrationFailureReason::BackendError)
+                }
+            }
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            self.hydration_failures.record(stage, reason);
+            if reason == HydrationFailureReason::Capacity {
+                let class = match stage {
+                    HydrationStage::CompactCandidate => Some(CacheClass::CompactCandidates),
+                    HydrationStage::CompactRerank => Some(CacheClass::CompactRerank),
+                    HydrationStage::HierarchicalL1 => Some(CacheClass::HierarchicalL1),
+                    HydrationStage::PostingFilter => Some(CacheClass::PostingFilters),
+                    HydrationStage::Checkpoint
+                    | HydrationStage::Manifest
+                    | HydrationStage::PackedPage
+                    | HydrationStage::CentroidDir
+                    | HydrationStage::CentroidPage
+                    | HydrationStage::DeltaOverlay => None,
+                };
+                if let Some(class) = class {
+                    self.byte_pool.policy().record_hydration_pressure(class);
+                }
+            }
+        }
+    }
+
     pub(super) fn observe_hydration_result_at<T>(
         &self,
         stage: HydrationStage,
         result: Result<T>,
     ) -> Result<T> {
         if let Err(err) = &result {
-            let reason = match err {
-                Error::Capacity(_) => Some(HydrationFailureReason::Capacity),
-                Error::Corrupt(_) => Some(HydrationFailureReason::Corrupt),
-                Error::Dependency(msg) => Some(if is_worker_failure_message(msg) {
-                    HydrationFailureReason::WorkerError
-                } else {
-                    HydrationFailureReason::Dependency
-                }),
-                Error::Backend(src) => {
-                    if matches!(
-                        src.downcast_ref::<s3v_format::layout::LayoutError>(),
-                        Some(s3v_format::layout::LayoutError::Capacity(_))
-                    ) || self
-                        .backend_capacity_classifier
-                        .is_some_and(|is_capacity| is_capacity(src.as_ref()))
-                    {
-                        Some(HydrationFailureReason::Capacity)
-                    } else if let Some(classify) = self.backend_failure_classifier {
-                        Some(classify(src.as_ref()))
-                    } else if matches!(
-                        src.downcast_ref::<s3v_format::layout::LayoutError>(),
-                        Some(s3v_format::layout::LayoutError::Corrupt(_))
-                    ) {
-                        Some(HydrationFailureReason::Corrupt)
-                    } else if is_throttle_error_text(src.as_ref()) {
-                        Some(HydrationFailureReason::S3Throttle)
-                    } else {
-                        Some(HydrationFailureReason::BackendError)
-                    }
-                }
-                _ => None,
-            };
-            if let Some(reason) = reason {
-                self.hydration_failures.record(stage, reason);
-                if reason == HydrationFailureReason::Capacity {
-                    let class = match stage {
-                        HydrationStage::CompactCandidate => Some(CacheClass::CompactCandidates),
-                        HydrationStage::CompactRerank => Some(CacheClass::CompactRerank),
-                        HydrationStage::HierarchicalL1 => Some(CacheClass::HierarchicalL1),
-                        HydrationStage::PostingFilter => Some(CacheClass::PostingFilters),
-                        HydrationStage::Checkpoint
-                        | HydrationStage::Manifest
-                        | HydrationStage::PackedPage
-                        | HydrationStage::CentroidDir
-                        | HydrationStage::CentroidPage
-                        | HydrationStage::DeltaOverlay => None,
-                    };
-                    if let Some(class) = class {
-                        self.byte_pool.policy().record_hydration_pressure(class);
-                    }
-                }
-            }
+            self.observe_hydration_error_at(stage, err);
         }
         result
     }
@@ -3302,7 +3513,6 @@ impl SnapshotCache {
         evicted += self.packed_point_records.evict_tenant(tenant);
         evicted += self.centroids.evict_tenant(tenant);
         evicted += self.centroid_directories.evict_tenant(tenant);
-        evicted += self.shard_filter_summaries.evict_tenant(tenant);
         evicted += self.centroid_pages.evict_tenant(tenant);
         evicted += self.compact_candidates.evict_tenant(tenant);
         evicted += self.compact_rerank_pages.evict_tenant(tenant);
@@ -3321,6 +3531,14 @@ impl SnapshotCache {
         if let Some(replayed) = &self.replayed {
             evicted += replayed.evict_tenant(tenant);
         }
+        #[cfg(test)]
+        if let Some(hook) = &self.after_source_evict_hook {
+            hook();
+        }
+        self.eviction_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        evicted += self.shard_filter_summaries.evict_tenant(tenant);
+        evicted += self.l0_filter_summaries.evict_tenant(tenant);
         self.checkpoint_key_interner.prune();
         evicted
     }
@@ -3338,7 +3556,6 @@ impl SnapshotCache {
         evicted += self.packed_point_records.evict_index(id);
         evicted += self.centroids.evict_index(id);
         evicted += self.centroid_directories.evict_index(id);
-        evicted += self.shard_filter_summaries.evict_index(id);
         evicted += self.centroid_pages.evict_index(id);
         evicted += self.compact_candidates.evict_index(id);
         evicted += self.compact_rerank_pages.evict_index(id);
@@ -3357,6 +3574,14 @@ impl SnapshotCache {
         if let Some(replayed) = &self.replayed {
             evicted += replayed.evict_index(id);
         }
+        #[cfg(test)]
+        if let Some(hook) = &self.after_source_evict_hook {
+            hook();
+        }
+        self.eviction_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        evicted += self.shard_filter_summaries.evict_index(id);
+        evicted += self.l0_filter_summaries.evict_index(id);
         self.checkpoint_key_interner.prune();
         evicted
     }
@@ -3377,7 +3602,6 @@ impl SnapshotCache {
         evicted += self.packed_point_records.evict_indexes(ids);
         evicted += self.centroids.evict_indexes(ids);
         evicted += self.centroid_directories.evict_indexes(ids);
-        evicted += self.shard_filter_summaries.evict_indexes(ids);
         evicted += self.centroid_pages.evict_indexes(ids);
         evicted += self.compact_candidates.evict_indexes(ids);
         evicted += self.compact_rerank_pages.evict_indexes(ids);
@@ -3396,6 +3620,14 @@ impl SnapshotCache {
         if let Some(replayed) = &self.replayed {
             evicted += replayed.evict_indexes(ids);
         }
+        #[cfg(test)]
+        if let Some(hook) = &self.after_source_evict_hook {
+            hook();
+        }
+        self.eviction_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        evicted += self.shard_filter_summaries.evict_indexes(ids);
+        evicted += self.l0_filter_summaries.evict_indexes(ids);
         self.checkpoint_key_interner.prune();
         evicted
     }
@@ -3552,11 +3784,10 @@ impl SnapshotCache {
         Ok(view.packed().then_some(view))
     }
 
-    async fn load_packed_manifest_tracked(
+    pub(super) async fn packed_manifest_tracked(
         &self,
         store: SnapshotReadRef<'_>,
         key: CheckpointKey,
-        kind: PackedViewKind,
     ) -> Result<TrackedArc<Option<ProtectedView>>> {
         if self.share_checkpoint_loads
             && let Some(directory) = self.centroid_directories.get(&key)
@@ -3566,11 +3797,6 @@ impl SnapshotCache {
             ));
         }
         if let Some(manifest) = self.packed_manifests.get(&key) {
-            return Ok(manifest);
-        }
-        if kind == PackedViewKind::RecordsOnly
-            && let Some(manifest) = self.packed_record_manifests.get(&key)
-        {
             return Ok(manifest);
         }
         if !self.share_checkpoint_loads {
@@ -3590,86 +3816,14 @@ impl SnapshotCache {
                         );
                         self.metrics
                             .observe_checkpoint_load("packed_manifest_fetch");
-                        match kind {
-                            PackedViewKind::Canonical => self.open_packed(&budgeted, &key).await,
-                            PackedViewKind::RecordsOnly => {
-                                self.open_packed_records(&budgeted, &key).await
-                            }
-                        }
+                        self.open_packed(&budgeted, &key).await
                     }
                     .await,
                 )
                 .map(TrackedArc::untracked);
         }
-        let fetch = async {
-            if let Some(directory) = self.centroid_directories.get(&key) {
-                return Ok(TrackedArc::untracked(
-                    directory.packed().then(|| directory.as_ref().clone()),
-                ));
-            }
-            if let Some(manifest) = self.packed_manifests.get(&key) {
-                return Ok(manifest);
-            }
-            if kind == PackedViewKind::RecordsOnly
-                && let Some(manifest) = self.packed_record_manifests.get(&key)
-            {
-                return Ok(manifest);
-            }
-            let hydration = self
-                .cold_hydration
-                .acquire_metadata(key.manifest.object.bytes as usize)
-                .await?;
-            let (_sem, budgeted) =
-                self.cold_hydration
-                    .wrap_store(hydration, store, &key.manifest.object, true);
-            self.metrics
-                .observe_checkpoint_load("packed_manifest_fetch");
-            let result = match kind {
-                PackedViewKind::Canonical => self.open_packed(&budgeted, &key).await?,
-                PackedViewKind::RecordsOnly => self.open_packed_records(&budgeted, &key).await?,
-            };
-            let charge = result
-                .as_ref()
-                .map_or(1024, |view| view.resident_bytes_estimate())
-                .max(1024 + 4 * key.manifest.object.bytes as usize);
-            match kind {
-                PackedViewKind::Canonical => {
-                    let cached = self.packed_manifests.remember(key.clone(), result, charge);
-                    let _ = self.packed_record_manifests.invalidate_key(&key);
-                    Ok(cached)
-                }
-                PackedViewKind::RecordsOnly => {
-                    if let Some(canonical) = self.packed_manifests.get(&key) {
-                        return Ok(canonical);
-                    }
-                    Ok(self
-                        .packed_record_manifests
-                        .remember(key.clone(), result, charge))
-                }
-            }
-        };
-        self.observe_hydration_result_at(
-            HydrationStage::Manifest,
-            self.packed_manifest_loads
-                .get_or_init(
-                    (key.clone(), kind),
-                    || {
-                        self.metrics
-                            .observe_checkpoint_load("packed_manifest_overlap")
-                    },
-                    fetch,
-                )
-                .await,
-        )
-    }
-
-    pub(super) async fn packed_manifest_tracked(
-        &self,
-        store: SnapshotReadRef<'_>,
-        key: CheckpointKey,
-    ) -> Result<TrackedArc<Option<ProtectedView>>> {
-        self.load_packed_manifest_tracked(store, key, PackedViewKind::Canonical)
-            .await
+        let (flight, _lease) = Box::pin(self.open_canonical_manifest_shared(store, &key)).await?;
+        Ok(self.publish_packed_manifest_from_flight(&key, &flight))
     }
 
     pub async fn packed_manifest(
@@ -3685,38 +3839,57 @@ impl SnapshotCache {
         store: SnapshotReadRef<'_>,
         key: CheckpointKey,
     ) -> Result<TrackedArc<Option<ProtectedView>>> {
-        self.load_packed_manifest_tracked(store, key, PackedViewKind::RecordsOnly)
-            .await
-    }
-
-    pub async fn packed_record_manifest(
-        &self,
-        store: SnapshotReadRef<'_>,
-        key: CheckpointKey,
-    ) -> Result<TrackedArc<Option<ProtectedView>>> {
-        self.packed_record_manifest_tracked(store, key).await
-    }
-
-    pub(super) async fn canonical_view_for_planning(
-        &self,
-        store: SnapshotReadRef<'_>,
-        key: &CheckpointKey,
-    ) -> Result<ProtectedView> {
-        if let Some(directory) = self.centroid_directories.get(key) {
-            return Ok(directory.as_ref().clone());
+        if self.share_checkpoint_loads
+            && let Some(directory) = self.centroid_directories.get(&key)
+        {
+            return Ok(TrackedArc::untracked(
+                directory.packed().then(|| directory.as_ref().clone()),
+            ));
         }
-        if let Some(manifest) = self.packed_manifests.get(key) {
-            if let Some(view) = manifest.as_ref() {
-                return Ok(view.clone());
-            }
-            return Ok(self
-                .centroid_directory_tracked(store, key)
-                .await?
-                .as_ref()
-                .clone());
+        if let Some(manifest) = self.packed_manifests.get(&key) {
+            return Ok(manifest);
+        }
+        if let Some(manifest) = self.packed_record_manifests.get(&key) {
+            return Ok(manifest);
         }
         if !self.share_checkpoint_loads {
-            return self.observe_hydration_result(
+            return self
+                .observe_hydration_result_at(
+                    HydrationStage::Manifest,
+                    async {
+                        let hydration = self
+                            .cold_hydration
+                            .acquire_metadata(key.manifest.object.bytes as usize)
+                            .await?;
+                        let (_sem, budgeted) = self.cold_hydration.wrap_store(
+                            hydration,
+                            store,
+                            &key.manifest.object,
+                            true,
+                        );
+                        self.metrics
+                            .observe_checkpoint_load("packed_manifest_fetch");
+                        self.open_packed_records(&budgeted, &key).await
+                    }
+                    .await,
+                )
+                .map(TrackedArc::untracked);
+        }
+        let fetch = async {
+            if let Some(directory) = self.centroid_directories.get(&key) {
+                return Ok(TrackedArc::untracked(
+                    directory.packed().then(|| directory.as_ref().clone()),
+                ));
+            }
+            if let Some(manifest) = self.packed_manifests.get(&key) {
+                return Ok(manifest);
+            }
+            if let Some(manifest) = self.packed_record_manifests.get(&key) {
+                return Ok(manifest);
+            }
+            let gen_before = self.eviction_generation.load(Acquire);
+            let result = self.observe_hydration_result_at(
+                HydrationStage::Manifest,
                 async {
                     let hydration = self
                         .cold_hydration
@@ -3730,78 +3903,102 @@ impl SnapshotCache {
                     );
                     self.metrics
                         .observe_checkpoint_load("packed_manifest_fetch");
-                    self.factory
-                        .open_canonical_view(&budgeted, &key.index, &key.schema, &key.manifest)
-                        .await
+                    self.open_packed_records(&budgeted, &key).await
                 }
                 .await,
-            );
+            )?;
+            let charge = result
+                .as_ref()
+                .map_or(1024, |view| view.resident_bytes_estimate())
+                .max(1024 + 4 * key.manifest.object.bytes as usize);
+            let _pub_guard = self.packed_manifest_publish_lock.lock();
+            if let Some(directory) = self.centroid_directories.get(&key) {
+                return Ok(TrackedArc::untracked(
+                    directory.packed().then(|| directory.as_ref().clone()),
+                ));
+            }
+            if let Some(canonical) = self.packed_manifests.get(&key) {
+                return Ok(canonical);
+            }
+            #[cfg(test)]
+            if let Some(hook) = &self.after_record_canonical_check_hook {
+                hook();
+            }
+            let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
+            Ok(self
+                .packed_record_manifests
+                .remember_if(key.clone(), result, charge, still_valid))
+        };
+        self.packed_manifest_loads
+            .get_or_init_observed(
+                key.clone(),
+                || {
+                    self.metrics
+                        .observe_checkpoint_load("packed_manifest_overlap")
+                },
+                |err| self.observe_hydration_error_at(HydrationStage::Manifest, err),
+                fetch,
+            )
+            .await
+    }
+
+    pub async fn packed_record_manifest(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: CheckpointKey,
+    ) -> Result<TrackedArc<Option<ProtectedView>>> {
+        self.packed_record_manifest_tracked(store, key).await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn canonical_view_for_planning(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: &CheckpointKey,
+    ) -> Result<ProtectedView> {
+        self.canonical_view_for_planning_at_gen(store, key)
+            .await
+            .map(|(view, _)| view)
+    }
+
+    pub(super) async fn canonical_view_for_planning_at_gen(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: &CheckpointKey,
+    ) -> Result<(ProtectedView, u64)> {
+        let gen_before_fast = self.eviction_generation.load(Acquire);
+        if let Some(directory) = self.centroid_directories.get(key) {
+            return Ok((directory.as_ref().clone(), gen_before_fast));
         }
-        let manifest = self.observe_hydration_result_at(
-            HydrationStage::Manifest,
-            self.packed_manifest_loads
-                .get_or_init(
-                    (key.clone(), PackedViewKind::Canonical),
-                    || {
-                        self.metrics
-                            .observe_checkpoint_load("packed_manifest_overlap")
-                    },
-                    async {
-                        if let Some(directory) = self.centroid_directories.get(key) {
-                            return Ok(TrackedArc::untracked(
-                                directory.packed().then(|| directory.as_ref().clone()),
-                            ));
-                        }
-                        if let Some(manifest) = self.packed_manifests.get(key) {
-                            return Ok(manifest);
-                        }
-                        let hydration = self
-                            .cold_hydration
-                            .acquire_metadata(key.manifest.object.bytes as usize)
-                            .await?;
-                        let (sem, budgeted) = self.cold_hydration.wrap_store(
-                            hydration,
-                            store,
-                            &key.manifest.object,
-                            true,
-                        );
-                        self.metrics
-                            .observe_checkpoint_load("packed_manifest_fetch");
-                        let view = self
-                            .factory
-                            .open_canonical_view(&budgeted, &key.index, &key.schema, &key.manifest)
-                            .await?;
-                        if view.packed() {
-                            let charge = view
-                                .resident_bytes_estimate()
-                                .max(1024 + 4 * key.manifest.object.bytes as usize);
-                            let cached =
-                                self.packed_manifests
-                                    .remember(key.clone(), Some(view), charge);
-                            let _ = self.packed_record_manifests.invalidate_key(key);
-                            Ok(cached)
-                        } else {
-                            drop((budgeted, sem));
-                            let _ = self
-                                .centroid_directory_from_view(store, key, Some(view))
-                                .await?;
-                            let charge = 1024 + 4 * key.manifest.object.bytes as usize;
-                            let cached = self.packed_manifests.remember(key.clone(), None, charge);
-                            let _ = self.packed_record_manifests.invalidate_key(key);
-                            Ok(cached)
-                        }
-                    },
-                )
-                .await,
-        )?;
-        if let Some(view) = manifest.as_ref() {
-            return Ok(view.clone());
+        if let Some(manifest) = self.packed_manifests.get(key) {
+            if let Some(view) = manifest.as_ref() {
+                return Ok((view.clone(), gen_before_fast));
+            }
+            let (dir, dir_gen) = self
+                .centroid_directory_from_view_at_gen_with_gen(store, key, None, None)
+                .await?;
+            return Ok((dir.as_ref().clone(), dir_gen));
         }
-        Ok(self
-            .centroid_directory_tracked(store, key)
-            .await?
-            .as_ref()
-            .clone())
+        if !self.share_checkpoint_loads {
+            return self
+                .open_canonical_manifest_shared(store, key)
+                .await
+                .map(|(flight, _)| (flight.view, flight.gen_before));
+        }
+        let (flight, _lease) = Box::pin(self.open_canonical_manifest_shared(store, key)).await?;
+        let _ = self.publish_packed_manifest_from_flight(key, &flight);
+        if flight.view.packed() {
+            Ok((flight.view, flight.gen_before))
+        } else {
+            let (dir, dir_gen) = Box::pin(self.centroid_directory_from_view_at_gen_with_gen(
+                store,
+                key,
+                Some((flight.view.clone(), flight.gen_before)),
+                Some(FallbackManifestSource::Flight(&flight)),
+            ))
+            .await?;
+            Ok((dir.as_ref().clone(), dir_gen))
+        }
     }
 
     pub(super) fn cached_packed_page(
@@ -3979,8 +4176,17 @@ impl SnapshotCache {
                 factory: Arc::clone(&self.factory),
                 centroid_directories: self.centroid_directories.clone(),
                 shard_filter_summaries: self.shard_filter_summaries.clone(),
+                packed_manifests: self.packed_manifests.clone(),
+                packed_record_manifests: self.packed_record_manifests.clone(),
+                packed_manifest_publish_lock: Arc::clone(&self.packed_manifest_publish_lock),
+                share_checkpoint_loads: self.share_checkpoint_loads,
             }
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn eviction_generation(&self) -> u64 {
+        self.eviction_generation.load(Acquire)
     }
 
     pub(super) async fn centroid_directory_tracked(
@@ -3988,7 +4194,8 @@ impl SnapshotCache {
         store: SnapshotReadRef<'_>,
         key: &CheckpointKey,
     ) -> Result<TrackedArc<ProtectedView>> {
-        self.centroid_directory_from_view(store, key, None).await
+        self.centroid_directory_from_view_at_gen(store, key, None)
+            .await
     }
 
     pub async fn centroid_directory(
@@ -3996,85 +4203,349 @@ impl SnapshotCache {
         store: SnapshotReadRef<'_>,
         key: &CheckpointKey,
     ) -> Result<TrackedArc<ProtectedView>> {
-        self.centroid_directory_from_view(store, key, None).await
+        self.centroid_directory_from_view_at_gen(store, key, None)
+            .await
     }
 
-    pub(super) async fn centroid_directory_from_view(
+    pub(super) fn cached_centroid_directory(
+        &self,
+        key: &CheckpointKey,
+    ) -> Option<TrackedArc<ProtectedView>> {
+        self.centroid_directories.get(key)
+    }
+
+    pub(super) async fn open_canonical_manifest_shared(
         &self,
         store: SnapshotReadRef<'_>,
         key: &CheckpointKey,
-        view: Option<ProtectedView>,
-    ) -> Result<TrackedArc<ProtectedView>> {
-        if let Some(directory) = self.centroid_directories.get(key) {
-            return Ok(directory);
-        }
-        if let Some(view) = view {
-            let gen_before = self.eviction_generation.load(Acquire);
-            let _hydration = self
-                .cold_hydration
-                .acquire_metadata(view.checkpoint_directory_objects_bytes())
-                .await?;
-            let directory = view.with_centroid_coordinates(store).await?.unwrap_or(view);
-            let charge = centroid_directory_charge(key, &directory);
-            let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
-            remember_shard_filter_summary_if(
-                &self.shard_filter_summaries,
-                key,
-                directory.as_ref(),
-                &still_valid,
-            );
-            return Ok(self.centroid_directories.remember_if(
-                key.clone(),
-                directory,
-                charge,
-                still_valid,
-            ));
-        }
-        self.observe_hydration_result_at(
-            HydrationStage::CentroidDir,
-            self.centroid_directory_loads
-                .get_or_init(key.clone(), || {}, async {
-                    if let Some(directory) = self.centroid_directories.get(key) {
-                        return Ok(directory);
+    ) -> Result<(
+        CanonicalManifestFlightResult,
+        Option<super::flights::FlightLease<CanonicalManifestFlightResult>>,
+    )> {
+        if !self.share_checkpoint_loads {
+            return self
+                .observe_hydration_result_at(
+                    HydrationStage::Manifest,
+                    async {
+                        let gen_before = self.eviction_generation.load(Acquire);
+                        let hydration = self
+                            .cold_hydration
+                            .acquire_metadata(key.manifest.object.bytes as usize)
+                            .await?;
+                        let (_sem, budgeted) = self.cold_hydration.wrap_store(
+                            hydration,
+                            store,
+                            &key.manifest.object,
+                            true,
+                        );
+                        self.metrics
+                            .observe_checkpoint_load("packed_manifest_fetch");
+                        let view = self
+                            .factory
+                            .open_canonical_view(&budgeted, &key.index, &key.schema, &key.manifest)
+                            .await?;
+                        let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
+                        remember_shard_filter_summary_if(
+                            &self.shard_filter_summaries,
+                            key,
+                            view.as_ref(),
+                            &still_valid,
+                        );
+                        Ok(CanonicalManifestFlightResult::fresh(view, gen_before))
                     }
-                    let gen_before = self.eviction_generation.load(Acquire);
-                    let hydration = self
-                        .cold_hydration
-                        .acquire_metadata(key.manifest.object.bytes as usize)
-                        .await?;
-                    let (sem, budgeted) = self.cold_hydration.wrap_store(
-                        hydration,
-                        store,
-                        &key.manifest.object,
-                        true,
+                    .await,
+                )
+                .map(|flight| (flight, None));
+        }
+        Box::pin(self.canonical_manifest_loads.get_or_init_retained(
+            key.clone(),
+            || {
+                self.metrics
+                    .observe_checkpoint_load("packed_manifest_overlap");
+            },
+            |err| self.observe_hydration_error_at(HydrationStage::Manifest, err),
+            async {
+                let gen_before = self.eviction_generation.load(Acquire);
+                if let Some(directory) = self.centroid_directories.get(key) {
+                    let cached = TrackedArc::untracked(
+                        directory.packed().then(|| directory.as_ref().clone()),
                     );
-                    let view = self
-                        .factory
-                        .open_canonical_view(&budgeted, &key.index, &key.schema, &key.manifest)
-                        .await?;
-                    drop((budgeted, sem));
-                    let _dir_hydration = self
-                        .cold_hydration
-                        .acquire_metadata(view.checkpoint_directory_objects_bytes())
-                        .await?;
-                    let directory = view.with_centroid_coordinates(store).await?.unwrap_or(view);
-                    let charge = centroid_directory_charge(key, &directory);
+                    let dir_view = directory.as_ref().clone();
+                    return Ok(CanonicalManifestFlightResult::prepublished(
+                        dir_view,
+                        gen_before,
+                        cached,
+                        Some(directory),
+                    ));
+                }
+                if let Some(manifest) = self.packed_manifests.get(key)
+                    && let Some(view) = manifest.as_ref().as_ref().cloned()
+                {
                     let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
                     remember_shard_filter_summary_if(
                         &self.shard_filter_summaries,
                         key,
-                        directory.as_ref(),
+                        view.as_ref(),
                         &still_valid,
                     );
-                    Ok(self.centroid_directories.remember_if(
+                    return Ok(CanonicalManifestFlightResult::prepublished(
+                        view, gen_before, manifest, None,
+                    ));
+                }
+                let view = self.observe_hydration_result_at(
+                    HydrationStage::Manifest,
+                    async {
+                        let hydration = self
+                            .cold_hydration
+                            .acquire_metadata(key.manifest.object.bytes as usize)
+                            .await?;
+                        let (_sem, budgeted) = self.cold_hydration.wrap_store(
+                            hydration,
+                            store,
+                            &key.manifest.object,
+                            true,
+                        );
+                        self.metrics
+                            .observe_checkpoint_load("packed_manifest_fetch");
+                        self.factory
+                            .open_canonical_view(&budgeted, &key.index, &key.schema, &key.manifest)
+                            .await
+                    }
+                    .await,
+                )?;
+                let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
+                remember_shard_filter_summary_if(
+                    &self.shard_filter_summaries,
+                    key,
+                    view.as_ref(),
+                    &still_valid,
+                );
+                Ok(CanonicalManifestFlightResult::fresh(view, gen_before))
+            },
+        ))
+        .await
+        .map(|(flight, lease)| (flight, Some(lease)))
+    }
+
+    fn publish_packed_manifest_from_flight(
+        &self,
+        key: &CheckpointKey,
+        flight: &CanonicalManifestFlightResult,
+    ) -> TrackedArc<Option<ProtectedView>> {
+        if let Some(cached) = flight.packed_publish.get() {
+            return cached.clone();
+        }
+        let result = flight.view.packed().then(|| flight.view.clone());
+        let charge = result
+            .as_ref()
+            .map_or(1024, |view| view.resident_bytes_estimate())
+            .max(1024 + 4 * key.manifest.object.bytes as usize);
+        let _pub_guard = self.packed_manifest_publish_lock.lock();
+        #[cfg(test)]
+        if let Some(hook) = &self.on_canonical_publish_locked_hook {
+            hook();
+        }
+        flight
+            .packed_publish
+            .get_or_init(|| {
+                if self.share_checkpoint_loads
+                    && let Some(directory) = self.centroid_directories.get(key)
+                {
+                    let cached = TrackedArc::untracked(
+                        directory.packed().then(|| directory.as_ref().clone()),
+                    );
+                    let _ = self.packed_record_manifests.invalidate_key_if(key, || {
+                        self.centroid_directories.peek_ref(key).is_some()
+                    });
+                    return cached;
+                }
+                let still_valid = || self.eviction_generation.load(Acquire) == flight.gen_before;
+                let cached =
+                    self.packed_manifests
+                        .remember_if(key.clone(), result, charge, still_valid);
+                let _ = self
+                    .packed_record_manifests
+                    .invalidate_key_if(key, || self.packed_manifests.peek_ref(key).is_some());
+                cached
+            })
+            .clone()
+    }
+
+    pub(super) async fn open_canonical_view_for_filtered_probe(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: &CheckpointKey,
+    ) -> Result<FilteredProbeView> {
+        if let Some(directory) = self.centroid_directories.get(key) {
+            return Ok(FilteredProbeView::Full(directory));
+        }
+        let gen_before_manifest = self.eviction_generation.load(Acquire);
+        if let Some(manifest) = self.packed_manifests.get(key)
+            && let Some(view) = manifest.as_ref().as_ref().cloned()
+        {
+            let still_valid = || self.eviction_generation.load(Acquire) == gen_before_manifest;
+            remember_shard_filter_summary_if(
+                &self.shard_filter_summaries,
+                key,
+                view.as_ref(),
+                &still_valid,
+            );
+            return Ok(FilteredProbeView::ManifestOnly(
+                view,
+                gen_before_manifest,
+                Some(FilteredProbeGuard::Manifest(manifest)),
+            ));
+        }
+        let (flight, lease) = Box::pin(self.open_canonical_manifest_shared(store, key)).await?;
+        Ok(FilteredProbeView::ManifestOnly(
+            flight.view,
+            flight.gen_before,
+            lease.map(FilteredProbeGuard::Flight),
+        ))
+    }
+
+    pub(super) async fn upgrade_filtered_probe_to_directory(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: &CheckpointKey,
+        view: ProtectedView,
+        gen_before: u64,
+        manifest_guard: Option<FilteredProbeGuard>,
+    ) -> Result<TrackedArc<ProtectedView>> {
+        let fallback_source = match &manifest_guard {
+            Some(FilteredProbeGuard::Manifest(manifest)) => {
+                Some(FallbackManifestSource::Manifest(manifest))
+            }
+            Some(FilteredProbeGuard::Flight(lease)) => {
+                lease.value().map(FallbackManifestSource::Flight)
+            }
+            None => None,
+        };
+        self.centroid_directory_from_view_at_gen_with_gen(
+            store,
+            key,
+            Some((view, gen_before)),
+            fallback_source,
+        )
+        .await
+        .map(|(dir, _)| dir)
+    }
+
+    pub(super) async fn centroid_directory_from_view_at_gen(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: &CheckpointKey,
+        view: Option<(ProtectedView, u64)>,
+    ) -> Result<TrackedArc<ProtectedView>> {
+        self.centroid_directory_from_view_at_gen_with_gen(store, key, view, None)
+            .await
+            .map(|(dir, _)| dir)
+    }
+
+    async fn centroid_directory_from_view_at_gen_with_gen(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: &CheckpointKey,
+        view: Option<(ProtectedView, u64)>,
+        fallback_source: Option<FallbackManifestSource<'_>>,
+    ) -> Result<(TrackedArc<ProtectedView>, u64)> {
+        let gen_before_fast = self.eviction_generation.load(Acquire);
+        if let Some(directory) = self.centroid_directories.get(key) {
+            return Ok((directory, gen_before_fast));
+        }
+        Box::pin(self.centroid_directory_loads.get_or_init_observed(
+            key.clone(),
+            || {},
+            |err| self.observe_hydration_error_at(HydrationStage::CentroidDir, err),
+            async {
+                let gen_before_check = self.eviction_generation.load(Acquire);
+                if let Some(directory) = self.centroid_directories.get(key) {
+                    return Ok((directory, gen_before_check));
+                }
+                let (view, gen_before, manifest_flight, _manifest_lease) = match view {
+                    Some((view, gen_before)) => (view, gen_before, None, None),
+                    None => {
+                        let (flight, lease) =
+                            Box::pin(self.open_canonical_manifest_shared(store, key)).await?;
+                        (flight.view.clone(), flight.gen_before, Some(flight), lease)
+                    }
+                };
+                let (directory, reused_same_arc) = self.observe_hydration_result_at(
+                    HydrationStage::CentroidDir,
+                    async {
+                        let _dir_hydration = self
+                            .cold_hydration
+                            .acquire_metadata(view.checkpoint_directory_objects_bytes())
+                            .await?;
+                        Ok(match view.with_centroid_coordinates(store).await? {
+                            Some(hydrated) => (hydrated, false),
+                            None => (view, true),
+                        })
+                    }
+                    .await,
+                )?;
+                let is_packed = directory.packed();
+                let charge = centroid_directory_charge(key, &directory);
+                let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
+                remember_shard_filter_summary_if(
+                    &self.shard_filter_summaries,
+                    key,
+                    directory.as_ref(),
+                    &still_valid,
+                );
+                let cached = {
+                    let _pub_guard = self.packed_manifest_publish_lock.lock();
+                    let fallback_manifest = fallback_source
+                        .as_ref()
+                        .and_then(FallbackManifestSource::get)
+                        .or_else(|| {
+                            manifest_flight
+                                .as_ref()
+                                .and_then(|f| f.packed_publish.get())
+                        });
+                    let existing_guard =
+                        if reused_same_arc && is_packed && self.share_checkpoint_loads {
+                            self.packed_manifests
+                                .peek_guard_if(key, |v| {
+                                    v.as_ref().is_some_and(|pv| Arc::ptr_eq(pv, &directory))
+                                })
+                                .or_else(|| {
+                                    fallback_manifest.and_then(|m| {
+                                        m.as_ref()
+                                            .as_ref()
+                                            .is_some_and(|pv| Arc::ptr_eq(pv, &directory))
+                                            .then(|| m.guard())
+                                            .flatten()
+                                    })
+                                })
+                        } else {
+                            None
+                        };
+                    let cached = self.centroid_directories.remember_if_reusing_guard(
                         key.clone(),
                         directory,
                         charge,
                         still_valid,
-                    ))
-                })
-                .await,
-        )
+                        existing_guard.as_ref(),
+                    );
+                    if is_packed && self.share_checkpoint_loads {
+                        let transferred_guard = existing_guard.filter(|g| cached.shares_guard(g));
+                        let _ = self.packed_manifests.invalidate_key_if_entry(key, |entry| {
+                            transferred_guard
+                                .as_ref()
+                                .is_some_and(|g| entry.shares_guard(g))
+                                || self.centroid_directories.peek_ref(key).is_some()
+                        });
+                        let _ = self.packed_record_manifests.invalidate_key_if(key, || {
+                            self.centroid_directories.peek_ref(key).is_some()
+                        });
+                    }
+                    cached
+                };
+                Ok((cached, gen_before))
+            },
+        ))
+        .await
     }
 
     pub(super) fn cached_centroid_page(
@@ -4275,6 +4746,43 @@ impl SnapshotCache {
         )
     }
 
+    pub(super) fn remember_l0_filter_summary_if(
+        &self,
+        key: HierarchicalPartitionKey,
+        partition: &HierarchicalL1Partition,
+        gen_before: u64,
+    ) {
+        if self.l0_filter_summaries.budget == 0 {
+            return;
+        }
+        let summary = CachedL0FilterSummary::from_partition(partition);
+        let charge = summary.charge();
+        let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
+        let _ = self
+            .l0_filter_summaries
+            .try_remember_if(key, summary, charge, still_valid);
+    }
+
+    pub(super) fn cached_l0_filter_definitely_empty(
+        &self,
+        key: &CheckpointKey,
+        l0: usize,
+        compiled: &s3v_format::checkpoint::CompiledPageFilter,
+        filter: &s3v_filter::Filter,
+    ) -> bool {
+        let ref_key = HierarchicalPartitionKeyRef {
+            checkpoint: key,
+            l0,
+        };
+        if let Some(summary) = self.l0_filter_summaries.peek_ref(&ref_key) {
+            return summary.definitely_empty(compiled, filter);
+        }
+        self.hierarchical_l1_partitions
+            .peek_ref(&ref_key)
+            .is_some_and(|partition| partition.clusters.iter().all(|c| !c.may_match(filter)))
+    }
+
+    #[cfg(test)]
     pub(super) async fn hierarchical_l1_partition(
         &self,
         store: SnapshotReadRef<'_>,
@@ -4282,7 +4790,52 @@ impl SnapshotCache {
         key: &CheckpointKey,
         l0: usize,
     ) -> Result<TrackedArc<HierarchicalL1Partition>> {
+        self.hierarchical_l1_partition_inner(store, view, key, l0, None)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn hierarchical_l1_partition_for_extra_filter(
+        &self,
+        store: SnapshotReadRef<'_>,
+        view: &dyn ProtectedCheckpointView,
+        key: &CheckpointKey,
+        l0: usize,
+        filter: &s3v_filter::Filter,
+    ) -> Result<TrackedArc<HierarchicalL1Partition>> {
+        self.hierarchical_l1_partition_inner(store, view, key, l0, Some(filter))
+            .await
+    }
+
+    pub(super) async fn hierarchical_l1_partition_inner(
+        &self,
+        store: SnapshotReadRef<'_>,
+        view: &dyn ProtectedCheckpointView,
+        key: &CheckpointKey,
+        l0: usize,
+        cache_filter: Option<&s3v_filter::Filter>,
+    ) -> Result<TrackedArc<HierarchicalL1Partition>> {
+        let gen_before_fast = self.eviction_generation.load(Acquire);
         if let Some(partition) = self.cached_hierarchical_l1_partition(key, l0) {
+            if self.l0_filter_summaries.budget > 0
+                && self
+                    .l0_filter_summaries
+                    .peek_ref(&HierarchicalPartitionKeyRef {
+                        checkpoint: key,
+                        l0,
+                    })
+                    .is_none()
+            {
+                let summary_key = HierarchicalPartitionKey {
+                    checkpoint: self.intern_checkpoint_key(key),
+                    l0,
+                };
+                self.remember_l0_filter_summary_if(
+                    summary_key,
+                    partition.as_ref(),
+                    gen_before_fast,
+                );
+            }
             return Ok(partition);
         }
         let cache_key = HierarchicalPartitionKey {
@@ -4294,9 +4847,19 @@ impl SnapshotCache {
             HydrationStage::HierarchicalL1,
             self.hierarchical_l1_partition_loads
                 .get_or_init(cache_key.clone(), || {}, async {
+                    let gen_before = self.eviction_generation.load(Acquire);
                     if cache_enabled
                         && let Some(partition) = self.hierarchical_l1_partitions.get(&cache_key)
                     {
+                        if self.l0_filter_summaries.budget > 0
+                            && self.l0_filter_summaries.peek_ref(&cache_key).is_none()
+                        {
+                            self.remember_l0_filter_summary_if(
+                                cache_key.clone(),
+                                partition.as_ref(),
+                                gen_before,
+                            );
+                        }
                         return Ok(partition);
                     }
                     let _hydration = self
@@ -4304,20 +4867,32 @@ impl SnapshotCache {
                         .acquire_metadata(view.hierarchical_l1_encoded_bytes(l0).unwrap_or(0))
                         .await?;
                     let partition = view.load_hierarchical_l1_partition(store, l0).await?;
-                    if cache_enabled {
-                        let charge = hierarchical_partition_charge(&partition);
-                        let partition = match Arc::try_unwrap(partition) {
-                            Ok(owned) => owned,
-                            Err(shared) => (*shared).clone(),
-                        };
-                        Ok(self
-                            .hierarchical_l1_partitions
-                            .remember(cache_key, partition, charge))
+                    self.remember_l0_filter_summary_if(
+                        cache_key.clone(),
+                        partition.as_ref(),
+                        gen_before,
+                    );
+                    let should_cache_l1 = cache_enabled
+                        && cache_filter
+                            .is_none_or(|f| partition.clusters.iter().any(|c| c.may_match(f)));
+                    let charge = if should_cache_l1 {
+                        hierarchical_partition_charge(&partition)
                     } else {
-                        let partition = match Arc::try_unwrap(partition) {
-                            Ok(owned) => owned,
-                            Err(shared) => (*shared).clone(),
-                        };
+                        0
+                    };
+                    let partition = match Arc::try_unwrap(partition) {
+                        Ok(owned) => owned,
+                        Err(shared) => (*shared).clone(),
+                    };
+                    if should_cache_l1 {
+                        let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
+                        Ok(self.hierarchical_l1_partitions.remember_if(
+                            cache_key,
+                            partition,
+                            charge,
+                            still_valid,
+                        ))
+                    } else {
                         Ok(TrackedArc::untracked(partition))
                     }
                 })

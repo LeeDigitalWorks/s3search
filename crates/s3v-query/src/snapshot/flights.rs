@@ -4,7 +4,10 @@ use std::{
     hash::Hash,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicU64,
+            Ordering::{Relaxed, Release},
+        },
     },
     time::Duration,
 };
@@ -99,10 +102,12 @@ impl Drop for ActiveWaiterGuard<'_> {
 }
 
 pub(super) struct CoalescedLoads<K, T> {
-    pub(super) participants: Semaphore,
+    pub(super) participants: Arc<Semaphore>,
     loads: Loads<K, T>,
     waiter_timeout: Duration,
     telemetry: FlightTelemetry,
+    #[cfg(test)]
+    overlap_notify: tokio::sync::Notify,
 }
 
 impl<K, T> Default for CoalescedLoads<K, T> {
@@ -114,10 +119,12 @@ impl<K, T> Default for CoalescedLoads<K, T> {
 impl<K, T> CoalescedLoads<K, T> {
     pub(super) fn new(max_participants: usize, waiter_timeout: Duration) -> Self {
         Self {
-            participants: Semaphore::new(max_participants.max(1)),
+            participants: Arc::new(Semaphore::new(max_participants.max(1))),
             loads: Mutex::default(),
             waiter_timeout,
             telemetry: FlightTelemetry::default(),
+            #[cfg(test)]
+            overlap_notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -129,20 +136,80 @@ impl<K, T> CoalescedLoads<K, T> {
     pub(super) fn telemetry(&self) -> FlightTelemetrySnapshot {
         self.telemetry.snapshot()
     }
+
+    #[cfg(test)]
+    pub(super) async fn wait_for_overlaps(&self, target: u64) {
+        loop {
+            let notified = self.overlap_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self
+                .telemetry
+                .overlaps
+                .load(std::sync::atomic::Ordering::Acquire)
+                >= target
+            {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+pub(super) struct FlightLease<T> {
+    _flight: Arc<OnceCell<std::result::Result<T, SharedFlightError>>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl<T> FlightLease<T> {
+    pub(super) fn value(&self) -> Option<&T> {
+        self._flight.get().and_then(|res| res.as_ref().ok())
+    }
 }
 
 impl<K: Eq + Hash + Clone, T: Clone> CoalescedLoads<K, T> {
-    pub(super) async fn get_or_init(
+    pub(super) fn get_or_init<'a>(
+        &'a self,
+        key: K,
+        on_overlap: impl FnOnce() + 'a,
+        init: impl std::future::Future<Output = Result<T>> + 'a,
+    ) -> impl std::future::Future<Output = Result<T>> + 'a {
+        self.get_or_init_observed(key, on_overlap, |_| {}, init)
+    }
+
+    pub(super) fn get_or_init_observed<'a>(
+        &'a self,
+        key: K,
+        on_overlap: impl FnOnce() + 'a,
+        on_flight_error: impl FnOnce(&Error) + 'a,
+        init: impl std::future::Future<Output = Result<T>> + 'a,
+    ) -> impl std::future::Future<Output = Result<T>> + 'a {
+        self.get_or_init_mapped(key, on_overlap, on_flight_error, init, |(value, _)| value)
+    }
+
+    pub(super) fn get_or_init_retained<'a>(
+        &'a self,
+        key: K,
+        on_overlap: impl FnOnce() + 'a,
+        on_flight_error: impl FnOnce(&Error) + 'a,
+        init: impl std::future::Future<Output = Result<T>> + 'a,
+    ) -> impl std::future::Future<Output = Result<(T, FlightLease<T>)>> + 'a {
+        self.get_or_init_mapped(key, on_overlap, on_flight_error, init, |pair| pair)
+    }
+
+    async fn get_or_init_mapped<R>(
         &self,
         key: K,
         on_overlap: impl FnOnce(),
+        on_flight_error: impl FnOnce(&Error),
         init: impl std::future::Future<Output = Result<T>>,
-    ) -> Result<T> {
-        let Ok(_permit) = self.participants.try_acquire() else {
+        map: impl FnOnce((T, FlightLease<T>)) -> R,
+    ) -> Result<R> {
+        let Ok(permit) = Arc::clone(&self.participants).try_acquire_owned() else {
             self.telemetry.overflows.fetch_add(1, Relaxed);
-            return Err(Error::Capacity(
-                "shared checkpoint load participant limit exceeded".into(),
-            ));
+            let err = Error::Capacity("shared checkpoint load participant limit exceeded".into());
+            on_flight_error(&err);
+            return Err(err);
         };
         let (flight, overlap) = checkpoint_flight(&self.loads, key);
         let mut leader_error: Option<Error> = None;
@@ -158,25 +225,40 @@ impl<K: Eq + Hash + Clone, T: Clone> CoalescedLoads<K, T> {
         };
         if overlap {
             on_overlap();
-            self.telemetry.overlaps.fetch_add(1, Relaxed);
+            self.telemetry.overlaps.fetch_add(1, Release);
+            #[cfg(test)]
+            self.overlap_notify.notify_waiters();
             let active = self.telemetry.active_waiters.fetch_add(1, Relaxed) + 1;
             self.telemetry.peak_waiters.fetch_max(active, Relaxed);
             let _waiter = ActiveWaiterGuard(&self.telemetry);
             return match tokio::time::timeout(self.waiter_timeout, flight.get_or_init(shared_init))
                 .await
             {
-                Ok(Ok(value)) => Ok(value.clone()),
+                Ok(Ok(value)) => Ok(map((
+                    value.clone(),
+                    FlightLease {
+                        _flight: flight,
+                        _permit: permit,
+                    },
+                ))),
                 Ok(Err(shared)) => Err(leader_error.unwrap_or_else(|| shared.to_error())),
                 Err(_) => {
                     self.telemetry.timeouts.fetch_add(1, Relaxed);
-                    Err(Error::Capacity(
-                        "shared checkpoint load waiter timeout exceeded".into(),
-                    ))
+                    let err =
+                        Error::Capacity("shared checkpoint load waiter timeout exceeded".into());
+                    on_flight_error(&err);
+                    Err(err)
                 }
             };
         }
         match flight.get_or_init(shared_init).await {
-            Ok(value) => Ok(value.clone()),
+            Ok(value) => Ok(map((
+                value.clone(),
+                FlightLease {
+                    _flight: flight,
+                    _permit: permit,
+                },
+            ))),
             Err(shared) => Err(leader_error.unwrap_or_else(|| shared.to_error())),
         }
     }

@@ -158,11 +158,15 @@ impl PageFilter {
         [term as u8, (term >> 8) as u8, (term >> 16) as u8].map(usize::from)
     }
 
+    pub fn insert_term(&mut self, term: u64) {
+        for bit in Self::positions(term) {
+            self.0[bit / 64] |= 1 << (bit % 64);
+        }
+    }
+
     fn insert(&mut self, record: &VersionedDocument) {
         for (field, value) in &record.document.metadata {
-            for bit in Self::positions(term(field, value)) {
-                self.0[bit / 64] |= 1 << (bit % 64);
-            }
+            self.insert_term(term(field, value));
         }
     }
 
@@ -958,5 +962,46 @@ mod tests {
                 "CompiledPageFilter dropped matching filter {filter:?}"
             );
         }
+    }
+
+    #[test]
+    fn page_filter_insert_term_matches_from_records() {
+        let docs = vec![
+            VersionedDocument {
+                sequence: 1,
+                document: s3v_proto::Document {
+                    key: "a".into(),
+                    vector: vec![1.0],
+                    text: None,
+                    metadata: BTreeMap::from([
+                        ("region".into(), json!("us")),
+                        ("ok".into(), json!(true)),
+                        ("count".into(), json!(7)),
+                        ("zero".into(), json!(-0.0)),
+                    ]),
+                },
+            },
+            VersionedDocument {
+                sequence: 2,
+                document: s3v_proto::Document {
+                    key: "b".into(),
+                    vector: vec![2.0],
+                    text: None,
+                    metadata: BTreeMap::from([
+                        ("region".into(), json!("eu")),
+                        ("ratio".into(), json!(1.5)),
+                    ]),
+                },
+            },
+        ];
+        let from_records = PageFilter::from_records(&docs);
+        let mut from_terms = PageFilter::default();
+        for doc in &docs {
+            for (field, value) in &doc.document.metadata {
+                from_terms.insert_term(term(field, value));
+            }
+        }
+        assert_eq!(from_terms, from_records);
+        assert_eq!(from_terms.summary_words(), from_records.summary_words());
     }
 }
