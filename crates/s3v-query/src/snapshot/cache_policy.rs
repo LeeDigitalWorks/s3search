@@ -85,7 +85,7 @@ impl CacheClass {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CachePolicySnapshot {
     pub epoch: u64,
@@ -537,7 +537,7 @@ impl AdaptivePoolPolicy {
         })
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> CachePolicySnapshot {
         let guard = self.state.lock();
         CachePolicySnapshot {
@@ -699,7 +699,7 @@ impl AdaptivePoolPolicy {
     }
 
     /// Force an epoch recomputation (useful in trace simulations and deterministic tests).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn force_recompute_epoch(&self) {
         let _recompute = self.recompute_lock.lock();
         self.pending_obs.store(0, Relaxed);

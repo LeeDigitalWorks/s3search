@@ -3645,7 +3645,7 @@ impl SnapshotCache {
         self.metrics.observe_posting_filter_lookup(source, outcome);
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(super) fn observe_hydration_result<T>(&self, result: Result<T>) -> Result<T> {
         self.observe_hydration_result_at(HydrationStage::Checkpoint, result)
     }

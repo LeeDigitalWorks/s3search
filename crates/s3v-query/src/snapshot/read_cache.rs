@@ -4398,7 +4398,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             .map(|slot| (slot.freq.load(Relaxed), slot.entry.access_seq))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(super) fn attach_byte_pool(
         &mut self,
         pool: Arc<SharedSnapshotBytePool>,
@@ -4529,13 +4529,12 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         self.live_bytes().saturating_sub(self.resident_bytes())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     #[cfg(test)]
     pub(super) fn key_bytes(&self) -> usize {
         self.key_bytes.load(Acquire)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(super) fn table_bytes(&self) -> usize {
         self.table_bytes.load(Acquire)
     }

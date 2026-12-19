@@ -993,22 +993,6 @@ pub(crate) async fn search_centroid_snapshot_planned_deferred(
     .map_err(Error::from)
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) async fn materialize_reranked_hits(
-    winners: &[RerankedHit],
-    view: Option<&dyn ProtectedCheckpointView>,
-    blobs: Option<&dyn BlobStore>,
-    schema: &crate::model::IndexSchema,
-    cursor: u64,
-    workspace: &SharedCompactWorkspaceBudget,
-) -> Result<Arc<Records>> {
-    materialize_reranked_hits_with_page_budget(
-        winners, view, blobs, schema, cursor, workspace, None, None,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn materialize_reranked_hits_with_page_budget(
     winners: &[RerankedHit],
