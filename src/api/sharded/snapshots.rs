@@ -1,0 +1,66 @@
+use super::{shard_snapshot_fanout, shard_target_indices};
+use crate::{
+    Error, Result,
+    catalog::IndexRecord,
+    engine::{Engine, Principal, ReadConsistency},
+    model::{IndexId, Snapshot},
+};
+use futures::{StreamExt, TryStreamExt};
+use std::collections::BTreeMap;
+
+pub(in crate::api) async fn select_sharded_query_snapshots_for(
+    engine: &Engine,
+    principal: &Principal,
+    record: &IndexRecord,
+    consistency: ReadConsistency,
+    allowed_shards: Option<&[usize]>,
+) -> Result<(BTreeMap<usize, Snapshot>, u64)> {
+    let shards = record.effective_shards();
+    let targets: Vec<(usize, IndexId)> = shard_target_indices(shards.len(), allowed_shards)
+        .into_iter()
+        .map(|idx| (idx, shards[idx].clone()))
+        .collect();
+    if targets.is_empty() {
+        return Ok((BTreeMap::new(), 0));
+    }
+    let admit_started = std::time::Instant::now();
+    let _engine_permit = engine.admit_operation()?;
+    engine
+        .metrics()
+        .observe_sharded_admission_wait(admit_started.elapsed());
+    let mut stream = futures::stream::iter(targets.into_iter().map(|(idx, shard_id)| async move {
+        let (snapshot, age_ms) = engine
+            .select_query_snapshot_admitted(principal, &shard_id, consistency)
+            .await?;
+        Ok::<_, Error>((idx, snapshot, age_ms))
+    }))
+    .buffer_unordered(shard_snapshot_fanout(engine));
+
+    let mut selected = BTreeMap::new();
+    let mut max_age_ms = 0u64;
+    while let Some((idx, snapshot, age_ms)) = stream.try_next().await? {
+        selected.insert(idx, snapshot);
+        max_age_ms = max_age_ms.max(age_ms);
+    }
+    Ok((selected, max_age_ms))
+}
+
+pub(in crate::api) async fn select_sharded_query_snapshots(
+    engine: &Engine,
+    principal: &Principal,
+    record: &IndexRecord,
+    consistency: ReadConsistency,
+) -> Result<(Vec<Snapshot>, u64)> {
+    let shard_len = record.effective_shards().len();
+    let (selected, max_age_ms) =
+        select_sharded_query_snapshots_for(engine, principal, record, consistency, None).await?;
+    let snapshots = (0..shard_len)
+        .map(|idx| {
+            selected
+                .get(&idx)
+                .cloned()
+                .expect("every shard snapshot selected")
+        })
+        .collect();
+    Ok((snapshots, max_age_ms))
+}
