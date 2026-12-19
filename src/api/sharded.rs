@@ -55,6 +55,10 @@ fn shard_engine_op_fanout(engine: &Engine) -> usize {
     engine.max_operations().clamp(1, SHARD_FANOUT_CONCURRENCY)
 }
 
+fn shard_snapshot_fanout(engine: &Engine) -> usize {
+    engine.max_operations().clamp(SHARD_FANOUT_CONCURRENCY, 128)
+}
+
 fn shard_target_indices(shard_count: usize, allowed_shards: Option<&[usize]>) -> Vec<usize> {
     match allowed_shards {
         None => (0..shard_count).collect(),
@@ -731,22 +735,6 @@ fn remaining_shard_indices(shard_count: usize, probed: &[usize]) -> Vec<usize> {
     out
 }
 
-fn progressive_expansion_wave_sizes(total_remaining: usize, initial_probed: usize) -> Vec<usize> {
-    if total_remaining == 0 {
-        return Vec::new();
-    }
-    let mut waves = Vec::new();
-    let mut width = initial_probed.clamp(8, SHARD_FANOUT_CONCURRENCY);
-    let mut left = total_remaining;
-    while left > 0 {
-        let take = width.min(left);
-        waves.push(take);
-        left -= take;
-        width = (width * 2).min(SHARD_FANOUT_CONCURRENCY);
-    }
-    waves
-}
-
 const FILTERED_HIGH_SATURATION_THRESHOLD: f64 = 0.75;
 const FILTERED_HIGH_SATURATION_MAX_EXTRA_WAVES: usize = 1;
 const FILTERED_HIGH_SATURATION_IMPROVE_RATIO: f64 = 0.90;
@@ -884,8 +872,9 @@ async fn resolve_progressive_remaining_shards_with_distances(
 struct FilteredExpansionPlanner {
     remaining: Vec<(usize, f64)>,
     offset: usize,
-    batch_sizes: Vec<usize>,
-    batch_cursor: usize,
+    next_probe_width: usize,
+    metadata_verify_width: usize,
+    last_round_all_pruned: bool,
     prev_kth_dist: Option<f64>,
     curr_kth_dist: Option<f64>,
     round_probed: usize,
@@ -920,12 +909,14 @@ impl FilteredExpansionPlanner {
             snapshot_age_ms,
         )
         .await?;
-        let batch_sizes = progressive_expansion_wave_sizes(remaining.len(), initial_probed);
+        let next_probe_width = initial_probed.clamp(8, SHARD_FANOUT_CONCURRENCY);
+        let metadata_verify_width = shard_snapshot_fanout(&api.engine);
         Ok(Self {
             remaining,
             offset: 0,
-            batch_sizes,
-            batch_cursor: 0,
+            next_probe_width,
+            metadata_verify_width,
+            last_round_all_pruned: false,
             prev_kth_dist: None,
             curr_kth_dist: None,
             round_probed: initial_probed,
@@ -962,9 +953,18 @@ impl FilteredExpansionPlanner {
         {
             self.high_sat_expansions += 1;
         }
-        let batch_len = *self.batch_sizes.get(self.batch_cursor)?;
-        self.batch_cursor += 1;
-        let end = (self.offset + batch_len).min(self.remaining.len());
+        let remaining_left = self.remaining.len().saturating_sub(self.offset);
+        if remaining_left == 0 {
+            return None;
+        }
+        let batch_len = if self.last_round_all_pruned {
+            self.metadata_verify_width.min(remaining_left)
+        } else {
+            let take = self.next_probe_width.min(remaining_left);
+            self.next_probe_width = (self.next_probe_width * 2).min(SHARD_FANOUT_CONCURRENCY);
+            take
+        };
+        let end = self.offset + batch_len;
         let indices: Vec<usize> = self.remaining[self.offset..end]
             .iter()
             .map(|&(idx, _)| idx)
@@ -974,10 +974,16 @@ impl FilteredExpansionPlanner {
         Some(indices)
     }
 
-    fn record_round(&mut self, round_probed: usize, round_raw_hits: usize) {
+    fn record_round(
+        &mut self,
+        round_probed: usize,
+        round_raw_hits: usize,
+        round_actually_probed: usize,
+    ) {
         self.prev_kth_dist = self.curr_kth_dist;
         self.round_probed = round_probed;
         self.round_raw_hits = round_raw_hits;
+        self.last_round_all_pruned = round_probed > 0 && round_actually_probed == 0;
     }
 }
 
@@ -1289,10 +1295,34 @@ struct GlobalRerankPlan {
     chunk_width: usize,
     shared_cutoff: Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
     isolate_wave_cutoff: bool,
+    suppress_local_pruning: bool,
+}
+
+fn new_query_shared_cutoff(
+    engine: &Engine,
+    top_k: usize,
+) -> Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>> {
+    engine.global_approx_cutoff_enabled().then(|| {
+        let (global_rerank_budget, _) = global_rerank_limits(engine.compact_rerank(), top_k);
+        Arc::new(s3v_query::snapshot::GlobalApproxCutoff::new(
+            global_rerank_budget,
+        ))
+    })
 }
 
 impl GlobalRerankPlan {
+    #[cfg(test)]
     fn new(engine: &Engine, target_len: usize, top_k: usize, filtered: bool) -> Self {
+        Self::new_with_shared_cutoff(engine, target_len, top_k, filtered, None)
+    }
+
+    fn new_with_shared_cutoff(
+        engine: &Engine,
+        target_len: usize,
+        top_k: usize,
+        filtered: bool,
+        shared_cutoff: Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
+    ) -> Self {
         let (global_rerank_budget, unfiltered_gather) =
             global_rerank_limits(engine.compact_rerank(), top_k);
         let per_shard_gather = if filtered {
@@ -1303,18 +1333,29 @@ impl GlobalRerankPlan {
             unfiltered_gather
         };
         let chunk_width = global_rerank_wave_width(engine, filtered);
-        let shared_cutoff = (engine.global_approx_cutoff_enabled() && target_len > 1).then(|| {
-            Arc::new(s3v_query::snapshot::GlobalApproxCutoff::new(
-                global_rerank_budget,
-            ))
+        let shared_cutoff = shared_cutoff.or_else(|| {
+            (engine.global_approx_cutoff_enabled() && target_len > 1).then(|| {
+                Arc::new(s3v_query::snapshot::GlobalApproxCutoff::new(
+                    global_rerank_budget,
+                ))
+            })
         });
+        let suppress_local_pruning = !should_use_global_rerank(target_len)
+            && !shared_cutoff
+                .as_ref()
+                .is_some_and(|cutoff| cutoff.is_seeded());
         Self {
             global_rerank_budget,
             per_shard_gather,
             chunk_width,
             shared_cutoff,
             isolate_wave_cutoff: false,
+            suppress_local_pruning,
         }
+    }
+
+    fn per_shard_rerank_override(&self, target_len: usize) -> Option<usize> {
+        should_use_global_rerank(target_len).then_some(self.per_shard_gather)
     }
 
     fn with_isolated_wave_cutoff(mut self, isolate: bool) -> Self {
@@ -1347,7 +1388,7 @@ impl GlobalRerankPlan {
         filtered: bool,
         cutoff: Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
     ) -> Arc<s3v_query::snapshot::GlobalRerankCoordinator> {
-        Arc::new(if filtered {
+        let coord = if filtered {
             s3v_query::snapshot::GlobalRerankCoordinator::new_filtered_with_cutoff(
                 chunk_len,
                 self.global_rerank_budget,
@@ -1359,6 +1400,11 @@ impl GlobalRerankPlan {
                 self.global_rerank_budget,
                 cutoff,
             )
+        };
+        Arc::new(if self.suppress_local_pruning {
+            coord.with_suppress_local_pruning(true)
+        } else {
+            coord
         })
     }
 }
@@ -1424,6 +1470,7 @@ struct VectorProbeOutcome {
     payloads: Vec<ShardHitPayload>,
     scanned: u64,
     effective_raw_hits: usize,
+    probed_shards: usize,
 }
 
 fn outcome_hit_len(outcome: &EngineVectorOutcome) -> usize {
@@ -2073,19 +2120,26 @@ async fn probe_vector_shards(
     owner_map: Option<&ShardOwnershipMap<'_>>,
     deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
     stage: &mut VectorReadStage,
+    shared_cutoff: Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
 ) -> Result<VectorProbeOutcome> {
     let targets: Vec<IndexId> = indices.iter().map(|&idx| shards[idx].clone()).collect();
+    let target_len = targets.len();
     let op_fanout = shard_engine_op_fanout(engine);
     let fanout = op_fanout.min(shard_cpu_fanout(engine));
     let base_deferred_len = deferred_contexts.len();
     let mut payloads = Vec::new();
     let mut scanned = 0u64;
     let mut effective_raw_hits = 0usize;
-    if should_use_global_rerank(targets.len()) {
-        let target_len = targets.len();
-        let filtered = filter.is_some();
-        let plan = GlobalRerankPlan::new(engine, target_len, top_k, filtered);
-        let per_shard_gather = plan.per_shard_gather;
+    let filtered = filter.is_some();
+    if should_use_global_rerank(target_len) || (filtered && shared_cutoff.is_some()) {
+        let plan = GlobalRerankPlan::new_with_shared_cutoff(
+            engine,
+            target_len,
+            top_k,
+            filtered,
+            shared_cutoff,
+        );
+        let per_shard_override = plan.per_shard_rerank_override(target_len);
         run_coordinated_waves_with_owner(
             engine,
             targets,
@@ -2117,17 +2171,20 @@ async fn probe_vector_shards(
                         )
                         .boxed();
                     coordinator.set_slot_shard_id(slot, &shard_id);
-                    let outcome = s3v_query::snapshot::with_shard_key_ownership(
-                        owner,
-                        s3v_query::snapshot::with_compact_rerank_override(
-                            per_shard_gather,
-                            s3v_query::snapshot::with_global_rerank_shard(
-                                Arc::clone(&coordinator),
-                                slot,
-                                query_fut,
-                            ),
-                        ),
-                    )
+                    let coord_fut = s3v_query::snapshot::with_global_rerank_shard(
+                        Arc::clone(&coordinator),
+                        slot,
+                        query_fut,
+                    );
+                    let outcome = s3v_query::snapshot::with_shard_key_ownership(owner, async {
+                        match per_shard_override {
+                            Some(rerank) => {
+                                s3v_query::snapshot::with_compact_rerank_override(rerank, coord_fut)
+                                    .await
+                            }
+                            None => coord_fut.await,
+                        }
+                    })
                     .await?;
                     let effective_hits = outcome_hit_len(&outcome)
                         .max(coordinator.slot_proven_count(slot).min(top_k));
@@ -2211,6 +2268,7 @@ async fn probe_vector_shards(
         payloads,
         scanned,
         effective_raw_hits,
+        probed_shards: target_len,
     })
 }
 
@@ -2280,6 +2338,9 @@ pub(super) async fn query_vectors_sharded(
                 Arc::clone(&prepared),
                 async {
                     let prepared_vector = prepared.vector();
+                    let shared_cutoff = (filter.is_some() && shards.len() > 1)
+                        .then(|| new_query_shared_cutoff(engine, top_k))
+                        .flatten();
                     let mut deferred_contexts = Vec::new();
                     let initial = probe_vector_shards(
                         engine,
@@ -2293,6 +2354,7 @@ pub(super) async fn query_vectors_sharded(
                         owner_map.as_ref(),
                         &mut deferred_contexts,
                         &mut local_stage,
+                        shared_cutoff.clone(),
                     )
                     .boxed()
                     .await?;
@@ -2338,6 +2400,7 @@ pub(super) async fn query_vectors_sharded(
                                 owner_map.as_ref(),
                                 &mut deferred_contexts,
                                 &mut local_stage,
+                                shared_cutoff.clone(),
                             )
                             .boxed()
                             .await?;
@@ -2350,7 +2413,7 @@ pub(super) async fn query_vectors_sharded(
                                 &merged_payloads,
                             );
                             engine.metrics().observe_sharded_pruned_contexts(pruned);
-                            planner.record_round(batch_len, batch_raw_hits);
+                            planner.record_round(batch_len, batch_raw_hits, extra.probed_shards);
                         }
                     }
                     Ok::<_, Error>((merged_payloads, deferred_contexts, scanned))
@@ -2576,7 +2639,7 @@ pub(super) async fn select_sharded_query_snapshots_for(
             .await?;
         Ok::<_, Error>((idx, snapshot, age_ms))
     }))
-    .buffer_unordered(SHARD_FANOUT_CONCURRENCY);
+    .buffer_unordered(shard_snapshot_fanout(engine));
 
     let mut selected = BTreeMap::new();
     let mut max_age_ms = 0u64;
@@ -2900,6 +2963,7 @@ async fn probe_vector_snapshots(
         None,
         deferred_contexts,
         request_hedge_budget,
+        None,
     )
     .await
 }
@@ -2982,6 +3046,7 @@ async fn probe_vector_snapshots_with_owner(
     owner_map: Option<&ShardOwnershipMap<'_>>,
     deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
     request_hedge_budget: &std::sync::atomic::AtomicUsize,
+    shared_cutoff: Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
 ) -> Result<VectorProbeOutcome> {
     let targets: Vec<(IndexId, Snapshot)> = if let Some(active_filter) = filter {
         let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
@@ -3019,11 +3084,17 @@ async fn probe_vector_snapshots_with_owner(
     let mut payloads = Vec::new();
     let mut scanned_vectors = 0u64;
     let mut effective_raw_hits = 0usize;
-    if should_use_global_rerank(target_len) {
-        let filtered = filter.is_some();
-        let plan = GlobalRerankPlan::new(engine, target_len, top_k, filtered)
-            .with_isolated_wave_cutoff(hedge_policy.is_some());
-        let per_shard_gather = plan.per_shard_gather;
+    let filtered = filter.is_some();
+    if should_use_global_rerank(target_len) || (filtered && shared_cutoff.is_some()) {
+        let plan = GlobalRerankPlan::new_with_shared_cutoff(
+            engine,
+            target_len,
+            top_k,
+            filtered,
+            shared_cutoff,
+        )
+        .with_isolated_wave_cutoff(hedge_policy.is_some());
+        let per_shard_override = plan.per_shard_rerank_override(target_len);
         let plan_ref = &plan;
         let hedge_ref = hedge_policy;
         let budget_ref = request_hedge_budget;
@@ -3058,7 +3129,7 @@ async fn probe_vector_snapshots_with_owner(
                         top_k,
                         filter,
                         deadline,
-                        Some(per_shard_gather),
+                        per_shard_override,
                         Some((slot, coordinator)),
                         Some((plan_ref, filtered)),
                         hedge_ref,
@@ -3142,6 +3213,7 @@ async fn probe_vector_snapshots_with_owner(
         payloads,
         scanned: scanned_vectors,
         effective_raw_hits,
+        probed_shards: target_len,
     })
 }
 
@@ -3326,6 +3398,9 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
                     async {
                         let prepared_vector = prepared.vector();
                         let initial_probed = targets.len();
+                        let shared_cutoff = (request.filter.is_some() && shards.len() > 1)
+                            .then(|| new_query_shared_cutoff(engine, request.top_k))
+                            .flatten();
                         let mut deferred_contexts = Vec::new();
                         let initial = {
                             let admit_started = std::time::Instant::now();
@@ -3350,6 +3425,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
                                 owner_map.as_ref(),
                                 &mut deferred_contexts,
                                 request_hedge_budget,
+                                shared_cutoff.clone(),
                             )
                             .boxed()
                             .await?
@@ -3435,6 +3511,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
                                         owner_map.as_ref(),
                                         &mut deferred_contexts,
                                         request_hedge_budget,
+                                        shared_cutoff.clone(),
                                     )
                                     .boxed()
                                     .await?
@@ -3448,7 +3525,11 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
                                     &mut deferred_contexts,
                                     &merged_payloads,
                                 );
-                                planner.record_round(batch_probed, batch_raw_hits);
+                                planner.record_round(
+                                    batch_probed,
+                                    batch_raw_hits,
+                                    extra.probed_shards,
+                                );
                             }
                         }
                         Ok::<_, Error>((
@@ -3671,6 +3752,9 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                             async {
                                 let prepared_vector = prepared.vector();
                                 let initial_probed = targets.len();
+                                let shared_cutoff = (request.filter.is_some() && shards.len() > 1)
+                                    .then(|| new_query_shared_cutoff(engine, request.top_k))
+                                    .flatten();
                                 let mut deferred_contexts = Vec::new();
                                 let initial = probe_vector_snapshots_with_owner(
                                     engine,
@@ -3683,6 +3767,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                     owner_map.as_ref(),
                                     &mut deferred_contexts,
                                     request_hedge_budget,
+                                    shared_cutoff.clone(),
                                 )
                                 .boxed()
                                 .await?;
@@ -3735,6 +3820,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                             owner_map.as_ref(),
                                             &mut deferred_contexts,
                                             request_hedge_budget,
+                                            shared_cutoff.clone(),
                                         )
                                         .boxed()
                                         .await?;
@@ -3750,7 +3836,11 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                             &mut deferred_contexts,
                                             &merged_payloads,
                                         );
-                                        planner.record_round(batch_probed, batch_raw_hits);
+                                        planner.record_round(
+                                            batch_probed,
+                                            batch_raw_hits,
+                                            extra.probed_shards,
+                                        );
                                     }
                                 }
                                 Ok::<_, Error>((
@@ -4141,6 +4231,12 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                 && let Some(routed) = routed_indices.as_deref()
                             {
                                 let mut ignored_age = 0u64;
+                                // Hybrid's initial vector pass overlaps `lex_fut` and `vec_fut`
+                                // per shard without a `GlobalRerankCoordinator`, so `shared_cutoff`
+                                // shares proven candidates across filtered expansion rounds only.
+                                let shared_cutoff = (request.filter.is_some() && shards.len() > 1)
+                                    .then(|| new_query_shared_cutoff(engine, request.top_k))
+                                    .flatten();
                                 let mut planner = FilteredExpansionPlanner::new(
                                     api,
                                     record,
@@ -4175,6 +4271,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                         owner_map.as_ref(),
                                         &mut deferred_contexts,
                                         request_hedge_budget,
+                                        shared_cutoff.clone(),
                                     )
                                     .boxed()
                                     .await?;
@@ -4188,7 +4285,11 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                         &mut deferred_contexts,
                                         &merged_vector_payloads,
                                     );
-                                    planner.record_round(batch_probed, batch_raw_hits);
+                                    planner.record_round(
+                                        batch_probed,
+                                        batch_raw_hits,
+                                        extra.probed_shards,
+                                    );
                                 }
                             }
                             Ok::<_, Error>((
@@ -4899,16 +5000,218 @@ mod tests {
         assert_eq!(global_rerank_wave_width(&wave_engine, true), 2);
         assert_eq!(global_rerank_wave_width(&wave_engine, false), 16);
 
-        assert_eq!(progressive_expansion_wave_sizes(0, 4), Vec::<usize>::new());
-        assert_eq!(progressive_expansion_wave_sizes(5, 4), vec![5]);
-        assert_eq!(
-            progressive_expansion_wave_sizes(150, 4),
-            vec![8, 16, 32, 64, 30]
+        let schedule_cases = [
+            ("empty_remaining", 0usize, 4usize, Vec::<usize>::new()),
+            ("single_tail", 5, 4, vec![5]),
+            ("double_from_4_clamped_8", 150, 4, vec![8, 16, 32, 64, 30]),
+            ("double_from_16", 200, 16, vec![16, 32, 64, 64, 24]),
+        ];
+        for (name, total_remaining, initial_probed, expected) in schedule_cases {
+            let mut sched = FilteredExpansionPlanner {
+                remaining: (0..total_remaining).map(|i| (i, i as f64)).collect(),
+                offset: 0,
+                next_probe_width: initial_probed.clamp(8, SHARD_FANOUT_CONCURRENCY),
+                metadata_verify_width: 128,
+                last_round_all_pruned: false,
+                prev_kth_dist: None,
+                curr_kth_dist: None,
+                round_probed: initial_probed,
+                round_raw_hits: 0,
+                high_sat_expansions: 0,
+            };
+            let mut actual = Vec::new();
+            while let Some(batch) = sched.next_batch(&[], 10) {
+                let len = batch.len();
+                actual.push(len);
+                sched.record_round(len, 0, len);
+            }
+            assert_eq!(actual, expected, "schedule case '{name}' mismatch");
+        }
+
+        // FilteredExpansionPlanner widens to metadata_verify_width after an all-pruned round,
+        // without advancing next_probe_width or skipping pre-pruning saturation accounting.
+        let mut planner = FilteredExpansionPlanner {
+            remaining: (0..256).map(|i| (i, i as f64)).collect(),
+            offset: 0,
+            next_probe_width: 8,
+            metadata_verify_width: 128,
+            last_round_all_pruned: false,
+            prev_kth_dist: None,
+            curr_kth_dist: None,
+            round_probed: 8,
+            round_raw_hits: 0,
+            high_sat_expansions: 0,
+        };
+        let b1 = planner.next_batch(&[], 10).unwrap();
+        assert_eq!(b1.len(), 8);
+        assert_eq!(planner.next_probe_width, 16);
+        planner.record_round(b1.len(), 0, 0);
+        assert!(planner.last_round_all_pruned);
+
+        let b2 = planner.next_batch(&[], 10).unwrap();
+        assert_eq!(b2.len(), 128);
+        assert_eq!(planner.next_probe_width, 16);
+        planner.record_round(b2.len(), 0, 3);
+        assert!(!planner.last_round_all_pruned);
+
+        let b3 = planner.next_batch(&[], 10).unwrap();
+        assert_eq!(b3.len(), 16);
+        assert_eq!(planner.next_probe_width, 32);
+
+        // Pre-pruning saturation check: round_probed=128 with top_k=10 has capacity=1280.
+        // With a full 10-hit merged result and non-improving next_dist (1.0 vs kth 1.0):
+        // - 1000 raw hits (78.1% >= 75%) stops expansion.
+        // - 100 raw hits (7.81% < 75%) continues sparse expansion.
+        let full_hits: Vec<ShardHitPayload> = (0..10)
+            .map(|i| {
+                ShardHitPayload::HitsOnly(SearchHit {
+                    key: format!("sat-{i}"),
+                    distance: 1.0,
+                    sequence: i as u64 + 1,
+                })
+            })
+            .collect();
+        let make_sat_planner = |raw_hits: usize| FilteredExpansionPlanner {
+            remaining: (0..16).map(|i| (i, 1.0)).collect(),
+            offset: 0,
+            next_probe_width: 8,
+            metadata_verify_width: 128,
+            last_round_all_pruned: false,
+            prev_kth_dist: Some(1.0),
+            curr_kth_dist: Some(1.0),
+            round_probed: 128,
+            round_raw_hits: raw_hits,
+            high_sat_expansions: 0,
+        };
+        let mut high_sat = make_sat_planner(1000);
+        assert!(
+            high_sat.next_batch(&full_hits, 10).is_none(),
+            "78.1% pre-pruning saturation with non-improving kth must stop expansion"
         );
-        assert_eq!(
-            progressive_expansion_wave_sizes(200, 16),
-            vec![16, 32, 64, 64, 24]
+        let mut low_sat = make_sat_planner(100);
+        assert!(
+            low_sat.next_batch(&full_hits, 10).is_some(),
+            "7.81% saturation with zero distance gap must keep expanding"
         );
+        planner.record_round(128, 1000, 1);
+        assert_eq!(planner.round_probed, 128);
+        assert_eq!(planner.round_raw_hits, 1000);
+        assert!(!planner.last_round_all_pruned);
+
+        // Shared cross-round cutoff propagates into a 1-target follow-up plan, while small
+        // (1-2 shard) filtered probes preserve local encoding rerank defaults identically
+        // to cutoff-disabled execution.
+        let meta_c = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let blobs_c = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let cutoff_engine = Engine::new(meta_c, blobs_c);
+        let cutoff_disabled_engine = Engine::new(
+            Arc::new(crate::metadata::memory::MemoryMetadata::default()),
+            Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+                object_store::memory::InMemory::new(),
+            ))),
+        )
+        .with_global_approx_cutoff_enabled(false);
+        assert!(new_query_shared_cutoff(&cutoff_disabled_engine, 10).is_none());
+        let shared = new_query_shared_cutoff(&cutoff_engine, 10).expect("cutoff enabled");
+        for target_len in [1usize, 2] {
+            let plan_small = GlobalRerankPlan::new_with_shared_cutoff(
+                &cutoff_engine,
+                target_len,
+                10,
+                true,
+                Some(Arc::clone(&shared)),
+            );
+            assert!(plan_small.suppress_local_pruning);
+            assert_eq!(
+                plan_small.per_shard_rerank_override(target_len),
+                sharded_per_shard_rerank(
+                    cutoff_disabled_engine.compact_rerank().unwrap_or(128),
+                    target_len,
+                    10,
+                ),
+                "target_len={target_len} must keep encoding-specific default rerank budget"
+            );
+        }
+        // Width-1 split of a 2-target probe with an empty shared cutoff: both coordinators
+        // capture suppress_local_pruning=true from plan creation so shard 0 seeding `shared`
+        // never causes shard 1 to prune against it.
+        let plan_split = GlobalRerankPlan::new_with_shared_cutoff(
+            &cutoff_engine,
+            2,
+            10,
+            true,
+            Some(Arc::clone(&shared)),
+        );
+        assert!(plan_split.suppress_local_pruning);
+        let plan_r1 = GlobalRerankPlan::new_with_shared_cutoff(
+            &cutoff_engine,
+            1,
+            10,
+            true,
+            Some(Arc::clone(&shared)),
+        );
+        assert!(plan_r1.shared_cutoff().is_some());
+        let coord_r1 = plan_r1.coordinator(1, true);
+        assert_eq!(coord_r1.expected_shards(), 1);
+        assert!(
+            Arc::ptr_eq(plan_r1.shared_cutoff().unwrap(), &shared),
+            "1-target follow-up plan must retain caller's shared cutoff"
+        );
+        let budget = global_rerank_limits(cutoff_engine.compact_rerank(), 10).0;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let seed_coord = Arc::new(
+                s3v_query::snapshot::GlobalRerankCoordinator::new_filtered_with_cutoff(
+                    budget,
+                    budget,
+                    Some(Arc::clone(&shared)),
+                ),
+            );
+            let seed_futs = (0..budget).map(|slot| {
+                let c = Arc::clone(&seed_coord);
+                let sid = IndexId {
+                    tenant: "t-seed".into(),
+                    index: format!("s{slot}"),
+                };
+                c.set_slot_shard_id(slot, &sid);
+                async move {
+                    c.submit_test_candidate(slot, 0.10, slot as u64 + 1, true)
+                        .await
+                }
+            });
+            let _ = futures::future::join_all(seed_futs).await;
+            assert!(shared.is_seeded());
+            let plan_after_seed = GlobalRerankPlan::new_with_shared_cutoff(
+                &cutoff_engine,
+                1,
+                10,
+                true,
+                Some(Arc::clone(&shared)),
+            );
+            assert!(
+                !plan_after_seed.suppress_local_pruning,
+                "follow-up plan created after shared cutoff is seeded must enable pruning"
+            );
+            let coord_after_seed = plan_after_seed.coordinator(1, true);
+            let got_selection = coord_after_seed
+                .submit_test_candidate(0, 0.50, 9999, true)
+                .await;
+            assert!(
+                got_selection,
+                "1-target follow-up coordinator must execute pruning selection against shared cutoff"
+            );
+            let entries = shared.snapshot_entries_for_test();
+            assert_eq!(entries.len(), budget);
+            assert!(
+                entries.iter().all(|&(dist, seq, _)| dist <= 0.10 && seq != 9999),
+                "worse follow-up candidate (0.50, 9999) must not displace seeded 0.10 entries"
+            );
+        });
 
         struct PlanCase {
             name: &'static str,
@@ -12538,6 +12841,201 @@ mod tests {
             assert!(next0 && next1);
             // Slot 0 errors in Stage B before winning -> neither slot 0 nor failed data enters shared.
             assert_eq!(shared.snapshot_entries_for_test(), entries);
+        }
+
+        #[tokio::test]
+        async fn split_two_shard_width_one_probe_preserves_siblings_and_seeds_followup() {
+            use crate::catalog::Catalog;
+
+            let metadata = Arc::new(MemoryMetadata::default());
+            let catalog = Arc::new(MemoryCatalog::new(metadata.clone()));
+            let mem = Arc::new(InMemory::new());
+            let blobs = Arc::new(ObjectStoreBlob::new(mem));
+            let principal = Principal::local("tenant-split-cutoff".to_owned()).unwrap();
+            let hier_opts = s3v_index::HierarchicalTrainingOptions {
+                target_posting_bytes: 256 * 1024,
+                l0_clusters: 1,
+                l1_per_l0: 1,
+                samples_per_centroid: 16,
+                colocated_max_bytes: None,
+                seed: 11,
+                ..Default::default()
+            };
+            let writer_engine = Arc::new(
+                Engine::new(metadata.clone(), blobs.clone())
+                    .with_hierarchical_ivf(hier_opts)
+                    .unwrap()
+                    .with_rabitq_compact_candidates(Some(4), true)
+                    .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16)),
+            );
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 64,
+                metric: Metric::Euclidean,
+            };
+            catalog
+                .create_bucket(principal.tenant(), "bucket")
+                .await
+                .unwrap();
+            let record = catalog
+                .create_sharded_index(principal.tenant(), "bucket", "idx", &schema, Vec::new(), 2)
+                .await
+                .unwrap();
+            let shards = record.effective_shards().to_vec();
+            let total_docs = s3v_index::MIN_RECORDS.max(256);
+            for (s, id) in shards.iter().enumerate() {
+                let w = writer_engine
+                    .claim_writer(&principal, id, "w-split")
+                    .await
+                    .unwrap();
+                for start in (0..total_docs).step_by(16) {
+                    let mutations: Vec<Mutation> = (start..(start + 16).min(total_docs))
+                        .map(|row| {
+                            let mut vector = vec![0.0_f32; schema.dimension];
+                            // Shard 0 sits close to origin; shard 1 sits far away (> 50.0).
+                            vector[0] = if s == 0 {
+                                0.01 * (row as f32 + 1.0)
+                            } else {
+                                50.0 + row as f32
+                            };
+                            Mutation::Upsert {
+                                document: Document {
+                                    key: format!("s{s}-doc-{row:04}"),
+                                    vector,
+                                    text: None,
+                                    metadata: BTreeMap::from([(
+                                        "row".into(),
+                                        serde_json::json!(row),
+                                    )]),
+                                },
+                            }
+                        })
+                        .collect();
+                    writer_engine
+                        .apply(&principal, id, &w, &format!("split-{s}-{start}"), mutations)
+                        .await
+                        .unwrap();
+                }
+                writer_engine
+                    .checkpoint(&principal, id, &w, 0)
+                    .await
+                    .unwrap();
+            }
+
+            // cpu_tasks=1 forces the 2-shard initial probe to execute as two width-1 coordinators.
+            let reader_hier = s3v_index::HierarchicalTrainingOptions {
+                target_posting_bytes: 256 * 1024,
+                l0_clusters: 1,
+                l1_per_l0: 1,
+                samples_per_centroid: 16,
+                colocated_max_bytes: None,
+                seed: 11,
+                ..Default::default()
+            };
+            let reader = Engine::with_limits(
+                metadata,
+                blobs,
+                EngineLimits {
+                    operations: 8,
+                    cpu_tasks: 1,
+                    background_operations: 1,
+                },
+            )
+            .unwrap()
+            .with_vector_only_checkpoints(true)
+            .with_checkpoint_cache_policy(64 * 1024 * 1024, false)
+            .with_hierarchical_ivf(reader_hier)
+            .unwrap()
+            .with_centroid_probes(4)
+            .with_rabitq_compact_candidates(None, true)
+            .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16))
+            .with_global_approx_cutoff_enabled(true);
+            let snap0 = reader
+                .select_list_snapshot(&principal, &shards[0])
+                .await
+                .unwrap();
+            let snap1 = reader
+                .select_list_snapshot(&principal, &shards[1])
+                .await
+                .unwrap();
+            let query_vec = vec![0.0_f32; schema.dimension];
+            let filter = Filter::Gte {
+                field: "row".into(),
+                value: serde_json::Number::from(0),
+            };
+            let shared_cutoff = new_query_shared_cutoff(&reader, 1).expect("cutoff enabled");
+            assert!(!shared_cutoff.is_seeded());
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            let budget = std::sync::atomic::AtomicUsize::new(0);
+            let mut deferred = Vec::new();
+            let collector1 = Arc::new(s3v_query::snapshot::QueryExplainCollector::new());
+            let _pass1 = s3v_query::snapshot::explain::scope(Arc::clone(&collector1), async {
+                probe_vector_snapshots_with_owner(
+                    &reader,
+                    vec![
+                        (shards[0].clone(), snap0.clone()),
+                        (shards[1].clone(), snap1.clone()),
+                    ],
+                    &query_vec,
+                    1,
+                    Some(&filter),
+                    ReadConsistency::Strong,
+                    deadline,
+                    None,
+                    &mut deferred,
+                    &budget,
+                    Some(Arc::clone(&shared_cutoff)),
+                )
+                .await
+            })
+            .await
+            .unwrap();
+            assert!(
+                shared_cutoff.is_seeded(),
+                "initial 2-shard width-1 probe must seed shared_cutoff"
+            );
+            let reranked_pass1 = collector1.finish().observed.reranked_rows;
+            assert!(
+                reranked_pass1 > 128,
+                "both width-1 coordinators in initial 2-shard probe must rerank without pruning against shard 0 (got {reranked_pass1})"
+            );
+
+            // Follow-up 1-shard probe of far shard 1 reuses the seeded cutoff and prunes it.
+            let mut deferred2 = Vec::new();
+            let collector2 = Arc::new(s3v_query::snapshot::QueryExplainCollector::new());
+            let pass2 = s3v_query::snapshot::explain::scope(Arc::clone(&collector2), async {
+                probe_vector_snapshots_with_owner(
+                    &reader,
+                    vec![(shards[1].clone(), snap1)],
+                    &query_vec,
+                    1,
+                    Some(&filter),
+                    ReadConsistency::Strong,
+                    deadline,
+                    None,
+                    &mut deferred2,
+                    &budget,
+                    Some(Arc::clone(&shared_cutoff)),
+                )
+                .await
+            })
+            .await
+            .unwrap();
+            assert!(
+                pass2.payloads.is_empty(),
+                "follow-up probe of far shard 1 must be pruned against seeded shared_cutoff, got {} hits",
+                pass2.payloads.len()
+            );
+            assert_eq!(
+                collector2.finish().observed.reranked_rows,
+                0,
+                "follow-up probe of far shard 1 must be pruned before reranking"
+            );
+            assert_eq!(
+                pass2.effective_raw_hits, 1,
+                "pruned follow-up shard must still report proven saturation count"
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

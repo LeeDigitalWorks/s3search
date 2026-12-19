@@ -199,7 +199,7 @@ pub struct SnapshotCache {
     pub(crate) columnar_rerank_indexes: ColumnarRerankIndexCache,
     hierarchical_l1_partitions: ReadCache<HierarchicalPartitionKey, HierarchicalL1Partition>,
     hierarchical_l1_partition_loads:
-        CoalescedLoads<HierarchicalPartitionKey, TrackedArc<HierarchicalL1Partition>>,
+        CoalescedLoads<HierarchicalPartitionKey, cache::L1LoadFlightResult>,
     posting_filters: ReadCache<HierarchicalPartitionKey, Arc<s3v_format::PostingFilterIndex>>,
     posting_filter_loads: CoalescedLoads<
         HierarchicalPartitionKey,

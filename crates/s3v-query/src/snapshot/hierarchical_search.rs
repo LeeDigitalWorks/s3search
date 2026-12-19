@@ -13,7 +13,7 @@ use tokio::sync::Semaphore;
 
 pub const DEFAULT_HIERARCHICAL_L0_PROBES: usize = 4;
 const L1_PARTITION_FETCH_WIDTH: usize = 8;
-const EXTRA_L1_PARTITION_FETCH_MAX_WIDTH: usize = 32;
+const EXTRA_L1_PARTITION_FETCH_MAX_WIDTH: usize = 16;
 
 tokio::task_local! {
     static HIERARCHICAL_L0_PROBES: usize;
@@ -374,7 +374,10 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
             directory,
             key,
             &l0_order[..initial_l0],
-            request.filter,
+            request.filter.map_or(
+                super::cache::L1PartitionCachePolicy::Always,
+                super::cache::L1PartitionCachePolicy::IfMatchesFilter,
+            ),
         )
         .boxed(),
     )?;
@@ -538,8 +541,13 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
                     changed: overlay.changed.clone(),
                     records: Records::new(),
                 });
-                let mut extra_batch_width = L1_PARTITION_FETCH_WIDTH;
+                let mut empty_batches = 0usize;
                 while best_output.len() < request.top_k && next_l0 < l0_order.len() {
+                    let extra_batch_width = if empty_batches >= 2 {
+                        EXTRA_L1_PARTITION_FETCH_MAX_WIDTH
+                    } else {
+                        L1_PARTITION_FETCH_WIDTH
+                    };
                     let end_l0 = (next_l0 + extra_batch_width).min(l0_order.len());
                     // Drive the widened batch to completion before scoring so speculative L1
                     // reads release all metadata permits before current-chunk posting-filter
@@ -550,7 +558,7 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
                         directory,
                         key,
                         &l0_order[next_l0..end_l0],
-                        request.filter,
+                        super::cache::L1PartitionCachePolicy::SummaryOnly,
                     )
                     .await
                     .into_iter();
@@ -562,7 +570,7 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
                             stop_outer = true;
                             break;
                         }
-                        let chunk = take_l1_chunk_results(
+                        let (chunk, chunk_flights) = take_l1_chunk_results(
                             &mut partition_results,
                             L1_PARTITION_FETCH_WIDTH,
                         )?;
@@ -623,6 +631,7 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
                                 timing.as_deref_mut(),
                             )
                             .await?;
+                        let mut chunk_contributed_hits = !extra_outcome.output.is_empty();
                         merge_search_output(&mut best_output, extra_outcome.output, request.top_k);
                         let mut batch_proven = extra_outcome.proven_before_prune;
                         let mut batch_globally_pruned = extra_outcome.globally_pruned;
@@ -652,6 +661,7 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
                                     timing.as_deref_mut(),
                                 )
                                 .await?;
+                            chunk_contributed_hits |= !extra_outcome.output.is_empty();
                             merge_search_output(
                                 &mut best_output,
                                 extra_outcome.output,
@@ -659,6 +669,13 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
                             );
                             batch_proven = batch_proven.max(extra_outcome.proven_before_prune);
                             batch_globally_pruned |= extra_outcome.globally_pruned;
+                        }
+                        if chunk_contributed_hits {
+                            cache.remember_matching_l1_partitions_if(
+                                key,
+                                &chunk_flights,
+                                request.filter,
+                            );
                         }
                         cumulative_proven = cumulative_proven.saturating_add(batch_proven);
                         any_globally_pruned |= batch_globally_pruned;
@@ -670,14 +687,15 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
                     if stop_outer {
                         break;
                     }
-                    extra_batch_width = if any_eligible {
-                        L1_PARTITION_FETCH_WIDTH
+                    if any_eligible {
+                        empty_batches = 0;
                     } else {
-                        (extra_batch_width * 2).min(EXTRA_L1_PARTITION_FETCH_MAX_WIDTH)
-                    };
+                        empty_batches = empty_batches.saturating_add(1);
+                    }
                 }
             }
         }
+        compact_search::record_current_global_rerank_proven_count(cumulative_proven);
         cache.maybe_upgrade_shard_filter_summary_from_l0(key, directory, gen_before);
         return Ok(best_output);
     }
@@ -709,8 +727,13 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
             changed: overlay.changed.clone(),
             records: Records::new(),
         });
-        let mut extra_batch_width = L1_PARTITION_FETCH_WIDTH;
+        let mut empty_batches = 0usize;
         while best_output.len() < request.top_k && next_l0 < l0_order.len() {
+            let extra_batch_width = if empty_batches >= 2 {
+                EXTRA_L1_PARTITION_FETCH_MAX_WIDTH
+            } else {
+                L1_PARTITION_FETCH_WIDTH
+            };
             let end_l0 = (next_l0 + extra_batch_width).min(l0_order.len());
             let mut partition_results = load_l1_partition_results(
                 blobs,
@@ -718,7 +741,7 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
                 directory,
                 key,
                 &l0_order[next_l0..end_l0],
-                request.filter,
+                super::cache::L1PartitionCachePolicy::SummaryOnly,
             )
             .await
             .into_iter();
@@ -727,7 +750,7 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
             // errors from chunks actually needed to satisfy `top_k`.
             let mut any_eligible = false;
             while best_output.len() < request.top_k {
-                let chunk =
+                let (chunk, chunk_flights) =
                     take_l1_chunk_results(&mut partition_results, L1_PARTITION_FETCH_WIDTH)?;
                 if chunk.is_empty() {
                     break;
@@ -759,15 +782,18 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
                     timing.as_deref_mut(),
                 )
                 .await?;
+                if !wave_hits.is_empty() {
+                    cache.remember_matching_l1_partitions_if(key, &chunk_flights, request.filter);
+                }
                 let wave_output =
                     compact_search::wrap_ready_search_output(wave_hits, &wave_records, workspace)?;
                 merge_search_output(&mut best_output, wave_output, request.top_k);
             }
-            extra_batch_width = if any_eligible {
-                L1_PARTITION_FETCH_WIDTH
+            if any_eligible {
+                empty_batches = 0;
             } else {
-                (extra_batch_width * 2).min(EXTRA_L1_PARTITION_FETCH_MAX_WIDTH)
-            };
+                empty_batches = empty_batches.saturating_add(1);
+            }
         }
     }
 
@@ -1124,14 +1150,20 @@ async fn load_partition_posting_filters(
 }
 
 fn take_l1_chunk_results(
-    iter: &mut std::vec::IntoIter<Result<TrackedArc<HierarchicalL1Partition>>>,
+    iter: &mut std::vec::IntoIter<Result<super::cache::L1LoadFlightResult>>,
     chunk_size: usize,
-) -> Result<Vec<TrackedArc<HierarchicalL1Partition>>> {
+) -> Result<(
+    Vec<TrackedArc<HierarchicalL1Partition>>,
+    Vec<super::cache::L1LoadFlightResult>,
+)> {
     let mut out = Vec::with_capacity(chunk_size);
+    let mut flights = Vec::with_capacity(chunk_size);
     for item in iter.by_ref().take(chunk_size) {
-        out.push(item?);
+        let flight = item?;
+        out.push(flight.partition.clone());
+        flights.push(flight);
     }
-    Ok(out)
+    Ok((out, flights))
 }
 
 fn l1_partition_fetch_width(cache: &SnapshotCache, count: usize) -> usize {
@@ -1144,7 +1176,7 @@ fn try_load_all_cached_l1_partitions(
     cache: &SnapshotCache,
     key: &CheckpointKey,
     ordinals: &[usize],
-) -> Option<Vec<TrackedArc<HierarchicalL1Partition>>> {
+) -> Option<(Vec<TrackedArc<HierarchicalL1Partition>>, u64)> {
     let gen_before = cache.eviction_generation_snapshot();
     let mut cached = Vec::with_capacity(ordinals.len());
     for &l0 in ordinals {
@@ -1153,7 +1185,7 @@ fn try_load_all_cached_l1_partitions(
     for (&l0, partition) in ordinals.iter().zip(&cached) {
         cache.ensure_l0_filter_summary(key, l0, partition.as_ref(), gen_before);
     }
-    Some(cached)
+    Some((cached, gen_before))
 }
 
 async fn load_l1_partition_results(
@@ -1162,16 +1194,25 @@ async fn load_l1_partition_results(
     directory: &dyn ProtectedCheckpointView,
     key: &CheckpointKey,
     ordinals: &[usize],
-    extra_filter: Option<&s3v_filter::Filter>,
-) -> Vec<Result<TrackedArc<HierarchicalL1Partition>>> {
+    cache_policy: super::cache::L1PartitionCachePolicy<'_>,
+) -> Vec<Result<super::cache::L1LoadFlightResult>> {
     if ordinals.is_empty() {
         return Vec::new();
     }
-    if let Some(cached) = try_load_all_cached_l1_partitions(cache, key, ordinals) {
-        return cached.into_iter().map(Ok).collect();
+    if let Some((cached, gen_before)) = try_load_all_cached_l1_partitions(cache, key, ordinals) {
+        return cached
+            .into_iter()
+            .map(|partition| {
+                Ok(super::cache::L1LoadFlightResult {
+                    admission: Arc::new(parking_lot::Mutex::new(Some(Some(partition.clone())))),
+                    partition,
+                    gen_before,
+                })
+            })
+            .collect();
     }
     futures::stream::iter(ordinals.iter().copied())
-        .map(|l0| cache.hierarchical_l1_partition_inner(blobs, directory, key, l0, extra_filter))
+        .map(|l0| cache.hierarchical_l1_partition_flight(blobs, directory, key, l0, cache_policy))
         .buffered(l1_partition_fetch_width(cache, ordinals.len()))
         .collect()
         .await
@@ -1183,16 +1224,16 @@ async fn load_l1_partitions_inner(
     directory: &dyn ProtectedCheckpointView,
     key: &CheckpointKey,
     ordinals: &[usize],
-    extra_filter: Option<&s3v_filter::Filter>,
+    cache_policy: super::cache::L1PartitionCachePolicy<'_>,
 ) -> Result<Vec<TrackedArc<HierarchicalL1Partition>>> {
     if ordinals.is_empty() {
         return Ok(Vec::new());
     }
-    if let Some(cached) = try_load_all_cached_l1_partitions(cache, key, ordinals) {
+    if let Some((cached, _)) = try_load_all_cached_l1_partitions(cache, key, ordinals) {
         return Ok(cached);
     }
     futures::stream::iter(ordinals.iter().copied())
-        .map(|l0| cache.hierarchical_l1_partition_inner(blobs, directory, key, l0, extra_filter))
+        .map(|l0| cache.hierarchical_l1_partition_inner(blobs, directory, key, l0, cache_policy))
         .buffered(l1_partition_fetch_width(cache, ordinals.len()))
         .try_collect()
         .await
@@ -6594,9 +6635,9 @@ mod deferred_hierarchical_tests {
             SharedCompactWorkspaceBudget::with_capacity(4 * 1024 * 1024, Arc::new(UnitObserver))
                 .unwrap();
         let cpu = Arc::new(Semaphore::new(2));
-        let filter_c0 = Filter::Eq {
+        let filter_c0 = Filter::NumericEq {
             field: "cluster".into(),
-            value: serde_json::json!(0),
+            value: serde_json::Number::from(0),
         };
         let qvec = [0.0_f32, 0.0];
         let req_c0 = CentroidQuery {
@@ -6883,11 +6924,13 @@ mod deferred_hierarchical_tests {
 
         // 72 L0 partitions:
         // - initial (2): 0, 1 (miss)
-        // - extra batch 1 (8): 2..10 (miss) -> doubles to 16
-        // - extra batch 2 (16): 10..26 (miss) -> doubles to 32
-        // - extra batch 3 (32): 26..58 (hit at 30, yields 1 of top_k=2) -> resets to 8
-        // - extra batch 4 (8): 58..66 (miss) -> doubles to 16
-        // - extra batch 5 (6): 66..72 (hit at 70, yields 2nd of top_k=2)
+        // - extra batch 1 (8): 2..10 (miss) -> empty_batches=1
+        // - extra batch 2 (8): 10..18 (miss) -> empty_batches=2
+        // - extra batch 3 (16): 18..34 (hit at 30, yields 1 of top_k=2) -> resets empty_batches=0
+        // - extra batch 4 (8): 34..42 (miss) -> empty_batches=1
+        // - extra batch 5 (8): 42..50 (miss) -> empty_batches=2
+        // - extra batch 6 (16): 50..66 (miss) -> empty_batches=3
+        // - extra batch 7 (6): 66..72 (hit at 70, yields 2nd of top_k=2)
         let mut l0_centers = Vec::new();
         let mut partitions = Vec::new();
         for l0 in 0..72usize {
@@ -6923,7 +6966,7 @@ mod deferred_hierarchical_tests {
             )));
         }
 
-        let expected_waves = vec![2, 8, 16, 32, 8, 6];
+        let expected_waves = vec![2, 8, 8, 16, 8, 8, 16, 6];
         let wave_barriers = expected_waves
             .iter()
             .map(|&n| Arc::new(tokio::sync::Barrier::new(n)))
@@ -6994,9 +7037,9 @@ mod deferred_hierarchical_tests {
             SharedCompactWorkspaceBudget::with_capacity(4 * 1024 * 1024, Arc::new(UnitObserver))
                 .unwrap();
         let cpu = Arc::new(Semaphore::new(2));
-        let filter_c0 = Filter::Eq {
+        let filter_c0 = Filter::NumericEq {
             field: "cluster".into(),
-            value: serde_json::json!(0),
+            value: serde_json::Number::from(0),
         };
         let qvec = [0.0_f32, 0.0];
         let (hits, _) = search_hierarchical_snapshot(
@@ -7053,7 +7096,7 @@ mod deferred_hierarchical_tests {
             view.as_ref(),
             &key,
             &[30],
-            None,
+            crate::snapshot::cache::L1PartitionCachePolicy::Always,
         )
         .await
         .unwrap();
@@ -7086,6 +7129,425 @@ mod deferred_hierarchical_tests {
         .unwrap();
         assert!(cache.cached_hierarchical_l1_partition(&key, 0).is_some());
         assert!(cache.cached_hierarchical_l1_partition(&key, 1).is_some());
+    }
+
+    #[tokio::test]
+    async fn extra_l0_records_proven_count_on_prune_and_skips_overshoot_l1_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct OwnedBatch {
+            page: s3v_index::compact_candidates::OwnedPage,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCandidateBatch for OwnedBatch {
+            fn frame_for_member(
+                &self,
+                member: usize,
+            ) -> Result<Option<crate::snapshot::CandidateFrame<'_>>> {
+                Ok(
+                    (member == 0)
+                        .then(|| crate::snapshot::CandidateFrame::from_decoded(&self.page)),
+                )
+            }
+            fn frames(
+                &self,
+                _: usize,
+            ) -> Result<Vec<(usize, crate::snapshot::CandidateFrame<'_>)>> {
+                Ok(vec![(
+                    0,
+                    crate::snapshot::CandidateFrame::from_decoded(&self.page),
+                )])
+            }
+            fn resident_bytes_estimate(&self) -> usize {
+                1024
+            }
+        }
+
+        struct OvershootView {
+            l0_centers: Vec<Vec<f64>>,
+            partitions: Vec<Arc<HierarchicalL1Partition>>,
+            batches: BTreeMap<usize, Arc<dyn ProtectedCandidateBatch>>,
+            docs_by_l0: BTreeMap<usize, Vec<VersionedDocument>>,
+            loads: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for OvershootView {
+            fn packed(&self) -> bool {
+                false
+            }
+            fn page_count(&self) -> usize {
+                0
+            }
+            fn page_may_match(&self, _: usize, _: &Filter) -> bool {
+                false
+            }
+            fn page_identity(&self, _: usize) -> crate::snapshot::CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[Cluster]> {
+                None
+            }
+            fn hierarchical_l0_centers(&self) -> Option<&[Vec<f64>]> {
+                Some(&self.l0_centers)
+            }
+            fn hierarchical_l0_count(&self) -> usize {
+                self.l0_centers.len()
+            }
+            fn compact_encoding(&self) -> Option<Encoding> {
+                Some(Encoding::Int8)
+            }
+            async fn load_hierarchical_l1_partition(
+                &self,
+                _: SnapshotReadRef<'_>,
+                l0: usize,
+            ) -> Result<Arc<HierarchicalL1Partition>> {
+                self.loads.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::clone(&self.partitions[l0]))
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &s3v_proto::ObjectRef,
+            ) -> Result<crate::snapshot::CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &s3v_proto::ObjectRef,
+                _: &crate::snapshot::SharedDecodedCentroidPageBudget,
+            ) -> Result<crate::snapshot::CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                reference: &s3v_proto::ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                let l0: usize = reference.key.strip_prefix("rk-").unwrap().parse().unwrap();
+                Ok(self.docs_by_l0[&l0].clone())
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                reference: &s3v_proto::ObjectRef,
+                workspace: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                let l0: usize = reference.key.strip_prefix("rk-").unwrap().parse().unwrap();
+                let map: Records = self.docs_by_l0[&l0]
+                    .iter()
+                    .map(|d| (d.document.key.clone(), d.clone()))
+                    .collect();
+                let res = workspace.retain_page_records(
+                    s3v_format::checkpoint::PackedRecordsStats {
+                        record_count: map.len(),
+                        header_bytes: 64,
+                    },
+                    map.len(),
+                    crate::snapshot::CompactPageKind::Canonical,
+                )?;
+                Ok(CompactPageRecords::new(map, res))
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                reference: &s3v_proto::ObjectRef,
+                _: Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                let l0: usize = reference
+                    .key
+                    .strip_prefix("cand-")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                Ok(Arc::clone(&self.batches[&l0]))
+            }
+        }
+
+        let make_doc = |key: &str, seq: u64, x: f32, cluster_val: i64| VersionedDocument {
+            sequence: seq,
+            document: Document {
+                key: key.into(),
+                vector: vec![x, 0.0],
+                metadata: BTreeMap::from([("cluster".into(), serde_json::json!(cluster_val))]),
+                text: None,
+            },
+        };
+        // 34 L0s:
+        // - initial [0..2]: no match
+        // - extra batch 1 [2..10]: no match
+        // - extra batch 2 [10..18]: no match
+        // - extra batch 3 [18..34] (width=16):
+        //     chunk [18..26] has matching l0=22 (2 proven docs at dist 0.64/0.81)
+        //     chunk [26..34] has matching l0=30 (overshoot — never scored when top_k=2 survives)
+        let mut l0_centers = Vec::new();
+        let mut partitions = Vec::new();
+        let mut batches: BTreeMap<usize, Arc<dyn ProtectedCandidateBatch>> = BTreeMap::new();
+        let mut docs_by_l0 = BTreeMap::new();
+        for l0 in 0..34usize {
+            let center = vec![(l0 as f64) * 10.0, 0.0];
+            l0_centers.push(center.clone());
+            let docs = match l0 {
+                22 => vec![make_doc("d22-a", 1, 0.80, 0), make_doc("d22-b", 2, 0.90, 0)],
+                30 => vec![make_doc("d30-a", 3, 1.00, 0)],
+                _ => vec![make_doc(
+                    &format!("miss-{l0}"),
+                    10 + l0 as u64,
+                    5.0,
+                    (l0 + 1) as i64,
+                )],
+            };
+            let payload = s3v_index::compact_candidates::encode(
+                Encoding::Int8,
+                &center,
+                2,
+                docs.iter().map(|d| (0u32, d)),
+            )
+            .unwrap();
+            let page =
+                s3v_index::compact_candidates::decode_owned(&payload, Encoding::Int8, 2).unwrap();
+            let hints = s3v_index::centroid_blocks::summarize_hints(&docs);
+            let terms = s3v_index::centroid_blocks::summarize(&docs);
+            let cand_obj = s3v_proto::ObjectRef {
+                key: format!("cand-{l0}"),
+                sha256: "e".repeat(64),
+                bytes: 64,
+            };
+            let rk_obj = s3v_proto::ObjectRef {
+                key: format!("rk-{l0}"),
+                sha256: "c".repeat(64),
+                bytes: 64,
+            };
+            batches.insert(l0, Arc::new(OwnedBatch { page }));
+            docs_by_l0.insert(l0, docs);
+            partitions.push(Arc::new(HierarchicalL1Partition::new(
+                l0,
+                vec![Cluster {
+                    center,
+                    pages: vec![cand_obj],
+                    encoding: Some(Encoding::Int8),
+                    rerank_pages: vec![rk_obj],
+                    filter_terms: terms,
+                    filter_hints: Some(hints),
+                    colocated_rerank: false,
+                    columnar_rerank_meta: Vec::new(),
+                    posting_row_offsets: Vec::new(),
+                    rerank_range_descriptors: Vec::new(),
+                }],
+                Some(Encoding::Int8),
+                false,
+            )));
+        }
+
+        let schema = s3v_proto::IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let manifest = s3v_proto::ManifestRef {
+            format_version: s3v_proto::FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 100,
+            object: s3v_proto::ObjectRef {
+                key: "manifest-over".into(),
+                sha256: "f".repeat(64),
+                bytes: 128,
+            },
+        };
+        let snapshot = Snapshot {
+            schema: schema.clone(),
+            manifest: Some(manifest.clone()),
+            wal_floor: 100,
+            cursor: 100,
+            slot_cut: None,
+            wal: Vec::new(),
+        };
+        let filter_c0 = Filter::NumericEq {
+            field: "cluster".into(),
+            value: serde_json::Number::from(0),
+        };
+        let qvec = [0.0_f32, 0.0];
+        let req = CentroidQuery {
+            vector: &qvec,
+            top_k: 2,
+            probes: 1,
+            filter: Some(&filter_c0),
+        };
+        let wal_budget = SharedWalBatchBudget::new(Arc::new(UnitObserver));
+        let ws =
+            SharedCompactWorkspaceBudget::with_capacity(4 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let cpu = Arc::new(Semaphore::new(2));
+
+        // Case A: sibling establishes tight cutoff (0.10) so shard 1's extra-L0 matches at l0=22
+        // are globally pruned (output empty), yet slot_proven_count(1) >= 2 and l0=22 is NOT cached
+        // in hierarchical_l1_partitions (while l0_filter_summaries IS populated).
+        let id_a = IndexId {
+            tenant: "t-pruned".into(),
+            index: "idx-a".into(),
+        };
+        let key_a = CheckpointKey::new(id_a.clone(), schema.clone(), manifest.clone());
+        let cache_a = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(DeferredHierNoopFactory),
+            Arc::new(UnitObserver),
+        );
+        let view_a = Arc::new(OvershootView {
+            l0_centers: l0_centers.clone(),
+            partitions: partitions.clone(),
+            batches: batches.clone(),
+            docs_by_l0: docs_by_l0.clone(),
+            loads: AtomicUsize::new(0),
+        });
+        cache_a
+            .centroid_directories
+            .remember(key_a.clone(), view_a, 1024);
+        let coord_a =
+            Arc::new(compact_search::GlobalRerankCoordinator::new_filtered_with_cutoff(2, 2, None));
+        let ((hits_a, _), _) = tokio::join!(
+            compact_search::with_global_rerank_shard(coord_a.clone(), 1, async {
+                search_hierarchical_snapshot(
+                    &DeferredHierNoopStore,
+                    &id_a,
+                    &snapshot,
+                    &cache_a,
+                    &wal_budget,
+                    Arc::clone(&cpu),
+                    &ws,
+                    None,
+                    req,
+                    2,
+                    None,
+                )
+                .await
+                .unwrap()
+                .unwrap()
+            }),
+            compact_search::with_global_rerank_shard(coord_a.clone(), 0, async {
+                coord_a
+                    .submit_and_wait(
+                        0,
+                        Encoding::Int8,
+                        vec![
+                            compact_search::GlobalRerankCandidate {
+                                distance: 0.05,
+                                sequence: 500,
+                                local_idx: 0,
+                                proven_match: true,
+                            },
+                            compact_search::GlobalRerankCandidate {
+                                distance: 0.10,
+                                sequence: 501,
+                                local_idx: 1,
+                                proven_match: true,
+                            },
+                        ],
+                    )
+                    .await
+            }),
+        );
+        assert!(
+            hits_a.is_empty(),
+            "tight sibling cutoff must prune extra-L0 matches"
+        );
+        assert!(
+            coord_a.slot_proven_count(1) >= 2,
+            "pruned extra-L0 proven count must be recorded on coordinator slot"
+        );
+        assert!(
+            cache_a
+                .cached_hierarchical_l1_partition(&key_a, 22)
+                .is_none(),
+            "globally pruned extra-L0 partition must not pollute hierarchical_l1_partitions"
+        );
+        let interned_a = cache_a.intern_checkpoint_key(&key_a);
+        assert!(
+            cache_a
+                .l0_filter_summaries
+                .peek_ref(&crate::snapshot::HierarchicalPartitionKey {
+                    checkpoint: interned_a,
+                    l0: 22,
+                })
+                .is_some(),
+            "l0_filter_summaries must still be populated for pruned extra-L0 partition"
+        );
+
+        // Case B: unpruned search satisfies top_k=2 from l0=22 in chunk [18..26];
+        // l0=22 IS promoted to hierarchical_l1_partitions, while matching overshoot l0=30 in
+        // the same 16-wide batch is NOT promoted (only its l0_filter_summaries entry is kept).
+        let id_b = IndexId {
+            tenant: "t-over".into(),
+            index: "idx-b".into(),
+        };
+        let key_b = CheckpointKey::new(id_b.clone(), schema, manifest);
+        let cache_b = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(DeferredHierNoopFactory),
+            Arc::new(UnitObserver),
+        );
+        let view_b = Arc::new(OvershootView {
+            l0_centers,
+            partitions,
+            batches,
+            docs_by_l0,
+            loads: AtomicUsize::new(0),
+        });
+        cache_b
+            .centroid_directories
+            .remember(key_b.clone(), view_b, 1024);
+        let (hits_b, _) = search_hierarchical_snapshot(
+            &DeferredHierNoopStore,
+            &id_b,
+            &snapshot,
+            &cache_b,
+            &wal_budget,
+            cpu,
+            &ws,
+            None,
+            req,
+            2,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(hits_b.len(), 2);
+        assert!(
+            cache_b
+                .cached_hierarchical_l1_partition(&key_b, 22)
+                .is_some(),
+            "contributing extra-L0 partition must be promoted to hierarchical_l1_partitions"
+        );
+        assert!(
+            cache_b
+                .cached_hierarchical_l1_partition(&key_b, 30)
+                .is_none(),
+            "matching overshoot L0 in same 16-wide batch must not pollute hierarchical_l1_partitions"
+        );
+        let interned_b = cache_b.intern_checkpoint_key(&key_b);
+        assert!(
+            cache_b
+                .l0_filter_summaries
+                .peek_ref(&crate::snapshot::HierarchicalPartitionKey {
+                    checkpoint: interned_b,
+                    l0: 30,
+                })
+                .is_some(),
+            "l0_filter_summaries must be populated for overshoot L0 partition"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -7241,11 +7703,11 @@ mod deferred_hierarchical_tests {
             }
         }
 
-        // 58 L0 partitions: initial(2) + extra(8) + extra(16) + widened(32: 26..58).
+        // 58 L0 partitions: initial(2) + extra(8) + extra(8) + widened(16: 18..34) + tail.
         // With 4 metadata permits and 300ms per delayed cold read, unthrottled buffering of
-        // 32 would queue waiters past the 500ms metadata admission timeout (~2.1s wait).
+        // 16 would queue waiters past the 500ms metadata admission timeout.
         // Capping buffered concurrency to metadata_limit keeps inflight <= 4 and completes
-        // cleanly, including uncached posting-filter hydration on the matching chunk-0 L0.
+        // cleanly, including uncached posting-filter hydration on the matching chunk-1 L0 (l0=28).
         let mut l0_centers = Vec::new();
         let mut partitions = Vec::new();
         let mut posting_filters = HashMap::new();
@@ -7421,9 +7883,9 @@ mod deferred_hierarchical_tests {
             SharedCompactWorkspaceBudget::with_capacity(4 * 1024 * 1024, Arc::new(UnitObserver))
                 .unwrap();
         let cpu = Arc::new(Semaphore::new(2));
-        let filter_c0 = Filter::Eq {
+        let filter_c0 = Filter::NumericEq {
             field: "cluster".into(),
-            value: serde_json::json!(0),
+            value: serde_json::Number::from(0),
         };
         let qvec = [0.0_f32, 0.0];
         let (hits, _) = search_hierarchical_snapshot(
@@ -7445,7 +7907,7 @@ mod deferred_hierarchical_tests {
             None,
         )
         .await
-        .expect("32-partition widened batch must not time out under 4 metadata permits")
+        .expect("16-partition widened batch must not time out under 4 metadata permits")
         .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].key, "doc-delayed");
@@ -7485,8 +7947,8 @@ mod deferred_hierarchical_tests {
 
         struct SpeculativeView {
             compact: bool,
-            fail_l0_18: bool,
-            l0_18_errors: Arc<AtomicUsize>,
+            fail_l0_26: bool,
+            l0_26_errors: Arc<AtomicUsize>,
             l0_centers: Vec<Vec<f64>>,
             partitions: Vec<Arc<HierarchicalL1Partition>>,
             posting_filters: HashMap<usize, Arc<s3v_format::PostingFilterIndex>>,
@@ -7540,8 +8002,8 @@ mod deferred_hierarchical_tests {
                 _store: SnapshotReadRef<'_>,
                 l0: usize,
             ) -> Result<Arc<HierarchicalL1Partition>> {
-                if self.fail_l0_18 && l0 == 18 {
-                    self.l0_18_errors
+                if self.fail_l0_26 && l0 == 26 {
+                    self.l0_26_errors
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     return Err(crate::QueryError::backend(std::io::Error::other(
                         "speculative partition failure",
@@ -7617,26 +8079,27 @@ mod deferred_hierarchical_tests {
             }
         }
 
-        // 26 L0 partitions:
+        // 34 L0 partitions:
         // - initial (2): 0, 1 (miss)
-        // - extra batch 1 (8): 2..10 (miss) -> widens fetch to 16 (10..26)
-        // - chunk 0 of widened fetch (10..18): l0=12 matches with farther center [20.0, 0.0]
-        // - chunk 1 of widened fetch (18..26): l0=18 errors (when enabled), l0=19 matches with
+        // - extra batch 1 (8): 2..10 (miss)
+        // - extra batch 2 (8): 10..18 (miss) -> widens fetch to 16 (18..34)
+        // - chunk 0 of widened fetch (18..26): l0=20 matches with farther center [20.0, 0.0]
+        // - chunk 1 of widened fetch (26..34): l0=26 errors (when enabled), l0=27 matches with
         //   closer center [0.1, 0.0]. With probes=1, top_k=1, chunk 0 must win in all cases.
         for compact in [false, true] {
-            for fail_l0_18 in [false, true] {
+            for fail_l0_26 in [false, true] {
                 let mut l0_centers = Vec::new();
                 let mut partitions = Vec::new();
                 let mut posting_filters: HashMap<usize, Arc<s3v_format::PostingFilterIndex>> =
                     HashMap::new();
                 let mut batches: HashMap<String, Arc<dyn ProtectedCandidateBatch>> = HashMap::new();
                 let mut docs: HashMap<String, Vec<VersionedDocument>> = HashMap::new();
-                for l0 in 0..26usize {
+                for l0 in 0..34usize {
                     let l0_center = vec![(l0 as f64) * 10.0, 0.0];
                     l0_centers.push(l0_center.clone());
-                    let (matches, cluster_center, doc_key) = if l0 == 12 {
+                    let (matches, cluster_center, doc_key) = if l0 == 20 {
                         (true, vec![20.0, 0.0], "doc-chunk0")
-                    } else if l0 == 19 {
+                    } else if l0 == 27 {
                         (true, vec![0.1, 0.0], "doc-chunk1")
                     } else {
                         (false, l0_center, "doc-miss")
@@ -7651,7 +8114,7 @@ mod deferred_hierarchical_tests {
                     hints.observe_metadata(&cluster_docs[0].document.metadata);
                     let mut pf_ref = None;
                     let mut row_offsets = Vec::new();
-                    if compact && l0 == 12 {
+                    if compact && l0 == 20 {
                         let mut miss_doc = make_hier_doc("doc-chunk0-miss", 20.5, 99, 10);
                         miss_doc
                             .document
@@ -7684,7 +8147,7 @@ mod deferred_hierarchical_tests {
                         posting_filters.insert(l0, pf_index);
                         pf_ref = Some(s3v_format::PostingFilterRef {
                             object: ObjectRef {
-                                key: "checkpoints/spec/l1-filters/12".into(),
+                                key: "checkpoints/spec/l1-filters/20".into(),
                                 bytes: encoded_pf.len() as u64,
                                 sha256: "b".repeat(64),
                             },
@@ -7746,12 +8209,12 @@ mod deferred_hierarchical_tests {
                         .with_posting_filters(pf_ref),
                     ));
                 }
-                let l0_18_errors = Arc::new(AtomicUsize::new(0));
+                let l0_26_errors = Arc::new(AtomicUsize::new(0));
                 let posting_filter_loads = Arc::new(AtomicUsize::new(0));
                 let view = Arc::new(SpeculativeView {
                     compact,
-                    fail_l0_18,
-                    l0_18_errors: Arc::clone(&l0_18_errors),
+                    fail_l0_26,
+                    l0_26_errors: Arc::clone(&l0_26_errors),
                     l0_centers,
                     partitions,
                     posting_filters,
@@ -7766,7 +8229,7 @@ mod deferred_hierarchical_tests {
                 });
                 let id = IndexId {
                     tenant: "t-spec".into(),
-                    index: format!("idx-spec-{compact}-{fail_l0_18}"),
+                    index: format!("idx-spec-{compact}-{fail_l0_26}"),
                 };
                 let schema = s3v_proto::IndexSchema {
                     version: 1,
@@ -7778,7 +8241,7 @@ mod deferred_hierarchical_tests {
                     generation: 1,
                     indexed_through: 10,
                     object: ObjectRef {
-                        key: format!("manifest-spec-{compact}-{fail_l0_18}"),
+                        key: format!("manifest-spec-{compact}-{fail_l0_26}"),
                         sha256: "f".repeat(64),
                         bytes: 128,
                     },
@@ -7841,12 +8304,12 @@ mod deferred_hierarchical_tests {
                     None,
                 )
                 .await
-                .unwrap_or_else(|e| panic!("compact={compact} fail_l0_18={fail_l0_18}: {e}"))
+                .unwrap_or_else(|e| panic!("compact={compact} fail_l0_26={fail_l0_26}: {e}"))
                 .unwrap();
-                assert_eq!(hits.len(), 1, "compact={compact} fail_l0_18={fail_l0_18}");
+                assert_eq!(hits.len(), 1, "compact={compact} fail_l0_26={fail_l0_26}");
                 assert_eq!(
                     hits[0].key, "doc-chunk0",
-                    "compact={compact} fail_l0_18={fail_l0_18}: chunk 0 must win over closer chunk 1"
+                    "compact={compact} fail_l0_26={fail_l0_26}: chunk 0 must win over closer chunk 1"
                 );
                 if compact {
                     assert_eq!(
@@ -7855,14 +8318,14 @@ mod deferred_hierarchical_tests {
                         "compact uncached posting filter must hydrate without starving under 4 metadata permits"
                     );
                 }
-                if fail_l0_18 {
+                if fail_l0_26 {
                     assert_eq!(
-                        l0_18_errors.load(std::sync::atomic::Ordering::SeqCst),
+                        l0_26_errors.load(std::sync::atomic::Ordering::SeqCst),
                         1,
                         "compact={compact}: speculative failing partition must have executed and been ignored"
                     );
                     // Complementary case: when chunk 0 only yields 1 hit and top_k=2 requires
-                    // chunk 1, the error from l0=18 MUST propagate.
+                    // chunk 1, the error from l0=26 MUST propagate.
                     let mut req_cache = SnapshotCache::new(
                         8 * 1024 * 1024,
                         Arc::new(DeferredHierNoopFactory),

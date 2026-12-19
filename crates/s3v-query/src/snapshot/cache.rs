@@ -1859,6 +1859,22 @@ pub(super) enum FilteredProbeGuard {
     Manifest(#[allow(dead_code)] TrackedArc<Option<ProtectedView>>),
 }
 
+/// Controls whether a loaded hierarchical L1 partition is admitted into RAM cache.
+#[derive(Clone, Copy)]
+pub(super) enum L1PartitionCachePolicy<'a> {
+    Always,
+    IfMatchesFilter(&'a s3v_filter::Filter),
+    SummaryOnly,
+}
+
+#[derive(Clone)]
+pub(super) struct L1LoadFlightResult {
+    pub(super) partition: TrackedArc<HierarchicalL1Partition>,
+    pub(super) gen_before: u64,
+    pub(super) admission:
+        Arc<parking_lot::Mutex<Option<Option<TrackedArc<HierarchicalL1Partition>>>>>,
+}
+
 /// View returned by [`SnapshotCache::open_canonical_view_for_filtered_probe`].
 pub(super) enum FilteredProbeView {
     Full(TrackedArc<ProtectedView>),
@@ -5057,6 +5073,80 @@ impl SnapshotCache {
             .is_some_and(|partition| partition.clusters.iter().all(|c| !c.may_match(filter)))
     }
 
+    fn admit_l1_flight(
+        &self,
+        key: &CheckpointKey,
+        flight: &L1LoadFlightResult,
+    ) -> TrackedArc<HierarchicalL1Partition> {
+        let mut slot = flight.admission.lock();
+        match slot.as_ref() {
+            Some(Some(cached)) => return cached.clone(),
+            Some(None) => return flight.partition.clone(),
+            None => {}
+        }
+        let ref_key = HierarchicalPartitionKeyRef {
+            checkpoint: key,
+            l0: flight.partition.l0,
+        };
+        if let Some(cached) = self.hierarchical_l1_partitions.peek_ref(&ref_key) {
+            *slot = Some(Some(cached.clone()));
+            return cached;
+        }
+        if self.hierarchical_l1_partitions.budget == 0
+            || self.eviction_generation.load(Acquire) != flight.gen_before
+        {
+            *slot = Some(None);
+            return flight.partition.clone();
+        }
+        let charge = hierarchical_partition_charge(flight.partition.as_ref());
+        let tenant_exceeded = self
+            .hierarchical_l1_partitions
+            .per_tenant_budget
+            .is_some_and(|cap| cap == 0 || charge > cap);
+        if charge == 0
+            || charge > self.hierarchical_l1_partitions.budget
+            || charge > self.byte_pool.limit()
+            || tenant_exceeded
+        {
+            *slot = Some(None);
+            return flight.partition.clone();
+        }
+        let cache_key = HierarchicalPartitionKey {
+            checkpoint: self.intern_checkpoint_key(key),
+            l0: flight.partition.l0,
+        };
+        let still_valid = || self.eviction_generation.load(Acquire) == flight.gen_before;
+        if self.hierarchical_l1_partitions.try_remember_if(
+            cache_key,
+            (*flight.partition).clone(),
+            charge,
+            still_valid,
+        ) && let Some(cached) = self.hierarchical_l1_partitions.peek_ref(&ref_key)
+        {
+            *slot = Some(Some(cached.clone()));
+            return cached;
+        }
+        *slot = Some(None);
+        flight.partition.clone()
+    }
+
+    pub(super) fn remember_matching_l1_partitions_if(
+        &self,
+        key: &CheckpointKey,
+        flights: &[L1LoadFlightResult],
+        filter: Option<&s3v_filter::Filter>,
+    ) {
+        if self.hierarchical_l1_partitions.budget == 0 {
+            return;
+        }
+        for flight in flights {
+            if filter.is_some_and(|f| !flight.partition.clusters.iter().any(|c| c.may_match(f))) {
+                continue;
+            }
+            let _ = self.admit_l1_flight(key, flight);
+        }
+    }
+
     #[cfg(test)]
     pub(super) async fn hierarchical_l1_partition(
         &self,
@@ -5065,7 +5155,7 @@ impl SnapshotCache {
         key: &CheckpointKey,
         l0: usize,
     ) -> Result<TrackedArc<HierarchicalL1Partition>> {
-        self.hierarchical_l1_partition_inner(store, view, key, l0, None)
+        self.hierarchical_l1_partition_inner(store, view, key, l0, L1PartitionCachePolicy::Always)
             .await
     }
 
@@ -5078,8 +5168,14 @@ impl SnapshotCache {
         l0: usize,
         filter: &s3v_filter::Filter,
     ) -> Result<TrackedArc<HierarchicalL1Partition>> {
-        self.hierarchical_l1_partition_inner(store, view, key, l0, Some(filter))
-            .await
+        self.hierarchical_l1_partition_inner(
+            store,
+            view,
+            key,
+            l0,
+            L1PartitionCachePolicy::IfMatchesFilter(filter),
+        )
+        .await
     }
 
     pub(super) fn ensure_l0_filter_summary(
@@ -5112,19 +5208,37 @@ impl SnapshotCache {
         view: &dyn ProtectedCheckpointView,
         key: &CheckpointKey,
         l0: usize,
-        cache_filter: Option<&s3v_filter::Filter>,
+        cache_policy: L1PartitionCachePolicy<'_>,
     ) -> Result<TrackedArc<HierarchicalL1Partition>> {
+        let flight = self
+            .hierarchical_l1_partition_flight(store, view, key, l0, cache_policy)
+            .await?;
+        Ok(flight.partition)
+    }
+
+    pub(super) async fn hierarchical_l1_partition_flight(
+        &self,
+        store: SnapshotReadRef<'_>,
+        view: &dyn ProtectedCheckpointView,
+        key: &CheckpointKey,
+        l0: usize,
+        cache_policy: L1PartitionCachePolicy<'_>,
+    ) -> Result<L1LoadFlightResult> {
         let gen_before_fast = self.eviction_generation.load(Acquire);
         if let Some(partition) = self.cached_hierarchical_l1_partition(key, l0) {
             self.ensure_l0_filter_summary(key, l0, partition.as_ref(), gen_before_fast);
-            return Ok(partition);
+            return Ok(L1LoadFlightResult {
+                admission: Arc::new(parking_lot::Mutex::new(Some(Some(partition.clone())))),
+                partition,
+                gen_before: gen_before_fast,
+            });
         }
         let cache_key = HierarchicalPartitionKey {
             checkpoint: self.intern_checkpoint_key(key),
             l0,
         };
         let cache_enabled = self.hierarchical_l1_partitions.budget > 0;
-        self.observe_hydration_result_at(
+        let flight = self.observe_hydration_result_at(
             HydrationStage::HierarchicalL1,
             self.hierarchical_l1_partition_loads
                 .get_or_init(cache_key.clone(), || {}, async {
@@ -5133,7 +5247,13 @@ impl SnapshotCache {
                         && let Some(partition) = self.hierarchical_l1_partitions.get(&cache_key)
                     {
                         self.ensure_l0_filter_summary(key, l0, partition.as_ref(), gen_before);
-                        return Ok(partition);
+                        return Ok(L1LoadFlightResult {
+                            admission: Arc::new(parking_lot::Mutex::new(Some(Some(
+                                partition.clone(),
+                            )))),
+                            partition,
+                            gen_before,
+                        });
                     }
                     let _hydration = self
                         .cold_hydration
@@ -5145,32 +5265,34 @@ impl SnapshotCache {
                         partition.as_ref(),
                         gen_before,
                     );
-                    let should_cache_l1 = cache_enabled
-                        && cache_filter
-                            .is_none_or(|f| partition.clusters.iter().any(|c| c.may_match(f)));
-                    let charge = if should_cache_l1 {
-                        hierarchical_partition_charge(&partition)
-                    } else {
-                        0
-                    };
                     let partition = match Arc::try_unwrap(partition) {
                         Ok(owned) => owned,
                         Err(shared) => (*shared).clone(),
                     };
-                    if should_cache_l1 {
-                        let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
-                        Ok(self.hierarchical_l1_partitions.remember_if(
-                            cache_key,
-                            partition,
-                            charge,
-                            still_valid,
-                        ))
-                    } else {
-                        Ok(TrackedArc::untracked(partition))
-                    }
+                    Ok(L1LoadFlightResult {
+                        partition: TrackedArc::untracked(partition),
+                        gen_before,
+                        admission: Arc::new(parking_lot::Mutex::new(None)),
+                    })
                 })
                 .await,
-        )
+        )?;
+        let should_cache_l1 = match cache_policy {
+            L1PartitionCachePolicy::Always => cache_enabled,
+            L1PartitionCachePolicy::IfMatchesFilter(f) => {
+                cache_enabled && flight.partition.clusters.iter().any(|c| c.may_match(f))
+            }
+            L1PartitionCachePolicy::SummaryOnly => false,
+        };
+        if !should_cache_l1 {
+            return Ok(flight);
+        }
+        let partition = self.admit_l1_flight(key, &flight);
+        Ok(L1LoadFlightResult {
+            partition,
+            gen_before: flight.gen_before,
+            admission: flight.admission,
+        })
     }
 
     pub(super) async fn delta_overlay_for_keys(
@@ -7489,5 +7611,522 @@ mod slice2_cache_tests {
                 "case {name}: error={err}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn hierarchical_l1_overlapping_flight_evaluates_each_callers_policy_and_fences_eviction()
+    {
+        use tokio::sync::Notify;
+
+        struct OverlappingL1View {
+            partition: Arc<HierarchicalL1Partition>,
+            loads: AtomicUsize,
+            release: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for OverlappingL1View {
+            fn packed(&self) -> bool {
+                false
+            }
+            fn page_count(&self) -> usize {
+                0
+            }
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                false
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+                None
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            async fn load_hierarchical_l1_partition(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+            ) -> Result<Arc<HierarchicalL1Partition>> {
+                self.loads.fetch_add(1, Ordering::SeqCst);
+                self.release.notified().await;
+                Ok(Arc::clone(&self.partition))
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &s3v_proto::ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &s3v_proto::ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &s3v_proto::ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &s3v_proto::ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &s3v_proto::ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+
+        let matching_doc = VersionedDocument {
+            sequence: 1,
+            document: s3v_proto::Document {
+                key: "d1".into(),
+                vector: vec![1.0, 0.0],
+                metadata: BTreeMap::from([("cluster".into(), serde_json::json!(7))]),
+                text: None,
+            },
+        };
+        let hints =
+            s3v_index::centroid_blocks::summarize_hints(std::slice::from_ref(&matching_doc));
+        let terms = s3v_index::centroid_blocks::summarize(std::slice::from_ref(&matching_doc));
+        let partition = Arc::new(HierarchicalL1Partition::new(
+            3,
+            vec![s3v_index::centroid_blocks::Cluster {
+                center: vec![1.0, 0.0],
+                pages: vec![s3v_proto::ObjectRef {
+                    key: "cand-3".into(),
+                    sha256: "a".repeat(64),
+                    bytes: 64,
+                }],
+                encoding: Some(s3v_index::Encoding::Int8),
+                rerank_pages: Vec::new(),
+                filter_terms: terms,
+                filter_hints: Some(hints),
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
+                rerank_range_descriptors: Vec::new(),
+            }],
+            Some(s3v_index::Encoding::Int8),
+            false,
+        ));
+        let match_filter = s3v_filter::Filter::NumericEq {
+            field: "cluster".into(),
+            value: serde_json::Number::from(7),
+        };
+        let miss_filter = s3v_filter::Filter::NumericEq {
+            field: "cluster".into(),
+            value: serde_json::Number::from(99),
+        };
+
+        #[derive(Clone, Copy)]
+        enum PolicyTag {
+            Always,
+            Match,
+            Miss,
+            SummaryOnly,
+        }
+
+        let cases = [
+            (
+                "summary_leader_always_joiner",
+                PolicyTag::SummaryOnly,
+                PolicyTag::Always,
+                false,
+                true,
+            ),
+            (
+                "summary_leader_match_joiner",
+                PolicyTag::SummaryOnly,
+                PolicyTag::Match,
+                false,
+                true,
+            ),
+            (
+                "summary_leader_miss_joiner",
+                PolicyTag::SummaryOnly,
+                PolicyTag::Miss,
+                false,
+                false,
+            ),
+            (
+                "always_leader_summary_joiner",
+                PolicyTag::Always,
+                PolicyTag::SummaryOnly,
+                false,
+                true,
+            ),
+            (
+                "eviction_during_load_fences_both",
+                PolicyTag::SummaryOnly,
+                PolicyTag::Always,
+                true,
+                false,
+            ),
+        ];
+
+        for (name, leader_tag, joiner_tag, evict_midflight, expect_cached) in cases {
+            let release = Arc::new(Notify::new());
+            let view = Arc::new(OverlappingL1View {
+                partition: Arc::clone(&partition),
+                loads: AtomicUsize::new(0),
+                release: Arc::clone(&release),
+            });
+            let cache = Arc::new(SnapshotCache::new(
+                8 * 1024 * 1024,
+                Arc::new(EmptyFactory),
+                Arc::new(UnitObserver),
+            ));
+            let id = IndexId {
+                tenant: "t-l1-flight".into(),
+                index: format!("idx-{name}"),
+            };
+            let schema = s3v_proto::IndexSchema {
+                version: 1,
+                dimension: 2,
+                metric: s3v_proto::Metric::Euclidean,
+            };
+            let manifest = s3v_proto::ManifestRef {
+                format_version: s3v_proto::FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 10,
+                object: s3v_proto::ObjectRef {
+                    key: format!("m-{name}"),
+                    sha256: "b".repeat(64),
+                    bytes: 64,
+                },
+            };
+            let key = CheckpointKey::new(id.clone(), schema, manifest);
+            let to_policy = |tag: PolicyTag| match tag {
+                PolicyTag::Always => L1PartitionCachePolicy::Always,
+                PolicyTag::Match => L1PartitionCachePolicy::IfMatchesFilter(&match_filter),
+                PolicyTag::Miss => L1PartitionCachePolicy::IfMatchesFilter(&miss_filter),
+                PolicyTag::SummaryOnly => L1PartitionCachePolicy::SummaryOnly,
+            };
+
+            let store = EmptyStore;
+            let mut leader_fut = Box::pin(cache.hierarchical_l1_partition_inner(
+                &store,
+                view.as_ref(),
+                &key,
+                3,
+                to_policy(leader_tag),
+            ));
+            assert!(
+                futures::poll!(&mut leader_fut).is_pending(),
+                "case {name}: leader must suspend inside loader"
+            );
+            assert_eq!(
+                view.loads.load(Ordering::SeqCst),
+                1,
+                "case {name}: leader must start single-flight load before joiner enters"
+            );
+            let mut joiner_fut = Box::pin(cache.hierarchical_l1_partition_inner(
+                &store,
+                view.as_ref(),
+                &key,
+                3,
+                to_policy(joiner_tag),
+            ));
+            assert!(
+                futures::poll!(&mut joiner_fut).is_pending(),
+                "case {name}: joiner must attach to leader's in-flight load"
+            );
+            if evict_midflight {
+                cache.evict_index(&id);
+            }
+            release.notify_waiters();
+            let (leader_res, joiner_res) = tokio::join!(leader_fut, joiner_fut);
+            leader_res.unwrap_or_else(|e| panic!("case {name}: leader failed: {e}"));
+            joiner_res.unwrap_or_else(|e| panic!("case {name}: joiner failed: {e}"));
+            assert_eq!(
+                view.loads.load(Ordering::SeqCst),
+                1,
+                "case {name}: concurrent callers must coalesce into a single load"
+            );
+            assert_eq!(
+                cache.cached_hierarchical_l1_partition(&key, 3).is_some(),
+                expect_cached,
+                "case {name}: unexpected cached L1 admission state"
+            );
+            if !evict_midflight {
+                let interned = cache.intern_checkpoint_key(&key);
+                assert!(
+                    cache
+                        .l0_filter_summaries
+                        .peek_ref(&HierarchicalPartitionKey {
+                            checkpoint: interned,
+                            l0: 3,
+                        })
+                        .is_some(),
+                    "case {name}: l0_filter_summaries must always be populated"
+                );
+            }
+        }
+
+        // Delayed promotion fence: eviction happens BEFORE the SummaryOnly joiner attaches to the
+        // pre-eviction single-flight load; promoting with the returned load_gen must NOT reinsert.
+        let release = Arc::new(Notify::new());
+        let view = Arc::new(OverlappingL1View {
+            partition: Arc::clone(&partition),
+            loads: AtomicUsize::new(0),
+            release: Arc::clone(&release),
+        });
+        let cache = Arc::new(SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(EmptyFactory),
+            Arc::new(UnitObserver),
+        ));
+        let id = IndexId {
+            tenant: "t-l1-delay".into(),
+            index: "idx-delay-evict".into(),
+        };
+        let key = CheckpointKey::new(
+            id.clone(),
+            s3v_proto::IndexSchema {
+                version: 1,
+                dimension: 2,
+                metric: s3v_proto::Metric::Euclidean,
+            },
+            s3v_proto::ManifestRef {
+                format_version: s3v_proto::FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 10,
+                object: s3v_proto::ObjectRef {
+                    key: "m-delay-evict".into(),
+                    sha256: "c".repeat(64),
+                    bytes: 64,
+                },
+            },
+        );
+        let store = EmptyStore;
+        let gen_before_leader = cache.eviction_generation_snapshot();
+        let mut leader_fut = Box::pin(cache.hierarchical_l1_partition_flight(
+            &store,
+            view.as_ref(),
+            &key,
+            3,
+            L1PartitionCachePolicy::SummaryOnly,
+        ));
+        assert!(futures::poll!(&mut leader_fut).is_pending());
+        cache.evict_index(&id);
+        assert_ne!(cache.eviction_generation_snapshot(), gen_before_leader);
+        let mut joiner_fut = Box::pin(cache.hierarchical_l1_partition_flight(
+            &store,
+            view.as_ref(),
+            &key,
+            3,
+            L1PartitionCachePolicy::SummaryOnly,
+        ));
+        assert!(futures::poll!(&mut joiner_fut).is_pending());
+        release.notify_waiters();
+        let (leader_res, joiner_res) = tokio::join!(leader_fut, joiner_fut);
+        let leader_flight = leader_res.unwrap();
+        let joiner_flight = joiner_res.unwrap();
+        assert_eq!(leader_flight.gen_before, gen_before_leader);
+        assert_eq!(joiner_flight.gen_before, gen_before_leader);
+        cache.remember_matching_l1_partitions_if(&key, &[joiner_flight], Some(&match_filter));
+        assert!(
+            cache.cached_hierarchical_l1_partition(&key, 3).is_none(),
+            "delayed promotion must reject pre-eviction load joined after eviction"
+        );
+
+        // Oversized-partition rejection: concurrent Always and delayed SummaryOnly callers must
+        // coalesce and share the exact same single-flight allocation without independent clones.
+        let release = Arc::new(Notify::new());
+        let view = Arc::new(OverlappingL1View {
+            partition: Arc::clone(&partition),
+            loads: AtomicUsize::new(0),
+            release: Arc::clone(&release),
+        });
+        let tiny_cache = Arc::new(SnapshotCache::new(
+            16,
+            Arc::new(EmptyFactory),
+            Arc::new(UnitObserver),
+        ));
+        assert!(
+            hierarchical_partition_charge(partition.as_ref())
+                > tiny_cache.hierarchical_l1_partitions.budget
+        );
+        let tiny_key = CheckpointKey::new(
+            IndexId {
+                tenant: "t-l1-over".into(),
+                index: "idx-oversized".into(),
+            },
+            s3v_proto::IndexSchema {
+                version: 1,
+                dimension: 2,
+                metric: s3v_proto::Metric::Euclidean,
+            },
+            s3v_proto::ManifestRef {
+                format_version: s3v_proto::FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 10,
+                object: s3v_proto::ObjectRef {
+                    key: "m-oversized".into(),
+                    sha256: "d".repeat(64),
+                    bytes: 64,
+                },
+            },
+        );
+        let mut a_fut = Box::pin(tiny_cache.hierarchical_l1_partition_flight(
+            &store,
+            view.as_ref(),
+            &tiny_key,
+            3,
+            L1PartitionCachePolicy::Always,
+        ));
+        let mut b_fut = Box::pin(tiny_cache.hierarchical_l1_partition_flight(
+            &store,
+            view.as_ref(),
+            &tiny_key,
+            3,
+            L1PartitionCachePolicy::Always,
+        ));
+        let mut c_fut = Box::pin(tiny_cache.hierarchical_l1_partition_flight(
+            &store,
+            view.as_ref(),
+            &tiny_key,
+            3,
+            L1PartitionCachePolicy::SummaryOnly,
+        ));
+        assert!(futures::poll!(&mut a_fut).is_pending());
+        assert!(futures::poll!(&mut b_fut).is_pending());
+        assert!(futures::poll!(&mut c_fut).is_pending());
+        release.notify_waiters();
+        let (a_res, b_res, c_res) = tokio::join!(a_fut, b_fut, c_fut);
+        let flight_a = a_res.unwrap();
+        let flight_b = b_res.unwrap();
+        let flight_c = c_res.unwrap();
+        assert_eq!(view.loads.load(Ordering::SeqCst), 1);
+        tiny_cache.remember_matching_l1_partitions_if(
+            &tiny_key,
+            std::slice::from_ref(&flight_c),
+            Some(&match_filter),
+        );
+        assert!(
+            tiny_cache
+                .cached_hierarchical_l1_partition(&tiny_key, 3)
+                .is_none()
+        );
+        assert!(
+            matches!(*flight_a.admission.lock(), Some(None)),
+            "oversized rejection must be memoized as Some(None)"
+        );
+        assert!(
+            Arc::ptr_eq(flight_a.partition.as_arc(), flight_b.partition.as_arc())
+                && Arc::ptr_eq(flight_a.partition.as_arc(), flight_c.partition.as_arc()),
+            "concurrent callers on rejected oversized L1 partition must share one Arc allocation"
+        );
+
+        // Per-tenant-oversized rejection: partition fits global budget but exceeds per_tenant_budget.
+        let release = Arc::new(Notify::new());
+        let view = Arc::new(OverlappingL1View {
+            partition: Arc::clone(&partition),
+            loads: AtomicUsize::new(0),
+            release: Arc::clone(&release),
+        });
+        let mut tenant_cache_inner = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(EmptyFactory),
+            Arc::new(UnitObserver),
+        );
+        tenant_cache_inner.set_per_tenant_budget(16);
+        let tenant_cache = Arc::new(tenant_cache_inner);
+        let part_charge = hierarchical_partition_charge(partition.as_ref());
+        assert!(part_charge <= tenant_cache.hierarchical_l1_partitions.budget);
+        assert!(
+            tenant_cache
+                .hierarchical_l1_partitions
+                .per_tenant_budget
+                .is_some_and(|cap| part_charge > cap)
+        );
+        let tenant_key = CheckpointKey::new(
+            IndexId {
+                tenant: "t-l1-tenant-cap".into(),
+                index: "idx-tenant-oversized".into(),
+            },
+            s3v_proto::IndexSchema {
+                version: 1,
+                dimension: 2,
+                metric: s3v_proto::Metric::Euclidean,
+            },
+            s3v_proto::ManifestRef {
+                format_version: s3v_proto::FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 10,
+                object: s3v_proto::ObjectRef {
+                    key: "m-tenant-oversized".into(),
+                    sha256: "e".repeat(64),
+                    bytes: 64,
+                },
+            },
+        );
+        let mut ta_fut = Box::pin(tenant_cache.hierarchical_l1_partition_flight(
+            &store,
+            view.as_ref(),
+            &tenant_key,
+            3,
+            L1PartitionCachePolicy::Always,
+        ));
+        let mut tb_fut = Box::pin(tenant_cache.hierarchical_l1_partition_flight(
+            &store,
+            view.as_ref(),
+            &tenant_key,
+            3,
+            L1PartitionCachePolicy::SummaryOnly,
+        ));
+        assert!(futures::poll!(&mut ta_fut).is_pending());
+        assert!(futures::poll!(&mut tb_fut).is_pending());
+        release.notify_waiters();
+        let (ta_res, tb_res) = tokio::join!(ta_fut, tb_fut);
+        let flight_ta = ta_res.unwrap();
+        let flight_tb = tb_res.unwrap();
+        assert_eq!(view.loads.load(Ordering::SeqCst), 1);
+        tenant_cache.remember_matching_l1_partitions_if(
+            &tenant_key,
+            std::slice::from_ref(&flight_tb),
+            Some(&match_filter),
+        );
+        assert!(
+            tenant_cache
+                .cached_hierarchical_l1_partition(&tenant_key, 3)
+                .is_none()
+        );
+        assert!(
+            matches!(*flight_ta.admission.lock(), Some(None)),
+            "per-tenant-oversized rejection must be memoized as Some(None)"
+        );
+        assert!(
+            Arc::ptr_eq(flight_ta.partition.as_arc(), flight_tb.partition.as_arc()),
+            "concurrent callers on per-tenant-oversized L1 partition must share one Arc allocation"
+        );
     }
 }

@@ -147,6 +147,7 @@ struct GlobalRerankInner {
     slots: Vec<GlobalSlotState>,
     shard_tags: Vec<u64>,
     proven_counts: Vec<usize>,
+    slot_late_proven: Vec<Vec<(f64, u64)>>,
     pending_count: usize,
     left_count: usize,
     submitted_count: usize,
@@ -157,6 +158,7 @@ struct GlobalRerankInner {
     finalized_watermark: Option<QuorumWatermark>,
     finalized_best: Vec<CutoffBestEntry>,
     skip_pruning: bool,
+    suppress_local_pruning: bool,
     selection: Option<Vec<GlobalRerankSelection>>,
 }
 
@@ -353,6 +355,15 @@ impl GlobalApproxCutoff {
         merge_cutoff_best_entries(&mut inner.best, entries, budget);
     }
 
+    /// Returns whether this shared cutoff already holds a full budget of compatible entries.
+    pub fn is_seeded(&self) -> bool {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !inner.mixed_encoding && self.budget > 0 && inner.best.len() >= self.budget
+    }
+
     /// Test-only snapshot of `(distance, sequence, shard_tag)` entries in `GlobalApproxCutoff`.
     #[doc(hidden)]
     pub fn snapshot_entries_for_test(&self) -> Vec<(f64, u64, u64)> {
@@ -459,6 +470,7 @@ impl GlobalRerankCoordinator {
                 slots,
                 shard_tags: vec![0; expected_shards],
                 proven_counts: vec![0; expected_shards],
+                slot_late_proven: vec![Vec::new(); expected_shards],
                 pending_count: expected_shards,
                 left_count: 0,
                 submitted_count: 0,
@@ -469,10 +481,23 @@ impl GlobalRerankCoordinator {
                 finalized_watermark: None,
                 finalized_best: Vec::new(),
                 skip_pruning: (expected_shards <= 1 && !has_cutoff) || global_budget == 0,
+                suppress_local_pruning: false,
                 selection: None,
             }),
             notify: Notify::new(),
         }
+    }
+
+    /// Disables pruning within this coordinator while still publishing proven candidates into
+    /// the shared `GlobalApproxCutoff` to seed follow-up probes. Used for small (1-2 shard)
+    /// filtered probes when the shared cutoff was empty at probe start, so splitting targets
+    /// across width-1 coordinators cannot self-prune against siblings in the same probe.
+    pub fn with_suppress_local_pruning(self, enabled: bool) -> Self {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .suppress_local_pruning = enabled;
+        self
     }
 
     fn effective_quorum(total_slots: usize, left_count: usize) -> usize {
@@ -670,18 +695,33 @@ impl GlobalRerankCoordinator {
         } else {
             inner.finalized_best.clear();
         }
+        let suppress_local = inner.suppress_local_pruning;
+        let effective_cutoff_distance = if suppress_local {
+            None
+        } else {
+            cutoff_distance
+        };
         let mut selection = vec![GlobalRerankSelection::default(); inner.slots.len()];
-        if preserve_cutoff_ties {
+        if suppress_local {
+            for (slot, state) in inner.slots.iter().enumerate() {
+                if let GlobalSlotState::Submitted { candidates, .. } = state {
+                    let slot_sel = &mut selection[slot];
+                    slot_sel.keep.extend(candidates.iter().map(|c| c.local_idx));
+                    slot_sel.pruned_by_cutoff = false;
+                }
+            }
+        } else if preserve_cutoff_ties {
             for (slot, state) in inner.slots.iter().enumerate() {
                 if let GlobalSlotState::Submitted { candidates, .. } = state {
                     let slot_sel = &mut selection[slot];
                     for candidate in candidates {
-                        if cutoff_distance.is_none_or(|limit| candidate.distance <= limit) {
+                        if effective_cutoff_distance.is_none_or(|limit| candidate.distance <= limit)
+                        {
                             slot_sel.keep.push(candidate.local_idx);
                         }
                     }
-                    slot_sel.pruned_by_cutoff =
-                        cutoff_distance.is_some() && slot_sel.keep.len() < candidates.len();
+                    slot_sel.pruned_by_cutoff = effective_cutoff_distance.is_some()
+                        && slot_sel.keep.len() < candidates.len();
                 }
             }
         } else {
@@ -697,13 +737,14 @@ impl GlobalRerankCoordinator {
                     let slot_sel = &mut selection[slot];
                     for candidate in candidates {
                         if !candidate.proven_match
-                            && cutoff_distance.is_none_or(|limit| candidate.distance <= limit)
+                            && effective_cutoff_distance
+                                .is_none_or(|limit| candidate.distance <= limit)
                         {
                             slot_sel.keep.push(candidate.local_idx);
                         }
                     }
-                    slot_sel.pruned_by_cutoff =
-                        cutoff_distance.is_some() && slot_sel.keep.len() < candidates.len();
+                    slot_sel.pruned_by_cutoff = effective_cutoff_distance.is_some()
+                        && slot_sel.keep.len() < candidates.len();
                 }
             }
         }
@@ -711,7 +752,7 @@ impl GlobalRerankCoordinator {
         if let Some(encoding) = expected_encoding {
             let watermark = QuorumWatermark {
                 encoding,
-                cutoff_distance,
+                cutoff_distance: effective_cutoff_distance,
                 global_budget,
                 preserve_cutoff_ties,
             };
@@ -784,7 +825,17 @@ impl GlobalRerankCoordinator {
             new_entries.iter().copied(),
             global_budget,
         );
-        if inner.finalized_best.len() == global_budget
+        if let Some(slot_proven) = inner.slot_late_proven.get_mut(slot) {
+            slot_proven.extend(new_entries.iter().map(|e| (e.distance, e.sequence)));
+            // Deduplicate by sequence (retaining minimum distance) before truncating so repeated
+            // retry submissions cannot displace a distinct candidate from `slot_late_proven`.
+            slot_proven.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.total_cmp(&b.0)));
+            slot_proven.dedup_by_key(|entry| entry.1);
+            slot_proven.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            slot_proven.truncate(global_budget);
+        }
+        if !inner.suppress_local_pruning
+            && inner.finalized_best.len() == global_budget
             && let Some(new_cutoff) = inner.finalized_best.last().map(|entry| entry.distance)
         {
             watermark.cutoff_distance = Some(
@@ -933,31 +984,58 @@ impl GlobalRerankCoordinator {
         inner.proven_counts.get(slot).copied().unwrap_or(0)
     }
 
+    /// Records the cumulative filter-proven candidate count observed by `slot` (e.g. across
+    /// extra-L0 expansion batches) using monotonic `max` so retries never double-count.
+    pub fn record_slot_proven_count(&self, slot: usize, proven_count: usize) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = inner.proven_counts.get_mut(slot) {
+            *entry = (*entry).max(proven_count);
+        }
+    }
+
     /// Publishes only a winning shard slot's submitted proven candidates into `target`
     /// so speculative primary attempts running against an isolated wave cutoff never
     /// contaminate the shared cross-wave cutoff if they fail or lose a hedge race.
     pub fn merge_slot_cutoff(&self, slot: usize, target: &GlobalApproxCutoff) {
-        let (encoding, shard_tag, proven_candidates): (s3v_index::Encoding, u64, Vec<(f64, u64)>) = {
+        let (encoding, shard_tag, proven_candidates): (
+            Option<s3v_index::Encoding>,
+            u64,
+            Vec<(f64, u64)>,
+        ) = {
             let inner = self
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(GlobalSlotState::Submitted {
-                encoding,
-                candidates,
-            }) = inner.slots.get(slot)
-            else {
-                return;
+            let mut proven = Vec::new();
+            let encoding = match inner.slots.get(slot) {
+                Some(GlobalSlotState::Submitted {
+                    encoding,
+                    candidates,
+                }) => {
+                    proven.extend(
+                        candidates
+                            .iter()
+                            .filter(|c| c.proven_match)
+                            .map(|c| (c.distance, c.sequence)),
+                    );
+                    Some(*encoding)
+                }
+                _ => inner.finalized_watermark.map(|w| w.encoding),
             };
+            if let Some(late) = inner.slot_late_proven.get(slot) {
+                proven.extend(late.iter().copied());
+            }
             let shard_tag = inner.shard_tags.get(slot).copied().unwrap_or(0);
-            let proven = candidates
-                .iter()
-                .filter(|c| c.proven_match)
-                .map(|c| (c.distance, c.sequence))
-                .collect();
-            (*encoding, shard_tag, proven)
+            (encoding, shard_tag, proven)
         };
-        target.merge_slot_candidates(encoding, shard_tag, &proven_candidates);
+        if let Some(encoding) = encoding
+            && !proven_candidates.is_empty()
+        {
+            target.merge_slot_candidates(encoding, shard_tag, &proven_candidates);
+        }
     }
 
     /// Test-only helper to submit one candidate into `slot` and wait for coordinator finalization.
@@ -1219,6 +1297,12 @@ impl Drop for ShardRerankGuard {
     fn drop(&mut self) {
         self.coordinator.leave(self.slot);
     }
+}
+
+pub(super) fn record_current_global_rerank_proven_count(proven_count: usize) {
+    let _ = GLOBAL_RERANK_SLOT.try_with(|(coord, slot)| {
+        coord.record_slot_proven_count(*slot, proven_count);
+    });
 }
 
 /// Bind a shard future to a `GlobalRerankCoordinator` slot with an RAII exit guard so early
@@ -6905,6 +6989,304 @@ mod global_rerank_tests {
         );
         assert_eq!(sorted_opt(tw2_a), Some(Vec::new()));
         assert_eq!(sorted_opt(tw2_b), Some(Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn late_proven_count_and_merge_slot_cutoff_table() {
+        let make_id = |name: &str| s3v_proto::IndexId {
+            tenant: "t-late".into(),
+            index: name.into(),
+        };
+
+        // 1. record_slot_proven_count is monotonic max and safe for out-of-bounds slots.
+        let coord = GlobalRerankCoordinator::new_filtered_with_cutoff(2, 4, None);
+        coord.record_slot_proven_count(1, 0);
+        assert_eq!(coord.slot_proven_count(1), 0);
+        coord.record_slot_proven_count(1, 3);
+        assert_eq!(coord.slot_proven_count(1), 3);
+        coord.record_slot_proven_count(1, 1);
+        assert_eq!(coord.slot_proven_count(1), 3);
+        coord.record_slot_proven_count(99, 7);
+        assert_eq!(coord.slot_proven_count(99), 0);
+
+        // 2. Slot initially submitted vec![] (Submitted), then supplied late proven candidates
+        //    after finalization; merge_slot_cutoff must publish those late candidates.
+        let c_sub = Arc::new(GlobalRerankCoordinator::new_filtered_with_cutoff(
+            2, 2, None,
+        ));
+        c_sub.set_slot_shard_id(0, &make_id("s0"));
+        c_sub.set_slot_shard_id(1, &make_id("s1"));
+        let _ = tokio::join!(
+            with_global_rerank_shard(c_sub.clone(), 0, async {
+                c_sub
+                    .submit_and_wait(0, s3v_index::Encoding::RaBitQ, proven(vec![(0.50, 1, 0)]))
+                    .await
+            }),
+            with_global_rerank_shard(c_sub.clone(), 1, async {
+                c_sub
+                    .submit_and_wait(1, s3v_index::Encoding::RaBitQ, Vec::new())
+                    .await
+            }),
+        );
+        let late_sel = c_sub
+            .submit_and_wait(
+                1,
+                s3v_index::Encoding::RaBitQ,
+                proven(vec![(0.10, 10, 0), (0.20, 11, 1), (0.90, 12, 2)]),
+            )
+            .await;
+        assert!(late_sel.is_some());
+        let target_sub = Arc::new(GlobalApproxCutoff::new(2));
+        c_sub.merge_slot_cutoff(1, &target_sub);
+        let probe_sub = Arc::new(GlobalRerankCoordinator::new_filtered_with_cutoff(
+            1,
+            2,
+            Some(Arc::clone(&target_sub)),
+        ));
+        let pruned_sub = with_global_rerank_shard(probe_sub.clone(), 0, async {
+            probe_sub
+                .submit_and_wait(0, s3v_index::Encoding::RaBitQ, proven(vec![(0.30, 99, 0)]))
+                .await
+        })
+        .await;
+        assert_eq!(
+            sorted_opt(pruned_sub),
+            Some(Vec::new()),
+            "late proven candidates from Submitted slot must tighten target cutoff"
+        );
+
+        // 3. Slot arrived after quorum watermark (Left) and supplied late proven candidates;
+        //    merge_slot_cutoff must resolve encoding from finalized_watermark and publish them.
+        tokio::time::pause();
+        let c_left = Arc::new(GlobalRerankCoordinator::with_quorum_grace_cutoff_and_ties(
+            4,
+            2,
+            Duration::from_millis(5),
+            None,
+            true,
+        ));
+        for i in 0..4 {
+            c_left.set_slot_shard_id(i, &make_id(&format!("l{i}")));
+        }
+        let waiters = async {
+            tokio::join!(
+                with_global_rerank_shard(c_left.clone(), 0, async {
+                    c_left
+                        .submit_and_wait(0, s3v_index::Encoding::RaBitQ, proven(vec![(0.50, 1, 0)]))
+                        .await
+                }),
+                with_global_rerank_shard(c_left.clone(), 1, async {
+                    c_left
+                        .submit_and_wait(1, s3v_index::Encoding::RaBitQ, proven(vec![(0.60, 2, 0)]))
+                        .await
+                }),
+                with_global_rerank_shard(c_left.clone(), 2, async {
+                    c_left
+                        .submit_and_wait(2, s3v_index::Encoding::RaBitQ, proven(vec![(0.70, 3, 0)]))
+                        .await
+                }),
+            )
+        };
+        let _ = waiters.await;
+        assert!(
+            c_left.quorum_deadline_triggered(),
+            "quorum grace deadline must fire for straggling slot 3"
+        );
+        let _ = c_left
+            .submit_and_wait(
+                3,
+                s3v_index::Encoding::RaBitQ,
+                proven(vec![(0.05, 30, 0), (0.08, 31, 1)]),
+            )
+            .await;
+        let target_left = Arc::new(GlobalApproxCutoff::new(2));
+        c_left.merge_slot_cutoff(3, &target_left);
+        let probe_left = Arc::new(GlobalRerankCoordinator::new_filtered_with_cutoff(
+            1,
+            2,
+            Some(Arc::clone(&target_left)),
+        ));
+        let pruned_left = with_global_rerank_shard(probe_left.clone(), 0, async {
+            probe_left
+                .submit_and_wait(0, s3v_index::Encoding::RaBitQ, proven(vec![(0.15, 99, 0)]))
+                .await
+        })
+        .await;
+        assert_eq!(
+            sorted_opt(pruned_left),
+            Some(Vec::new()),
+            "late proven candidates from Left slot must tighten target cutoff"
+        );
+
+        // 4. Overlapping late retries for both Submitted and Left slots must deduplicate by
+        //    sequence before truncating to global_budget so repeated (0.10, 10) never drops (0.20, 11).
+        for (name, is_left) in [("submitted_slot", false), ("left_slot", true)] {
+            let coord_dup = if is_left {
+                Arc::new(GlobalRerankCoordinator::with_quorum_grace_cutoff_and_ties(
+                    4,
+                    2,
+                    Duration::from_millis(5),
+                    None,
+                    true,
+                ))
+            } else {
+                Arc::new(GlobalRerankCoordinator::new_filtered_with_cutoff(
+                    2, 2, None,
+                ))
+            };
+            let target_slot = if is_left { 3 } else { 1 };
+            for i in 0..=target_slot {
+                coord_dup.set_slot_shard_id(i, &make_id(&format!("{name}-s{i}")));
+            }
+            if is_left {
+                let _ = tokio::join!(
+                    with_global_rerank_shard(coord_dup.clone(), 0, async {
+                        coord_dup
+                            .submit_and_wait(
+                                0,
+                                s3v_index::Encoding::RaBitQ,
+                                proven(vec![(0.50, 1, 0)]),
+                            )
+                            .await
+                    }),
+                    with_global_rerank_shard(coord_dup.clone(), 1, async {
+                        coord_dup
+                            .submit_and_wait(
+                                1,
+                                s3v_index::Encoding::RaBitQ,
+                                proven(vec![(0.60, 2, 0)]),
+                            )
+                            .await
+                    }),
+                    with_global_rerank_shard(coord_dup.clone(), 2, async {
+                        coord_dup
+                            .submit_and_wait(
+                                2,
+                                s3v_index::Encoding::RaBitQ,
+                                proven(vec![(0.70, 3, 0)]),
+                            )
+                            .await
+                    }),
+                );
+            } else {
+                let _ = tokio::join!(
+                    with_global_rerank_shard(coord_dup.clone(), 0, async {
+                        coord_dup
+                            .submit_and_wait(
+                                0,
+                                s3v_index::Encoding::RaBitQ,
+                                proven(vec![(0.50, 1, 0)]),
+                            )
+                            .await
+                    }),
+                    with_global_rerank_shard(coord_dup.clone(), 1, async {
+                        coord_dup
+                            .submit_and_wait(1, s3v_index::Encoding::RaBitQ, Vec::new())
+                            .await
+                    }),
+                );
+            }
+            let _ = coord_dup
+                .submit_and_wait(
+                    target_slot,
+                    s3v_index::Encoding::RaBitQ,
+                    proven(vec![(0.10, 10, 0)]),
+                )
+                .await;
+            let _ = coord_dup
+                .submit_and_wait(
+                    target_slot,
+                    s3v_index::Encoding::RaBitQ,
+                    proven(vec![(0.10, 10, 0), (0.20, 11, 1)]),
+                )
+                .await;
+            let target_dup = Arc::new(GlobalApproxCutoff::new(2));
+            coord_dup.merge_slot_cutoff(target_slot, &target_dup);
+            let probe_dup = Arc::new(GlobalRerankCoordinator::new_filtered_with_cutoff(
+                1,
+                2,
+                Some(Arc::clone(&target_dup)),
+            ));
+            let pruned_dup = with_global_rerank_shard(probe_dup.clone(), 0, async {
+                probe_dup
+                    .submit_and_wait(0, s3v_index::Encoding::RaBitQ, proven(vec![(0.25, 99, 0)]))
+                    .await
+            })
+            .await;
+            assert_eq!(
+                sorted_opt(pruned_dup),
+                Some(Vec::new()),
+                "case {name}: dedup-before-truncate must keep distinct second candidate (0.20, 11)"
+            );
+        }
+
+        // 5. suppress_local_pruning (captured from !shared_seed.is_seeded() at probe start)
+        //    prevents width-1 split coordinators of a 2-target probe from pruning against each
+        //    other when the shared cutoff started empty, while seeding shared_seed for follow-up.
+        let shared_seed = Arc::new(GlobalApproxCutoff::new(2));
+        assert!(!shared_seed.is_seeded());
+        let suppress_initial = !shared_seed.is_seeded();
+        let initial_a = Arc::new(
+            GlobalRerankCoordinator::new_filtered_with_cutoff(1, 2, Some(Arc::clone(&shared_seed)))
+                .with_suppress_local_pruning(suppress_initial),
+        );
+        initial_a.set_slot_shard_id(0, &make_id("init-a"));
+        let sel_a = with_global_rerank_shard(initial_a.clone(), 0, async {
+            initial_a
+                .submit_and_wait(
+                    0,
+                    s3v_index::Encoding::RaBitQ,
+                    proven(vec![(0.05, 1, 0), (0.10, 2, 1), (0.30, 3, 2), (0.40, 4, 3)]),
+                )
+                .await
+        })
+        .await
+        .expect("initial shard A selection present");
+        assert_eq!(sel_a.keep.len(), 4);
+        assert!(!sel_a.pruned_by_cutoff);
+        assert!(
+            shared_seed.is_seeded(),
+            "first width-1 coordinator must seed shared_seed for follow-up probes"
+        );
+        // Second width-1 coordinator from the SAME initial 2-target probe keeps suppress_initial=true.
+        let initial_b = Arc::new(
+            GlobalRerankCoordinator::new_filtered_with_cutoff(1, 2, Some(Arc::clone(&shared_seed)))
+                .with_suppress_local_pruning(suppress_initial),
+        );
+        initial_b.set_slot_shard_id(0, &make_id("init-b"));
+        let sel_b = with_global_rerank_shard(initial_b.clone(), 0, async {
+            initial_b
+                .submit_and_wait(0, s3v_index::Encoding::RaBitQ, proven(vec![(0.25, 88, 0)]))
+                .await
+        })
+        .await
+        .expect("initial shard B selection present");
+        assert_eq!(
+            sel_b.keep,
+            vec![0],
+            "second width-1 coordinator of same initial probe must not prune against shard A"
+        );
+        assert!(!sel_b.pruned_by_cutoff);
+
+        // Follow-up probe created after shared_seed is seeded captures suppress=false and prunes.
+        let suppress_next = !shared_seed.is_seeded();
+        assert!(!suppress_next);
+        let followup_coord = Arc::new(
+            GlobalRerankCoordinator::new_filtered_with_cutoff(1, 2, Some(Arc::clone(&shared_seed)))
+                .with_suppress_local_pruning(suppress_next),
+        );
+        followup_coord.set_slot_shard_id(0, &make_id("next-s0"));
+        let next_sel = with_global_rerank_shard(followup_coord.clone(), 0, async {
+            followup_coord
+                .submit_and_wait(0, s3v_index::Encoding::RaBitQ, proven(vec![(0.25, 99, 0)]))
+                .await
+        })
+        .await;
+        assert_eq!(
+            sorted_opt(next_sel),
+            Some(Vec::new()),
+            "follow-up coordinator must prune against cutoff seeded by initial probe"
+        );
     }
 
     #[tokio::test]
