@@ -155,6 +155,7 @@ struct GlobalRerankInner {
     quorum_deadline_triggered: bool,
     quorum_watermark: Option<QuorumWatermark>,
     finalized_watermark: Option<QuorumWatermark>,
+    finalized_best: Vec<CutoffBestEntry>,
     skip_pruning: bool,
     selection: Option<Vec<GlobalRerankSelection>>,
 }
@@ -197,6 +198,38 @@ struct CutoffBestEntry {
     sequence: u64,
     shard_tag: u64,
     entry_id: u64,
+}
+
+fn cmp_cutoff_best(a: &CutoffBestEntry, b: &CutoffBestEntry) -> std::cmp::Ordering {
+    a.distance
+        .total_cmp(&b.distance)
+        .then_with(|| a.sequence.cmp(&b.sequence))
+        .then_with(|| a.entry_id.cmp(&b.entry_id))
+}
+
+fn merge_cutoff_best_entries(
+    best: &mut Vec<CutoffBestEntry>,
+    entries: impl IntoIterator<Item = CutoffBestEntry>,
+    budget: usize,
+) {
+    if budget == 0 {
+        best.clear();
+        return;
+    }
+    for entry in entries {
+        if let Some(existing) = best.iter_mut().find(|existing| {
+            existing.entry_id == entry.entry_id
+                || (entry.shard_tag != 0
+                    && existing.shard_tag == entry.shard_tag
+                    && existing.sequence == entry.sequence)
+        }) {
+            existing.distance = existing.distance.min(entry.distance);
+        } else {
+            best.push(entry);
+        }
+    }
+    best.sort_unstable_by(cmp_cutoff_best);
+    best.truncate(budget);
 }
 
 #[derive(Clone)]
@@ -317,24 +350,7 @@ impl GlobalApproxCutoff {
         entries: impl IntoIterator<Item = CutoffBestEntry>,
         budget: usize,
     ) {
-        for entry in entries {
-            let duplicate = inner.best.iter().any(|existing| {
-                existing.entry_id == entry.entry_id
-                    || (entry.shard_tag != 0
-                        && existing.shard_tag == entry.shard_tag
-                        && existing.sequence == entry.sequence)
-            });
-            if !duplicate {
-                inner.best.push(entry);
-            }
-        }
-        inner.best.sort_unstable_by(|a, b| {
-            a.distance
-                .total_cmp(&b.distance)
-                .then_with(|| a.sequence.cmp(&b.sequence))
-                .then_with(|| a.entry_id.cmp(&b.entry_id))
-        });
-        inner.best.truncate(budget);
+        merge_cutoff_best_entries(&mut inner.best, entries, budget);
     }
 
     /// Test-only snapshot of `(distance, sequence, shard_tag)` entries in `GlobalApproxCutoff`.
@@ -451,6 +467,7 @@ impl GlobalRerankCoordinator {
                 quorum_deadline_triggered: false,
                 quorum_watermark: None,
                 finalized_watermark: None,
+                finalized_best: Vec::new(),
                 skip_pruning: (expected_shards <= 1 && !has_cutoff) || global_budget == 0,
                 selection: None,
             }),
@@ -638,6 +655,21 @@ impl GlobalRerankCoordinator {
                 );
         }
         drop(cutoff_guard);
+        if expected_encoding.is_some() && !inner.skip_pruning && global_budget > 0 {
+            inner.finalized_best = proven
+                .iter()
+                .take(global_budget)
+                .map(|cand| CutoffBestEntry {
+                    distance: cand.distance,
+                    sequence: cand.sequence,
+                    shard_tag: cand.shard_tag,
+                    entry_id: cand.entry_id.unwrap_or_else(next_cutoff_entry_id),
+                })
+                .collect();
+            inner.finalized_best.sort_unstable_by(cmp_cutoff_best);
+        } else {
+            inner.finalized_best.clear();
+        }
         let mut selection = vec![GlobalRerankSelection::default(); inner.slots.len()];
         if preserve_cutoff_ties {
             for (slot, state) in inner.slots.iter().enumerate() {
@@ -696,6 +728,88 @@ impl GlobalRerankCoordinator {
             return None;
         }
         inner.quorum_watermark.or(inner.finalized_watermark)
+    }
+
+    fn merge_late_proven_locked(
+        inner: &mut GlobalRerankInner,
+        cutoff: Option<&GlobalApproxCutoff>,
+        slot: usize,
+        encoding: s3v_index::Encoding,
+        global_budget: usize,
+        candidates: &[GlobalRerankCandidate],
+    ) -> Option<QuorumWatermark> {
+        if inner.skip_pruning {
+            return None;
+        }
+        let mut watermark = Self::finalized_watermark_locked(inner)?;
+        if encoding != watermark.encoding || global_budget == 0 {
+            return Some(watermark);
+        }
+        // Require stable shard provenance before merging late/repeat submissions so
+        // untagged callers cannot double-count a single candidate across repeat calls.
+        let shard_tag = inner.shard_tags.get(slot).copied().unwrap_or(0);
+        if shard_tag == 0 {
+            return Some(watermark);
+        }
+        let local_ceiling = (inner.finalized_best.len() == global_budget)
+            .then(|| inner.finalized_best.last().map(|entry| entry.distance))
+            .flatten();
+        let may_improve_local = candidates.iter().any(|c| {
+            c.proven_match
+                && c.distance.is_finite()
+                && local_ceiling.is_none_or(|limit| c.distance < limit)
+        });
+        if !may_improve_local {
+            return Some(watermark);
+        }
+        let new_entries: Vec<CutoffBestEntry> = candidates
+            .iter()
+            .filter(|c| {
+                c.proven_match
+                    && c.distance.is_finite()
+                    && local_ceiling.is_none_or(|limit| c.distance <= limit)
+            })
+            .map(|c| CutoffBestEntry {
+                distance: c.distance,
+                sequence: c.sequence,
+                shard_tag,
+                entry_id: next_cutoff_entry_id(),
+            })
+            .collect();
+        if new_entries.is_empty() {
+            return Some(watermark);
+        }
+        merge_cutoff_best_entries(
+            &mut inner.finalized_best,
+            new_entries.iter().copied(),
+            global_budget,
+        );
+        if inner.finalized_best.len() == global_budget
+            && let Some(new_cutoff) = inner.finalized_best.last().map(|entry| entry.distance)
+        {
+            watermark.cutoff_distance = Some(
+                watermark
+                    .cutoff_distance
+                    .map_or(new_cutoff, |old| old.min(new_cutoff)),
+            );
+        }
+        inner.finalized_watermark = Some(watermark);
+        if inner.quorum_watermark.is_some() {
+            inner.quorum_watermark = Some(watermark);
+        }
+        if let Some(shared) = cutoff {
+            let mut shared_inner = shared
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !shared_inner.mixed_encoding
+                && shared_inner.encoding.is_none_or(|enc| enc == encoding)
+            {
+                shared_inner.encoding = Some(encoding);
+                merge_cutoff_best_entries(&mut shared_inner.best, new_entries, shared.budget);
+            }
+        }
+        Some(watermark)
     }
 
     fn select_late_against_watermark(
@@ -960,30 +1074,40 @@ impl GlobalRerankCoordinator {
                 inner.pending_count = inner.pending_count.saturating_sub(1);
                 inner.left_count += 1;
                 GlobalSubmitOutcome::ReadyNone
-            } else if let Some(watermark) = inner.quorum_watermark {
+            } else if inner.quorum_watermark.is_some() {
                 let slot_state = inner.slots.get_mut(slot)?;
-                if !matches!(*slot_state, GlobalSlotState::Pending) {
-                    match Self::finalized_watermark_locked(&inner) {
-                        Some(watermark) => GlobalSubmitOutcome::SelectWatermark {
-                            watermark,
-                            candidates,
-                        },
-                        None => GlobalSubmitOutcome::ReadyNone,
-                    }
-                } else {
+                let is_pending = matches!(*slot_state, GlobalSlotState::Pending);
+                if is_pending {
                     *slot_state = GlobalSlotState::Left;
                     inner.proven_counts[slot] = proven_count;
                     inner.pending_count = inner.pending_count.saturating_sub(1);
                     inner.left_count += 1;
-                    GlobalSubmitOutcome::SelectWatermark {
+                }
+                match Self::merge_late_proven_locked(
+                    &mut inner,
+                    self.cutoff.as_deref(),
+                    slot,
+                    encoding,
+                    self.global_budget,
+                    &candidates,
+                ) {
+                    Some(watermark) => GlobalSubmitOutcome::SelectWatermark {
                         watermark,
                         candidates,
-                    }
+                    },
+                    None => GlobalSubmitOutcome::ReadyNone,
                 }
             } else {
                 let slot_state = inner.slots.get_mut(slot)?;
                 if !matches!(*slot_state, GlobalSlotState::Pending) {
-                    match Self::finalized_watermark_locked(&inner) {
+                    match Self::merge_late_proven_locked(
+                        &mut inner,
+                        self.cutoff.as_deref(),
+                        slot,
+                        encoding,
+                        self.global_budget,
+                        &candidates,
+                    ) {
                         Some(watermark) => GlobalSubmitOutcome::SelectWatermark {
                             watermark,
                             candidates,
@@ -7578,6 +7702,8 @@ mod global_rerank_tests {
                 quorum_grace: Duration::from_secs(5),
                 skip_pruning: false,
                 repeat_encoding: s3v_index::Encoding::ExRaBitQ4,
+                // Default untagged constructors skip late tightening so untagged repeats
+                // evaluate cleanly against the finalized 0.40 watermark.
                 expected_keep: Some(vec![0, 1]),
                 expected_pruned: true,
             },
@@ -7681,6 +7807,325 @@ mod global_rerank_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn global_rerank_late_and_repeat_monotonic_watermark_tightening_table() {
+        let cand =
+            |distance: f64, sequence: u64, local_idx: usize, proven: bool| GlobalRerankCandidate {
+                distance,
+                sequence,
+                local_idx,
+                proven_match: proven,
+            };
+
+        // 1. Initial finalize with < global_budget proven candidates (cutoff = None):
+        //    repeat-slot proven candidates establish and tighten the cutoff and update GlobalApproxCutoff.
+        {
+            let shared = Arc::new(GlobalApproxCutoff::new(2));
+            let coord = Arc::new(GlobalRerankCoordinator::with_quorum_grace_cutoff_and_ties(
+                2,
+                2,
+                Duration::from_secs(5),
+                Some(Arc::clone(&shared)),
+                true,
+            ));
+            {
+                let mut inner = coord.inner.lock().unwrap();
+                inner.shard_tags[0] = 101;
+                inner.shard_tags[1] = 102;
+            }
+            let _ = tokio::join!(
+                coord.submit_and_wait(
+                    0,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    vec![cand(0.50, 1, 0, true)],
+                ),
+                coord.submit_and_wait(
+                    1,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    vec![cand(0.80, 2, 0, false)],
+                ),
+            );
+            assert_eq!(
+                coord
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .finalized_watermark
+                    .unwrap()
+                    .cutoff_distance,
+                None
+            );
+            let sel1 = coord
+                .submit_and_wait(
+                    0,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    vec![
+                        cand(0.20, 10, 0, true),
+                        cand(0.30, 11, 1, true),
+                        cand(0.45, 12, 2, false),
+                        cand(0.90, 13, 3, true),
+                    ],
+                )
+                .await
+                .expect("repeat selection");
+            assert_eq!(sel1.keep, vec![0, 1]);
+            assert!(sel1.pruned_by_cutoff);
+            assert_eq!(
+                coord
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .finalized_watermark
+                    .unwrap()
+                    .cutoff_distance,
+                Some(0.30)
+            );
+            let shared_entries = shared.snapshot_entries_for_test();
+            assert_eq!(shared_entries.len(), 2);
+            assert_eq!(shared_entries[0].0, 0.20);
+            assert_eq!(shared_entries[1].0, 0.30);
+
+            let sel2 = coord
+                .submit_and_wait(
+                    1,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    vec![cand(0.25, 20, 0, true), cand(0.31, 21, 1, false)],
+                )
+                .await
+                .expect("subsequent repeat selection");
+            assert_eq!(sel2.keep, vec![0]);
+            assert!(sel2.pruned_by_cutoff);
+            assert_eq!(
+                coord
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .finalized_watermark
+                    .unwrap()
+                    .cutoff_distance,
+                Some(0.25)
+            );
+        }
+
+        // 2. Late-quorum submission tightens Some(0.80) down to Some(0.20) for subsequent late/repeat submissions.
+        {
+            let shared = Arc::new(GlobalApproxCutoff::new(2));
+            let coord = Arc::new(GlobalRerankCoordinator::with_quorum_grace_cutoff_and_ties(
+                4,
+                2,
+                Duration::from_millis(5),
+                Some(Arc::clone(&shared)),
+                true,
+            ));
+            {
+                let mut inner = coord.inner.lock().unwrap();
+                inner.shard_tags[0] = 301;
+                inner.shard_tags[1] = 302;
+                inner.shard_tags[2] = 303;
+                inner.shard_tags[3] = 304;
+            }
+            // effective_quorum(4, 0) == 3; slots 0,1,2 finalize at cutoff Some(0.80).
+            let _ = tokio::join!(
+                coord.submit_and_wait(
+                    0,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    vec![cand(0.70, 1, 0, true)],
+                ),
+                coord.submit_and_wait(
+                    1,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    vec![cand(0.80, 2, 0, true)],
+                ),
+                coord.submit_and_wait(
+                    2,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    vec![cand(0.90, 3, 0, true)],
+                ),
+            );
+            assert!(coord.quorum_deadline_triggered());
+            assert_eq!(
+                coord
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .quorum_watermark
+                    .unwrap()
+                    .cutoff_distance,
+                Some(0.80)
+            );
+            let late = coord
+                .submit_and_wait(
+                    3,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    vec![
+                        cand(0.10, 4, 0, true),
+                        cand(0.20, 5, 1, true),
+                        cand(0.50, 6, 2, false),
+                    ],
+                )
+                .await
+                .expect("late quorum selection");
+            assert_eq!(late.keep, vec![0, 1]);
+            assert!(late.pruned_by_cutoff);
+            assert_eq!(
+                coord
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .quorum_watermark
+                    .unwrap()
+                    .cutoff_distance,
+                Some(0.20)
+            );
+            let repeat = coord
+                .submit_and_wait(
+                    0,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    vec![cand(0.20, 7, 0, false), cand(0.21, 8, 1, false)],
+                )
+                .await
+                .expect("repeat after late quorum tightening");
+            assert_eq!(repeat.keep, vec![0]);
+            assert!(repeat.pruned_by_cutoff);
+        }
+
+        // 3. Duplicate (shard_tag, sequence) repeat submissions do not inflate finalized_best or tighten cutoff.
+        {
+            let coord = Arc::new(GlobalRerankCoordinator::new_filtered_with_cutoff(
+                2, 2, None,
+            ));
+            {
+                let mut inner = coord.inner.lock().unwrap();
+                inner.shard_tags[0] = 201;
+                inner.shard_tags[1] = 202;
+            }
+            let _ = tokio::join!(
+                coord.submit_and_wait(
+                    0,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    vec![cand(0.40, 55, 0, true)],
+                ),
+                coord.submit_and_wait(
+                    1,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    vec![cand(0.90, 66, 0, false)],
+                ),
+            );
+            let dup = coord
+                .submit_and_wait(
+                    0,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    vec![cand(0.40, 55, 0, true), cand(0.80, 56, 1, false)],
+                )
+                .await
+                .expect("duplicate repeat");
+            assert_eq!(dup.keep, vec![0, 1]);
+            assert!(!dup.pruned_by_cutoff);
+            let inner = coord.inner.lock().unwrap();
+            assert_eq!(inner.finalized_best.len(), 1);
+            assert_eq!(inner.finalized_watermark.unwrap().cutoff_distance, None);
+        }
+
+        // 4. Unproven candidates, NaN distances, and mismatched encodings never tighten watermark or shared cutoff.
+        {
+            let shared = Arc::new(GlobalApproxCutoff::new(2));
+            let coord = Arc::new(GlobalRerankCoordinator::with_quorum_grace_cutoff_and_ties(
+                2,
+                2,
+                Duration::from_secs(5),
+                Some(Arc::clone(&shared)),
+                true,
+            ));
+            {
+                let mut inner = coord.inner.lock().unwrap();
+                inner.shard_tags[0] = 401;
+                inner.shard_tags[1] = 402;
+            }
+            let _ = tokio::join!(
+                coord.submit_and_wait(
+                    0,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    vec![cand(0.50, 1, 0, true)],
+                ),
+                coord.submit_and_wait(
+                    1,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    vec![cand(0.80, 2, 0, true)],
+                ),
+            );
+            let _ = coord
+                .submit_and_wait(
+                    0,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    vec![cand(0.01, 3, 0, false), cand(f64::NAN, 4, 1, true)],
+                )
+                .await;
+            let mismatch = coord
+                .submit_and_wait(0, s3v_index::Encoding::Int8, vec![cand(0.01, 5, 0, true)])
+                .await;
+            assert!(mismatch.is_none());
+            assert_eq!(
+                coord
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .finalized_watermark
+                    .unwrap()
+                    .cutoff_distance,
+                Some(0.80)
+            );
+            let shared_entries = shared.snapshot_entries_for_test();
+            assert_eq!(shared_entries.len(), 2);
+            assert_eq!(shared_entries[0].0, 0.50);
+            assert_eq!(shared_entries[1].0, 0.80);
+        }
+
+        // 5. Untagged (shard_tag == 0) repeat submissions never double-count or tighten cutoff
+        //    in either tie-preservation mode.
+        for preserve_ties in [true, false] {
+            let coord = Arc::new(GlobalRerankCoordinator::with_quorum_grace_cutoff_and_ties(
+                2,
+                2,
+                Duration::from_secs(5),
+                None,
+                preserve_ties,
+            ));
+            let _ = tokio::join!(
+                coord.submit_and_wait(
+                    0,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    vec![cand(0.10, 1, 0, true)],
+                ),
+                coord.submit_and_wait(
+                    1,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    vec![cand(0.90, 9, 0, false)],
+                ),
+            );
+            let repeat = coord
+                .submit_and_wait(
+                    0,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    vec![cand(0.10, 1, 0, true), cand(0.20, 2, 1, true)],
+                )
+                .await
+                .expect("untagged repeat selection");
+            assert_eq!(repeat.keep, vec![0, 1], "preserve_ties={preserve_ties}");
+            assert!(!repeat.pruned_by_cutoff, "preserve_ties={preserve_ties}");
+            assert_eq!(
+                coord
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .finalized_watermark
+                    .unwrap()
+                    .cutoff_distance,
+                None,
+                "preserve_ties={preserve_ties}"
+            );
         }
     }
 

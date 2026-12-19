@@ -266,7 +266,45 @@ impl Cluster {
                         })
                 }
             },
-            Filter::Eq { .. } | Filter::Ne { .. } | Filter::In { .. } | Filter::Nin { .. } => false,
+            Filter::In { field, values } => all_rows_numeric_hint(hints, field).is_some_and(|h| {
+                h.min_number
+                    .as_ref()
+                    .zip(h.max_number.as_ref())
+                    .is_some_and(|(min, max)| {
+                        compare_numbers(min, max) == Some(Ordering::Equal)
+                            && values.iter().any(|v| {
+                                v.as_number().is_some_and(|n| {
+                                    compare_numbers(min, n) == Some(Ordering::Equal)
+                                })
+                            })
+                    })
+            }),
+            Filter::Nin { field, values } => {
+                if values.is_empty() {
+                    return true;
+                }
+                match hints.fields.get(field) {
+                    None => !hints.fields_truncated,
+                    Some(h) => {
+                        if h.numeric_count == 0 && values.iter().all(serde_json::Value::is_number) {
+                            true
+                        } else if all_rows_numeric_hint(hints, field).is_some() {
+                            values.iter().all(|v| {
+                                v.as_number().is_none_or(|n| {
+                                    h.max_number.as_ref().is_some_and(|max| {
+                                        compare_numbers(max, n) == Some(Ordering::Less)
+                                    }) || h.min_number.as_ref().is_some_and(|min| {
+                                        compare_numbers(min, n) == Some(Ordering::Greater)
+                                    })
+                                })
+                            })
+                        } else {
+                            false
+                        }
+                    }
+                }
+            }
+            Filter::Eq { .. } | Filter::Ne { .. } => false,
         }
     }
 
@@ -1391,18 +1429,186 @@ mod tests {
                 false,
             ),
             (
-                "in is conservative",
+                "in constant int matches exact value",
                 Filter::In {
                     field: "const_i".into(),
+                    values: vec![json!(1)],
+                },
+                true,
+            ),
+            (
+                "in constant int matches float 1.0 equivalence",
+                Filter::In {
+                    field: "const_i".into(),
+                    values: vec![json!(2), json!(1.0)],
+                },
+                true,
+            ),
+            (
+                "in misses when min != max",
+                Filter::In {
+                    field: "score".into(),
+                    values: vec![json!(10), json!(20)],
+                },
+                false,
+            ),
+            (
+                "in misses on partial field",
+                Filter::In {
+                    field: "partial".into(),
+                    values: vec![json!(100)],
+                },
+                false,
+            ),
+            (
+                "in misses on mixed field",
+                Filter::In {
+                    field: "mixed".into(),
+                    values: vec![json!(5)],
+                },
+                false,
+            ),
+            (
+                "in preserves 64-bit precision (2^53+1 != 2^53.0)",
+                Filter::In {
+                    field: "big".into(),
+                    values: vec![json!(9_007_199_254_740_992.0)],
+                },
+                false,
+            ),
+            (
+                "in matches exact 64-bit int",
+                Filter::In {
+                    field: "big".into(),
+                    values: vec![json!(9_007_199_254_740_993_u64)],
+                },
+                true,
+            ),
+            (
+                "in misses on string-only field",
+                Filter::In {
+                    field: "str_only".into(),
+                    values: vec![json!("a")],
+                },
+                false,
+            ),
+            (
+                "in misses on absent field",
+                Filter::In {
+                    field: "absent".into(),
                     values: vec![json!(1)],
                 },
                 false,
             ),
             (
-                "nin is conservative",
+                "in empty values always false",
+                Filter::In {
+                    field: "const_i".into(),
+                    values: vec![],
+                },
+                false,
+            ),
+            (
+                "nin empty values always true",
+                Filter::Nin {
+                    field: "const_i".into(),
+                    values: vec![],
+                },
+                true,
+            ),
+            (
+                "nin on absent non-truncated field",
+                Filter::Nin {
+                    field: "absent".into(),
+                    values: vec![json!(1), json!("x")],
+                },
+                true,
+            ),
+            (
+                "nin on string-only field with numeric values",
+                Filter::Nin {
+                    field: "str_only".into(),
+                    values: vec![json!(1), json!(2.5)],
+                },
+                true,
+            ),
+            (
+                "nin on partial string field with numeric values",
+                Filter::Nin {
+                    field: "partial_str".into(),
+                    values: vec![json!(1)],
+                },
+                true,
+            ),
+            (
+                "nin on string-only field with string value returns false",
+                Filter::Nin {
+                    field: "str_only".into(),
+                    values: vec![json!("a")],
+                },
+                false,
+            ),
+            (
+                "nin on full numeric field with out-of-range numbers and string",
+                Filter::Nin {
+                    field: "score".into(),
+                    values: vec![json!(9), json!(21), json!("x")],
+                },
+                true,
+            ),
+            (
+                "nin on constant numeric field outside value",
                 Filter::Nin {
                     field: "const_i".into(),
                     values: vec![json!(99)],
+                },
+                true,
+            ),
+            (
+                "nin on full numeric field with in-range value returns false",
+                Filter::Nin {
+                    field: "score".into(),
+                    values: vec![json!(15)],
+                },
+                false,
+            ),
+            (
+                "nin on constant numeric field with float 1.0 returns false",
+                Filter::Nin {
+                    field: "const_i".into(),
+                    values: vec![json!(1.0)],
+                },
+                false,
+            ),
+            (
+                "nin preserves 64-bit precision (2^53.0 != 2^53+1)",
+                Filter::Nin {
+                    field: "big".into(),
+                    values: vec![json!(9_007_199_254_740_992.0)],
+                },
+                true,
+            ),
+            (
+                "nin misses exact 64-bit int match",
+                Filter::Nin {
+                    field: "big".into(),
+                    values: vec![json!(9_007_199_254_740_993_u64)],
+                },
+                false,
+            ),
+            (
+                "nin on partial numeric field returns false even out of range",
+                Filter::Nin {
+                    field: "partial".into(),
+                    values: vec![json!(999)],
+                },
+                false,
+            ),
+            (
+                "nin on mixed field returns false even out of range",
+                Filter::Nin {
+                    field: "mixed".into(),
+                    values: vec![json!(999)],
                 },
                 false,
             ),
@@ -1729,7 +1935,28 @@ mod tests {
                 field: "score".into(),
                 value: num(10),
             },
+            Filter::In {
+                field: "score".into(),
+                values: vec![json!(10)],
+            },
+            Filter::Nin {
+                field: "score".into(),
+                values: vec![json!(99)],
+            },
         ];
+        // Truncated hints cannot prove absence for Nin either.
+        let truncated_hints = ClusterFilterHints {
+            row_count: 1,
+            fields: BTreeMap::new(),
+            fields_truncated: true,
+        };
+        assert!(
+            !make_cluster(Some(truncated_hints)).definitely_matches_all(&Filter::Nin {
+                field: "absent".into(),
+                values: vec![json!(1)],
+            })
+        );
+
         for (cluster_name, cluster) in &degenerate_clusters {
             for filter in &degenerate_filters {
                 assert!(

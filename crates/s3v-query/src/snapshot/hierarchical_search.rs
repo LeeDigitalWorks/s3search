@@ -285,38 +285,14 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
         };
         let override_rerank = COMPACT_RERANK_OVERRIDE.try_with(|v| *v).ok();
         let base_rerank = override_rerank.or(compact_rerank);
+        let default_budget = base_rerank
+            .unwrap_or(default_rerank)
+            .min(max_candidates)
+            .max(request.top_k);
         let rerank_limit = if let Some(filter) = request.filter {
-            let probe_indices = top_probe_cluster_indices(
-                &initial_selection.clusters,
-                initial_selection.distances.as_deref(),
+            Some(initial_selection_rerank_limit(
+                &initial_selection,
                 coordinates,
-                request.probes,
-            );
-            let probe_clusters: Vec<&Cluster> = probe_indices
-                .iter()
-                .map(|&idx| initial_selection.clusters[idx])
-                .collect();
-            let probe_cardinalities: Vec<Option<s3v_format::FilterCardinality>> = probe_indices
-                .iter()
-                .map(|&idx| initial_selection.cardinalities.get(idx).copied().flatten())
-                .collect();
-            let all_initial_proven = !initial_selection.clusters.is_empty()
-                && initial_selection
-                    .clusters
-                    .iter()
-                    .enumerate()
-                    .all(|(idx, cluster)| {
-                        cluster.definitely_matches_all(filter)
-                            || initial_selection
-                                .cardinalities
-                                .get(idx)
-                                .copied()
-                                .flatten()
-                                .is_some_and(|card| card.total_rows > 0 && card.is_all_proven())
-                    });
-            Some(selectivity_aware_rerank_limit_with_cardinalities(
-                &probe_clusters,
-                &probe_cardinalities,
                 filter,
                 request.probes,
                 request.top_k,
@@ -324,7 +300,6 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
                 base_rerank,
                 override_rerank.is_some(),
                 max_candidates,
-                all_initial_proven,
             ))
         } else {
             base_rerank
@@ -446,7 +421,13 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
                         probes: request.probes.max(request.top_k),
                         ..request
                     };
-                    let extra_outcome =
+                    let extra_rerank = match request.filter {
+                        Some(filter) if selection_proven_and_exact(&extra_selection, filter).1 => {
+                            Some(default_budget)
+                        }
+                        _ => expanded_rerank,
+                    };
+                    let mut extra_outcome =
                         compact_search::search_compact_pages_deferred_with_truncation(
                             blobs,
                             cache,
@@ -461,15 +442,46 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
                             extra_selection.distances.as_deref().unwrap_or(&[]),
                             &extra_selection.posting_filters,
                             extra_request,
-                            expanded_rerank,
+                            extra_rerank,
                             empty_overlay.clone(),
                             timing.as_deref_mut(),
                         )
                         .await?;
                     merge_search_output(&mut best_output, extra_outcome.output, request.top_k);
-                    cumulative_proven =
-                        cumulative_proven.saturating_add(extra_outcome.proven_before_prune);
-                    any_globally_pruned |= extra_outcome.globally_pruned;
+                    let mut batch_proven = extra_outcome.proven_before_prune;
+                    let mut batch_globally_pruned = extra_outcome.globally_pruned;
+                    if extra_rerank == Some(default_budget)
+                        && !batch_globally_pruned
+                        && extra_outcome.truncated
+                        && best_output.len() < request.top_k
+                        && expanded_rerank != extra_rerank
+                    {
+                        extra_outcome =
+                            compact_search::search_compact_pages_deferred_with_truncation(
+                                blobs,
+                                cache,
+                                cpu.clone(),
+                                workspace,
+                                key,
+                                directory,
+                                encoding,
+                                &extra_selection.clusters,
+                                &extra_selection.rotations,
+                                &extra_selection.centers,
+                                extra_selection.distances.as_deref().unwrap_or(&[]),
+                                &extra_selection.posting_filters,
+                                extra_request,
+                                expanded_rerank,
+                                empty_overlay.clone(),
+                                timing.as_deref_mut(),
+                            )
+                            .await?;
+                        merge_search_output(&mut best_output, extra_outcome.output, request.top_k);
+                        batch_proven = batch_proven.max(extra_outcome.proven_before_prune);
+                        batch_globally_pruned |= extra_outcome.globally_pruned;
+                    }
+                    cumulative_proven = cumulative_proven.saturating_add(batch_proven);
+                    any_globally_pruned |= batch_globally_pruned;
                     if any_globally_pruned && cumulative_proven >= request.top_k {
                         break;
                     }
@@ -634,6 +646,96 @@ fn top_probe_clusters<'a>(
         .collect()
 }
 
+#[inline]
+fn cluster_all_proven(
+    cluster: &Cluster,
+    cardinality: Option<s3v_format::FilterCardinality>,
+    filter: &s3v_filter::Filter,
+) -> bool {
+    cluster.definitely_matches_all(filter)
+        || cardinality.is_some_and(|card| card.total_rows > 0 && card.is_all_proven())
+}
+
+#[inline]
+fn cluster_exact_or_proven(
+    cluster: &Cluster,
+    cardinality: Option<s3v_format::FilterCardinality>,
+    filter: &s3v_filter::Filter,
+) -> bool {
+    cardinality.is_some_and(|card| card.is_exact()) || cluster.definitely_matches_all(filter)
+}
+
+/// Returns `(all_proven, proven_or_exact)` across the entire cluster selection.
+fn selection_proven_and_exact(
+    selection: &EligibleClusterSelection<'_>,
+    filter: &s3v_filter::Filter,
+) -> (bool, bool) {
+    if selection.clusters.is_empty() {
+        return (false, false);
+    }
+    let all_proven = selection.clusters.iter().enumerate().all(|(idx, cluster)| {
+        cluster_all_proven(
+            cluster,
+            selection.cardinalities.get(idx).copied().flatten(),
+            filter,
+        )
+    });
+    if all_proven {
+        return (true, true);
+    }
+    let has_any_selection_cardinality = selection.cardinalities.iter().any(Option::is_some);
+    let all_selection_exact = has_any_selection_cardinality
+        && selection.clusters.iter().enumerate().all(|(idx, cluster)| {
+            cluster_exact_or_proven(
+                cluster,
+                selection.cardinalities.get(idx).copied().flatten(),
+                filter,
+            )
+        });
+    (false, all_selection_exact)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn initial_selection_rerank_limit(
+    selection: &EligibleClusterSelection<'_>,
+    coordinates: &[f64],
+    filter: &s3v_filter::Filter,
+    probes: usize,
+    top_k: usize,
+    default_rerank: usize,
+    base_rerank: Option<usize>,
+    sharded_override: bool,
+    max_candidates: usize,
+) -> usize {
+    let probe_indices = top_probe_cluster_indices(
+        &selection.clusters,
+        selection.distances.as_deref(),
+        coordinates,
+        probes,
+    );
+    let probe_clusters: Vec<&Cluster> = probe_indices
+        .iter()
+        .map(|&idx| selection.clusters[idx])
+        .collect();
+    let probe_cardinalities: Vec<Option<s3v_format::FilterCardinality>> = probe_indices
+        .iter()
+        .map(|&idx| selection.cardinalities.get(idx).copied().flatten())
+        .collect();
+    let (all_proven, _) = selection_proven_and_exact(selection, filter);
+    selectivity_aware_rerank_limit_with_cardinalities(
+        &probe_clusters,
+        &probe_cardinalities,
+        filter,
+        probes,
+        top_k,
+        default_rerank,
+        base_rerank,
+        sharded_override,
+        max_candidates,
+        all_proven,
+    )
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn selectivity_aware_rerank_limit(
@@ -683,12 +785,7 @@ fn selectivity_aware_rerank_limit_with_cardinalities(
     if all_initial_clusters_proven
         && !probed_clusters.is_empty()
         && probed_clusters.iter().enumerate().all(|(idx, cluster)| {
-            cluster.definitely_matches_all(filter)
-                || cardinalities
-                    .get(idx)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|card| card.total_rows > 0 && card.is_all_proven())
+            cluster_all_proven(cluster, cardinalities.get(idx).copied().flatten(), filter)
         })
     {
         return default_budget;
@@ -698,12 +795,7 @@ fn selectivity_aware_rerank_limit_with_cardinalities(
     let all_probed_exact = has_any_persistent_cardinality
         && !probed_clusters.is_empty()
         && probed_clusters.iter().enumerate().all(|(idx, cluster)| {
-            cardinalities
-                .get(idx)
-                .copied()
-                .flatten()
-                .is_some_and(|card| card.is_exact())
-                || cluster.definitely_matches_all(filter)
+            cluster_exact_or_proven(cluster, cardinalities.get(idx).copied().flatten(), filter)
         });
     if all_probed_exact {
         return default_budget;
@@ -4031,6 +4123,7 @@ mod persistent_posting_filter_hierarchical_tests {
         rerank_pages: BTreeMap<String, Vec<VersionedDocument>>,
         posting_filter_loads: Arc<AtomicUsize>,
         candidate_reads: Arc<AtomicUsize>,
+        has_delta_overlay: bool,
     }
 
     #[async_trait::async_trait]
@@ -4057,7 +4150,7 @@ mod persistent_posting_filter_hierarchical_tests {
             self.l0_centers.len()
         }
         fn has_delta_overlay(&self) -> bool {
-            false
+            self.has_delta_overlay
         }
         async fn load_hierarchical_l1_partition(
             &self,
@@ -4496,6 +4589,7 @@ mod persistent_posting_filter_hierarchical_tests {
             rerank_pages,
             posting_filter_loads: Arc::clone(&pf_loads),
             candidate_reads: Arc::clone(&candidate_reads),
+            has_delta_overlay: false,
         });
 
         let cache = SnapshotCache::new(
@@ -4641,6 +4735,655 @@ mod persistent_posting_filter_hierarchical_tests {
                 .map(|h| h.key.as_str())
                 .collect::<Vec<_>>(),
             expected.iter().map(|h| h.key.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn extra_l0_rerank_sizing_table() {
+        struct Case {
+            name: &'static str,
+            proven_numeric: bool,
+            attach_exact_pf: bool,
+            bury_hits_beyond_default: bool,
+            expected_hits: Vec<&'static str>,
+            expected_max_reranked: usize,
+            expected_min_reranked: usize,
+        }
+
+        let cases = [
+            Case {
+                name: "proven_extra_l0_uses_default_budget",
+                proven_numeric: true,
+                attach_exact_pf: false,
+                bury_hits_beyond_default: false,
+                expected_hits: vec!["c1-00", "c1-01"],
+                expected_max_reranked: 16,
+                expected_min_reranked: 2,
+            },
+            Case {
+                name: "exact_posting_filter_extra_l0_uses_default_budget",
+                proven_numeric: false,
+                attach_exact_pf: true,
+                bury_hits_beyond_default: false,
+                expected_hits: vec!["c1-00", "c1-01"],
+                expected_max_reranked: 16,
+                expected_min_reranked: 2,
+            },
+            Case {
+                name: "unproven_partial_extra_l0_uses_expanded_rerank",
+                proven_numeric: false,
+                attach_exact_pf: false,
+                bury_hits_beyond_default: true,
+                expected_hits: vec!["c1-62", "c1-63"],
+                expected_max_reranked: 64,
+                expected_min_reranked: 64,
+            },
+        ];
+
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let manifest = ManifestRef {
+            format_version: 1,
+            generation: 1,
+            indexed_through: 256,
+            object: ObjectRef {
+                key: "hier-extra-rerank-manifest".into(),
+                sha256: "f".repeat(64),
+                bytes: 64,
+            },
+        };
+        let snapshot = Snapshot {
+            wal_floor: 256,
+            schema: schema.clone(),
+            manifest: Some(manifest.clone()),
+            wal: Vec::new(),
+            cursor: 256,
+            slot_cut: None,
+        };
+        let wal_budget =
+            SharedWalBatchBudget::with_capacity(4 * 1024 * 1024, Arc::new(UnitObserver)).unwrap();
+        let ws = SharedCompactWorkspaceBudget::with_capacity(
+            super::super::DEFAULT_COMPACT_WORKSPACE_BYTES,
+            Arc::new(UnitObserver),
+        )
+        .unwrap();
+        let cpu = Arc::new(Semaphore::new(2));
+        let store = HierNoopStore;
+        let qvec = [0.0_f32, 0.0];
+
+        for case in cases {
+            let filter = if case.proven_numeric {
+                s3v_filter::Filter::NumericEq {
+                    field: "tag".into(),
+                    value: serde_json::Number::from(1),
+                }
+            } else {
+                s3v_filter::Filter::Eq {
+                    field: "tag".into(),
+                    value: serde_json::json!("hit"),
+                }
+            };
+            let p0_docs = vec![VersionedDocument {
+                sequence: 1,
+                document: Document {
+                    key: "c0-00".into(),
+                    vector: vec![0.01, 0.0],
+                    metadata: BTreeMap::from([(
+                        "tag".into(),
+                        if case.proven_numeric {
+                            serde_json::json!(999)
+                        } else {
+                            serde_json::json!("other")
+                        },
+                    )]),
+                    text: None,
+                },
+            }];
+            let p1_docs: Vec<VersionedDocument> = (0..64)
+                .map(|i| {
+                    let tag = if case.proven_numeric {
+                        serde_json::json!(1)
+                    } else if case.bury_hits_beyond_default {
+                        serde_json::json!(if i >= 62 { "hit" } else { "miss" })
+                    } else {
+                        serde_json::json!(if i < 48 { "hit" } else { "miss" })
+                    };
+                    VersionedDocument {
+                        sequence: 10 + i as u64,
+                        document: Document {
+                            key: format!("c1-{i:02}"),
+                            vector: vec![0.01 * (i + 1) as f32, 0.0],
+                            metadata: BTreeMap::from([("tag".into(), tag)]),
+                            text: None,
+                        },
+                    }
+                })
+                .collect();
+
+            let build_entry = |cand_key: &str,
+                               rerank_key: &str,
+                               center: Vec<f64>,
+                               docs: &[VersionedDocument]| {
+                let payload = compact_candidates::encode(
+                    Encoding::Int8,
+                    &center,
+                    2,
+                    docs.iter().map(|d| (0u32, d)),
+                )
+                .unwrap();
+                let owned = compact_candidates::decode_owned(&payload, Encoding::Int8, 2).unwrap();
+                let cluster = Cluster {
+                    center,
+                    pages: vec![ObjectRef {
+                        key: cand_key.to_owned(),
+                        bytes: payload.len() as u64,
+                        sha256: "a".repeat(64),
+                    }],
+                    encoding: Some(Encoding::Int8),
+                    rerank_pages: vec![ObjectRef {
+                        key: rerank_key.to_owned(),
+                        bytes: 64,
+                        sha256: "b".repeat(64),
+                    }],
+                    filter_terms: s3v_index::centroid_blocks::summarize(docs),
+                    filter_hints: Some(s3v_index::centroid_blocks::summarize_hints(docs)),
+                    colocated_rerank: false,
+                    columnar_rerank_meta: Vec::new(),
+                    posting_row_offsets: Vec::new(),
+                    rerank_range_descriptors: Vec::new(),
+                };
+                (
+                    cluster,
+                    Arc::new(HierOwnedBatch { page: owned }) as Arc<dyn ProtectedCandidateBatch>,
+                )
+            };
+
+            let (c0, b0) = build_entry("cand-c0", "rerank-c0", vec![0.0, 0.0], &p0_docs);
+            let (c1, b1) = build_entry("cand-c1", "rerank-c1", vec![1.0, 0.0], &p1_docs);
+
+            let mut posting_filters = BTreeMap::new();
+            let pf_ref = if case.attach_exact_pf {
+                let digest = [0x88u8; 32];
+                let encoded_pf = encode_posting_filter_index(
+                    1,
+                    100,
+                    digest,
+                    &[PostingFilterClusterInput {
+                        rows: &p1_docs,
+                        posting_row_offsets: &[0],
+                    }],
+                    PostingFilterEncodeOptions::default(),
+                )
+                .unwrap()
+                .unwrap();
+                let pf_index = Arc::new(
+                    decode_posting_filter_index(encoded_pf.clone(), 1, 100, digest).unwrap(),
+                );
+                posting_filters.insert(1usize, pf_index);
+                Some(PostingFilterRef {
+                    object: ObjectRef {
+                        key: "checkpoints/hier-extra/l1-filters/1".into(),
+                        bytes: encoded_pf.len() as u64,
+                        sha256: "d".repeat(64),
+                    },
+                    plaintext_bytes: encoded_pf.len() as u32,
+                    row_count: p1_docs.len() as u32,
+                    layout_sha256: digest,
+                })
+            } else {
+                None
+            };
+
+            let p0 = Arc::new(HierarchicalL1Partition::new(
+                0,
+                vec![c0],
+                Some(Encoding::Int8),
+                false,
+            ));
+            let p1 = Arc::new(
+                HierarchicalL1Partition::new(1, vec![c1], Some(Encoding::Int8), false)
+                    .with_posting_filters(pf_ref),
+            );
+            let view: ProtectedView = Arc::new(HierPostingFilterView {
+                l0_centers: vec![vec![0.0, 0.0], vec![1.0, 0.0]],
+                partitions: BTreeMap::from([(0, p0), (1, p1)]),
+                posting_filters,
+                batches: BTreeMap::from([("cand-c0".into(), b0), ("cand-c1".into(), b1)]),
+                rerank_pages: BTreeMap::from([
+                    ("rerank-c0".into(), p0_docs),
+                    ("rerank-c1".into(), p1_docs),
+                ]),
+                posting_filter_loads: Arc::new(AtomicUsize::new(0)),
+                candidate_reads: Arc::new(AtomicUsize::new(0)),
+                has_delta_overlay: false,
+            });
+            let id = IndexId {
+                tenant: "t".into(),
+                index: format!("idx-{}", case.name),
+            };
+            let key = CheckpointKey::new(id.clone(), schema.clone(), manifest.clone());
+            let cache = SnapshotCache::new(
+                8 * 1024 * 1024,
+                Arc::new(HierEmptyFactory),
+                Arc::new(UnitObserver),
+            );
+            cache.centroid_directories.remember(key, view, 1024);
+
+            let collector = Arc::new(crate::snapshot::QueryExplainCollector::new());
+            let (hits, _) = crate::snapshot::explain::scope(
+                Arc::clone(&collector),
+                with_hierarchical_l0_probes(1, async {
+                    search_hierarchical_snapshot(
+                        &store,
+                        &id,
+                        &snapshot,
+                        &cache,
+                        &wal_budget,
+                        Arc::clone(&cpu),
+                        &ws,
+                        Some(16),
+                        CentroidQuery {
+                            vector: &qvec,
+                            top_k: 2,
+                            probes: 1,
+                            filter: Some(&filter),
+                        },
+                        1,
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                    .expect("hierarchical search result")
+                }),
+            )
+            .await;
+            let reranked = collector.finish().observed.reranked_rows as usize;
+            assert_eq!(
+                hits.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(),
+                case.expected_hits,
+                "case '{}'",
+                case.name
+            );
+            assert!(
+                reranked >= case.expected_min_reranked && reranked <= case.expected_max_reranked,
+                "case '{}': expected reranked in {}..={}, got {}",
+                case.name,
+                case.expected_min_reranked,
+                case.expected_max_reranked,
+                reranked
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unfiltered_preserves_configured_and_override_rerank_limit() {
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let manifest = ManifestRef {
+            format_version: 1,
+            generation: 1,
+            indexed_through: 256,
+            object: ObjectRef {
+                key: "hier-unfilt-rerank-manifest".into(),
+                sha256: "1".repeat(64),
+                bytes: 64,
+            },
+        };
+        let snapshot = Snapshot {
+            wal_floor: 256,
+            schema: schema.clone(),
+            manifest: Some(manifest.clone()),
+            wal: Vec::new(),
+            cursor: 256,
+            slot_cut: None,
+        };
+        let docs: Vec<VersionedDocument> = (0..64)
+            .map(|i| VersionedDocument {
+                sequence: 10 + i as u64,
+                document: Document {
+                    key: format!("c0-{i:02}"),
+                    vector: vec![0.01 * (i + 1) as f32, 0.0],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            })
+            .collect();
+        let center = vec![0.0, 0.0];
+        let payload =
+            compact_candidates::encode(Encoding::Int8, &center, 2, docs.iter().map(|d| (0u32, d)))
+                .unwrap();
+        let owned = compact_candidates::decode_owned(&payload, Encoding::Int8, 2).unwrap();
+        let cluster = Cluster {
+            center: center.clone(),
+            pages: vec![ObjectRef {
+                key: "cand-c0".into(),
+                bytes: payload.len() as u64,
+                sha256: "2".repeat(64),
+            }],
+            encoding: Some(Encoding::Int8),
+            rerank_pages: vec![ObjectRef {
+                key: "rerank-c0".into(),
+                bytes: 64,
+                sha256: "3".repeat(64),
+            }],
+            filter_terms: None,
+            filter_hints: None,
+            colocated_rerank: false,
+            columnar_rerank_meta: Vec::new(),
+            posting_row_offsets: Vec::new(),
+            rerank_range_descriptors: Vec::new(),
+        };
+        let p0 = Arc::new(HierarchicalL1Partition::new(
+            0,
+            vec![cluster],
+            Some(Encoding::Int8),
+            false,
+        ));
+        let view: ProtectedView = Arc::new(HierPostingFilterView {
+            l0_centers: vec![center],
+            partitions: BTreeMap::from([(0, p0)]),
+            posting_filters: BTreeMap::new(),
+            batches: BTreeMap::from([(
+                "cand-c0".into(),
+                Arc::new(HierOwnedBatch { page: owned }) as Arc<dyn ProtectedCandidateBatch>,
+            )]),
+            rerank_pages: BTreeMap::from([("rerank-c0".into(), docs)]),
+            posting_filter_loads: Arc::new(AtomicUsize::new(0)),
+            candidate_reads: Arc::new(AtomicUsize::new(0)),
+            has_delta_overlay: false,
+        });
+        let id = IndexId {
+            tenant: "t".into(),
+            index: "idx-unfilt-rerank".into(),
+        };
+        let key = CheckpointKey::new(id.clone(), schema, manifest);
+        let cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(HierEmptyFactory),
+            Arc::new(UnitObserver),
+        );
+        cache.centroid_directories.remember(key, view, 1024);
+        let wal_budget =
+            SharedWalBatchBudget::with_capacity(4 * 1024 * 1024, Arc::new(UnitObserver)).unwrap();
+        let ws = SharedCompactWorkspaceBudget::with_capacity(
+            super::super::DEFAULT_COMPACT_WORKSPACE_BYTES,
+            Arc::new(UnitObserver),
+        )
+        .unwrap();
+        let cpu = Arc::new(Semaphore::new(2));
+        let store = HierNoopStore;
+        let qvec = [0.0_f32, 0.0];
+
+        // Configured compact_rerank = Some(24) must be honored without a filter.
+        let c1 = Arc::new(crate::snapshot::QueryExplainCollector::new());
+        let (hits1, _) = crate::snapshot::explain::scope(
+            Arc::clone(&c1),
+            search_hierarchical_snapshot(
+                &store,
+                &id,
+                &snapshot,
+                &cache,
+                &wal_budget,
+                Arc::clone(&cpu),
+                &ws,
+                Some(24),
+                CentroidQuery {
+                    vector: &qvec,
+                    top_k: 2,
+                    probes: 1,
+                    filter: None,
+                },
+                1,
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            hits1.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(),
+            vec!["c0-00", "c0-01"]
+        );
+        assert_eq!(c1.finish().observed.reranked_rows, 24);
+
+        // Task-local COMPACT_RERANK_OVERRIDE must supersede configured compact_rerank.
+        let c2 = Arc::new(crate::snapshot::QueryExplainCollector::new());
+        let (hits2, _) = crate::snapshot::explain::scope(
+            Arc::clone(&c2),
+            with_compact_rerank_override(
+                40,
+                search_hierarchical_snapshot(
+                    &store,
+                    &id,
+                    &snapshot,
+                    &cache,
+                    &wal_budget,
+                    Arc::clone(&cpu),
+                    &ws,
+                    Some(24),
+                    CentroidQuery {
+                        vector: &qvec,
+                        top_k: 2,
+                        probes: 1,
+                        filter: None,
+                    },
+                    1,
+                    None,
+                ),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            hits2.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(),
+            vec!["c0-00", "c0-01"]
+        );
+        assert_eq!(c2.finish().observed.reranked_rows, 40);
+    }
+
+    #[tokio::test]
+    async fn mixed_exact_prefix_wal_deleted_and_unproven_tail_recovers_buried_match() {
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let manifest = ManifestRef {
+            format_version: 1,
+            generation: 1,
+            indexed_through: 256,
+            object: ObjectRef {
+                key: "hier-mixed-wal-manifest".into(),
+                sha256: "4".repeat(64),
+                bytes: 64,
+            },
+        };
+        let snapshot = Snapshot {
+            wal_floor: 256,
+            schema: schema.clone(),
+            manifest: Some(manifest.clone()),
+            wal: Vec::new(),
+            cursor: 256,
+            slot_cut: None,
+        };
+        let p0_docs = vec![VersionedDocument {
+            sequence: 1,
+            document: Document {
+                key: "c0-00".into(),
+                vector: vec![0.01, 0.0],
+                metadata: BTreeMap::from([("tag".into(), serde_json::json!(999))]),
+                text: None,
+            },
+        }];
+        let c1_proven_docs = vec![VersionedDocument {
+            sequence: 10,
+            document: Document {
+                key: "c1-proven-0".into(),
+                vector: vec![0.05, 0.0],
+                metadata: BTreeMap::from([("tag".into(), serde_json::json!(1))]),
+                text: None,
+            },
+        }];
+        let c1_unproven_docs: Vec<VersionedDocument> = (0..33)
+            .map(|i| VersionedDocument {
+                sequence: 20 + i as u64,
+                document: Document {
+                    key: format!("c1-unproven-{i:02}"),
+                    vector: vec![0.01 * (i + 1) as f32, 0.0],
+                    metadata: BTreeMap::from([(
+                        "tag".into(),
+                        serde_json::json!(if i == 32 { 1 } else { 0 }),
+                    )]),
+                    text: None,
+                },
+            })
+            .collect();
+
+        let build_entry =
+            |cand_key: &str, rerank_key: &str, center: Vec<f64>, docs: &[VersionedDocument]| {
+                let payload = compact_candidates::encode(
+                    Encoding::Int8,
+                    &center,
+                    2,
+                    docs.iter().map(|d| (0u32, d)),
+                )
+                .unwrap();
+                let owned = compact_candidates::decode_owned(&payload, Encoding::Int8, 2).unwrap();
+                let cluster = Cluster {
+                    center,
+                    pages: vec![ObjectRef {
+                        key: cand_key.to_owned(),
+                        bytes: payload.len() as u64,
+                        sha256: "5".repeat(64),
+                    }],
+                    encoding: Some(Encoding::Int8),
+                    rerank_pages: vec![ObjectRef {
+                        key: rerank_key.to_owned(),
+                        bytes: 64,
+                        sha256: "6".repeat(64),
+                    }],
+                    filter_terms: s3v_index::centroid_blocks::summarize(docs),
+                    filter_hints: Some(s3v_index::centroid_blocks::summarize_hints(docs)),
+                    colocated_rerank: false,
+                    columnar_rerank_meta: Vec::new(),
+                    posting_row_offsets: Vec::new(),
+                    rerank_range_descriptors: Vec::new(),
+                };
+                (
+                    cluster,
+                    Arc::new(HierOwnedBatch { page: owned }) as Arc<dyn ProtectedCandidateBatch>,
+                )
+            };
+
+        let (c0, b0) = build_entry("cand-c0", "rerank-c0", vec![0.0, 0.0], &p0_docs);
+        let (c1p, b1p) = build_entry("cand-c1p", "rerank-c1p", vec![1.0, 0.0], &c1_proven_docs);
+        let (c1u, b1u) = build_entry("cand-c1u", "rerank-c1u", vec![1.2, 0.0], &c1_unproven_docs);
+        let p0 = Arc::new(HierarchicalL1Partition::new(
+            0,
+            vec![c0],
+            Some(Encoding::Int8),
+            false,
+        ));
+        let p1 = Arc::new(HierarchicalL1Partition::new(
+            1,
+            vec![c1p, c1u],
+            Some(Encoding::Int8),
+            false,
+        ));
+        let view: ProtectedView = Arc::new(HierPostingFilterView {
+            l0_centers: vec![vec![0.0, 0.0], vec![1.0, 0.0]],
+            partitions: BTreeMap::from([(0, p0), (1, p1)]),
+            posting_filters: BTreeMap::new(),
+            batches: BTreeMap::from([
+                ("cand-c0".into(), b0),
+                ("cand-c1p".into(), b1p),
+                ("cand-c1u".into(), b1u),
+            ]),
+            rerank_pages: BTreeMap::from([
+                ("rerank-c0".into(), p0_docs),
+                ("rerank-c1p".into(), c1_proven_docs),
+                ("rerank-c1u".into(), c1_unproven_docs),
+            ]),
+            posting_filter_loads: Arc::new(AtomicUsize::new(0)),
+            candidate_reads: Arc::new(AtomicUsize::new(0)),
+            has_delta_overlay: true,
+        });
+        let id = IndexId {
+            tenant: "t".into(),
+            index: "idx-mixed-wal-tail".into(),
+        };
+        let key = CheckpointKey::new(id.clone(), schema, manifest);
+        let cache = SnapshotCache::new(
+            8 * 1024 * 1024,
+            Arc::new(HierEmptyFactory),
+            Arc::new(UnitObserver),
+        );
+        cache.centroid_directories.remember(key.clone(), view, 1024);
+        cache.delta_overlays.remember(
+            key,
+            crate::snapshot::replay_cache::ReplayOverlay {
+                changed: BTreeSet::from(["c1-proven-0".to_owned()]),
+                records: Records::new(),
+            },
+            128,
+        );
+        let wal_budget =
+            SharedWalBatchBudget::with_capacity(4 * 1024 * 1024, Arc::new(UnitObserver)).unwrap();
+        let ws = SharedCompactWorkspaceBudget::with_capacity(
+            super::super::DEFAULT_COMPACT_WORKSPACE_BYTES,
+            Arc::new(UnitObserver),
+        )
+        .unwrap();
+        let cpu = Arc::new(Semaphore::new(2));
+        let store = HierNoopStore;
+        let qvec = [0.0_f32, 0.0];
+        let filter = s3v_filter::Filter::NumericEq {
+            field: "tag".into(),
+            value: serde_json::Number::from(1),
+        };
+        let collector = Arc::new(crate::snapshot::QueryExplainCollector::new());
+        let (hits, _) = crate::snapshot::explain::scope(
+            Arc::clone(&collector),
+            with_hierarchical_l0_probes(1, async {
+                search_hierarchical_snapshot(
+                    &store,
+                    &id,
+                    &snapshot,
+                    &cache,
+                    &wal_budget,
+                    cpu,
+                    &ws,
+                    Some(16),
+                    CentroidQuery {
+                        vector: &qvec,
+                        top_k: 1,
+                        probes: 1,
+                        filter: Some(&filter),
+                    },
+                    1,
+                    None,
+                )
+                .await
+                .unwrap()
+                .expect("hierarchical search result")
+            }),
+        )
+        .await;
+        let reranked = collector.finish().observed.reranked_rows as usize;
+        assert_eq!(
+            hits.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(),
+            vec!["c1-unproven-32"]
+        );
+        assert!(
+            reranked > 16,
+            "mixed exact-prefix + unproven-tail extra-L0 must use expanded rerank, got {reranked}"
         );
     }
 }
