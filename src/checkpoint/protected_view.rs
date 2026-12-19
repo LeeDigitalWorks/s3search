@@ -1069,9 +1069,45 @@ macro_rules! impl_protected_view {
                         self.l0_centers_f32.is_none() && self.checkpoint.l0_centers_cache.is_none()
                     })
                     .map_or(0usize, |dir| sum_object_bytes(&dir.l0_centers));
+                let l0_filter_hints = self
+                    .checkpoint
+                    .hierarchical_ivf
+                    .as_ref()
+                    .and_then(|dir| dir.l0_filter_hints.as_ref())
+                    .map_or(0usize, |reference| {
+                        usize::try_from(reference.bytes).unwrap_or(usize::MAX)
+                    });
                 centroid_dir
                     .saturating_add(scaled_centers)
                     .saturating_add(l0_centers)
+                    .saturating_add(l0_filter_hints)
+            }
+
+            fn has_l0_filter_hints(&self) -> bool {
+                self.checkpoint
+                    .hierarchical_ivf
+                    .as_ref()
+                    .is_some_and(|dir| dir.l0_filter_hints.is_some())
+            }
+
+            async fn load_l0_filter_hints(
+                &self,
+                store: SnapshotReadRef<'_>,
+            ) -> QueryResult<Option<Vec<Option<s3v_index::centroid_blocks::ClusterFilterHints>>>>
+            {
+                let Some(directory) = self.checkpoint.hierarchical_ivf.as_ref() else {
+                    return Ok(None);
+                };
+                if directory.l0_filter_hints.is_none() {
+                    return Ok(None);
+                }
+                let store = QueryStore::new(store);
+                super::hierarchical_ivf::load_l0_filter_hints(&store, directory)
+                    .await
+                    .map_err(|err| match err {
+                        crate::Error::Corrupt(msg) => QueryError::Corrupt(msg),
+                        other => QueryError::backend(other),
+                    })
             }
 
             async fn load_hierarchical_l1_partition(
@@ -3612,6 +3648,7 @@ mod tests {
                     l1_partitions: vec![ref0.clone(), ref1.clone()],
                     l1_partition_watermarks: Vec::new(),
                     l1_partition_leaf_counts: Vec::new(),
+                    l0_filter_hints: None,
                 },
             ),
             delta_segments: None,
@@ -4235,6 +4272,7 @@ mod tests {
                 columnar_rerank: None,
                 l1_partition_watermarks: Vec::new(),
                 l1_partition_leaf_counts: Vec::new(),
+                l0_filter_hints: None,
             }),
             delta_segments: Some(vec![super::super::delta_segments::DeltaSegmentRef {
                 segment: 0,
@@ -4356,6 +4394,7 @@ mod tests {
                 columnar_rerank: Some(s3v_format::VectorStoragePrecision::F32),
                 l1_partition_watermarks: vec![4],
                 l1_partition_leaf_counts: Vec::new(),
+                l0_filter_hints: None,
             }),
             delta_segments: None,
             l0_centers_cache: None,

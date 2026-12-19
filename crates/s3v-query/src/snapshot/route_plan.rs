@@ -1,6 +1,6 @@
 use super::{
     CheckpointKey, CheckpointPageKeyRef, ProtectedCheckpointView, ProtectedView, SnapshotCache,
-    SnapshotReadRef,
+    SnapshotReadRef, TrackedArc,
 };
 use crate::{CentroidQuery, Result};
 use s3v_filter::Filter;
@@ -174,7 +174,7 @@ pub struct FilteredQueryPlan<'query> {
     pub reason: QueryRouteChoiceReason,
     pub shadow_cost: Option<CostModelEstimate>,
     #[serde(skip)]
-    view: Option<(CheckpointKey, ProtectedView)>,
+    view: Option<(CheckpointKey, TrackedArc<ProtectedView>)>,
     #[serde(skip)]
     chosen_without_ranking: bool,
     #[serde(skip)]
@@ -232,7 +232,7 @@ impl FilteredQueryPlan<'_> {
         self.view
             .as_ref()
             .filter(|(planned, _)| planned == key)
-            .map(|(_, view)| view)
+            .map(|(_, view)| view.as_ref())
     }
 
     pub(super) fn centroid_view(&self, key: &CheckpointKey) -> Option<&ProtectedView> {
@@ -587,9 +587,10 @@ pub async fn plan_filtered_query<'query>(
         return Ok(plan);
     };
     let key = CheckpointKey::new(id.clone(), snapshot.schema.clone(), manifest.clone());
-    let (directory, dir_gen_before) = cache
+    let (planning_view, dir_gen_before) = cache
         .canonical_view_for_planning_at_gen(blobs, &key)
         .await?;
+    let directory = planning_view.as_ref();
     let mut wal_gets = 0;
     let mut wal_bytes = 0_u64;
     for wal in snapshot
@@ -732,7 +733,7 @@ pub async fn plan_filtered_query<'query>(
         plan.reason = QueryRouteChoiceReason::PackedZeroPages;
         plan.chosen_without_ranking = true;
         plan.shadow_cost = compute_shadow_cost(&plan, directory.as_ref(), request.top_k);
-        plan.view = Some((key, directory));
+        plan.view = Some((key, planning_view));
         record_plan_if_active(&plan);
         return Ok(plan);
     }
@@ -764,7 +765,7 @@ pub async fn plan_filtered_query<'query>(
                 plan.reason = reason;
                 plan.chosen_without_ranking = true;
                 plan.shadow_cost = compute_shadow_cost(&plan, directory.as_ref(), request.top_k);
-                plan.view = Some((key, directory));
+                plan.view = Some((key, planning_view));
                 record_plan_if_active(&plan);
                 return Ok(plan);
             }
@@ -779,7 +780,7 @@ pub async fn plan_filtered_query<'query>(
             };
             plan.chosen_without_ranking = true;
             plan.shadow_cost = compute_shadow_cost(&plan, directory.as_ref(), request.top_k);
-            plan.view = Some((key, directory));
+            plan.view = Some((key, planning_view));
             record_plan_if_active(&plan);
             return Ok(plan);
         }
@@ -806,15 +807,20 @@ pub async fn plan_filtered_query<'query>(
             };
             plan.chosen_without_ranking = true;
             plan.shadow_cost = compute_shadow_cost(&plan, directory.as_ref(), request.top_k);
-            plan.view = Some((key, directory));
+            plan.view = Some((key, planning_view));
             record_plan_if_active(&plan);
             return Ok(plan);
         }
     }
     let directory = cache
-        .centroid_directory_from_view_at_gen(blobs, &key, Some((directory, dir_gen_before)))
+        .centroid_directory_from_view_at_gen(
+            blobs,
+            &key,
+            Some((planning_view.as_ref().clone(), dir_gen_before)),
+        )
         .await?;
-    let directory = directory.as_ref();
+    let directory_guard = directory;
+    let directory = directory_guard.as_ref();
     if request.probes > 0
         && directory.compact_encoding().is_none()
         && let Some(clusters) = directory.clusters()
@@ -879,7 +885,7 @@ pub async fn plan_filtered_query<'query>(
         plan.reason = QueryRouteChoiceReason::MissingStatsFallback;
     }
     plan.shadow_cost = compute_shadow_cost(&plan, directory.as_ref(), request.top_k);
-    plan.view = Some((key, directory.clone()));
+    plan.view = Some((key, directory_guard));
     record_plan_if_active(&plan);
     Ok(plan)
 }

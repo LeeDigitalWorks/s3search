@@ -17563,7 +17563,11 @@ mod adaptive_cache_policy_and_manifest_tests {
         assert_eq!(leader_gen, gen_a);
         assert_eq!(waiter_gen, gen_a);
         let _ = cache
-            .centroid_directory_from_view_at_gen(&EmptyStore, &key, Some((waiter_view, waiter_gen)))
+            .centroid_directory_from_view_at_gen(
+                &EmptyStore,
+                &key,
+                Some((waiter_view.as_ref().clone(), waiter_gen)),
+            )
             .await
             .unwrap();
         assert!(cache.packed_manifests.peek_ref(&key).is_none());
@@ -17891,7 +17895,7 @@ mod adaptive_cache_policy_and_manifest_tests {
             dir_cache.centroid_directory_from_view_at_gen(
                 &EmptyStore,
                 &key,
-                Some((d_waiter_view, d_waiter_gen)),
+                Some((d_waiter_view.as_ref().clone(), d_waiter_gen)),
             ),
         )
         .await
@@ -21811,5 +21815,247 @@ mod adaptive_cache_policy_and_manifest_tests {
         drop(lease);
         assert_eq!(cache.centroid_directories.live_bytes(), 0);
         assert_eq!(cache.centroid_directories.pinned_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn canonical_view_for_planning_at_gen_and_route_plan_retain_live_bytes_across_eviction() {
+        struct SimplePackedView {
+            estimate: usize,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for SimplePackedView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                0
+            }
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                false
+            }
+            fn resident_bytes_estimate(&self) -> usize {
+                self.estimate
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+                None
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+
+        struct SimpleFactory {
+            view: ProtectedView,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointFactory for SimpleFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, Option<TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<ProtectedView> {
+                Ok(Arc::clone(&self.view))
+            }
+            async fn open_canonical_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<ProtectedView> {
+                Ok(Arc::clone(&self.view))
+            }
+        }
+
+        struct LocalEmptyStore;
+
+        #[async_trait::async_trait]
+        impl SnapshotRead for LocalEmptyStore {
+            async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
+                unreachable!()
+            }
+        }
+
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let id = IndexId {
+            tenant: "t-plan-guard".into(),
+            index: "idx-plan-guard".into(),
+        };
+        let manifest = ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 10,
+            object: ObjectRef {
+                key: "checkpoints/plan-guard/manifest".into(),
+                sha256: "e".repeat(64),
+                bytes: 64,
+            },
+        };
+        let snapshot = Snapshot {
+            cursor: 10,
+            schema: schema.clone(),
+            wal_floor: 10,
+            slot_cut: None,
+            manifest: Some(manifest.clone()),
+            wal: Vec::new(),
+        };
+        let key = CheckpointKey::new(id.clone(), schema, manifest);
+        let view_charge = 4096usize;
+        let view: ProtectedView = Arc::new(SimplePackedView {
+            estimate: view_charge,
+        });
+        let mut cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(SimpleFactory {
+                view: Arc::clone(&view),
+            }),
+            Arc::new(UnitObserver),
+        );
+        cache.share_checkpoint_loads(true);
+
+        // 1. Direct canonical_view_for_planning_at_gen retains packed_manifests live_bytes after eviction.
+        let (tracked, _) = cache
+            .canonical_view_for_planning_at_gen(&LocalEmptyStore, &key)
+            .await
+            .expect("planning view ok");
+        let charged = cache.packed_manifests.bytes();
+        assert!(charged >= view_charge);
+        cache.evict_index(&id);
+        assert_eq!(cache.packed_manifests.bytes(), 0);
+        assert_eq!(cache.packed_manifests.live_bytes(), charged);
+        assert_eq!(cache.packed_manifests.pinned_bytes(), charged);
+        drop(tracked);
+        assert_eq!(cache.packed_manifests.live_bytes(), 0);
+        assert_eq!(cache.packed_manifests.pinned_bytes(), 0);
+
+        // 2. FilteredQueryPlan returned by plan_filtered_query retains live_bytes across eviction.
+        let filter = s3v_filter::Filter::Eq {
+            field: "cluster".into(),
+            value: serde_json::json!(0),
+        };
+        let qvec = [0.0_f32, 0.0];
+        let plan = super::super::route_plan::plan_filtered_query(
+            &LocalEmptyStore,
+            &id,
+            &snapshot,
+            &cache,
+            crate::CentroidQuery {
+                vector: &qvec,
+                top_k: 10,
+                probes: 2,
+                filter: Some(&filter),
+            },
+        )
+        .await
+        .expect("plan ok");
+        let charged_plan = cache.packed_manifests.bytes();
+        assert!(charged_plan >= view_charge);
+        cache.evict_index(&id);
+        assert_eq!(cache.packed_manifests.bytes(), 0);
+        assert_eq!(cache.packed_manifests.live_bytes(), charged_plan);
+        assert_eq!(cache.packed_manifests.pinned_bytes(), charged_plan);
+        drop(plan);
+        assert_eq!(cache.packed_manifests.live_bytes(), 0);
+        assert_eq!(cache.packed_manifests.pinned_bytes(), 0);
     }
 }

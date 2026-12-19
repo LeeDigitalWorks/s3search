@@ -208,6 +208,7 @@ pub struct BulkLoadConfig {
     pub spill_dir: Option<PathBuf>,
     pub writer_owner: String,
     pub hierarchical_options: HierarchicalTrainingOptions,
+    pub write_l0_filter_hints: bool,
 }
 
 impl Default for BulkLoadConfig {
@@ -225,11 +226,17 @@ impl Default for BulkLoadConfig {
             spill_dir: None,
             writer_owner: DEFAULT_BULK_WRITER_OWNER.to_owned(),
             hierarchical_options: HierarchicalTrainingOptions::default(),
+            write_l0_filter_hints: false,
         }
     }
 }
 
 impl BulkLoadConfig {
+    pub fn with_write_l0_filter_hints(mut self, write: bool) -> Self {
+        self.write_l0_filter_hints = write;
+        self
+    }
+
     pub fn validate(&self, schema: &IndexSchema) -> Result<()> {
         s3v_format::validate_schema(schema)?;
         if self.batch_size == 0 || self.batch_size > 65_536 {
@@ -1822,6 +1829,12 @@ async fn seed_single_shard(
     let mut active_l0_centers: Vec<Vec<f64>> = Vec::with_capacity(raw_l0_count);
     let mut l1_partition_refs: Vec<ObjectRef> = Vec::with_capacity(raw_l0_count);
     let mut l1_partition_leaf_counts: Vec<u32> = Vec::with_capacity(raw_l0_count);
+    let mut l0_filter_hints_vec: Vec<Option<s3v_index::centroid_blocks::ClusterFilterHints>> =
+        if config.write_l0_filter_hints {
+            Vec::with_capacity(raw_l0_count)
+        } else {
+            Vec::new()
+        };
     let mut total_leaf_pages: usize = 0;
 
     for raw_l0 in 0..raw_l0_count {
@@ -2055,6 +2068,11 @@ async fn seed_single_shard(
         )
         .await?;
 
+        if config.write_l0_filter_hints {
+            l0_filter_hints_vec.push(
+                s3v_index::centroid_blocks::ClusterFilterHints::merge_from_clusters(&clusters),
+            );
+        }
         let dir_bytes = hierarchical_ivf::finalize_l1_partition_dir(
             packed_l0,
             l1_centers,
@@ -2084,6 +2102,11 @@ async fn seed_single_shard(
         L1_UPLOAD_WIDTH,
     )
     .await?;
+    let l0_filter_hints = if config.write_l0_filter_hints {
+        Some(hierarchical_ivf::upload_l0_filter_hints(store, &prefix, &l0_filter_hints_vec).await?)
+    } else {
+        None
+    };
 
     let l0_clusters = active_l0_centers.len();
     let dir = hierarchical_ivf::HierarchicalIvfDirectory {
@@ -2098,6 +2121,7 @@ async fn seed_single_shard(
         columnar_rerank: effective_columnar_rerank,
         l1_partition_watermarks: Vec::new(),
         l1_partition_leaf_counts,
+        l0_filter_hints,
     };
     dir.validate(shard_id, schema, cursor, &prefix, false)?;
 

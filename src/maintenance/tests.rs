@@ -4014,6 +4014,7 @@ async fn orphan_scanner_protects_format_16_hierarchical_ivf_and_fails_closed_on_
             spill_dir: None,
             max_l1_delta_segments: 0,
             columnar_rerank: None,
+            write_l0_filter_hints: false,
         }),
     };
     let snap = Snapshot {
@@ -4223,6 +4224,7 @@ async fn orphan_scanner_protects_format_16_l1_delta_segments_and_reused_l2_acros
             spill_dir: None,
             max_l1_delta_segments: 4,
             columnar_rerank: None,
+            write_l0_filter_hints: false,
         }),
     };
 
@@ -5423,6 +5425,7 @@ async fn orphan_scanner_protects_hierarchical_posting_filters_and_reclaims_aged_
             spill_dir: None,
             max_l1_delta_segments: 0,
             columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+            write_l0_filter_hints: false,
         }),
     };
     let snap = Snapshot {

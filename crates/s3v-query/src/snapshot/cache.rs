@@ -1821,6 +1821,14 @@ impl CachedL0FilterSummary {
         }
     }
 
+    pub(super) fn from_hints(hints: s3v_index::centroid_blocks::ClusterFilterHints) -> Self {
+        Self {
+            empty: hints.row_count == 0,
+            terms_filter: None,
+            merged_hints: Some(hints),
+        }
+    }
+
     pub(super) fn definitely_empty(
         &self,
         compiled: &s3v_format::checkpoint::CompiledPageFilter,
@@ -4253,46 +4261,58 @@ impl SnapshotCache {
     ) -> Result<ProtectedView> {
         self.canonical_view_for_planning_at_gen(store, key)
             .await
-            .map(|(view, _)| view)
+            .map(|(view, _)| view.as_ref().clone())
     }
 
     pub(super) async fn canonical_view_for_planning_at_gen(
         &self,
         store: SnapshotReadRef<'_>,
         key: &CheckpointKey,
-    ) -> Result<(ProtectedView, u64)> {
+    ) -> Result<(TrackedArc<ProtectedView>, u64)> {
         let gen_before_fast = self.eviction_generation.load(Acquire);
         if let Some(directory) = self.centroid_directories.get(key) {
-            return Ok((directory.as_ref().clone(), gen_before_fast));
+            return Ok((directory, gen_before_fast));
         }
         if let Some(manifest) = self.packed_manifests.get(key) {
-            if let Some(view) = manifest.as_ref() {
-                return Ok((view.clone(), gen_before_fast));
+            if manifest.as_ref().is_some() {
+                let view = manifest.map_sharing_guard(|opt| {
+                    opt.as_ref()
+                        .expect("packed manifest checked Some above")
+                        .clone()
+                });
+                return Ok((view, gen_before_fast));
             }
-            let (dir, dir_gen) = self
+            return self
                 .centroid_directory_from_view_at_gen_with_gen(store, key, None, None)
-                .await?;
-            return Ok((dir.as_ref().clone(), dir_gen));
+                .await;
         }
         if !self.share_checkpoint_loads {
             return self
                 .open_canonical_manifest_shared(store, key)
                 .await
-                .map(|(flight, _)| (flight.view, flight.gen_before));
+                .map(|(flight, _)| (TrackedArc::untracked(flight.view), flight.gen_before));
         }
         let (flight, _lease) = Box::pin(self.open_canonical_manifest_shared(store, key)).await?;
-        let _ = self.publish_packed_manifest_from_flight(key, &flight);
+        let published = self.publish_packed_manifest_from_flight(key, &flight);
         if flight.view.packed() {
-            Ok((flight.view, flight.gen_before))
+            let tracked = if published.as_ref().is_some() {
+                published.map_sharing_guard(|opt| {
+                    opt.as_ref()
+                        .expect("published packed manifest checked Some above")
+                        .clone()
+                })
+            } else {
+                TrackedArc::untracked(flight.view)
+            };
+            Ok((tracked, flight.gen_before))
         } else {
-            let (dir, dir_gen) = Box::pin(self.centroid_directory_from_view_at_gen_with_gen(
+            Box::pin(self.centroid_directory_from_view_at_gen_with_gen(
                 store,
                 key,
                 Some((flight.view.clone(), flight.gen_before)),
                 Some(FallbackManifestSource::Flight(&flight)),
             ))
-            .await?;
-            Ok((dir.as_ref().clone(), dir_gen))
+            .await
         }
     }
 
@@ -5035,6 +5055,104 @@ impl SnapshotCache {
                 })
                 .await,
         )
+    }
+
+    pub(super) async fn seed_l0_filter_summaries_from_sidecar(
+        &self,
+        store: SnapshotReadRef<'_>,
+        key: &CheckpointKey,
+        directory: &dyn ProtectedCheckpointView,
+        gen_before: u64,
+    ) -> Result<()> {
+        if !directory.has_l0_filter_hints() || self.l0_filter_summaries.budget == 0 {
+            return Ok(());
+        }
+        let declared_l0 = directory.hierarchical_l0_count();
+        let centers_l0 = directory.hierarchical_l0_centers_len();
+        if declared_l0 > 0 && centers_l0 > 0 && declared_l0 != centers_l0 {
+            return Err(crate::corrupt("hierarchical L0 count mismatch"));
+        }
+        let expected_l0 = declared_l0.max(centers_l0);
+        if expected_l0 == 0 {
+            return Err(crate::corrupt(
+                "hierarchical L0 filter hints require positive L0 count",
+            ));
+        }
+        let all_resident_with_hints = (0..expected_l0).all(|l0| {
+            self.l0_filter_summaries
+                .peek_ref(&HierarchicalPartitionKeyRef {
+                    checkpoint: key,
+                    l0,
+                })
+                .is_some_and(|entry| entry.merged_hints.is_some())
+        });
+        if all_resident_with_hints {
+            self.maybe_upgrade_shard_filter_summary_from_l0(key, directory, gen_before);
+            return Ok(());
+        }
+        let Some(hints) = directory.load_l0_filter_hints(store).await? else {
+            return Ok(());
+        };
+        if hints.len() != expected_l0 {
+            return Err(crate::corrupt(
+                "hierarchical L0 filter hints length mismatch",
+            ));
+        }
+        for hint in hints.iter().flatten() {
+            if !hint.is_valid() {
+                return Err(crate::corrupt("hierarchical L0 filter hint invalid"));
+            }
+        }
+        let all_some = hints.iter().all(Option::is_some);
+        let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
+        for (l0, maybe_hint) in hints.into_iter().enumerate() {
+            let Some(hint) = maybe_hint else {
+                continue;
+            };
+            let ref_key = HierarchicalPartitionKeyRef {
+                checkpoint: key,
+                l0,
+            };
+            if let Some(existing) = self.l0_filter_summaries.peek_ref(&ref_key) {
+                if existing.merged_hints.is_some() {
+                    continue;
+                }
+                let upgraded = CachedL0FilterSummary {
+                    empty: existing.empty || hint.row_count == 0,
+                    terms_filter: existing.terms_filter.clone(),
+                    merged_hints: Some(hint),
+                };
+                let charge = upgraded.charge();
+                let cache_key = HierarchicalPartitionKey {
+                    checkpoint: self.intern_checkpoint_key(key),
+                    l0,
+                };
+                let _ = self.l0_filter_summaries.upsert_if(
+                    cache_key,
+                    upgraded,
+                    charge,
+                    |cur| cur.merged_hints.is_none(),
+                    still_valid,
+                );
+            } else {
+                let summary = CachedL0FilterSummary::from_hints(hint);
+                let charge = summary.charge();
+                let cache_key = HierarchicalPartitionKey {
+                    checkpoint: self.intern_checkpoint_key(key),
+                    l0,
+                };
+                let _ = self.l0_filter_summaries.try_remember_if(
+                    cache_key,
+                    summary,
+                    charge,
+                    still_valid,
+                );
+            }
+        }
+        if all_some {
+            self.maybe_upgrade_shard_filter_summary_from_l0(key, directory, gen_before);
+        }
+        Ok(())
     }
 
     pub(super) fn remember_l0_filter_summary_if(

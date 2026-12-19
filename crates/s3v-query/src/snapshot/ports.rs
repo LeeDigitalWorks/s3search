@@ -704,6 +704,15 @@ pub trait ProtectedCheckpointView: Send + Sync {
     ) -> Result<Arc<HierarchicalL1Partition>> {
         Err(corrupt("checkpoint lacks hierarchical L1 partitions"))
     }
+    fn has_l0_filter_hints(&self) -> bool {
+        false
+    }
+    async fn load_l0_filter_hints(
+        &self,
+        _store: SnapshotReadRef<'_>,
+    ) -> Result<Option<Vec<Option<s3v_index::centroid_blocks::ClusterFilterHints>>>> {
+        Ok(None)
+    }
     async fn load_posting_filters(
         &self,
         _store: SnapshotReadRef<'_>,

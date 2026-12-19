@@ -34,6 +34,12 @@ const IO_CONCURRENCY: usize = 4;
 const RESERVE_PASSES_BOUND: u64 = 32;
 const MAX_SAMPLE_CAP: usize = 131_072;
 pub(super) const MAX_L1_DIR_RANGE_DESCRIPTOR_BYTES: usize = 128 * 1024;
+pub(super) const L0_FILTER_HINTS_MAGIC: &[u8; 5] = b"S3LH\x01";
+const L0_FILTER_HINTS_HEADER_BYTES: usize = L0_FILTER_HINTS_MAGIC.len() + size_of::<u32>();
+const L0_FILTER_HINTS_ZSTD_LEVEL: i32 = 3;
+const L0_FILTER_HINTS_ZSTD_WINDOW_LOG: u32 = 21;
+const MAX_L0_FILTER_HINTS_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+const L0_FILTER_HINTS_DECODE_READ_BUFFER_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HierarchicalBuildConfig {
@@ -41,6 +47,15 @@ pub(crate) struct HierarchicalBuildConfig {
     pub spill_dir: Option<PathBuf>,
     pub max_l1_delta_segments: usize,
     pub columnar_rerank: Option<s3v_format::VectorStoragePrecision>,
+    pub write_l0_filter_hints: bool,
+}
+
+impl HierarchicalBuildConfig {
+    #[allow(dead_code)]
+    pub(crate) fn with_write_l0_filter_hints(mut self, write: bool) -> Self {
+        self.write_l0_filter_hints = write;
+        self
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -62,6 +77,8 @@ pub(super) struct HierarchicalIvfDirectory {
     pub(super) l1_partition_watermarks: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) l1_partition_leaf_counts: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) l0_filter_hints: Option<ObjectRef>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -129,6 +146,265 @@ fn serialized_json_len<T: Serialize>(value: &T) -> Result<usize> {
     let mut counter = JsonByteCounter(0);
     serde_json::to_writer(&mut counter, value)?;
     Ok(counter.0)
+}
+
+struct BoundedCountingWriter {
+    written: usize,
+    limit: usize,
+}
+
+impl std::io::Write for BoundedCountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self
+            .written
+            .checked_add(buf.len())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::WriteZero, "overflow"))?;
+        if next > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "limit exceeded",
+            ));
+        }
+        self.written = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for BoundedVecWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self
+            .buf
+            .len()
+            .checked_add(buf.len())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::WriteZero, "overflow"))?;
+        if next > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "limit exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct BoundedHintsFrameReader<R> {
+    inner: R,
+    expected_len: usize,
+    read_bytes: usize,
+    checked_prefix: bool,
+}
+
+impl<R: std::io::Read> std::io::Read for BoundedHintsFrameReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        if !self.checked_prefix {
+            self.checked_prefix = true;
+            if buf[0] != b'[' {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "expected JSON array",
+                ));
+            }
+        }
+        let next = self.read_bytes.checked_add(n).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "length overflow")
+        })?;
+        if next > self.expected_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "decompressed payload exceeds declared length",
+            ));
+        }
+        self.read_bytes = next;
+        Ok(n)
+    }
+}
+
+pub(super) fn encode_l0_filter_hints(
+    hints: &[Option<s3v_index::centroid_blocks::ClusterFilterHints>],
+) -> Result<Bytes> {
+    if hints.is_empty() || hints.len() > MAX_HIERARCHICAL_L0_CLUSTERS {
+        return Err(corrupt("hierarchical L0 filter hints length invalid"));
+    }
+    for hint in hints.iter().flatten() {
+        if !hint.is_valid() {
+            return Err(corrupt("hierarchical L0 filter hint invalid"));
+        }
+    }
+    let mut counter = BoundedCountingWriter {
+        written: 0,
+        limit: MAX_L0_FILTER_HINTS_UNCOMPRESSED_BYTES,
+    };
+    match serde_json::to_writer(&mut counter, hints) {
+        Ok(()) => {}
+        Err(err) if err.io_error_kind() == Some(std::io::ErrorKind::WriteZero) => {
+            return Err(Error::Capacity(
+                "hierarchical L0 filter hints exceed maximum uncompressed size".into(),
+            ));
+        }
+        Err(err) => return Err(err.into()),
+    }
+    let exact_json_bytes = counter.written;
+    let uncompressed_len = u32::try_from(exact_json_bytes).map_err(|_| {
+        Error::Capacity("hierarchical L0 filter hints exceed maximum framing length".into())
+    })?;
+    let mut out = BoundedVecWriter {
+        buf: Vec::with_capacity(
+            L0_FILTER_HINTS_HEADER_BYTES.saturating_add(exact_json_bytes.min(64 * 1024)),
+        ),
+        limit: MAX_BATCH_BYTES,
+    };
+    out.buf.extend_from_slice(L0_FILTER_HINTS_MAGIC);
+    out.buf.extend_from_slice(&uncompressed_len.to_le_bytes());
+
+    let mut encoder = zstd::stream::write::Encoder::new(out, L0_FILTER_HINTS_ZSTD_LEVEL)
+        .map_err(|_| corrupt("hierarchical L0 filter hints encoder init failed"))?;
+    encoder
+        .set_pledged_src_size(Some(exact_json_bytes as u64))
+        .map_err(|_| corrupt("hierarchical L0 filter hints encoder size init failed"))?;
+    encoder
+        .window_log(L0_FILTER_HINTS_ZSTD_WINDOW_LOG)
+        .map_err(|_| corrupt("hierarchical L0 filter hints encoder window init failed"))?;
+    match serde_json::to_writer(&mut encoder, hints) {
+        Ok(()) => {}
+        Err(err) if err.io_error_kind() == Some(std::io::ErrorKind::WriteZero) => {
+            return Err(Error::Capacity(
+                "hierarchical L0 filter hints exceed 1 MiB object limit".into(),
+            ));
+        }
+        Err(err) => return Err(err.into()),
+    }
+    let finished = match encoder.finish() {
+        Ok(writer) => writer,
+        Err(err) if err.kind() == std::io::ErrorKind::WriteZero => {
+            return Err(Error::Capacity(
+                "hierarchical L0 filter hints exceed 1 MiB object limit".into(),
+            ));
+        }
+        Err(_) => return Err(corrupt("hierarchical L0 filter hints compression failed")),
+    };
+    Ok(Bytes::from(finished.buf))
+}
+
+pub(super) fn decode_l0_filter_hints(
+    bytes: &[u8],
+    expected_l0_count: usize,
+) -> Result<Vec<Option<s3v_index::centroid_blocks::ClusterFilterHints>>> {
+    if expected_l0_count == 0 || expected_l0_count > MAX_HIERARCHICAL_L0_CLUSTERS {
+        return Err(corrupt(
+            "hierarchical L0 filter hints expected count invalid",
+        ));
+    }
+    if bytes.len() <= L0_FILTER_HINTS_HEADER_BYTES || bytes.len() > MAX_BATCH_BYTES {
+        return Err(corrupt("hierarchical L0 filter hints payload size invalid"));
+    }
+    if !bytes.starts_with(L0_FILTER_HINTS_MAGIC) {
+        return Err(corrupt("hierarchical L0 filter hints magic invalid"));
+    }
+    let len_bytes: [u8; 4] = bytes[L0_FILTER_HINTS_MAGIC.len()..L0_FILTER_HINTS_HEADER_BYTES]
+        .try_into()
+        .map_err(|_| corrupt("hierarchical L0 filter hints framing length invalid"))?;
+    let uncompressed_len = u32::from_le_bytes(len_bytes) as usize;
+    if uncompressed_len == 0 || uncompressed_len > MAX_L0_FILTER_HINTS_UNCOMPRESSED_BYTES {
+        return Err(corrupt(
+            "hierarchical L0 filter hints uncompressed length invalid",
+        ));
+    }
+    let compressed = &bytes[L0_FILTER_HINTS_HEADER_BYTES..];
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(std::io::Cursor::new(compressed))
+        .map_err(|_| corrupt("invalid hierarchical L0 filter hints zstd stream"))?;
+    decoder
+        .window_log_max(L0_FILTER_HINTS_ZSTD_WINDOW_LOG)
+        .map_err(|_| corrupt("hierarchical L0 filter hints decoder window init failed"))?;
+    let decoder = decoder.single_frame();
+    let mut buf_reader = std::io::BufReader::with_capacity(
+        L0_FILTER_HINTS_DECODE_READ_BUFFER_BYTES,
+        BoundedHintsFrameReader {
+            inner: decoder,
+            expected_len: uncompressed_len,
+            read_bytes: 0,
+            checked_prefix: false,
+        },
+    );
+    let mut de = serde_json::Deserializer::from_reader(&mut buf_reader);
+    let parsed: Vec<Option<s3v_index::centroid_blocks::ClusterFilterHints>> =
+        Deserialize::deserialize(&mut de)
+            .map_err(|_| corrupt("invalid hierarchical L0 filter hints JSON encoding"))?;
+    de.end()
+        .map_err(|_| corrupt("trailing bytes in hierarchical L0 filter hints JSON"))?;
+    drop(de);
+    let mut tail = [0u8; 256];
+    loop {
+        let n = std::io::Read::read(&mut buf_reader, &mut tail)
+            .map_err(|_| corrupt("corrupt hierarchical L0 filter hints zstd payload"))?;
+        if n == 0 {
+            break;
+        }
+        if !tail[..n].iter().all(u8::is_ascii_whitespace) {
+            return Err(corrupt(
+                "trailing bytes in hierarchical L0 filter hints zstd payload",
+            ));
+        }
+    }
+    let frame_reader = buf_reader.into_inner();
+    if frame_reader.read_bytes != uncompressed_len {
+        return Err(corrupt(
+            "hierarchical L0 filter hints decompressed length mismatch",
+        ));
+    }
+    if parsed.len() != expected_l0_count {
+        return Err(corrupt("hierarchical L0 filter hints length mismatch"));
+    }
+    for hint in parsed.iter().flatten() {
+        if !hint.is_valid() {
+            return Err(corrupt("hierarchical L0 filter hint invalid"));
+        }
+    }
+    Ok(parsed)
+}
+
+pub(super) async fn upload_l0_filter_hints(
+    store: &dyn BlobStore,
+    prefix: &str,
+    hints: &[Option<s3v_index::centroid_blocks::ClusterFilterHints>],
+) -> Result<ObjectRef> {
+    let payload = encode_l0_filter_hints(hints)?;
+    let key = format!("{prefix}/l0-filter-hints");
+    let reference = store.put(&key, payload).await?;
+    checked_reference(&reference, &key)?;
+    Ok(reference)
+}
+
+pub(super) async fn load_l0_filter_hints(
+    store: &dyn BlobStore,
+    dir: &HierarchicalIvfDirectory,
+) -> Result<Option<Vec<Option<s3v_index::centroid_blocks::ClusterFilterHints>>>> {
+    let Some(hints_ref) = dir.l0_filter_hints.as_ref() else {
+        return Ok(None);
+    };
+    let Some(hints_prefix) = hints_ref.key.strip_suffix("/l0-filter-hints") else {
+        return Err(corrupt("hierarchical L0 filter hints key malformed"));
+    };
+    checked_reference(hints_ref, &format!("{hints_prefix}/l0-filter-hints"))?;
+    let payload = store.get(hints_ref).await?;
+    decode_l0_filter_hints(&payload, dir.l0_count).map(Some)
 }
 
 fn trim_last_range_descriptor(clusters: &mut [centroid_blocks::Cluster]) -> bool {
@@ -624,6 +900,18 @@ impl HierarchicalIvfDirectory {
                 ));
             }
         }
+        if let Some(hints_ref) = &self.l0_filter_hints {
+            let Some(hints_prefix) = hints_ref.key.strip_suffix("/l0-filter-hints") else {
+                return Err(corrupt("hierarchical L0 filter hints key malformed"));
+            };
+            if !hints_prefix.starts_with(&expected_tenant_prefix)
+                || crate::storage::deletion_path(id, hints_ref).is_err()
+                || (hints_prefix != prefix && !allow_reused_dir_prefix)
+            {
+                return Err(corrupt("hierarchical IVF directory prefix mismatch"));
+            }
+            checked_reference(hints_ref, &format!("{hints_prefix}/l0-filter-hints"))?;
+        }
         Ok(())
     }
 
@@ -882,6 +1170,9 @@ pub(super) async fn collect_all_references(
     let mut seen_keys = std::collections::BTreeMap::new();
     for reference in dir.l0_centers.iter().chain(dir.l1_partitions.iter()) {
         push_unique_reference(&mut out, &mut seen_keys, reference.clone())?;
+    }
+    if let Some(hints_ref) = &dir.l0_filter_hints {
+        push_unique_reference(&mut out, &mut seen_keys, hints_ref.clone())?;
     }
 
     let tasks: Vec<(usize, usize, &ObjectRef)> = dir
@@ -1304,6 +1595,12 @@ pub(super) async fn build_hierarchical_ivf(
     let mut active_l0_centers: Vec<Vec<f64>> = Vec::with_capacity(raw_l0_count);
     let mut l1_partition_refs: Vec<ObjectRef> = Vec::with_capacity(raw_l0_count);
     let mut l1_partition_leaf_counts: Vec<u32> = Vec::with_capacity(raw_l0_count);
+    let mut l0_filter_hints_vec: Vec<Option<s3v_index::centroid_blocks::ClusterFilterHints>> =
+        if config.write_l0_filter_hints {
+            Vec::with_capacity(raw_l0_count)
+        } else {
+            Vec::new()
+        };
     let mut total_leaf_pages: usize = 0;
 
     for raw_l0 in 0..raw_l0_count {
@@ -1332,7 +1629,7 @@ pub(super) async fn build_hierarchical_ivf(
             }
         }
         let before_leaf_pages = total_leaf_pages;
-        let dir_ref = encode_and_upload_l1_partition(
+        let (dir_ref, l0_hint) = encode_and_upload_l1_partition(
             store,
             id,
             schema,
@@ -1355,6 +1652,9 @@ pub(super) async fn build_hierarchical_ivf(
             .map_err(|_| Error::Capacity("hierarchical L1 partition leaf count overflow".into()))?;
         l1_partition_refs.push(dir_ref);
         l1_partition_leaf_counts.push(part_leaf_pages);
+        if config.write_l0_filter_hints {
+            l0_filter_hints_vec.push(l0_hint);
+        }
     }
 
     if active_l0_centers.is_empty() {
@@ -1368,6 +1668,11 @@ pub(super) async fn build_hierarchical_ivf(
         IO_CONCURRENCY,
     )
     .await?;
+    let l0_filter_hints = if config.write_l0_filter_hints {
+        Some(upload_l0_filter_hints(store, prefix, &l0_filter_hints_vec).await?)
+    } else {
+        None
+    };
 
     let dir = HierarchicalIvfDirectory {
         recipe,
@@ -1381,6 +1686,7 @@ pub(super) async fn build_hierarchical_ivf(
         columnar_rerank: effective_columnar_rerank,
         l1_partition_watermarks: Vec::new(),
         l1_partition_leaf_counts,
+        l0_filter_hints,
     };
     dir.validate(id, schema, cursor, prefix, false)?;
     Ok(Some((dir, active_l0_centers)))
@@ -1404,7 +1710,10 @@ async fn encode_and_upload_l1_partition(
     cpu: &Arc<Semaphore>,
     total_leaf_pages: &mut usize,
     max_total_leaf_pages: usize,
-) -> Result<ObjectRef> {
+) -> Result<(
+    ObjectRef,
+    Option<s3v_index::centroid_blocks::ClusterFilterHints>,
+)> {
     if active_buckets.len() > MAX_HIERARCHICAL_L1_PER_L0 {
         return Err(Error::Capacity(
             "hierarchical L1 cluster count exceeds 128".into(),
@@ -1623,11 +1932,13 @@ async fn encode_and_upload_l1_partition(
     )
     .await?;
 
+    let l0_filter_hint =
+        s3v_index::centroid_blocks::ClusterFilterHints::merge_from_clusters(&clusters);
     let dir_bytes = finalize_l1_partition_dir(packed_l0, l1_centers, clusters, posting_filters)?;
     let dir_key = format!("{prefix}/l1-dir/{packed_l0}");
     let dir_ref = store.put(&dir_key, dir_bytes).await?;
     checked_reference(&dir_ref, &dir_key)?;
-    Ok(dir_ref)
+    Ok((dir_ref, l0_filter_hint))
 }
 
 fn l1_overflow_split_limit(target_posting_bytes: usize, dimension: usize) -> usize {
@@ -1860,9 +2171,23 @@ pub(super) async fn apply_incremental_l1_updates_with_page_limit(
         }
     }
 
+    let mut base_l0_hints = if base_dir.l0_filter_hints.is_some() {
+        Some(
+            load_l0_filter_hints(store, base_dir)
+                .await?
+                .ok_or_else(|| corrupt("missing base hierarchical L0 filter hints"))?,
+        )
+    } else {
+        None
+    };
+
     let mut new_l1_partitions = Vec::with_capacity(base_dir.l0_count);
     let mut new_watermarks = Vec::with_capacity(base_dir.l0_count);
     let mut new_leaf_counts = Vec::with_capacity(base_dir.l0_count);
+    let mut new_l0_hints: Option<Vec<Option<s3v_index::centroid_blocks::ClusterFilterHints>>> =
+        base_l0_hints
+            .as_ref()
+            .map(|_| Vec::with_capacity(base_dir.l0_count));
 
     for (l0, reused_leaf_count) in reused_leaf_counts.into_iter().enumerate() {
         let l0_base_watermark = base_dir
@@ -1876,6 +2201,11 @@ pub(super) async fn apply_incremental_l1_updates_with_page_limit(
             new_l1_partitions.push(base_dir.l1_partitions[l0].clone());
             new_watermarks.push(l0_base_watermark);
             new_leaf_counts.push(leaf_count);
+            if let (Some(base_hints), Some(out_hints)) =
+                (base_l0_hints.as_mut(), new_l0_hints.as_mut())
+            {
+                out_hints.push(base_hints[l0].take());
+            }
             continue;
         }
 
@@ -1964,7 +2294,7 @@ pub(super) async fn apply_incremental_l1_updates_with_page_limit(
         let (active_l1_centers, active_buckets): (Vec<_>, Vec<_>) =
             active_clusters.into_iter().unzip();
         let before_leaf_pages = total_leaf_pages;
-        let new_dir_ref = encode_and_upload_l1_partition(
+        let (new_dir_ref, l0_hint) = encode_and_upload_l1_partition(
             store,
             id,
             schema,
@@ -1988,7 +2318,16 @@ pub(super) async fn apply_incremental_l1_updates_with_page_limit(
         new_l1_partitions.push(new_dir_ref);
         new_watermarks.push(cursor);
         new_leaf_counts.push(part_leaf_pages);
+        if let Some(out_hints) = new_l0_hints.as_mut() {
+            out_hints.push(l0_hint);
+        }
     }
+
+    let l0_filter_hints = if let Some(out_hints) = new_l0_hints {
+        Some(upload_l0_filter_hints(store, prefix, &out_hints).await?)
+    } else {
+        None
+    };
 
     let new_dir = HierarchicalIvfDirectory {
         recipe: base_dir.recipe,
@@ -2002,7 +2341,478 @@ pub(super) async fn apply_incremental_l1_updates_with_page_limit(
         columnar_rerank: base_dir.columnar_rerank,
         l1_partition_watermarks: new_watermarks,
         l1_partition_leaf_counts: new_leaf_counts,
+        l0_filter_hints,
     };
     new_dir.validate(id, schema, cursor, prefix, true)?;
     Ok(Some((new_dir, l0_centers)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Metric;
+    use s3v_index::centroid_blocks::{ClusterFieldHint, ClusterFilterHints};
+    use std::collections::BTreeMap;
+
+    fn make_hint(row_count: u64, min_cluster: i64, max_cluster: i64) -> ClusterFilterHints {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "cluster".to_owned(),
+            ClusterFieldHint {
+                present_count: row_count,
+                numeric_count: row_count,
+                min_number: Some(serde_json::Number::from(min_cluster)),
+                max_number: Some(serde_json::Number::from(max_cluster)),
+            },
+        );
+        ClusterFilterHints {
+            row_count,
+            fields,
+            fields_truncated: false,
+        }
+    }
+
+    fn framed_zstd(magic: &[u8; 5], claimed_len: u32, raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(magic.len() + 4 + raw.len());
+        out.extend_from_slice(magic);
+        out.extend_from_slice(&claimed_len.to_le_bytes());
+        let mut encoder = zstd::stream::write::Encoder::new(out, 3).unwrap();
+        encoder
+            .set_pledged_src_size(Some(raw.len() as u64))
+            .unwrap();
+        encoder.window_log(L0_FILTER_HINTS_ZSTD_WINDOW_LOG).unwrap();
+        std::io::Write::write_all(&mut encoder, raw).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn l0_filter_hints_sidecar_roundtrip_and_rejects_malformed() {
+        let valid_truncated = ClusterFilterHints {
+            row_count: 3,
+            fields: BTreeMap::new(),
+            fields_truncated: true,
+        };
+        let hints = vec![
+            Some(make_hint(10, 0, 0)),
+            None,
+            Some(valid_truncated.clone()),
+            Some(make_hint(5, 3, 4)),
+        ];
+        let encoded = encode_l0_filter_hints(&hints).expect("encode valid sidecar");
+        assert!(encoded.starts_with(L0_FILTER_HINTS_MAGIC));
+        let decoded = decode_l0_filter_hints(&encoded, hints.len()).expect("decode valid sidecar");
+        assert_eq!(decoded, hints);
+
+        // Encoding invalid hint fails closed.
+        let invalid_hint = ClusterFilterHints {
+            row_count: 1,
+            fields: BTreeMap::from([(
+                "cluster".to_owned(),
+                ClusterFieldHint {
+                    present_count: 2,
+                    numeric_count: 2,
+                    min_number: Some(serde_json::Number::from(1i64)),
+                    max_number: Some(serde_json::Number::from(2i64)),
+                },
+            )]),
+            fields_truncated: false,
+        };
+        assert!(encode_l0_filter_hints(&[Some(invalid_hint.clone())]).is_err());
+
+        let valid_json = serde_json::to_vec(&hints).unwrap();
+        let bad_magic = framed_zstd(b"S3GD\x01", valid_json.len() as u32, &valid_json);
+        let zero_len = framed_zstd(L0_FILTER_HINTS_MAGIC, 0, &valid_json);
+        let oversized_len = framed_zstd(
+            L0_FILTER_HINTS_MAGIC,
+            (MAX_L0_FILTER_HINTS_UNCOMPRESSED_BYTES + 1) as u32,
+            &valid_json,
+        );
+        let wrong_claimed_len = framed_zstd(
+            L0_FILTER_HINTS_MAGIC,
+            valid_json.len() as u32 + 1,
+            &valid_json,
+        );
+        let trailing_json = {
+            let mut raw = valid_json.clone();
+            raw.extend_from_slice(b" null");
+            framed_zstd(L0_FILTER_HINTS_MAGIC, raw.len() as u32, &raw)
+        };
+        let invalid_json = serde_json::to_vec(&vec![Some(invalid_hint)]).unwrap();
+        let invalid_payload = framed_zstd(
+            L0_FILTER_HINTS_MAGIC,
+            invalid_json.len() as u32,
+            &invalid_json,
+        );
+        let mut corrupt_zstd = Vec::from(&L0_FILTER_HINTS_MAGIC[..]);
+        corrupt_zstd.extend_from_slice(&(valid_json.len() as u32).to_le_bytes());
+        corrupt_zstd.extend_from_slice(&[0xff, 0x00, 0xaa, 0x55, 0xde, 0xad]);
+
+        let cases: &[(&str, &[u8], usize)] = &[
+            ("empty payload", &[], 4),
+            ("raw json without magic", &valid_json, 4),
+            ("wrong magic", &bad_magic, 4),
+            ("truncated header", b"S3LH\x01\x01\x02\x03\x04", 4),
+            ("zero uncompressed len", &zero_len, 4),
+            ("oversized uncompressed len", &oversized_len, 4),
+            ("claimed length mismatch", &wrong_claimed_len, 4),
+            ("trailing json", &trailing_json, 4),
+            ("corrupt zstd stream", &corrupt_zstd, 4),
+            ("wrong l0_count", &encoded, 3),
+            ("invalid hint fields", &invalid_payload, 1),
+        ];
+        for (name, bytes, expected_len) in cases {
+            assert!(
+                decode_l0_filter_hints(bytes, *expected_len).is_err(),
+                "expected decode_l0_filter_hints to fail closed for case '{name}'"
+            );
+        }
+    }
+
+    #[test]
+    fn hierarchical_ivf_config_defaults_and_legacy_json_compat() {
+        assert!(!HierarchicalBuildConfig::default().write_l0_filter_hints);
+        assert!(
+            HierarchicalBuildConfig::default()
+                .with_write_l0_filter_hints(true)
+                .write_l0_filter_hints
+        );
+        assert!(!super::super::bulk_loader::BulkLoadConfig::default().write_l0_filter_hints);
+        assert!(
+            super::super::bulk_loader::BulkLoadConfig::default()
+                .with_write_l0_filter_hints(true)
+                .write_l0_filter_hints
+        );
+
+        let dir = HierarchicalIvfDirectory {
+            recipe: RECIPE_COMPACT_INT8,
+            training: HierarchicalTrainingOptions::default(),
+            l0_centers: Vec::new(),
+            l0_count: 1,
+            l1_partitions: Vec::new(),
+            center_f32: true,
+            compact_encoding: Some(CompactEncoding::Int8),
+            local_rerank: true,
+            columnar_rerank: None,
+            l1_partition_watermarks: Vec::new(),
+            l1_partition_leaf_counts: Vec::new(),
+            l0_filter_hints: None,
+        };
+        let serialized = serde_json::to_value(&dir).unwrap();
+        assert!(
+            serialized.get("l0_filter_hints").is_none(),
+            "None l0_filter_hints must be omitted for rolling-upgrade compatibility"
+        );
+        let legacy: HierarchicalIvfDirectory = serde_json::from_value(serialized).unwrap();
+        assert!(legacy.l0_filter_hints.is_none());
+    }
+
+    struct TrackingBlobStore {
+        inner: crate::storage::ObjectStoreBlob,
+        gets: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl TrackingBlobStore {
+        fn new() -> Self {
+            Self {
+                inner: crate::storage::ObjectStoreBlob::new(Arc::new(
+                    object_store::memory::InMemory::new(),
+                )),
+                gets: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn take_gets(&self) -> Vec<String> {
+            std::mem::take(&mut *self.gets.lock().unwrap())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for TrackingBlobStore {
+        async fn put(&self, key: &str, body: Bytes) -> Result<ObjectRef> {
+            self.inner.put(key, body).await
+        }
+        async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
+            self.gets.lock().unwrap().push(reference.key.clone());
+            self.inner.get(reference).await
+        }
+        async fn delete(&self, id: &IndexId, reference: &ObjectRef) -> Result<()> {
+            self.inner.delete(id, reference).await
+        }
+    }
+
+    #[tokio::test]
+    async fn build_collect_refs_and_incremental_update_l0_filter_hints() {
+        let store = TrackingBlobStore::new();
+        let id = IndexId {
+            tenant: "tenant-lh".into(),
+            index: "idx-lh".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 4,
+            metric: Metric::Euclidean,
+        };
+        let options = HierarchicalTrainingOptions {
+            l0_clusters: 4,
+            l1_per_l0: 2,
+            target_posting_bytes: 256,
+            samples_per_centroid: 8,
+            max_distance_coordinates: 1_000_000,
+            seed: 42,
+            colocated_max_bytes: None,
+        };
+        let anchors = [
+            [10.0_f32, 0.0, 0.0, 0.0],
+            [-10.0, 0.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0, 0.0],
+            [0.0, -10.0, 0.0, 0.0],
+        ];
+        let mut records = std::collections::BTreeMap::new();
+        let mut seq = 1u64;
+        for (g, anchor) in anchors.iter().enumerate() {
+            for i in 0..16usize {
+                let key = format!("doc-g{g}-{i:02}");
+                let vector = vec![
+                    anchor[0] + (i as f32) * 0.01,
+                    anchor[1] + ((i % 4) as f32) * 0.01,
+                    anchor[2],
+                    anchor[3],
+                ];
+                let metadata =
+                    BTreeMap::from([("cluster".to_owned(), serde_json::json!(g as i64))]);
+                records.insert(
+                    key.clone(),
+                    VersionedDocument {
+                        sequence: seq,
+                        document: Document {
+                            key,
+                            vector,
+                            metadata,
+                            text: None,
+                        },
+                    },
+                );
+                seq += 1;
+            }
+        }
+        let cursor = seq - 1;
+        let base_prefix = crate::checkpoint::new_prefix(&id);
+        let legacy_prefix = crate::checkpoint::new_prefix(&id);
+        let legacy_inc_prefix = crate::checkpoint::new_prefix(&id);
+        let inc_prefix = crate::checkpoint::new_prefix(&id);
+        let bad_inc_prefix = crate::checkpoint::new_prefix(&id);
+        let packed_pages = packed_vectors::encode_pages_with_limit(
+            &id,
+            &schema,
+            cursor,
+            records.values(),
+            MAX_BATCH_BYTES,
+        )
+        .unwrap();
+        let mut records_pages = Vec::new();
+        let mut record_page_ranges = Vec::new();
+        for (ord, (bytes, range)) in packed_pages.into_iter().enumerate() {
+            let pkey = format!("{base_prefix}/packed-records/{ord}");
+            let r = store.put(&pkey, bytes).await.unwrap();
+            records_pages.push(r);
+            record_page_ranges.push(range);
+        }
+        let base_ckpt = Checkpoint {
+            format_version: crate::model::FORMAT_VERSION,
+            index: id.clone(),
+            schema: schema.clone(),
+            indexed_through: cursor,
+            records_pages,
+            record_page_ranges: Some(record_page_ranges),
+            page_watermarks: None,
+            text_files: Vec::new(),
+            centroids: None,
+            scaled_flat: None,
+            lexical_pack: None,
+            record_directory: None,
+            centroid_directory: None,
+            lexical_packs: None,
+            hierarchical_ivf: None,
+            delta_segments: None,
+            l0_centers_cache: None,
+        };
+        let cpu = Arc::new(Semaphore::new(2));
+
+        // Build legacy base without sidecar.
+        let (legacy_dir, _) = build_hierarchical_ivf(
+            &store,
+            &id,
+            &schema,
+            cursor,
+            &legacy_prefix,
+            &base_ckpt,
+            cpu.clone(),
+            Some(CompactEncoding::Int8),
+            true,
+            HierarchicalBuildConfig {
+                options,
+                spill_dir: None,
+                max_l1_delta_segments: 0,
+                columnar_rerank: None,
+                write_l0_filter_hints: false,
+            },
+        )
+        .await
+        .unwrap()
+        .expect("legacy build");
+        assert!(legacy_dir.l0_filter_hints.is_none());
+
+        // Incremental update on legacy base keeps l0_filter_hints = None.
+        let target_key = "doc-g0-00".to_owned();
+        let target_vec = records[&target_key].document.vector.clone();
+        let new_doc = VersionedDocument {
+            sequence: cursor + 1,
+            document: Document {
+                key: target_key.clone(),
+                vector: target_vec.clone(),
+                metadata: BTreeMap::from([("cluster".to_owned(), serde_json::json!(99i64))]),
+                text: None,
+            },
+        };
+        let (legacy_inc_dir, _) = apply_incremental_l1_updates_with_page_limit(
+            &store,
+            &id,
+            &schema,
+            cursor + 1,
+            cursor,
+            &legacy_inc_prefix,
+            &legacy_dir,
+            cpu.clone(),
+            std::collections::BTreeMap::from([(target_key.clone(), target_vec.clone())]),
+            std::collections::BTreeMap::from([(target_key.clone(), new_doc.clone())]),
+            MAX_HIERARCHICAL_TOTAL_PAGES,
+        )
+        .await
+        .unwrap()
+        .expect("legacy incremental build");
+        assert!(legacy_inc_dir.l0_filter_hints.is_none());
+
+        // Build checkpoint with write_l0_filter_hints = true.
+        let (dir_with_hints, l0_centers) = build_hierarchical_ivf(
+            &store,
+            &id,
+            &schema,
+            cursor,
+            &base_prefix,
+            &base_ckpt,
+            cpu.clone(),
+            Some(CompactEncoding::Int8),
+            true,
+            HierarchicalBuildConfig {
+                options,
+                spill_dir: None,
+                max_l1_delta_segments: 0,
+                columnar_rerank: None,
+                write_l0_filter_hints: false,
+            }
+            .with_write_l0_filter_hints(true),
+        )
+        .await
+        .unwrap()
+        .expect("hints build");
+        let base_hints_ref = dir_with_hints
+            .l0_filter_hints
+            .clone()
+            .expect("l0_filter_hints sidecar uploaded");
+        let refs = collect_all_references(&store, &base_prefix, &schema, &dir_with_hints)
+            .await
+            .unwrap();
+        assert!(
+            refs.contains(&base_hints_ref),
+            "collect_all_references must include l0_filter_hints for GC retention"
+        );
+        let base_hints = load_l0_filter_hints(&store, &dir_with_hints)
+            .await
+            .unwrap()
+            .expect("loaded base hints");
+        assert_eq!(base_hints.len(), dir_with_hints.l0_count);
+        assert!(base_hints.iter().all(Option::is_some));
+
+        let touched_l0 = s3v_index::rank_centers(schema.metric, &l0_centers, &target_vec, 1)[0];
+        let _ = store.take_gets();
+        let (inc_dir, _) = apply_incremental_l1_updates_with_page_limit(
+            &store,
+            &id,
+            &schema,
+            cursor + 1,
+            cursor,
+            &inc_prefix,
+            &dir_with_hints,
+            cpu.clone(),
+            std::collections::BTreeMap::from([(target_key.clone(), target_vec.clone())]),
+            std::collections::BTreeMap::from([(target_key.clone(), new_doc.clone())]),
+            MAX_HIERARCHICAL_TOTAL_PAGES,
+        )
+        .await
+        .unwrap()
+        .expect("incremental build with hints");
+        let gets = store.take_gets();
+        let inc_hints_ref = inc_dir
+            .l0_filter_hints
+            .clone()
+            .expect("incremental l0_filter_hints sidecar");
+        assert_ne!(inc_hints_ref, base_hints_ref);
+        let inc_hints = load_l0_filter_hints(&store, &inc_dir)
+            .await
+            .unwrap()
+            .expect("loaded incremental hints");
+        assert_eq!(inc_hints.len(), dir_with_hints.l0_count);
+        for l0 in 0..dir_with_hints.l0_count {
+            if l0 == touched_l0 {
+                assert_ne!(
+                    inc_hints[l0], base_hints[l0],
+                    "dirty L0 {l0} hint must reflect updated metadata"
+                );
+                let max_cluster = inc_hints[l0].as_ref().unwrap().fields["cluster"]
+                    .max_number
+                    .as_ref()
+                    .unwrap()
+                    .as_i64()
+                    .unwrap();
+                assert_eq!(max_cluster, 99);
+            } else {
+                assert_eq!(
+                    inc_hints[l0], base_hints[l0],
+                    "untouched L0 {l0} hint must be preserved verbatim"
+                );
+                let marker = format!("/l1-dir/{l0}");
+                assert!(
+                    gets.iter().all(|k| !k.contains(&marker)),
+                    "untouched L0 {l0} must incur 0 l1-dir GETs"
+                );
+            }
+        }
+
+        // Corrupt sidecar fails closed on incremental update.
+        let mut corrupt_dir = dir_with_hints.clone();
+        let bad_hints_key = format!("{}/l0-filter-hints", crate::checkpoint::new_prefix(&id));
+        let bad_ref = store
+            .put(&bad_hints_key, Bytes::from_static(b"not-s3lh-payload"))
+            .await
+            .unwrap();
+        corrupt_dir.l0_filter_hints = Some(bad_ref);
+        assert!(
+            apply_incremental_l1_updates_with_page_limit(
+                &store,
+                &id,
+                &schema,
+                cursor + 1,
+                cursor,
+                &bad_inc_prefix,
+                &corrupt_dir,
+                cpu,
+                std::collections::BTreeMap::from([(target_key.clone(), target_vec)]),
+                std::collections::BTreeMap::from([(target_key, new_doc)]),
+                MAX_HIERARCHICAL_TOTAL_PAGES,
+            )
+            .await
+            .is_err(),
+            "corrupt base l0_filter_hints must fail closed"
+        );
+    }
 }

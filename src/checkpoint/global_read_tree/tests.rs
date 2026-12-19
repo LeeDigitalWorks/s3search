@@ -206,6 +206,7 @@ async fn global_read_tree_roundtrip_build_load_cas_update_and_route_pruning() {
                 spill_dir: None,
                 max_l1_delta_segments: 0,
                 columnar_rerank: None,
+                write_l0_filter_hints: false,
             }),
         }),
         true,
@@ -4362,6 +4363,7 @@ async fn m9_01_hierarchical_checkpoint_center_hydration_enforces_budget_and_reco
                 spill_dir: None,
                 max_l1_delta_segments: 0,
                 columnar_rerank: None,
+                write_l0_filter_hints: false,
             }),
         }),
         true,
@@ -8269,6 +8271,7 @@ async fn m18_01_rebalanced_sampling_applies_checkpoint_delta_segments_under_wal_
             spill_dir: None,
             max_l1_delta_segments: 2,
             columnar_rerank: None,
+            write_l0_filter_hints: false,
         }),
     };
 

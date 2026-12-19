@@ -1425,6 +1425,7 @@ async fn format_16_hierarchical_ivf_int8_local_rerank_roundtrips_and_references_
             spill_dir: Some(spill_base.clone()),
             max_l1_delta_segments: 0,
             columnar_rerank: None,
+            write_l0_filter_hints: false,
         }),
     };
 
@@ -1615,6 +1616,7 @@ async fn format_16_hierarchical_ivf_f32_full_precision_roundtrips_and_cleans_spi
             spill_dir: None,
             max_l1_delta_segments: 0,
             columnar_rerank: None,
+            write_l0_filter_hints: false,
         }),
     };
 
@@ -1737,6 +1739,7 @@ async fn format_16_hierarchical_ivf_rabitq_local_rerank_roundtrip_and_protected_
             spill_dir: None,
             max_l1_delta_segments: 0,
             columnar_rerank: None,
+            write_l0_filter_hints: false,
         }),
     };
 
@@ -1866,6 +1869,7 @@ async fn format_16_l1_delta_append_preserves_l2_overlay_reads_and_compacts_at_th
             spill_dir: None,
             max_l1_delta_segments: 2,
             columnar_rerank: None,
+            write_l0_filter_hints: false,
         }),
     };
 
@@ -2211,6 +2215,7 @@ async fn delta_segment_tombstone_tamper_rejected() {
             spill_dir: None,
             max_l1_delta_segments: 4,
             columnar_rerank: None,
+            write_l0_filter_hints: false,
         }),
     };
     let cp1_ref = save_vector_checkpoint_with_options(
@@ -2330,6 +2335,7 @@ async fn hierarchical_ivf_dynamic_sizing_scales_down_tiny_corpora_and_preserves_
             spill_dir: None,
             max_l1_delta_segments: 4,
             columnar_rerank: None,
+            write_l0_filter_hints: false,
         }),
     };
     let cp1_ref = save_vector_checkpoint_with_options(
@@ -2427,6 +2433,7 @@ async fn hierarchical_ivf_dynamic_sizing_scales_down_tiny_corpora_and_preserves_
                 spill_dir: None,
                 max_l1_delta_segments: 0,
                 columnar_rerank: None,
+                write_l0_filter_hints: false,
             }),
         }),
         true,
@@ -2502,6 +2509,7 @@ async fn hierarchical_ivf_colocated_s3cb_roundtrip_warm_evicted_read_and_validat
             spill_dir: None,
             max_l1_delta_segments: 0,
             columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+            write_l0_filter_hints: false,
         }),
     };
     let manifest_ref = save_vector_checkpoint_with_options(
@@ -2827,6 +2835,7 @@ async fn incremental_l1_compaction_reuses_untouched_l0_partitions_preserves_wate
             spill_dir: None,
             max_l1_delta_segments: max_deltas,
             columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+            write_l0_filter_hints: false,
         }),
     };
 
@@ -3234,6 +3243,7 @@ async fn incremental_l1_overflow_triggers_localized_two_means_split_without_rebu
             spill_dir: None,
             max_l1_delta_segments: 0,
             columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+            write_l0_filter_hints: false,
         }),
     };
 
@@ -3730,6 +3740,7 @@ async fn encrypted_hierarchical_ivf_cold_selective_query_uses_range_descriptors_
             spill_dir: None,
             max_l1_delta_segments: 0,
             columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+            write_l0_filter_hints: false,
         }),
     };
 
@@ -4139,6 +4150,7 @@ async fn incremental_l1_update_preserves_untouched_posting_filters_and_rebuilds_
             spill_dir: None,
             max_l1_delta_segments: 0,
             columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+            write_l0_filter_hints: false,
         }),
     };
 
@@ -4411,6 +4423,7 @@ async fn l1_partition_dir_legacy_compat_tamper_rejection_and_budget_priority() {
             spill_dir: None,
             max_l1_delta_segments: 0,
             columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+            write_l0_filter_hints: false,
         }),
     };
 
@@ -4814,6 +4827,7 @@ async fn delta_checkpoints_preserve_reused_posting_filter_sidecars_across_multip
             spill_dir: None,
             max_l1_delta_segments: 4,
             columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+            write_l0_filter_hints: false,
         }),
     };
 
@@ -5211,6 +5225,7 @@ async fn incremental_hierarchical_l1_update_enforces_total_leaf_page_limit_inclu
             spill_dir: None,
             max_l1_delta_segments: 0,
             columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+            write_l0_filter_hints: false,
         }),
     };
 
@@ -5719,6 +5734,7 @@ async fn legacy_incremental_update_streams_reused_directories_with_bounded_concu
             spill_dir: None,
             max_l1_delta_segments: 0,
             columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+            write_l0_filter_hints: false,
         }),
     };
 

@@ -251,6 +251,7 @@ fn valid_scoped_relative_key(relative: &str) -> bool {
         ["checkpoints", uuid, "l0-centers", page] => {
             canonical_uuid(uuid) && canonical_number(page, MAX_HIERARCHICAL_L0_CENTER_OBJECTS)
         }
+        ["checkpoints", uuid, "l0-filter-hints"] => canonical_uuid(uuid),
         ["checkpoints", uuid, "l1-dir" | "l1-filters", l0] => {
             canonical_uuid(uuid) && canonical_number(l0, MAX_HIERARCHICAL_L0_CLUSTERS)
         }
