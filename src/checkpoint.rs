@@ -78,6 +78,7 @@ pub use bulk_loader::{
 };
 mod delta_segments;
 pub mod global_read_tree;
+pub mod group_directory;
 mod hierarchical_ivf;
 pub(crate) mod protected_view;
 pub(crate) mod scaled_flat;
@@ -90,6 +91,19 @@ pub use global_read_tree::{
     build_and_publish_global_read_tree_with_partition_map,
     build_and_publish_global_read_tree_with_partition_map_and_budget, load_global_read_tree,
     virtual_partition_map_digest,
+};
+#[allow(unused_imports)]
+pub use group_directory::{
+    DEFAULT_GROUP_DIRECTORY_GROUP_SIZE, GROUP_DIRECTORY_FORMAT_VERSION, GROUP_DIRECTORY_ZSTD_LEVEL,
+    GROUP_DIRECTORY_ZSTD_MAGIC, GROUP_DIRECTORY_ZSTD_WINDOW_LOG, GroupDirectory,
+    GroupDirectoryBinding, GroupDirectoryCache, GroupDirectoryCacheKey, GroupDirectoryHead,
+    GroupDirectoryManifest, GroupEligibilityResult, GroupEligibilityVerdict, GroupFallbackReason,
+    GroupFreshnessMode, GroupSummary, IncrementalRefreshResult, MAX_GROUP_DIRECTORY_BYTES,
+    MAX_GROUP_DIRECTORY_UNCOMPRESSED_BYTES, MemberCutState, MemberShardSummaryInput,
+    build_group_directory, check_member_cut, decode_group_directory_manifest,
+    encode_group_directory_manifest, evaluate_group_eligibility,
+    evaluate_group_eligibility_with_mode, refresh_group_directory_incremental,
+    validate_group_directory_manifest,
 };
 #[allow(unused_imports)]
 pub(crate) use hierarchical_ivf::HierarchicalBuildConfig;
