@@ -22058,4 +22058,783 @@ mod adaptive_cache_policy_and_manifest_tests {
         assert_eq!(cache.packed_manifests.live_bytes(), 0);
         assert_eq!(cache.packed_manifests.pinned_bytes(), 0);
     }
+
+    #[tokio::test]
+    async fn l0_sidecar_partial_caching_coalescing_and_eviction_reload() {
+        use s3v_index::centroid_blocks::{ClusterFieldHint, ClusterFilterHints};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use tokio::sync::Notify;
+
+        struct EmptyStore;
+        #[async_trait::async_trait]
+        impl SnapshotRead for EmptyStore {
+            async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
+                unreachable!()
+            }
+            async fn get_plaintext_ranges(
+                &self,
+                _: &ObjectRef,
+                _: &[std::ops::Range<u64>],
+            ) -> Result<Vec<bytes::Bytes>> {
+                unreachable!()
+            }
+        }
+
+        struct SidecarView {
+            centers: Vec<Vec<f64>>,
+            payload: parking_lot::Mutex<Option<Vec<Option<ClusterFilterHints>>>>,
+            loads: AtomicUsize,
+            entered: parking_lot::Mutex<Option<Arc<Notify>>>,
+            release: parking_lot::Mutex<Option<Arc<Notify>>>,
+        }
+
+        struct DummyFactory;
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointFactory for DummyFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, Option<TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                unreachable!()
+            }
+            async fn open_canonical_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                unreachable!()
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for SidecarView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                1
+            }
+            fn page_may_match(&self, _ordinal: usize, _filter: &s3v_filter::Filter) -> bool {
+                true
+            }
+            fn page_identity(&self, _ordinal: usize) -> CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn page_key_bounds(&self, _ordinal: usize) -> (&str, &str) {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+                None
+            }
+            fn hierarchical_l0_centers(&self) -> Option<&[Vec<f64>]> {
+                Some(&self.centers)
+            }
+            fn hierarchical_l0_count(&self) -> usize {
+                self.centers.len()
+            }
+            fn has_l0_filter_hints(&self) -> bool {
+                true
+            }
+            async fn load_l0_filter_hints(
+                &self,
+                _store: SnapshotReadRef<'_>,
+            ) -> Result<Option<Vec<Option<ClusterFilterHints>>>> {
+                self.loads.fetch_add(1, SeqCst);
+                let entered = self.entered.lock().clone();
+                let release = self.release.lock().clone();
+                if let (Some(entered), Some(release)) = (entered, release) {
+                    entered.notify_waiters();
+                    release.notified().await;
+                }
+                Ok(self.payload.lock().clone())
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            async fn load_hierarchical_l1_partition(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+            ) -> Result<Arc<HierarchicalL1Partition>> {
+                unreachable!()
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+
+        let make_hint = |val: i64| ClusterFilterHints {
+            row_count: 5,
+            fields: BTreeMap::from([(
+                "cluster".to_owned(),
+                ClusterFieldHint {
+                    present_count: 5,
+                    numeric_count: 5,
+                    min_number: Some(serde_json::Number::from(val)),
+                    max_number: Some(serde_json::Number::from(val)),
+                },
+            )]),
+            fields_truncated: false,
+        };
+        let id = IndexId {
+            tenant: "t-sidecar".into(),
+            index: "idx-sidecar".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: s3v_proto::Metric::Euclidean,
+        };
+        let manifest = ManifestRef {
+            format_version: s3v_proto::FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 100,
+            object: ObjectRef {
+                key: "checkpoints/sidecar/manifest".into(),
+                sha256: "d".repeat(64),
+                bytes: 64,
+            },
+        };
+        let key = CheckpointKey::new(id.clone(), schema, manifest);
+        let filter_c99 = s3v_filter::Filter::Eq {
+            field: "cluster".into(),
+            value: serde_json::json!(99),
+        };
+        let compiled_c99 = s3v_format::checkpoint::CompiledPageFilter::compile(&filter_c99);
+
+        // (a) Partial sidecar containing a None entry is fetched at most once across repeated calls.
+        let view = Arc::new(SidecarView {
+            centers: vec![vec![0.0, 0.0], vec![1.0, 0.0]],
+            payload: parking_lot::Mutex::new(Some(vec![None, Some(make_hint(1))])),
+            loads: AtomicUsize::new(0),
+            entered: parking_lot::Mutex::new(None),
+            release: parking_lot::Mutex::new(None),
+        });
+        let cache = Arc::new(SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(DummyFactory),
+            Arc::new(UnitObserver),
+        ));
+        for _ in 0..4 {
+            cache
+                .seed_l0_filter_summaries_from_sidecar(
+                    &EmptyStore,
+                    &key,
+                    view.as_ref(),
+                    cache.eviction_generation_snapshot(),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            view.loads.load(SeqCst),
+            1,
+            "partial sidecar with None entry must be fetched only once"
+        );
+        assert!(
+            cache.cached_l0_filter_definitely_empty(&key, 1, &compiled_c99, &filter_c99),
+            "present L0=1 hint must still be seeded and prune non-matching filters"
+        );
+        assert!(
+            !cache.cached_l0_filter_definitely_empty(&key, 0, &compiled_c99, &filter_c99),
+            "unavailable L0=0 slot must stay unpruned"
+        );
+        assert!(
+            !cache.cached_shard_filter_base_hints_definitely_empty(&key, &filter_c99),
+            "partial sidecar must not upgrade shard-level merged_hints"
+        );
+
+        // (c) After each eviction entry point, a fresh sidecar load runs cleanly.
+        let mut expected_loads = 1usize;
+        for mode in ["evict_index", "evict_indexes", "evict_tenant"] {
+            match mode {
+                "evict_index" => {
+                    cache.evict_index(&id);
+                }
+                "evict_indexes" => {
+                    let set = std::collections::HashSet::from([&id]);
+                    cache.evict_indexes(&set);
+                }
+                _ => {
+                    cache.evict_tenant(&id.tenant);
+                }
+            }
+            assert_eq!(cache.resident_bytes(), 0, "{mode} must release all bytes");
+            assert_eq!(
+                cache.stats().live_bytes,
+                0,
+                "{mode} must return live_bytes to 0"
+            );
+            cache
+                .seed_l0_filter_summaries_from_sidecar(
+                    &EmptyStore,
+                    &key,
+                    view.as_ref(),
+                    cache.eviction_generation_snapshot(),
+                )
+                .await
+                .unwrap();
+            expected_loads += 1;
+            assert_eq!(
+                view.loads.load(SeqCst),
+                expected_loads,
+                "{mode} must clear sidecar seeded state so reload runs"
+            );
+        }
+
+        // Missing sidecar (Ok(None)) is also marked seeded and reloaded after eviction.
+        *view.payload.lock() = None;
+        cache.evict_index(&id);
+        let loads_before_none = view.loads.load(SeqCst);
+        for _ in 0..3 {
+            cache
+                .seed_l0_filter_summaries_from_sidecar(
+                    &EmptyStore,
+                    &key,
+                    view.as_ref(),
+                    cache.eviction_generation_snapshot(),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            view.loads.load(SeqCst),
+            loads_before_none + 1,
+            "Ok(None) sidecar must not be re-probed indefinitely"
+        );
+
+        // (b) Concurrent cold callers coalesce into a single sidecar load flight.
+        *view.payload.lock() = Some(vec![None, Some(make_hint(1))]);
+        cache.evict_index(&id);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        *view.entered.lock() = Some(Arc::clone(&entered));
+        *view.release.lock() = Some(Arc::clone(&release));
+        let loads_before_race = view.loads.load(SeqCst);
+        let gen_race = cache.eviction_generation_snapshot();
+        let (c1, c2) = (Arc::clone(&cache), Arc::clone(&cache));
+        let (v1, v2) = (Arc::clone(&view), Arc::clone(&view));
+        let (k1, k2) = (key.clone(), key.clone());
+        let t1 = tokio::spawn(async move {
+            c1.seed_l0_filter_summaries_from_sidecar(&EmptyStore, &k1, v1.as_ref(), gen_race)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("leader entered sidecar load");
+        let t2 = tokio::spawn(async move {
+            c2.seed_l0_filter_summaries_from_sidecar(&EmptyStore, &k2, v2.as_ref(), gen_race)
+                .await
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            cache.l0_filter_hint_loads.wait_for_overlaps(1),
+        )
+        .await
+        .expect("follower coalesced onto leader flight");
+        release.notify_waiters();
+        t1.await.expect("t1 join").expect("t1 ok");
+        t2.await.expect("t2 join").expect("t2 ok");
+        assert_eq!(
+            view.loads.load(SeqCst),
+            loads_before_race + 1,
+            "concurrent cold callers must share a single sidecar GET/decode flight"
+        );
+        assert!(cache.cached_l0_filter_definitely_empty(&key, 1, &compiled_c99, &filter_c99));
+
+        cache.evict_index(&id);
+        assert_eq!(cache.resident_bytes(), 0);
+        assert_eq!(cache.stats().live_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn l0_sidecar_summary_upgrades_atomically_with_l1_terms_filter_and_balances_bytes() {
+        use s3v_index::centroid_blocks::{Cluster, ClusterFieldHint, ClusterFilterHints};
+
+        struct EmptyStore;
+        #[async_trait::async_trait]
+        impl SnapshotRead for EmptyStore {
+            async fn get(&self, _: &ObjectRef) -> Result<bytes::Bytes> {
+                unreachable!()
+            }
+            async fn get_plaintext_ranges(
+                &self,
+                _: &ObjectRef,
+                _: &[std::ops::Range<u64>],
+            ) -> Result<Vec<bytes::Bytes>> {
+                unreachable!()
+            }
+        }
+
+        struct UpgradeFactory;
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointFactory for UpgradeFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, Option<TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                unreachable!()
+            }
+            async fn open_canonical_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                unreachable!()
+            }
+        }
+
+        struct UpgradeView {
+            centers: Vec<Vec<f64>>,
+            sidecar: Vec<Option<ClusterFilterHints>>,
+            partition: Arc<HierarchicalL1Partition>,
+        }
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for UpgradeView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                1
+            }
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                true
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn page_key_bounds(&self, _: usize) -> (&str, &str) {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[Cluster]> {
+                None
+            }
+            fn hierarchical_l0_centers(&self) -> Option<&[Vec<f64>]> {
+                Some(&self.centers)
+            }
+            fn hierarchical_l0_count(&self) -> usize {
+                self.centers.len()
+            }
+            fn has_l0_filter_hints(&self) -> bool {
+                true
+            }
+            async fn load_l0_filter_hints(
+                &self,
+                _: SnapshotReadRef<'_>,
+            ) -> Result<Option<Vec<Option<ClusterFilterHints>>>> {
+                Ok(Some(self.sidecar.clone()))
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            async fn load_hierarchical_l1_partition(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+            ) -> Result<Arc<HierarchicalL1Partition>> {
+                Ok(Arc::clone(&self.partition))
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+
+        let hint = ClusterFilterHints {
+            row_count: 10,
+            fields: BTreeMap::from([
+                (
+                    "cluster".to_owned(),
+                    ClusterFieldHint {
+                        present_count: 10,
+                        numeric_count: 10,
+                        min_number: Some(serde_json::Number::from(7)),
+                        max_number: Some(serde_json::Number::from(7)),
+                    },
+                ),
+                (
+                    "tag".to_owned(),
+                    ClusterFieldHint {
+                        present_count: 10,
+                        numeric_count: 0,
+                        min_number: None,
+                        max_number: None,
+                    },
+                ),
+            ]),
+            fields_truncated: false,
+        };
+        let present_term = s3v_format::checkpoint::term("tag", &serde_json::json!("present"));
+        let partition_with_terms = Arc::new(HierarchicalL1Partition::new(
+            0,
+            vec![Cluster {
+                center: vec![0.0, 0.0],
+                pages: Vec::new(),
+                encoding: None,
+                rerank_pages: Vec::new(),
+                filter_terms: Some(vec![present_term]),
+                filter_hints: Some(hint.clone()),
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
+                rerank_range_descriptors: Vec::new(),
+            }],
+            None,
+            false,
+        ));
+        let partition_without_terms = HierarchicalL1Partition::new(
+            0,
+            vec![Cluster {
+                center: vec![0.0, 0.0],
+                pages: Vec::new(),
+                encoding: None,
+                rerank_pages: Vec::new(),
+                filter_terms: None,
+                filter_hints: None,
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
+                rerank_range_descriptors: Vec::new(),
+            }],
+            None,
+            false,
+        );
+        let partition_terms_only = HierarchicalL1Partition::new(
+            0,
+            vec![Cluster {
+                center: vec![0.0, 0.0],
+                pages: Vec::new(),
+                encoding: None,
+                rerank_pages: Vec::new(),
+                filter_terms: Some(vec![present_term]),
+                filter_hints: None,
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: Vec::new(),
+                rerank_range_descriptors: Vec::new(),
+            }],
+            None,
+            false,
+        );
+
+        let id = IndexId {
+            tenant: "t-upgrade".into(),
+            index: "idx-upgrade".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: s3v_proto::Metric::Euclidean,
+        };
+        let manifest = ManifestRef {
+            format_version: s3v_proto::FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 100,
+            object: ObjectRef {
+                key: "checkpoints/upgrade/manifest".into(),
+                sha256: "e".repeat(64),
+                bytes: 64,
+            },
+        };
+        let key = CheckpointKey::new(id.clone(), schema, manifest);
+        let ref_key = HierarchicalPartitionKeyRef {
+            checkpoint: &key,
+            l0: 0,
+        };
+        let view = Arc::new(UpgradeView {
+            centers: vec![vec![0.0, 0.0]],
+            sidecar: vec![Some(hint.clone())],
+            partition: Arc::clone(&partition_with_terms),
+        });
+        let cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(UpgradeFactory),
+            Arc::new(UnitObserver),
+        );
+
+        let tag_absent = s3v_filter::Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("absent"),
+        };
+        let tag_present = s3v_filter::Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("present"),
+        };
+        let cluster_miss = s3v_filter::Filter::Eq {
+            field: "cluster".into(),
+            value: serde_json::json!(999),
+        };
+        let c_absent = s3v_format::checkpoint::CompiledPageFilter::compile(&tag_absent);
+        let c_present = s3v_format::checkpoint::CompiledPageFilter::compile(&tag_present);
+        let c_cluster_miss = s3v_format::checkpoint::CompiledPageFilter::compile(&cluster_miss);
+
+        // 1. Seed from sidecar -> hints present, terms_filter absent.
+        let gen0 = cache.eviction_generation_snapshot();
+        cache
+            .seed_l0_filter_summaries_from_sidecar(&EmptyStore, &key, view.as_ref(), gen0)
+            .await
+            .unwrap();
+        let seeded_before = cache
+            .l0_filter_summaries
+            .peek_ref(&ref_key)
+            .expect("sidecar summary cached");
+        assert!(seeded_before.has_merged_hints());
+        assert!(!seeded_before.has_terms_filter());
+        drop(seeded_before);
+        assert!(
+            !cache.cached_l0_filter_definitely_empty(&key, 0, &c_absent, &tag_absent),
+            "string equality filter cannot prune before L1 terms_filter upgrade"
+        );
+        assert!(cache.cached_l0_filter_definitely_empty(&key, 0, &c_cluster_miss, &cluster_miss));
+
+        // 2. Stale generation must not upgrade the sidecar-seeded summary.
+        let _ = cache
+            .eviction_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        cache.ensure_l0_filter_summary(&key, 0, partition_with_terms.as_ref(), gen0);
+        assert!(
+            !cache
+                .l0_filter_summaries
+                .peek_ref(&ref_key)
+                .expect("summary still present")
+                .has_terms_filter(),
+            "stale generation must not upgrade cached L0 summary"
+        );
+
+        // 3. Load L1 partition with current generation -> atomic upgrade adds terms_filter.
+        let gen_cur = cache.eviction_generation_snapshot();
+        let _ = cache
+            .hierarchical_l1_partition(&EmptyStore, view.as_ref(), &key, 0)
+            .await
+            .unwrap();
+        let upgraded = cache
+            .l0_filter_summaries
+            .peek_ref(&ref_key)
+            .expect("upgraded summary cached");
+        assert!(upgraded.has_terms_filter());
+        assert!(upgraded.has_merged_hints());
+        drop(upgraded);
+        assert!(
+            cache.cached_l0_filter_definitely_empty(&key, 0, &c_absent, &tag_absent),
+            "string equality filter must prune after terms_filter upgrade"
+        );
+        assert!(!cache.cached_l0_filter_definitely_empty(&key, 0, &c_present, &tag_present));
+        assert!(cache.cached_l0_filter_definitely_empty(&key, 0, &c_cluster_miss, &cluster_miss));
+
+        // 4. Subsequent poorer partition must not clobber terms_filter or merged_hints.
+        cache.ensure_l0_filter_summary(&key, 0, &partition_without_terms, gen_cur);
+        let retained = cache
+            .l0_filter_summaries
+            .peek_ref(&ref_key)
+            .expect("summary retained");
+        assert!(retained.has_terms_filter());
+        assert!(retained.has_merged_hints());
+        drop(retained);
+
+        // 5. Eviction balances resident_bytes and live_bytes back to 0.
+        cache.evict_index(&id);
+        assert_eq!(cache.resident_bytes(), 0);
+        assert_eq!(cache.stats().live_bytes, 0);
+
+        // 6. Reverse order: terms_filter-only L1 summary followed by sidecar preserves both.
+        let gen_rev = cache.eviction_generation_snapshot();
+        cache.ensure_l0_filter_summary(&key, 0, &partition_terms_only, gen_rev);
+        cache
+            .seed_l0_filter_summaries_from_sidecar(&EmptyStore, &key, view.as_ref(), gen_rev)
+            .await
+            .unwrap();
+        let merged = cache
+            .l0_filter_summaries
+            .peek_ref(&ref_key)
+            .expect("merged summary cached");
+        assert!(merged.has_terms_filter());
+        assert!(merged.has_merged_hints());
+        drop(merged);
+        assert!(cache.cached_l0_filter_definitely_empty(&key, 0, &c_absent, &tag_absent));
+        assert!(cache.cached_l0_filter_definitely_empty(&key, 0, &c_cluster_miss, &cluster_miss));
+        cache.evict_index(&id);
+        assert_eq!(cache.resident_bytes(), 0);
+        assert_eq!(cache.stats().live_bytes, 0);
+    }
 }

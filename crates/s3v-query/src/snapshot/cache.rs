@@ -1661,6 +1661,7 @@ pub(super) struct CachedShardFilterSummary {
     aggregate_page_filter: Option<s3v_format::checkpoint::PageFilter>,
     dedup_page_filters: Option<Box<[s3v_format::checkpoint::PageFilter]>>,
     merged_hints: Option<s3v_index::centroid_blocks::ClusterFilterHints>,
+    l0_sidecar_seeded: bool,
 }
 
 impl CachedShardFilterSummary {
@@ -1692,6 +1693,7 @@ impl CachedShardFilterSummary {
             aggregate_page_filter,
             dedup_page_filters,
             merged_hints,
+            l0_sidecar_seeded: false,
         }
     }
 
@@ -1700,6 +1702,11 @@ impl CachedShardFilterSummary {
         merged_hints: s3v_index::centroid_blocks::ClusterFilterHints,
     ) -> Self {
         self.merged_hints = Some(merged_hints);
+        self
+    }
+
+    pub(super) fn with_l0_sidecar_seeded(mut self, seeded: bool) -> Self {
+        self.l0_sidecar_seeded = seeded;
         self
     }
 
@@ -1821,12 +1828,19 @@ impl CachedL0FilterSummary {
         }
     }
 
-    pub(super) fn from_hints(hints: s3v_index::centroid_blocks::ClusterFilterHints) -> Self {
-        Self {
-            empty: hints.row_count == 0,
+    pub(super) fn from_hints(
+        hints: s3v_index::centroid_blocks::ClusterFilterHints,
+    ) -> Option<Self> {
+        // Active L0 partitions are non-empty; refuse malformed zero-row or invalid hints
+        // so callers never turn them into an unconditional empty-partition proof.
+        if hints.row_count == 0 || !hints.is_valid() {
+            return None;
+        }
+        Some(Self {
+            empty: false,
             terms_filter: None,
             merged_hints: Some(hints),
-        }
+        })
     }
 
     pub(super) fn definitely_empty(
@@ -1857,6 +1871,16 @@ impl CachedL0FilterSummary {
                 s3v_index::centroid_blocks::ClusterFilterHints::heap_bytes,
             ))
             .max(64)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_terms_filter(&self) -> bool {
+        self.terms_filter.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_merged_hints(&self) -> bool {
+        self.merged_hints.is_some()
     }
 }
 
@@ -1970,7 +1994,8 @@ pub(super) fn remember_shard_filter_summary_if(
         {
             return;
         }
-        let summary = CachedShardFilterSummary::from_view(view);
+        let summary = CachedShardFilterSummary::from_view(view)
+            .with_l0_sidecar_seeded(existing.l0_sidecar_seeded);
         if summary.merged_hints.is_none() {
             return;
         }
@@ -2259,8 +2284,13 @@ impl SnapshotCache {
         ) else {
             return;
         };
-        let summary =
-            CachedShardFilterSummary::from_view(directory).with_merged_hints(merged_hints);
+        let was_sidecar_seeded = self
+            .shard_filter_summaries
+            .peek_ref(key)
+            .is_some_and(|summary| summary.l0_sidecar_seeded);
+        let summary = CachedShardFilterSummary::from_view(directory)
+            .with_merged_hints(merged_hints)
+            .with_l0_sidecar_seeded(was_sidecar_seeded);
         let charge = summary.charge();
         #[cfg(test)]
         if let Some(hook) = &self.on_shard_upgrade_before_publish_hook {
@@ -2274,6 +2304,43 @@ impl SnapshotCache {
             |existing| existing.merged_hints.is_none(),
             still_valid,
         );
+    }
+
+    fn mark_l0_sidecar_seeded(
+        &self,
+        key: &CheckpointKey,
+        directory: &dyn ProtectedCheckpointView,
+        gen_before: u64,
+    ) {
+        if self.shard_filter_summaries.budget == 0
+            || self.eviction_generation.load(Acquire) != gen_before
+        {
+            return;
+        }
+        let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
+        for _ in 0..2 {
+            let existing = self.shard_filter_summaries.peek_ref(key);
+            if existing.as_ref().is_some_and(|s| s.l0_sidecar_seeded) {
+                return;
+            }
+            let updated = existing
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| CachedShardFilterSummary::from_view(directory))
+                .with_l0_sidecar_seeded(true);
+            let has_hints = updated.merged_hints.is_some();
+            let charge = updated.charge();
+            let committed = self.shard_filter_summaries.upsert_if(
+                key.clone(),
+                updated,
+                charge,
+                |cur| !cur.l0_sidecar_seeded && (has_hints || cur.merged_hints.is_none()),
+                still_valid,
+            );
+            if committed || !still_valid() {
+                return;
+            }
+        }
     }
 
     /// Return `true` without performing I/O when a cached packed checkpoint
@@ -2500,6 +2567,7 @@ impl SnapshotCache {
             self.compact_candidate_loads.timeouts_handle(),
             self.compact_rerank_loads.timeouts_handle(),
             self.hierarchical_l1_partition_loads.timeouts_handle(),
+            self.l0_filter_hint_loads.timeouts_handle(),
             self.posting_filter_loads.timeouts_handle(),
             self.delta_overlay_loads.timeouts_handle(),
         ];
@@ -3040,6 +3108,7 @@ impl SnapshotCache {
             centroid_directories,
             shard_filter_summaries,
             l0_filter_summaries,
+            l0_filter_hint_loads: CoalescedLoads::default(),
             centroid_directory_loads: CoalescedLoads::default(),
             canonical_manifest_loads: CoalescedLoads::default(),
             centroid_pages,
@@ -5057,6 +5126,93 @@ impl SnapshotCache {
         )
     }
 
+    fn l0_sidecar_already_seeded(&self, key: &CheckpointKey) -> bool {
+        self.shard_filter_summaries
+            .peek_ref(key)
+            .is_some_and(|summary| summary.l0_sidecar_seeded)
+    }
+
+    fn apply_l0_sidecar_hints(
+        &self,
+        key: &CheckpointKey,
+        directory: &dyn ProtectedCheckpointView,
+        hints: Option<&[Option<s3v_index::centroid_blocks::ClusterFilterHints>]>,
+        gen_before: u64,
+    ) {
+        if self.eviction_generation.load(Acquire) != gen_before {
+            return;
+        }
+        let Some(hints) = hints else {
+            self.mark_l0_sidecar_seeded(key, directory, gen_before);
+            return;
+        };
+        let mut all_usable_hints = true;
+        let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
+        for (l0, maybe_hint) in hints.iter().enumerate() {
+            let Some(hint) = maybe_hint else {
+                all_usable_hints = false;
+                continue;
+            };
+            let Some(summary) = CachedL0FilterSummary::from_hints(hint.clone()) else {
+                all_usable_hints = false;
+                continue;
+            };
+            let ref_key = HierarchicalPartitionKeyRef {
+                checkpoint: key,
+                l0,
+            };
+            for _ in 0..2 {
+                if let Some(existing) = self.l0_filter_summaries.peek_ref(&ref_key) {
+                    if existing.merged_hints.is_some() {
+                        break;
+                    }
+                    let upgraded = CachedL0FilterSummary {
+                        empty: existing.empty,
+                        terms_filter: existing.terms_filter.clone(),
+                        merged_hints: summary.merged_hints.clone(),
+                    };
+                    let has_terms = upgraded.terms_filter.is_some();
+                    let charge = upgraded.charge();
+                    let cache_key = HierarchicalPartitionKey {
+                        checkpoint: self.intern_checkpoint_key(key),
+                        l0,
+                    };
+                    let committed = self.l0_filter_summaries.upsert_if(
+                        cache_key,
+                        upgraded,
+                        charge,
+                        |cur| {
+                            cur.merged_hints.is_none() && (has_terms || cur.terms_filter.is_none())
+                        },
+                        still_valid,
+                    );
+                    if committed || !still_valid() {
+                        break;
+                    }
+                } else {
+                    let charge = summary.charge();
+                    let cache_key = HierarchicalPartitionKey {
+                        checkpoint: self.intern_checkpoint_key(key),
+                        l0,
+                    };
+                    if self.l0_filter_summaries.try_remember_if(
+                        cache_key,
+                        summary.clone(),
+                        charge,
+                        still_valid,
+                    ) || !still_valid()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        if all_usable_hints {
+            self.maybe_upgrade_shard_filter_summary_from_l0(key, directory, gen_before);
+        }
+        self.mark_l0_sidecar_seeded(key, directory, gen_before);
+    }
+
     pub(super) async fn seed_l0_filter_summaries_from_sidecar(
         &self,
         store: SnapshotReadRef<'_>,
@@ -5078,6 +5234,9 @@ impl SnapshotCache {
                 "hierarchical L0 filter hints require positive L0 count",
             ));
         }
+        if self.l0_sidecar_already_seeded(key) {
+            return Ok(());
+        }
         let all_resident_with_hints = (0..expected_l0).all(|l0| {
             self.l0_filter_summaries
                 .peek_ref(&HierarchicalPartitionKeyRef {
@@ -5088,69 +5247,40 @@ impl SnapshotCache {
         });
         if all_resident_with_hints {
             self.maybe_upgrade_shard_filter_summary_from_l0(key, directory, gen_before);
+            self.mark_l0_sidecar_seeded(key, directory, gen_before);
             return Ok(());
         }
-        let Some(hints) = directory.load_l0_filter_hints(store).await? else {
-            return Ok(());
-        };
-        if hints.len() != expected_l0 {
-            return Err(crate::corrupt(
-                "hierarchical L0 filter hints length mismatch",
-            ));
-        }
-        for hint in hints.iter().flatten() {
-            if !hint.is_valid() {
-                return Err(crate::corrupt("hierarchical L0 filter hint invalid"));
-            }
-        }
-        let all_some = hints.iter().all(Option::is_some);
-        let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
-        for (l0, maybe_hint) in hints.into_iter().enumerate() {
-            let Some(hint) = maybe_hint else {
-                continue;
-            };
-            let ref_key = HierarchicalPartitionKeyRef {
-                checkpoint: key,
-                l0,
-            };
-            if let Some(existing) = self.l0_filter_summaries.peek_ref(&ref_key) {
-                if existing.merged_hints.is_some() {
-                    continue;
+        let loaded = self
+            .l0_filter_hint_loads
+            .get_or_init(key.clone(), || {}, async {
+                let leader_gen = self.eviction_generation.load(Acquire);
+                let Some(hints) = directory.load_l0_filter_hints(store).await? else {
+                    self.mark_l0_sidecar_seeded(key, directory, leader_gen);
+                    return Ok(None);
+                };
+                if hints.len() != expected_l0 {
+                    return Err(crate::corrupt(
+                        "hierarchical L0 filter hints length mismatch",
+                    ));
                 }
-                let upgraded = CachedL0FilterSummary {
-                    empty: existing.empty || hint.row_count == 0,
-                    terms_filter: existing.terms_filter.clone(),
-                    merged_hints: Some(hint),
-                };
-                let charge = upgraded.charge();
-                let cache_key = HierarchicalPartitionKey {
-                    checkpoint: self.intern_checkpoint_key(key),
-                    l0,
-                };
-                let _ = self.l0_filter_summaries.upsert_if(
-                    cache_key,
-                    upgraded,
-                    charge,
-                    |cur| cur.merged_hints.is_none(),
-                    still_valid,
-                );
-            } else {
-                let summary = CachedL0FilterSummary::from_hints(hint);
-                let charge = summary.charge();
-                let cache_key = HierarchicalPartitionKey {
-                    checkpoint: self.intern_checkpoint_key(key),
-                    l0,
-                };
-                let _ = self.l0_filter_summaries.try_remember_if(
-                    cache_key,
-                    summary,
-                    charge,
-                    still_valid,
-                );
-            }
-        }
-        if all_some {
-            self.maybe_upgrade_shard_filter_summary_from_l0(key, directory, gen_before);
+                for hint in hints.iter().flatten() {
+                    if !hint.is_valid() {
+                        return Err(crate::corrupt("hierarchical L0 filter hint invalid"));
+                    }
+                }
+                self.apply_l0_sidecar_hints(key, directory, Some(&hints), leader_gen);
+                Ok(Some(Arc::new(hints)))
+            })
+            .await?;
+        if !self.l0_sidecar_already_seeded(key)
+            && self.eviction_generation.load(Acquire) == gen_before
+        {
+            self.apply_l0_sidecar_hints(
+                key,
+                directory,
+                loaded.as_deref().map(Vec::as_slice),
+                gen_before,
+            );
         }
         Ok(())
     }
@@ -5164,12 +5294,55 @@ impl SnapshotCache {
         if self.l0_filter_summaries.budget == 0 {
             return;
         }
-        let summary = CachedL0FilterSummary::from_partition(partition);
-        let charge = summary.charge();
+        let fresh = CachedL0FilterSummary::from_partition(partition);
         let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
-        let _ = self
-            .l0_filter_summaries
-            .try_remember_if(key, summary, charge, still_valid);
+        for _ in 0..2 {
+            if let Some(existing) = self.l0_filter_summaries.peek_ref(&key) {
+                let needs_terms = existing.terms_filter.is_none() && fresh.terms_filter.is_some();
+                let needs_hints = existing.merged_hints.is_none() && fresh.merged_hints.is_some();
+                if !needs_terms && !needs_hints {
+                    return;
+                }
+                let upgraded = CachedL0FilterSummary {
+                    empty: existing.empty || fresh.empty,
+                    terms_filter: existing
+                        .terms_filter
+                        .clone()
+                        .or_else(|| fresh.terms_filter.clone()),
+                    merged_hints: existing
+                        .merged_hints
+                        .clone()
+                        .or_else(|| fresh.merged_hints.clone()),
+                };
+                let has_terms = upgraded.terms_filter.is_some();
+                let has_hints = upgraded.merged_hints.is_some();
+                let charge = upgraded.charge();
+                let _ = self.l0_filter_summaries.upsert_if(
+                    key,
+                    upgraded,
+                    charge,
+                    |cur| {
+                        let preserves_terms = has_terms || cur.terms_filter.is_none();
+                        let preserves_hints = has_hints || cur.merged_hints.is_none();
+                        let enriches_terms = has_terms && cur.terms_filter.is_none();
+                        let enriches_hints = has_hints && cur.merged_hints.is_none();
+                        preserves_terms && preserves_hints && (enriches_terms || enriches_hints)
+                    },
+                    still_valid,
+                );
+                return;
+            }
+            let charge = fresh.charge();
+            if self.l0_filter_summaries.try_remember_if(
+                key.clone(),
+                fresh.clone(),
+                charge,
+                still_valid,
+            ) || !still_valid()
+            {
+                return;
+            }
+        }
     }
 
     pub(super) fn cached_l0_filter_definitely_empty(
@@ -5302,15 +5475,19 @@ impl SnapshotCache {
         partition: &HierarchicalL1Partition,
         gen_before: u64,
     ) {
-        if self.l0_filter_summaries.budget > 0
-            && self
-                .l0_filter_summaries
-                .peek_ref(&HierarchicalPartitionKeyRef {
-                    checkpoint: key,
-                    l0,
-                })
-                .is_none()
-        {
+        if self.l0_filter_summaries.budget == 0 {
+            return;
+        }
+        let needs_update = self
+            .l0_filter_summaries
+            .peek_ref(&HierarchicalPartitionKeyRef {
+                checkpoint: key,
+                l0,
+            })
+            .is_none_or(|existing| {
+                existing.terms_filter.is_none() || existing.merged_hints.is_none()
+            });
+        if needs_update {
             let summary_key = HierarchicalPartitionKey {
                 checkpoint: self.intern_checkpoint_key(key),
                 l0,

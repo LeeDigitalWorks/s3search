@@ -184,6 +184,10 @@ pub struct SnapshotCache {
     centroid_directories: ReadCache<CheckpointKey, ProtectedView>,
     shard_filter_summaries: ReadCache<CheckpointKey, cache::CachedShardFilterSummary>,
     l0_filter_summaries: ReadCache<HierarchicalPartitionKey, cache::CachedL0FilterSummary>,
+    l0_filter_hint_loads: CoalescedLoads<
+        CheckpointKey,
+        Option<Arc<Vec<Option<s3v_index::centroid_blocks::ClusterFilterHints>>>>,
+    >,
     centroid_directory_loads: CoalescedLoads<CheckpointKey, (TrackedArc<ProtectedView>, u64)>,
     canonical_manifest_loads: CoalescedLoads<CheckpointKey, cache::CanonicalManifestFlightResult>,
     centroid_pages: ReadCache<CheckpointPageKey, CentroidPageData>,

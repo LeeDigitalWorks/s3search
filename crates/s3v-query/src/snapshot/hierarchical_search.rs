@@ -9402,4 +9402,456 @@ mod deferred_hierarchical_tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn l0_filter_hints_zero_row_entry_does_not_prune_populated_partition() {
+        use s3v_index::centroid_blocks::{ClusterFieldHint, ClusterFilterHints};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ZeroHintView {
+            l0_centers: Vec<Vec<f64>>,
+            partitions: Vec<Arc<HierarchicalL1Partition>>,
+            sidecar: Vec<Option<ClusterFilterHints>>,
+            sidecar_loads: AtomicUsize,
+            l1_loads: Arc<std::sync::Mutex<Vec<usize>>>,
+        }
+
+        struct ZeroHintFactory {
+            view: Arc<dyn ProtectedCheckpointView>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::snapshot::ProtectedCheckpointFactory for ZeroHintFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &s3v_proto::ManifestRef,
+            ) -> Result<(Records, Option<crate::snapshot::TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &s3v_proto::ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &s3v_proto::ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &s3v_proto::ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &s3v_proto::ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                Ok(Arc::clone(&self.view))
+            }
+            async fn open_canonical_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &s3v_proto::ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                Ok(Arc::clone(&self.view))
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for ZeroHintView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                1
+            }
+            fn page_may_match(&self, _ordinal: usize, _filter: &Filter) -> bool {
+                true
+            }
+            fn page_identity(&self, _ordinal: usize) -> crate::snapshot::CanonicalPageIdentity<'_> {
+                crate::snapshot::CanonicalPageIdentity {
+                    object: std::borrow::Cow::Owned(s3v_proto::ObjectRef {
+                        key: "packed-page-0".into(),
+                        sha256: "c".repeat(64),
+                        bytes: 64,
+                    }),
+                    watermark: 2000,
+                    first: "doc-c0-00",
+                    last: "doc-c1-09",
+                    bytes: 64,
+                    summary: None,
+                }
+            }
+            fn page_key_bounds(&self, _ordinal: usize) -> (&str, &str) {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[Cluster]> {
+                None
+            }
+            fn hierarchical_l0_centers(&self) -> Option<&[Vec<f64>]> {
+                Some(&self.l0_centers)
+            }
+            fn hierarchical_l0_count(&self) -> usize {
+                self.l0_centers.len()
+            }
+            fn has_delta_overlay(&self) -> bool {
+                false
+            }
+            fn has_l0_filter_hints(&self) -> bool {
+                true
+            }
+            async fn load_l0_filter_hints(
+                &self,
+                _store: SnapshotReadRef<'_>,
+            ) -> Result<Option<Vec<Option<ClusterFilterHints>>>> {
+                self.sidecar_loads.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(self.sidecar.clone()))
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            async fn load_hierarchical_l1_partition(
+                &self,
+                _store: SnapshotReadRef<'_>,
+                l0: usize,
+            ) -> Result<Arc<HierarchicalL1Partition>> {
+                self.l1_loads.lock().unwrap().push(l0);
+                Ok(Arc::clone(&self.partitions[l0]))
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                reference: &s3v_proto::ObjectRef,
+            ) -> Result<crate::snapshot::CentroidPageData> {
+                let cluster_val: i64 = reference
+                    .key
+                    .strip_prefix("page-")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let docs: Vec<VersionedDocument> = (0..10)
+                    .map(|idx| {
+                        let mut doc = make_hier_doc(
+                            &format!("doc-c{cluster_val}-{idx:02}"),
+                            (idx as f32) * 0.01,
+                            cluster_val,
+                            (cluster_val * 100 + idx + 1) as u64,
+                        );
+                        doc.document
+                            .metadata
+                            .insert("cluster".into(), serde_json::json!(cluster_val));
+                        doc
+                    })
+                    .collect();
+                Ok(crate::snapshot::CentroidPageData::from_records(docs, 512))
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                store: SnapshotReadRef<'_>,
+                reference: &s3v_proto::ObjectRef,
+                _: &crate::snapshot::SharedDecodedCentroidPageBudget,
+            ) -> Result<crate::snapshot::CentroidPageData> {
+                self.read_centroid_page(store, reference).await
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &s3v_proto::ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &s3v_proto::ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &s3v_proto::ObjectRef,
+                _: Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+
+        let zero_row_hint = ClusterFilterHints {
+            row_count: 0,
+            fields: BTreeMap::new(),
+            fields_truncated: false,
+        };
+        let invalid_hint = ClusterFilterHints {
+            row_count: 1,
+            fields: BTreeMap::from([(
+                "cluster".to_owned(),
+                ClusterFieldHint {
+                    present_count: 5,
+                    numeric_count: 0,
+                    min_number: None,
+                    max_number: None,
+                },
+            )]),
+            fields_truncated: false,
+        };
+        assert!(
+            crate::snapshot::cache::CachedL0FilterSummary::from_hints(zero_row_hint.clone())
+                .is_none(),
+            "zero-row sidecar hint must be rejected"
+        );
+        assert!(
+            crate::snapshot::cache::CachedL0FilterSummary::from_hints(invalid_hint).is_none(),
+            "structurally invalid sidecar hint must be rejected"
+        );
+
+        let valid_hint_c1 = ClusterFilterHints {
+            row_count: 10,
+            fields: BTreeMap::from([(
+                "cluster".to_owned(),
+                ClusterFieldHint {
+                    present_count: 10,
+                    numeric_count: 10,
+                    min_number: Some(serde_json::Number::from(1)),
+                    max_number: Some(serde_json::Number::from(1)),
+                },
+            )]),
+            fields_truncated: false,
+        };
+        let valid_hint_c0 = ClusterFilterHints {
+            row_count: 10,
+            fields: BTreeMap::from([(
+                "cluster".to_owned(),
+                ClusterFieldHint {
+                    present_count: 10,
+                    numeric_count: 10,
+                    min_number: Some(serde_json::Number::from(0)),
+                    max_number: Some(serde_json::Number::from(0)),
+                },
+            )]),
+            fields_truncated: false,
+        };
+
+        let partitions = vec![
+            Arc::new(HierarchicalL1Partition::new(
+                0,
+                vec![Cluster {
+                    center: vec![0.0, 0.0],
+                    pages: vec![s3v_proto::ObjectRef {
+                        key: "page-0".into(),
+                        sha256: "a".repeat(64),
+                        bytes: 64,
+                    }],
+                    encoding: None,
+                    rerank_pages: Vec::new(),
+                    filter_terms: None,
+                    filter_hints: Some(valid_hint_c0),
+                    colocated_rerank: false,
+                    columnar_rerank_meta: Vec::new(),
+                    posting_row_offsets: Vec::new(),
+                    rerank_range_descriptors: Vec::new(),
+                }],
+                None,
+                false,
+            )),
+            Arc::new(HierarchicalL1Partition::new(
+                1,
+                vec![Cluster {
+                    center: vec![1.0, 0.0],
+                    pages: vec![s3v_proto::ObjectRef {
+                        key: "page-1".into(),
+                        sha256: "a".repeat(64),
+                        bytes: 64,
+                    }],
+                    encoding: None,
+                    rerank_pages: Vec::new(),
+                    filter_terms: None,
+                    filter_hints: Some(valid_hint_c1.clone()),
+                    colocated_rerank: false,
+                    columnar_rerank_meta: Vec::new(),
+                    posting_row_offsets: Vec::new(),
+                    rerank_range_descriptors: Vec::new(),
+                }],
+                None,
+                false,
+            )),
+        ];
+
+        let l1_loads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let view = Arc::new(ZeroHintView {
+            l0_centers: vec![vec![0.0, 0.0], vec![1.0, 0.0]],
+            partitions,
+            sidecar: vec![Some(zero_row_hint), Some(valid_hint_c1)],
+            sidecar_loads: AtomicUsize::new(0),
+            l1_loads: Arc::clone(&l1_loads),
+        });
+        let mut cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(ZeroHintFactory {
+                view: Arc::clone(&view) as Arc<dyn ProtectedCheckpointView>,
+            }),
+            Arc::new(UnitObserver),
+        );
+        cache.share_checkpoint_loads(true);
+
+        let id = IndexId {
+            tenant: "t-zero-hint".into(),
+            index: "idx-zero-hint".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let manifest = s3v_proto::ManifestRef {
+            format_version: s3v_proto::FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 2000,
+            object: s3v_proto::ObjectRef {
+                key: "checkpoints/zero/manifest".into(),
+                sha256: "b".repeat(64),
+                bytes: 64,
+            },
+        };
+        let snapshot = Snapshot {
+            cursor: 2000,
+            schema: schema.clone(),
+            wal_floor: 2000,
+            slot_cut: None,
+            manifest: Some(manifest.clone()),
+            wal: Vec::new(),
+        };
+        let key = CheckpointKey::new(id.clone(), schema, manifest);
+        let filter_c0 = Filter::Eq {
+            field: "cluster".into(),
+            value: serde_json::json!(0),
+        };
+        let query_vec = [0.0_f32, 0.0];
+        let req = CentroidQuery {
+            vector: &query_vec,
+            top_k: 10,
+            probes: 2,
+            filter: Some(&filter_c0),
+        };
+        let wal_budget = crate::snapshot::SharedWalBatchBudget::new(Arc::new(UnitObserver));
+        let cpu = Arc::new(Semaphore::new(2));
+        let ws =
+            SharedCompactWorkspaceBudget::with_capacity(4 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+
+        let filter_999 = Filter::Eq {
+            field: "cluster".into(),
+            value: serde_json::json!(999),
+        };
+        cache
+            .seed_l0_filter_summaries_from_sidecar(
+                &DeferredHierNoopStore,
+                &key,
+                view.as_ref(),
+                cache.eviction_generation_snapshot(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !cache.cached_shard_filter_base_hints_definitely_empty(&key, &filter_999),
+            "sidecar with zero-row entry must not upgrade shard_filter_summaries before authoritative L1 load"
+        );
+        assert_eq!(view.sidecar_loads.load(Ordering::SeqCst), 1);
+
+        let (hits, _) = search_hierarchical_snapshot(
+            &DeferredHierNoopStore,
+            &id,
+            &snapshot,
+            &cache,
+            &wal_budget,
+            cpu.clone(),
+            &ws,
+            None,
+            req,
+            2,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            hits.len(),
+            10,
+            "populated L0=0 with zero-row sidecar entry must not be pruned"
+        );
+        assert!(hits.iter().all(|h| h.key.starts_with("doc-c0-")));
+        assert_eq!(
+            *l1_loads.lock().unwrap(),
+            vec![0],
+            "L0=0 must be loaded while valid L0=1 is still pruned"
+        );
+        assert!(
+            !cache.cached_shard_filter_base_hints_definitely_empty(&key, &filter_c0),
+            "shard summary after authoritative L0=0 load must not prune matching cluster 0"
+        );
+        assert!(
+            cache.cached_shard_filter_base_hints_definitely_empty(&key, &filter_999),
+            "shard summary may upgrade once authoritative L0=0 combines with valid L0=1"
+        );
+
+        let (hits_repeat, _) = search_hierarchical_snapshot(
+            &DeferredHierNoopStore,
+            &id,
+            &snapshot,
+            &cache,
+            &wal_budget,
+            cpu,
+            &ws,
+            None,
+            req,
+            2,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(hits_repeat.len(), 10);
+        assert_eq!(
+            view.sidecar_loads.load(Ordering::SeqCst),
+            1,
+            "repeated filtered query must not re-fetch sidecar containing zero-row entry"
+        );
+    }
 }
