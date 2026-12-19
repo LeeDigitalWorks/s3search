@@ -882,76 +882,40 @@ impl Drop for StageBPageStatsGuard<'_> {
     }
 }
 
-/// Precomputed request-wide coordination and rerank budget decision shared across
-/// groups so group partitioning preserves coordinator selection, per-shard gather
-/// limits, and a single `GlobalApproxCutoff` instance.
-pub(super) struct SharedRerankPlan {
-    plan: Option<Arc<GlobalRerankPlan>>,
-    per_shard_rerank: Option<usize>,
-}
-
-impl SharedRerankPlan {
-    pub(super) fn for_request(
-        engine: &Engine,
-        request_target_len: usize,
-        top_k: usize,
-        filtered: bool,
-        shared_cutoff: Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
-        isolate_wave_cutoff: bool,
-    ) -> Self {
-        let should_coordinate = RerankBudgetPlan::should_coordinate(
-            request_target_len,
-            filtered,
-            shared_cutoff.is_some(),
-        );
-        if should_coordinate {
-            let mut plan = GlobalRerankPlan::new_with_shared_cutoff(
-                engine,
-                request_target_len,
-                top_k,
-                filtered,
-                shared_cutoff,
-            );
-            if isolate_wave_cutoff {
-                plan = plan.with_isolated_wave_cutoff(true);
-            }
-            let per_shard_rerank = plan.per_shard_rerank_override(request_target_len);
-            Self {
-                plan: Some(Arc::new(plan)),
-                per_shard_rerank,
-            }
-        } else {
-            let per_shard_rerank = RerankBudgetPlan::uncoordinated_per_shard_rerank(
-                engine.compact_rerank(),
-                request_target_len,
-                top_k,
-            );
-            Self {
-                plan: None,
-                per_shard_rerank,
+/// Filters out snapshots proven empty for `filter` while preserving each surviving
+/// target's original ordinal from `orig_ordinals` (or its input position).
+pub(super) fn filter_non_empty_snapshot_targets(
+    engine: &Engine,
+    targets: Vec<(IndexId, Snapshot)>,
+    orig_ordinals: Option<&[usize]>,
+    filter: Option<&Filter>,
+) -> (Vec<usize>, Vec<(IndexId, Snapshot)>) {
+    let indexed = targets.into_iter().enumerate().map(|(i, (shard_id, cut))| {
+        let ord = orig_ordinals.and_then(|o| o.get(i).copied()).unwrap_or(i);
+        (ord, shard_id, cut)
+    });
+    let mut surviving_ordinals = Vec::new();
+    let mut surviving_targets = Vec::new();
+    if let Some(active_filter) = filter {
+        let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
+        for (ord, shard_id, cut) in indexed {
+            if !engine.shard_filter_definitely_empty_on_snapshot_compiled(
+                &shard_id,
+                &cut,
+                &compiled,
+                active_filter,
+            ) {
+                surviving_ordinals.push(ord);
+                surviving_targets.push((shard_id, cut));
             }
         }
+    } else {
+        for (ord, shard_id, cut) in indexed {
+            surviving_ordinals.push(ord);
+            surviving_targets.push((shard_id, cut));
+        }
     }
-
-    #[cfg(test)]
-    pub(super) fn is_coordinated(&self) -> bool {
-        self.plan.is_some()
-    }
-
-    #[cfg(test)]
-    pub(super) fn global_rerank_budget(&self) -> Option<usize> {
-        self.plan.as_ref().map(|p| p.global_rerank_budget)
-    }
-
-    #[cfg(test)]
-    pub(super) fn per_shard_rerank(&self) -> Option<usize> {
-        self.per_shard_rerank
-    }
-
-    #[cfg(test)]
-    pub(super) fn shared_cutoff(&self) -> Option<&Arc<s3v_query::snapshot::GlobalApproxCutoff>> {
-        self.plan.as_ref().and_then(|p| p.shared_cutoff())
-    }
+    (surviving_ordinals, surviving_targets)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -969,7 +933,7 @@ pub(super) async fn probe_vector_shards(
     stage: &mut VectorReadStage,
     shared_cutoff: Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
 ) -> Result<VectorProbeOutcome> {
-    probe_vector_shards_with_plan(
+    probe_vector_shards_with_ordinals(
         engine,
         principal,
         shards,
@@ -983,13 +947,12 @@ pub(super) async fn probe_vector_shards(
         deferred_contexts,
         stage,
         shared_cutoff,
-        None,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn probe_vector_shards_with_plan(
+pub(super) async fn probe_vector_shards_with_ordinals(
     engine: &Engine,
     principal: &Principal,
     shards: &[IndexId],
@@ -1003,7 +966,6 @@ pub(super) async fn probe_vector_shards_with_plan(
     deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
     stage: &mut VectorReadStage,
     shared_cutoff: Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
-    shared_plan: Option<&SharedRerankPlan>,
 ) -> Result<VectorProbeOutcome> {
     let target_ordinals: Vec<usize> = (0..indices.len())
         .map(|i| orig_ordinals.and_then(|o| o.get(i).copied()).unwrap_or(i))
@@ -1018,22 +980,23 @@ pub(super) async fn probe_vector_shards_with_plan(
     let mut scanned = 0u64;
     let mut effective_raw_hits = 0usize;
     let filtered = filter.is_some();
-    let owned_plan;
-    let (global_plan, per_shard_rerank) = match shared_plan {
-        Some(shared) => (shared.plan.as_deref(), shared.per_shard_rerank),
-        None => {
-            owned_plan = SharedRerankPlan::for_request(
-                engine,
-                target_len,
-                top_k,
-                filtered,
-                shared_cutoff,
-                false,
-            );
-            (owned_plan.plan.as_deref(), owned_plan.per_shard_rerank)
-        }
+    let global_plan = RerankBudgetPlan::should_coordinate(
+        target_len,
+        filtered,
+        shared_cutoff.is_some(),
+    )
+    .then(|| {
+        GlobalRerankPlan::new_with_shared_cutoff(engine, target_len, top_k, filtered, shared_cutoff)
+    });
+    let per_shard_rerank = match global_plan.as_ref() {
+        Some(plan) => plan.per_shard_rerank_override(target_len),
+        None => RerankBudgetPlan::uncoordinated_per_shard_rerank(
+            engine.compact_rerank(),
+            target_len,
+            top_k,
+        ),
     };
-    if let Some(plan) = global_plan {
+    if let Some(plan) = global_plan.as_ref() {
         run_coordinated_waves_with_owner(
             engine,
             targets,
@@ -1232,10 +1195,6 @@ async fn query_snapshot_once(
 
 fn is_retryable_hedge_error(err: &Error) -> bool {
     matches!(err, Error::Dependency(_) | Error::Capacity(_))
-}
-
-pub(super) fn has_active_hedge_policy(engine: &Engine, consistency: ReadConsistency) -> bool {
-    active_hedge_policy(engine, consistency).is_some()
 }
 
 fn active_hedge_policy(
@@ -1562,10 +1521,12 @@ pub(super) async fn probe_vector_snapshots_with_owner(
     request_hedge_budget: &std::sync::atomic::AtomicUsize,
     shared_cutoff: Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
 ) -> Result<VectorProbeOutcome> {
-    probe_vector_snapshots_with_owner_and_plan(
+    let (surviving_ordinals, targets) =
+        filter_non_empty_snapshot_targets(engine, targets, None, filter);
+    probe_vector_snapshots_prefiltered(
         engine,
         targets,
-        None,
+        &surviving_ordinals,
         vector,
         top_k,
         filter,
@@ -1575,16 +1536,16 @@ pub(super) async fn probe_vector_snapshots_with_owner(
         deferred_contexts,
         request_hedge_budget,
         shared_cutoff,
-        None,
     )
     .await
 }
 
+/// Probes snapshot targets that have already had proven-empty filtered shards removed.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn probe_vector_snapshots_with_owner_and_plan(
+pub(super) async fn probe_vector_snapshots_prefiltered(
     engine: &Engine,
     targets: Vec<(IndexId, Snapshot)>,
-    orig_ordinals: Option<&[usize]>,
+    surviving_ordinals: &[usize],
     vector: &[f32],
     top_k: usize,
     filter: Option<&Filter>,
@@ -1594,38 +1555,7 @@ pub(super) async fn probe_vector_snapshots_with_owner_and_plan(
     deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
     request_hedge_budget: &std::sync::atomic::AtomicUsize,
     shared_cutoff: Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
-    shared_plan: Option<&SharedRerankPlan>,
 ) -> Result<VectorProbeOutcome> {
-    let indexed_targets: Vec<(usize, IndexId, Snapshot)> = targets
-        .into_iter()
-        .enumerate()
-        .map(|(i, (shard_id, cut))| {
-            let ord = orig_ordinals.and_then(|o| o.get(i).copied()).unwrap_or(i);
-            (ord, shard_id, cut)
-        })
-        .collect();
-    let indexed_targets: Vec<(usize, IndexId, Snapshot)> = if let Some(active_filter) = filter {
-        let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
-        indexed_targets
-            .into_iter()
-            .filter(|(_, shard_id, cut)| {
-                !engine.shard_filter_definitely_empty_on_snapshot_compiled(
-                    shard_id,
-                    cut,
-                    &compiled,
-                    active_filter,
-                )
-            })
-            .collect()
-    } else {
-        indexed_targets
-    };
-    let mut surviving_ordinals = Vec::with_capacity(indexed_targets.len());
-    let mut targets = Vec::with_capacity(indexed_targets.len());
-    for (ord, shard_id, cut) in indexed_targets {
-        surviving_ordinals.push(ord);
-        targets.push((shard_id, cut));
-    }
     let target_len = targets.len();
     if target_len == 0 {
         return Ok(VectorProbeOutcome::default());
@@ -1648,22 +1578,31 @@ pub(super) async fn probe_vector_snapshots_with_owner_and_plan(
     let mut scanned_vectors = 0u64;
     let mut effective_raw_hits = 0usize;
     let filtered = filter.is_some();
-    let owned_plan;
-    let (global_plan, per_shard_rerank) = match shared_plan {
-        Some(shared) => (shared.plan.as_deref(), shared.per_shard_rerank),
-        None => {
-            owned_plan = SharedRerankPlan::for_request(
-                engine,
-                target_len,
-                top_k,
-                filtered,
-                shared_cutoff,
-                hedge_policy.is_some(),
-            );
-            (owned_plan.plan.as_deref(), owned_plan.per_shard_rerank)
-        }
+    let global_plan =
+        RerankBudgetPlan::should_coordinate(target_len, filtered, shared_cutoff.is_some()).then(
+            || {
+                let mut plan = GlobalRerankPlan::new_with_shared_cutoff(
+                    engine,
+                    target_len,
+                    top_k,
+                    filtered,
+                    shared_cutoff,
+                );
+                if hedge_policy.is_some() {
+                    plan = plan.with_isolated_wave_cutoff(true);
+                }
+                plan
+            },
+        );
+    let per_shard_rerank = match global_plan.as_ref() {
+        Some(plan) => plan.per_shard_rerank_override(target_len),
+        None => RerankBudgetPlan::uncoordinated_per_shard_rerank(
+            engine.compact_rerank(),
+            target_len,
+            top_k,
+        ),
     };
-    if let Some(plan) = global_plan {
+    if let Some(plan) = global_plan.as_ref() {
         let hedge_ref = hedge_policy;
         let budget_ref = request_hedge_budget;
         run_coordinated_waves_with_owner(
@@ -1673,7 +1612,7 @@ pub(super) async fn probe_vector_snapshots_with_owner_and_plan(
             filtered,
             false,
             owner_map,
-            Some(&surviving_ordinals),
+            Some(surviving_ordinals),
             &mut payloads,
             Some(&mut payload_ordinals),
             deferred_contexts,

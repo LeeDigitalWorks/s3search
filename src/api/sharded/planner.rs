@@ -432,8 +432,10 @@ pub(super) enum GroupExecutionFallback {
     HybridPreFusion,
     /// Candidate scores across groups are not proven globally comparable.
     ScoresNotComparable,
-    /// Local reduction cannot prove tie-break and deduplication safety.
+    /// Tie-break and deduplication safety cannot be proven across local reductions.
     TieDedupUnsafe,
+    /// Coordinated global reranking requires a single wave budget and cutoff boundary.
+    CoordinatedGlobalRerank,
 }
 
 /// Pure eligibility inputs determining whether grouped local reduction is exact.
@@ -446,6 +448,7 @@ pub(super) struct GroupedEligibilityInput {
     pub(super) is_hybrid_pre_fusion: bool,
     pub(super) scores_globally_comparable: bool,
     pub(super) tie_dedup_safe: bool,
+    pub(super) uses_coordinated_rerank: bool,
 }
 
 /// Returns `Ok(())` when grouped execution with local top-K reduction is guaranteed
@@ -467,6 +470,9 @@ pub(super) fn resolve_grouped_execution(
     }
     if !input.tie_dedup_safe {
         return Err(GroupExecutionFallback::TieDedupUnsafe);
+    }
+    if input.uses_coordinated_rerank {
+        return Err(GroupExecutionFallback::CoordinatedGlobalRerank);
     }
     if input.group_size <= 1 {
         return Err(GroupExecutionFallback::TrivialGroupSize);
