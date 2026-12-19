@@ -536,20 +536,15 @@ fn sharded_per_shard_rerank_scales_above_two_shards() {
         ("double_from_16", 200, 16, vec![16, 32, 64, 64, 24]),
     ];
     for (name, total_remaining, initial_probed, expected) in schedule_cases {
-        let mut sched = FilteredExpansionPlanner {
-            remaining: (0..total_remaining).map(|i| (i, i as f64)).collect(),
-            offset: 0,
-            next_probe_width: initial_probed.clamp(8, SHARD_FANOUT_CONCURRENCY),
-            metadata_verify_width: 128,
-            last_round_all_pruned: false,
-            prev_kth_dist: None,
-            curr_kth_dist: None,
-            round_probed: initial_probed,
-            round_raw_hits: 0,
-            high_sat_expansions: 0,
-        };
+        let policy = ExpansionBatchPolicy::for_flat(initial_probed, 128);
+        let mut sched = FlatExpansionPlan::new(
+            (0..total_remaining).map(|i| (i, i as f64)).collect(),
+            policy,
+            initial_probed,
+            0,
+        );
         let mut actual = Vec::new();
-        while let Some(batch) = sched.next_batch(&[], 10) {
+        while let Some(batch) = sched.next_batch(0, None, 10) {
             let len = batch.len();
             actual.push(len);
             sched.record_round(len, 0, len);
@@ -557,33 +552,27 @@ fn sharded_per_shard_rerank_scales_above_two_shards() {
         assert_eq!(actual, expected, "schedule case '{name}' mismatch");
     }
 
-    // FilteredExpansionPlanner widens to metadata_verify_width after an all-pruned round,
+    // FlatExpansionPlan widens to metadata_verify_width after an all-pruned round,
     // without advancing next_probe_width or skipping pre-pruning saturation accounting.
-    let mut planner = FilteredExpansionPlanner {
-        remaining: (0..256).map(|i| (i, i as f64)).collect(),
-        offset: 0,
-        next_probe_width: 8,
-        metadata_verify_width: 128,
-        last_round_all_pruned: false,
-        prev_kth_dist: None,
-        curr_kth_dist: None,
-        round_probed: 8,
-        round_raw_hits: 0,
-        high_sat_expansions: 0,
-    };
-    let b1 = planner.next_batch(&[], 10).unwrap();
+    let mut planner = FlatExpansionPlan::new(
+        (0..256).map(|i| (i, i as f64)).collect(),
+        ExpansionBatchPolicy::for_flat(8, 128),
+        8,
+        0,
+    );
+    let b1 = planner.next_batch(0, None, 10).unwrap();
     assert_eq!(b1.len(), 8);
     assert_eq!(planner.next_probe_width, 16);
     planner.record_round(b1.len(), 0, 0);
     assert!(planner.last_round_all_pruned);
 
-    let b2 = planner.next_batch(&[], 10).unwrap();
+    let b2 = planner.next_batch(0, None, 10).unwrap();
     assert_eq!(b2.len(), 128);
     assert_eq!(planner.next_probe_width, 16);
     planner.record_round(b2.len(), 0, 3);
     assert!(!planner.last_round_all_pruned);
 
-    let b3 = planner.next_batch(&[], 10).unwrap();
+    let b3 = planner.next_batch(0, None, 10).unwrap();
     assert_eq!(b3.len(), 16);
     assert_eq!(planner.next_probe_width, 32);
 
@@ -591,19 +580,11 @@ fn sharded_per_shard_rerank_scales_above_two_shards() {
     // With a full 10-hit merged result and non-improving next_dist (1.0 vs kth 1.0):
     // - 1000 raw hits (78.1% >= 75%) stops expansion.
     // - 100 raw hits (7.81% < 75%) continues sparse expansion.
-    let full_hits: Vec<ShardHitPayload> = (0..10)
-        .map(|i| {
-            ShardHitPayload::HitsOnly(SearchHit {
-                key: format!("sat-{i}"),
-                distance: 1.0,
-                sequence: i as u64 + 1,
-            })
-        })
-        .collect();
-    let make_sat_planner = |raw_hits: usize| FilteredExpansionPlanner {
+    let make_sat_planner = |raw_hits: usize| FlatExpansionPlan {
         remaining: (0..16).map(|i| (i, 1.0)).collect(),
         offset: 0,
         next_probe_width: 8,
+        max_probe_width: SHARD_FANOUT_CONCURRENCY,
         metadata_verify_width: 128,
         last_round_all_pruned: false,
         prev_kth_dist: Some(1.0),
@@ -614,12 +595,12 @@ fn sharded_per_shard_rerank_scales_above_two_shards() {
     };
     let mut high_sat = make_sat_planner(1000);
     assert!(
-        high_sat.next_batch(&full_hits, 10).is_none(),
+        high_sat.next_batch(10, Some(1.0), 10).is_none(),
         "78.1% pre-pruning saturation with non-improving kth must stop expansion"
     );
     let mut low_sat = make_sat_planner(100);
     assert!(
-        low_sat.next_batch(&full_hits, 10).is_some(),
+        low_sat.next_batch(10, Some(1.0), 10).is_some(),
         "7.81% saturation with zero distance gap must keep expanding"
     );
     planner.record_round(128, 1000, 1);
@@ -9760,7 +9741,7 @@ mod deferred_sharded_tests {
         )
         .await
         .expect("planner should succeed using pre-loaded tree");
-        let ordered: Vec<usize> = planner.remaining.iter().map(|&(idx, _)| idx).collect();
+        let ordered: Vec<usize> = planner.plan.remaining.iter().map(|&(idx, _)| idx).collect();
         assert_eq!(
             ordered,
             vec![3, 2, 1],
@@ -9819,4 +9800,535 @@ async fn explain_shard_ordinals_skips_wrap_when_disabled_and_maps_logical_ids_wh
     })
     .await;
     assert_eq!((ord2, ord0, fallback), (2, 0, 5));
+}
+
+#[test]
+fn pure_planner_initial_routes_and_rerank_budget_table() {
+    use super::planner::{InitialRouteDecision, decide_initial_routes, finalize_tree_routes};
+
+    struct RouteCase {
+        name: &'static str,
+        shard_count: usize,
+        max_probes: usize,
+        filtered: bool,
+        eligible_count: Option<usize>,
+        expected: InitialRouteDecision,
+    }
+    let route_cases = [
+        RouteCase {
+            name: "empty_eligible_short_circuits",
+            shard_count: 16,
+            max_probes: 4,
+            filtered: true,
+            eligible_count: Some(0),
+            expected: InitialRouteDecision::ShortCircuitEmpty,
+        },
+        RouteCase {
+            name: "filtered_pruned_fits_max_probes",
+            shard_count: 16,
+            max_probes: 4,
+            filtered: true,
+            eligible_count: Some(4),
+            expected: InitialRouteDecision::DirectEligible,
+        },
+        RouteCase {
+            name: "filtered_pruned_exceeds_max_probes_consults_tree",
+            shard_count: 16,
+            max_probes: 4,
+            filtered: true,
+            eligible_count: Some(5),
+            expected: InitialRouteDecision::ConsultTree,
+        },
+        RouteCase {
+            name: "filtered_unpruned_fits_all_shards",
+            shard_count: 4,
+            max_probes: 4,
+            filtered: true,
+            eligible_count: Some(4),
+            expected: InitialRouteDecision::AllShards,
+        },
+        RouteCase {
+            name: "unfiltered_small_cluster_probes_all",
+            shard_count: 8,
+            max_probes: 8,
+            filtered: false,
+            eligible_count: None,
+            expected: InitialRouteDecision::AllShards,
+        },
+        RouteCase {
+            name: "unfiltered_large_cluster_consults_tree",
+            shard_count: 9,
+            max_probes: 8,
+            filtered: false,
+            eligible_count: None,
+            expected: InitialRouteDecision::ConsultTree,
+        },
+    ];
+    for case in &route_cases {
+        assert_eq!(
+            decide_initial_routes(
+                case.shard_count,
+                case.max_probes,
+                case.filtered,
+                case.eligible_count,
+            ),
+            case.expected,
+            "route case '{}' mismatch",
+            case.name
+        );
+    }
+
+    assert_eq!(finalize_tree_routes(4, false, vec![0, 1, 2, 3]), None);
+    assert_eq!(finalize_tree_routes(4, false, vec![0, 2]), Some(vec![0, 2]));
+    assert_eq!(
+        finalize_tree_routes(4, true, vec![0, 1, 2, 3]),
+        Some(vec![0, 1, 2, 3])
+    );
+
+    let budget_unseeded = RerankBudgetPlan::compute(RerankBudgetInput {
+        configured_rerank: Some(16),
+        target_len: 2,
+        top_k: 10,
+        filtered: true,
+        op_fanout: 16,
+        cpu_fanout: 4,
+        global_approx_cutoff_enabled: true,
+        has_caller_cutoff: true,
+        caller_cutoff_seeded: false,
+    });
+    assert_eq!(budget_unseeded.global_rerank_budget, 40);
+    assert_eq!(budget_unseeded.per_shard_gather, 20);
+    assert_eq!(budget_unseeded.chunk_width, 4);
+    assert!(!budget_unseeded.create_shared_cutoff);
+    assert!(budget_unseeded.suppress_local_pruning);
+    assert_eq!(budget_unseeded.per_shard_rerank_override(2), None);
+    assert_eq!(
+        RerankBudgetPlan::uncoordinated_per_shard_rerank(Some(16), 2, 10),
+        None
+    );
+
+    let budget_seeded = RerankBudgetPlan::compute(RerankBudgetInput {
+        configured_rerank: None,
+        target_len: 1,
+        top_k: 10,
+        filtered: true,
+        op_fanout: 16,
+        cpu_fanout: 4,
+        global_approx_cutoff_enabled: true,
+        has_caller_cutoff: true,
+        caller_cutoff_seeded: true,
+    });
+    assert!(!budget_seeded.suppress_local_pruning);
+    assert!(RerankBudgetPlan::should_coordinate(1, true, true));
+    assert!(!RerankBudgetPlan::should_coordinate(1, false, true));
+    assert!(RerankBudgetPlan::should_coordinate(3, false, false));
+
+    let budget_create = RerankBudgetPlan::compute(RerankBudgetInput {
+        configured_rerank: None,
+        target_len: 8,
+        top_k: 10,
+        filtered: false,
+        op_fanout: 16,
+        cpu_fanout: 4,
+        global_approx_cutoff_enabled: true,
+        has_caller_cutoff: false,
+        caller_cutoff_seeded: false,
+    });
+    assert!(budget_create.create_shared_cutoff);
+    assert_eq!(budget_create.chunk_width, 16);
+    assert_eq!(budget_create.per_shard_rerank_override(8), Some(48));
+}
+
+#[tokio::test]
+async fn stage_b_page_stats_guard_observes_partial_metrics_on_drop_without_double_count() {
+    use super::probing::StageBPageStatsGuard;
+    use crate::{metadata::memory::MemoryMetadata, storage::ObjectStoreBlob};
+    use object_store::memory::InMemory;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let engine = Engine::new(
+        Arc::new(MemoryMetadata::default()),
+        Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new()))),
+    );
+    let collector = Arc::new(s3v_query::snapshot::QueryExplainCollector::new());
+    let stats = Arc::new(s3v_query::snapshot::StageBPageStats::default());
+    stats.pages.fetch_add(7, Relaxed);
+    stats.record_wait(Duration::from_millis(3));
+    stats.record_wait(Duration::from_millis(5));
+
+    // Simulate early exit / error / cancellation by dropping the guard without explicit finish.
+    s3v_query::snapshot::explain::scope(Arc::clone(&collector), async {
+        let _guard = StageBPageStatsGuard {
+            engine: &engine,
+            page_stats: Arc::clone(&stats),
+            observed: false,
+        };
+    })
+    .await;
+
+    let metrics_text = engine.metrics().render_prometheus_text().unwrap();
+    let pages_val: u64 = metrics_text
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("s3search_sharded_fanout_shards_total{kind=\"stage_b_pages\"} ")
+        })
+        .and_then(|v| v.parse().ok())
+        .expect("stage_b_pages exported");
+    let waits_val: u64 = metrics_text
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("s3search_sharded_stage_events_total{stage=\"stage_b_page_wait\"} ")
+        })
+        .and_then(|v| v.parse().ok())
+        .expect("stage_b_page_wait exported");
+    assert_eq!(pages_val, 7);
+    assert_eq!(waits_val, 2);
+    assert_eq!(collector.finish().observed.stage_b_pages, 7);
+    assert!(
+        stats.take_wait_samples().is_empty(),
+        "wait samples must be drained once on drop"
+    );
+}
+
+#[tokio::test]
+async fn unified_flat_planner_parity_across_signed_native_and_hybrid_paths() {
+    use super::{NativeQueryMode, NativeQueryRequest};
+    use crate::{
+        api::ApiConfig,
+        catalog::MemoryCatalog,
+        checkpoint::build_and_publish_global_read_tree,
+        metadata::memory::MemoryMetadata,
+        model::{Document, FORMAT_VERSION, IndexSchema, Metric, Mutation},
+        storage::ObjectStoreBlob,
+        text::FusionStrategy,
+    };
+    use object_store::memory::InMemory;
+
+    let metadata = Arc::new(MemoryMetadata::default());
+    let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+    let catalog = Arc::new(MemoryCatalog::new(metadata.clone()));
+    let engine = Arc::new(
+        Engine::new(metadata.clone(), blobs.clone()).with_checkpoint_cache(4 * 1024 * 1024),
+    );
+    let api = Arc::new(
+        Api::new(
+            engine.clone(),
+            catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "flat-planner-parity".into(),
+            },
+        )
+        .unwrap()
+        .with_global_tree_shard_probes(2),
+    );
+    let principal = Principal::local("tenant-parity".into()).unwrap();
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 4,
+        metric: Metric::Cosine,
+    };
+    let shard_count = 6usize;
+    let query_vec = [1.0f32, 0.0, 0.0, 0.0];
+    {
+        use s3v_catalog::Catalog;
+        catalog
+            .create_bucket(principal.tenant(), "bucket")
+            .await
+            .unwrap();
+    }
+    let record = {
+        use s3v_catalog::Catalog;
+        catalog
+            .create_sharded_index(
+                principal.tenant(),
+                "bucket",
+                "parity-idx",
+                &schema,
+                Vec::new(),
+                shard_count,
+            )
+            .await
+            .unwrap()
+    };
+    let shards = record.effective_shards().to_vec();
+    for (i, shard_id) in shards.iter().enumerate() {
+        engine
+            .create_index(&principal, shard_id, &schema)
+            .await
+            .unwrap();
+        let writer = engine
+            .claim_writer(&principal, shard_id, "w-par")
+            .await
+            .unwrap();
+        // Seed checkpointed base vectors across shards with exact cutoff ties (`[0.8, 0.6, 0, 0]`).
+        let base_vec = match i {
+            0 => vec![0.8, 0.6, 0.0, 0.0],
+            1 => vec![0.0, 1.0, 0.0, 0.0],
+            2 => vec![0.8, 0.6, 0.0, 0.0],
+            3 => vec![0.6, 0.8, 0.0, 0.0],
+            4 => vec![0.9, 0.435_889_9, 0.0, 0.0],
+            _ => vec![0.8, 0.6, 0.0, 0.0],
+        };
+        let group = match i {
+            0 | 2 | 4 | 5 => "target",
+            _ => "other",
+        };
+        let mut meta = BTreeMap::new();
+        meta.insert("group".into(), serde_json::json!(group));
+        engine
+            .apply(
+                &principal,
+                shard_id,
+                &writer,
+                &format!("par-req-{i}"),
+                vec![Mutation::Upsert {
+                    document: Document {
+                        key: format!("base-{i:02}"),
+                        vector: base_vec,
+                        metadata: meta,
+                        text: Some("parity token".into()),
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        engine
+            .checkpoint(&principal, shard_id, &writer, 0)
+            .await
+            .unwrap();
+    }
+    let _tree = build_and_publish_global_read_tree(
+        blobs.as_ref(),
+        metadata.as_ref(),
+        principal.tenant(),
+        &record.id.index,
+        &record.schema,
+        &shards,
+        4,
+        1,
+    )
+    .await
+    .unwrap();
+
+    // Add unindexed WAL tail records (one on shard 3, which had only "other" in checkpoint)
+    // to verify WAL visibility and expansion parity across all paths.
+    let writer3 = engine
+        .claim_writer(&principal, &shards[3], "w-par-wal")
+        .await
+        .unwrap();
+    let mut wal_meta = BTreeMap::new();
+    wal_meta.insert("group".into(), serde_json::json!("target"));
+    engine
+        .apply(
+            &principal,
+            &shards[3],
+            &writer3,
+            "par-wal-req",
+            vec![Mutation::Upsert {
+                document: Document {
+                    key: "wal-03".into(),
+                    vector: vec![0.99, 0.141_067_36, 0.0, 0.0],
+                    metadata: wal_meta,
+                    text: Some("parity token".into()),
+                },
+            }],
+        )
+        .await
+        .unwrap();
+
+    let filter = Filter::Eq {
+        field: "group".into(),
+        value: serde_json::json!("target"),
+    };
+    let top_k = 4usize;
+
+    // 1. Signed S3 Vectors path (`query_vectors_sharded`).
+    let mut stage = VectorReadStage::default();
+    let (signed_hits, _, _) = query_vectors_sharded(
+        &api,
+        &principal,
+        &record,
+        &query_vec,
+        top_k,
+        Some(&filter),
+        None,
+        &mut stage,
+    )
+    .await
+    .unwrap();
+    let signed_keys: Vec<String> = signed_hits.iter().map(|h| h.key.clone()).collect();
+    let signed_dists: Vec<u64> = signed_hits.iter().map(|h| h.distance.to_bits()).collect();
+    assert_eq!(signed_keys.len(), top_k);
+    assert!(
+        signed_keys.contains(&"wal-03".to_string()),
+        "WAL tail match must be visible on signed path: {signed_keys:?}"
+    );
+
+    // 2. Native vector path with dynamic snapshot selection.
+    let (routed_indices, routed_tree) =
+        resolve_global_tree_routes_with_eligibility(&api, &record, &query_vec, true, None)
+            .await
+            .unwrap();
+    let (initial_snaps, snap_age) = select_sharded_query_snapshots_for(
+        &engine,
+        &principal,
+        &record,
+        ReadConsistency::Strong,
+        routed_indices.as_deref(),
+    )
+    .await
+    .unwrap();
+    let native_req = NativeQueryRequest {
+        namespace: crate::api::native::NamespaceRef {
+            namespace: "bucket".into(),
+            index: "parity-idx".into(),
+        },
+        mode: NativeQueryMode::Vector,
+        vector: Some(query_vec.to_vec()),
+        text_query: None,
+        top_k,
+        filter: Some(filter.clone()),
+        include_vector: false,
+        include_metadata: true,
+        include_text: false,
+        fusion: FusionStrategy::Rrf { k: 60 },
+    };
+    let (native_dyn_resp, _, _) = execute_native_vector_query_sharded_with_eligibility(
+        &api,
+        &principal,
+        &record,
+        routed_indices.clone(),
+        initial_snaps,
+        ReadConsistency::Strong,
+        snap_age,
+        None,
+        native_req.clone(),
+        Vec::new(),
+        0,
+    )
+    .await
+    .unwrap();
+    let native_dyn_keys: Vec<String> = native_dyn_resp.hits.iter().map(|h| h.key.clone()).collect();
+    let native_dyn_dists: Vec<u64> = native_dyn_resp
+        .hits
+        .iter()
+        .map(|h| h.distance.unwrap().to_bits())
+        .collect();
+    assert_eq!(native_dyn_keys, signed_keys);
+    assert_eq!(native_dyn_dists, signed_dists);
+
+    // 3. Native vector path with pre-selected snapshots.
+    let (all_snaps_map, all_age) = select_sharded_query_snapshots_for(
+        &engine,
+        &principal,
+        &record,
+        ReadConsistency::Strong,
+        None,
+    )
+    .await
+    .unwrap();
+    let all_snaps: Vec<Snapshot> = all_snaps_map.into_values().collect();
+    let (native_pre_resp, _) = execute_native_query_sharded(
+        &api,
+        &record,
+        &all_snaps,
+        ReadConsistency::Strong,
+        all_age,
+        native_req,
+        None,
+        Vec::new(),
+        0,
+    )
+    .await
+    .unwrap();
+    let native_pre_keys: Vec<String> = native_pre_resp.hits.iter().map(|h| h.key.clone()).collect();
+    let native_pre_dists: Vec<u64> = native_pre_resp
+        .hits
+        .iter()
+        .map(|h| h.distance.unwrap().to_bits())
+        .collect();
+    assert_eq!(native_pre_keys, signed_keys);
+    assert_eq!(native_pre_dists, signed_dists);
+
+    // 4. Native hybrid path: vector expansion order, cutoff tie ordering, and WAL visibility match.
+    #[cfg(feature = "lexical-search")]
+    {
+        let hybrid_req = NativeQueryRequest {
+            namespace: crate::api::native::NamespaceRef {
+                namespace: "bucket".into(),
+                index: "parity-idx".into(),
+            },
+            mode: NativeQueryMode::Hybrid,
+            vector: Some(query_vec.to_vec()),
+            text_query: Some("parity".into()),
+            top_k,
+            filter: Some(filter.clone()),
+            include_vector: false,
+            include_metadata: true,
+            include_text: false,
+            fusion: FusionStrategy::Rrf { k: 60 },
+        };
+        let (hybrid_resp, _) = execute_native_query_sharded(
+            &api,
+            &record,
+            &all_snaps,
+            ReadConsistency::Strong,
+            all_age,
+            hybrid_req,
+            None,
+            Vec::new(),
+            0,
+        )
+        .await
+        .unwrap();
+        let mut hybrid_by_vec_rank: Vec<(usize, String, u64)> = hybrid_resp
+            .hits
+            .iter()
+            .filter_map(|h| Some((h.vector_rank?, h.key.clone(), h.distance?.to_bits())))
+            .collect();
+        hybrid_by_vec_rank.sort_by_key(|(rank, _, _)| *rank);
+        let hybrid_vec_keys: Vec<String> = hybrid_by_vec_rank
+            .iter()
+            .map(|(_, k, _)| k.clone())
+            .collect();
+        let hybrid_vec_dists: Vec<u64> = hybrid_by_vec_rank.iter().map(|(_, _, d)| *d).collect();
+        assert_eq!(hybrid_vec_keys, signed_keys);
+        assert_eq!(hybrid_vec_dists, signed_dists);
+    }
+
+    // 5. Planner remaining target order is deterministic for the shared tree.
+    let mut ignored_age = 0u64;
+    let plan_a = FilteredExpansionPlanner::new(
+        &api,
+        &record,
+        routed_tree.as_deref(),
+        &query_vec,
+        routed_indices.as_deref().expect("tree routed"),
+        Some(&filter),
+        None,
+        ReadConsistency::Strong,
+        &mut ignored_age,
+        routed_indices.as_ref().unwrap().len(),
+        0,
+    )
+    .await
+    .unwrap();
+    let plan_b = FilteredExpansionPlanner::new(
+        &api,
+        &record,
+        None,
+        &query_vec,
+        routed_indices.as_deref().expect("tree routed"),
+        Some(&filter),
+        None,
+        ReadConsistency::Strong,
+        &mut ignored_age,
+        routed_indices.as_ref().unwrap().len(),
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan_a.plan.remaining, plan_b.plan.remaining);
 }

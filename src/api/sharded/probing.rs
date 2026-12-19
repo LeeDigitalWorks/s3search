@@ -1,7 +1,6 @@
 use super::{
-    ShardOwnershipMap,
-    routing::{GlobalRerankPlan, sharded_per_shard_rerank},
-    shard_cpu_fanout, shard_engine_op_fanout, should_use_global_rerank,
+    ShardOwnershipMap, planner::RerankBudgetPlan, routing::GlobalRerankPlan, shard_cpu_fanout,
+    shard_engine_op_fanout,
 };
 use crate::{
     Error, Result,
@@ -659,6 +658,14 @@ pub(super) async fn materialize_merged_winners(
 
     let page_budget = Arc::new(tokio::sync::Semaphore::new(STAGE_B_SHARED_PAGE_BUDGET));
     let page_stats = Arc::new(s3v_query::snapshot::StageBPageStats::default());
+    // Declared before `stream` so reverse drop order cancels in-flight shard
+    // futures first, then flushes partial Stage B page/wait metrics even on
+    // error or cancellation.
+    let mut page_stats_guard = StageBPageStatsGuard {
+        engine,
+        page_stats: Arc::clone(&page_stats),
+        observed: false,
+    };
     let mut stream = futures::stream::iter(tasks.into_iter().map(|(ctx, winners)| {
         let page_budget = Arc::clone(&page_budget);
         let page_stats = Arc::clone(&page_stats);
@@ -692,17 +699,9 @@ pub(super) async fn materialize_merged_winners(
         }
     }
 
-    let pages = page_stats.pages.load(std::sync::atomic::Ordering::Relaxed);
-    let waits = page_stats.waits.load(std::sync::atomic::Ordering::Relaxed);
-    s3v_query::snapshot::explain::record_stage_b_pages(pages);
+    drop(stream);
+    page_stats_guard.observe_now();
     s3v_query::snapshot::explain::record_stage_b_materialized();
-    engine.metrics().observe_sharded_stage_b_pages(pages);
-    if waits > 0 {
-        let wait_samples = page_stats.take_wait_samples();
-        engine
-            .metrics()
-            .observe_sharded_stage_b_page_waits(waits, &wait_samples);
-    }
     let merge_elapsed = merge_started.elapsed();
     s3v_query::snapshot::explain::record_stage_b_merge_us(
         s3v_query::snapshot::explain::saturating_u64_us(merge_elapsed.as_micros()),
@@ -711,6 +710,43 @@ pub(super) async fn materialize_merged_winners(
         .metrics()
         .observe_sharded_stage_b_merge(merge_elapsed, task_count);
     Ok((hits, records))
+}
+
+pub(super) struct StageBPageStatsGuard<'a> {
+    pub(super) engine: &'a Engine,
+    pub(super) page_stats: Arc<s3v_query::snapshot::StageBPageStats>,
+    pub(super) observed: bool,
+}
+
+impl StageBPageStatsGuard<'_> {
+    fn observe_now(&mut self) {
+        if self.observed {
+            return;
+        }
+        self.observed = true;
+        let pages = self
+            .page_stats
+            .pages
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let waits = self
+            .page_stats
+            .waits
+            .load(std::sync::atomic::Ordering::Relaxed);
+        s3v_query::snapshot::explain::record_stage_b_pages(pages);
+        self.engine.metrics().observe_sharded_stage_b_pages(pages);
+        if waits > 0 {
+            let wait_samples = self.page_stats.take_wait_samples();
+            self.engine
+                .metrics()
+                .observe_sharded_stage_b_page_waits(waits, &wait_samples);
+        }
+    }
+}
+
+impl Drop for StageBPageStatsGuard<'_> {
+    fn drop(&mut self) {
+        self.observe_now();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -737,7 +773,7 @@ pub(super) async fn probe_vector_shards(
     let mut scanned = 0u64;
     let mut effective_raw_hits = 0usize;
     let filtered = filter.is_some();
-    if should_use_global_rerank(target_len) || (filtered && shared_cutoff.is_some()) {
+    if RerankBudgetPlan::should_coordinate(target_len, filtered, shared_cutoff.is_some()) {
         let plan = GlobalRerankPlan::new_with_shared_cutoff(
             engine,
             target_len,
@@ -807,8 +843,11 @@ pub(super) async fn probe_vector_shards(
         )
         .await?;
     } else {
-        let per_shard_rerank =
-            sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), targets.len(), top_k);
+        let per_shard_rerank = RerankBudgetPlan::uncoordinated_per_shard_rerank(
+            engine.compact_rerank(),
+            targets.len(),
+            top_k,
+        );
         let results = run_work_stealing_fanout(engine, targets, fanout, |_, shard_id| {
             let owner = owner_map.and_then(|m| m.ownership_for_shard(&shard_id));
             async move {
@@ -1304,7 +1343,7 @@ pub(super) async fn probe_vector_snapshots_with_owner(
     let mut scanned_vectors = 0u64;
     let mut effective_raw_hits = 0usize;
     let filtered = filter.is_some();
-    if should_use_global_rerank(target_len) || (filtered && shared_cutoff.is_some()) {
+    if RerankBudgetPlan::should_coordinate(target_len, filtered, shared_cutoff.is_some()) {
         let plan = GlobalRerankPlan::new_with_shared_cutoff(
             engine,
             target_len,
@@ -1365,8 +1404,11 @@ pub(super) async fn probe_vector_snapshots_with_owner(
         )
         .await?;
     } else {
-        let per_shard_rerank =
-            sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), target_len, top_k);
+        let per_shard_rerank = RerankBudgetPlan::uncoordinated_per_shard_rerank(
+            engine.compact_rerank(),
+            target_len,
+            top_k,
+        );
         let hedge_ref = hedge_policy;
         let budget_ref = request_hedge_budget;
         let results = run_work_stealing_fanout(engine, targets, fanout, |slot, (shard_id, cut)| {

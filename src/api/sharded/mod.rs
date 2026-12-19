@@ -3,12 +3,16 @@
 //! Single-shard indexes (`!record.is_sharded()`) never enter this module.
 
 mod mutations;
+mod planner;
 mod probing;
 mod routing;
 mod snapshots;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+use self::planner::{ExpansionBatchPolicy, FlatExpansionPlan, RerankBudgetInput, RerankBudgetPlan};
+use self::planner::{SHARD_FANOUT_CONCURRENCY, shard_target_indices, should_use_global_rerank};
 #[allow(unused_imports)]
 pub(super) use self::routing::{global_rerank_limits, sharded_per_shard_rerank};
 pub(super) use self::{
@@ -31,7 +35,8 @@ use self::{
         with_explain_shard_ordinals,
     },
     routing::{
-        FilteredExpansionPlanner, new_query_shared_cutoff, resolve_global_tree_routes_with_tree,
+        ExpansionFoldTarget, FilteredExpansionPlanner, new_query_shared_cutoff,
+        resolve_global_tree_routes_with_tree,
     },
 };
 
@@ -88,12 +93,6 @@ fn lookup_shard_doc<'a>(
 }
 
 #[inline]
-fn should_use_global_rerank(target_len: usize) -> bool {
-    target_len > 2
-}
-
-pub(super) const SHARD_FANOUT_CONCURRENCY: usize = 64;
-
 fn shard_cpu_fanout(engine: &Engine) -> usize {
     engine.cpu_tasks().clamp(1, SHARD_FANOUT_CONCURRENCY)
 }
@@ -104,22 +103,6 @@ fn shard_engine_op_fanout(engine: &Engine) -> usize {
 
 fn shard_snapshot_fanout(engine: &Engine) -> usize {
     engine.max_operations().clamp(SHARD_FANOUT_CONCURRENCY, 128)
-}
-
-fn shard_target_indices(shard_count: usize, allowed_shards: Option<&[usize]>) -> Vec<usize> {
-    match allowed_shards {
-        None => (0..shard_count).collect(),
-        Some(allowed) => {
-            let mut out: Vec<usize> = allowed
-                .iter()
-                .copied()
-                .filter(|&idx| idx < shard_count)
-                .collect();
-            out.sort_unstable();
-            out.dedup();
-            out
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -345,7 +328,8 @@ pub(super) async fn query_vectors_sharded(
                         engine
                             .metrics()
                             .observe_sharded_plan(expand_plan_started.elapsed());
-                        while let Some(batch_indices) = planner.next_batch(&merged_payloads, top_k)
+                        while let Some(batch_indices) =
+                            planner.begin_round(&merged_payloads, top_k, false)
                         {
                             let batch_len = batch_indices.len();
                             let extra = probe_vector_shards(
@@ -364,16 +348,13 @@ pub(super) async fn query_vectors_sharded(
                             )
                             .boxed()
                             .await?;
-                            let batch_raw_hits = extra.effective_raw_hits;
-                            scanned = scanned.saturating_add(extra.scanned);
-                            merged_payloads.extend(extra.payloads);
-                            merged_payloads = merge_sharded_hit_payloads(merged_payloads, top_k);
-                            let pruned = prune_unreferenced_deferred_contexts(
-                                &mut deferred_contexts,
-                                &merged_payloads,
-                            );
-                            engine.metrics().observe_sharded_pruned_contexts(pruned);
-                            planner.record_round(batch_len, batch_raw_hits, extra.probed_shards);
+                            let mut fold = ExpansionFoldTarget {
+                                merged_payloads: &mut merged_payloads,
+                                deferred_contexts: &mut deferred_contexts,
+                                scanned: Some(&mut scanned),
+                                prune_metric_engine: Some(engine),
+                            };
+                            planner.fold_round(&mut fold, top_k, batch_len, extra);
                         }
                     }
                     Ok::<_, Error>((merged_payloads, deferred_contexts, scanned))
@@ -659,9 +640,8 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
                                 .metrics()
                                 .observe_sharded_plan(expand_plan_started.elapsed());
                             while let Some(batch_indices) =
-                                planner.next_batch(&merged_payloads, request.top_k)
+                                planner.begin_round(&merged_payloads, request.top_k, true)
                             {
-                                s3v_query::snapshot::explain::record_expansion_round();
                                 let select_started = s3v_query::snapshot::explain::start_timer();
                                 let (extra_snapshots, extra_age) =
                                     select_sharded_query_snapshots_for(
@@ -714,20 +694,13 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
                                     .boxed()
                                     .await?
                                 };
-                                let batch_raw_hits = extra.effective_raw_hits;
-                                scanned_vectors = scanned_vectors.saturating_add(extra.scanned);
-                                merged_payloads.extend(extra.payloads);
-                                merged_payloads =
-                                    merge_sharded_hit_payloads(merged_payloads, request.top_k);
-                                prune_unreferenced_deferred_contexts(
-                                    &mut deferred_contexts,
-                                    &merged_payloads,
-                                );
-                                planner.record_round(
-                                    batch_probed,
-                                    batch_raw_hits,
-                                    extra.probed_shards,
-                                );
+                                let mut fold = ExpansionFoldTarget {
+                                    merged_payloads: &mut merged_payloads,
+                                    deferred_contexts: &mut deferred_contexts,
+                                    scanned: Some(&mut scanned_vectors),
+                                    prune_metric_engine: None,
+                                };
+                                planner.fold_round(&mut fold, request.top_k, batch_probed, extra);
                             }
                         }
                         Ok::<_, Error>((
@@ -997,9 +970,8 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                     )
                                     .await?;
                                     while let Some(batch_indices) =
-                                        planner.next_batch(&merged_payloads, request.top_k)
+                                        planner.begin_round(&merged_payloads, request.top_k, true)
                                     {
-                                        s3v_query::snapshot::explain::record_expansion_round();
                                         let batch_probed = batch_indices.len();
                                         let extra_targets: Vec<(IndexId, Snapshot)> = batch_indices
                                             .iter()
@@ -1022,22 +994,17 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                         )
                                         .boxed()
                                         .await?;
-                                        let batch_raw_hits = extra.effective_raw_hits;
-                                        scanned_vectors =
-                                            scanned_vectors.saturating_add(extra.scanned);
-                                        merged_payloads.extend(extra.payloads);
-                                        merged_payloads = merge_sharded_hit_payloads(
-                                            merged_payloads,
+                                        let mut fold = ExpansionFoldTarget {
+                                            merged_payloads: &mut merged_payloads,
+                                            deferred_contexts: &mut deferred_contexts,
+                                            scanned: Some(&mut scanned_vectors),
+                                            prune_metric_engine: None,
+                                        };
+                                        planner.fold_round(
+                                            &mut fold,
                                             request.top_k,
-                                        );
-                                        prune_unreferenced_deferred_contexts(
-                                            &mut deferred_contexts,
-                                            &merged_payloads,
-                                        );
-                                        planner.record_round(
                                             batch_probed,
-                                            batch_raw_hits,
-                                            extra.probed_shards,
+                                            extra,
                                         );
                                     }
                                 }
@@ -1449,10 +1416,11 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                     initial_vec_raw_hits,
                                 )
                                 .await?;
-                                while let Some(batch_indices) =
-                                    planner.next_batch(&merged_vector_payloads, request.top_k)
-                                {
-                                    s3v_query::snapshot::explain::record_expansion_round();
+                                while let Some(batch_indices) = planner.begin_round(
+                                    &merged_vector_payloads,
+                                    request.top_k,
+                                    true,
+                                ) {
                                     let batch_probed = batch_indices.len();
                                     let extra_targets: Vec<(IndexId, Snapshot)> = batch_indices
                                         .iter()
@@ -1473,20 +1441,17 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                     )
                                     .boxed()
                                     .await?;
-                                    let batch_raw_hits = extra.effective_raw_hits;
-                                    merged_vector_payloads.extend(extra.payloads);
-                                    merged_vector_payloads = merge_sharded_hit_payloads(
-                                        merged_vector_payloads,
+                                    let mut fold = ExpansionFoldTarget {
+                                        merged_payloads: &mut merged_vector_payloads,
+                                        deferred_contexts: &mut deferred_contexts,
+                                        scanned: None,
+                                        prune_metric_engine: None,
+                                    };
+                                    planner.fold_round(
+                                        &mut fold,
                                         request.top_k,
-                                    );
-                                    prune_unreferenced_deferred_contexts(
-                                        &mut deferred_contexts,
-                                        &merged_vector_payloads,
-                                    );
-                                    planner.record_round(
                                         batch_probed,
-                                        batch_raw_hits,
-                                        extra.probed_shards,
+                                        extra,
                                     );
                                 }
                             }

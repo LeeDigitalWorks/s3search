@@ -1,6 +1,18 @@
+pub(super) use super::planner::normalize_l0_centroid_distance;
+pub(in crate::api) use super::planner::{global_rerank_limits, sharded_per_shard_rerank};
+#[cfg(test)]
+pub(super) use super::planner::{remaining_shard_indices, should_expand_filtered_wave};
 use super::{
-    SHARD_FANOUT_CONCURRENCY, probing::ShardHitPayload, shard_cpu_fanout, shard_engine_op_fanout,
-    shard_snapshot_fanout, shard_target_indices, should_use_global_rerank,
+    planner::{
+        ExpansionBatchPolicy, FlatExpansionPlan, InitialRouteDecision, RerankBudgetInput,
+        RerankBudgetPlan, decide_initial_routes, finalize_tree_routes,
+    },
+    probing::{
+        ShardDeferredContext, ShardHitPayload, VectorProbeOutcome, merge_sharded_hit_payloads,
+        prune_unreferenced_deferred_contexts,
+    },
+    shard_cpu_fanout, shard_engine_op_fanout, shard_snapshot_fanout, shard_target_indices,
+    should_use_global_rerank,
 };
 use crate::api::Api;
 use crate::{
@@ -11,92 +23,6 @@ use crate::{
     query::Filter,
 };
 use std::sync::Arc;
-
-pub(super) fn remaining_shard_indices(shard_count: usize, probed: &[usize]) -> Vec<usize> {
-    let mut inline = [0u64; 8];
-    let mut heap = if shard_count > inline.len() * 64 {
-        vec![0u64; shard_count.div_ceil(64)]
-    } else {
-        Vec::new()
-    };
-    let words: &mut [u64] = if heap.is_empty() {
-        &mut inline
-    } else {
-        &mut heap
-    };
-    for &idx in probed {
-        if idx < shard_count {
-            words[idx >> 6] |= 1u64 << (idx & 63);
-        }
-    }
-    let mut out = Vec::with_capacity(shard_count.saturating_sub(probed.len().min(shard_count)));
-    for idx in 0..shard_count {
-        if (words[idx >> 6] & (1u64 << (idx & 63))) == 0 {
-            out.push(idx);
-        }
-    }
-    out
-}
-
-const FILTERED_HIGH_SATURATION_THRESHOLD: f64 = 0.75;
-const FILTERED_HIGH_SATURATION_MAX_EXTRA_WAVES: usize = 1;
-const FILTERED_HIGH_SATURATION_IMPROVE_RATIO: f64 = 0.90;
-const FILTERED_SPARSE_SEPARATION_RATIO: f64 = 0.45;
-
-#[inline]
-pub(super) fn normalize_l0_centroid_distance(metric: crate::model::Metric, l0_dist: f64) -> f64 {
-    match metric {
-        crate::model::Metric::Cosine if l0_dist.is_finite() => 0.5 * l0_dist,
-        _ => l0_dist,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn should_expand_filtered_wave(
-    merged_len: usize,
-    top_k: usize,
-    has_remaining: bool,
-    round_probed: usize,
-    round_raw_hits: usize,
-    high_sat_expansions: usize,
-    prev_kth_dist: Option<f64>,
-    curr_kth_dist: Option<f64>,
-    next_shard_dist: Option<f64>,
-) -> bool {
-    if top_k == 0 || !has_remaining {
-        return false;
-    }
-    if merged_len < top_k {
-        return true;
-    }
-    let Some(kth_dist) = curr_kth_dist.filter(|d| d.is_finite()) else {
-        return false;
-    };
-    let Some(next_dist) = next_shard_dist.filter(|d| d.is_finite()) else {
-        return false;
-    };
-    let capacity = round_probed.saturating_mul(top_k);
-    let saturation = if capacity == 0 {
-        1.0
-    } else {
-        (round_raw_hits as f64) / (capacity as f64)
-    };
-    let scale = kth_dist.abs().max(1.0);
-    let eps = 1e-6 * scale;
-    let kth_improved = match prev_kth_dist {
-        None => true,
-        Some(prev) if prev.is_finite() => kth_dist < prev - eps,
-        Some(_) => true,
-    };
-    let relative_gap = (next_dist - kth_dist) / scale;
-    if saturation >= FILTERED_HIGH_SATURATION_THRESHOLD {
-        return high_sat_expansions < FILTERED_HIGH_SATURATION_MAX_EXTRA_WAVES
-            && kth_improved
-            && next_dist < kth_dist * FILTERED_HIGH_SATURATION_IMPROVE_RATIO - eps;
-    }
-    let expansion_improved = prev_kth_dist.is_some() && kth_improved && round_raw_hits > 0;
-    relative_gap <= FILTERED_SPARSE_SEPARATION_RATIO || expansion_improved
-}
 
 fn remaining_shards_with_tree_distances(
     tree: Option<&crate::checkpoint::LoadedGlobalReadTree>,
@@ -115,7 +41,7 @@ fn remaining_shards_with_tree_distances(
             .map(|(idx, dist)| (idx, normalize_l0_centroid_distance(metric, dist)))
             .collect();
     }
-    remaining_shard_indices(shards.len(), routed)
+    super::planner::remaining_shard_indices(shards.len(), routed)
         .into_iter()
         .map(|idx| (idx, f64::INFINITY))
         .collect()
@@ -172,17 +98,15 @@ async fn resolve_progressive_remaining_shards_with_distances(
     Ok(remaining)
 }
 
+pub(super) struct ExpansionFoldTarget<'a> {
+    pub(super) merged_payloads: &'a mut Vec<ShardHitPayload>,
+    pub(super) deferred_contexts: &'a mut Vec<Option<ShardDeferredContext>>,
+    pub(super) scanned: Option<&'a mut u64>,
+    pub(super) prune_metric_engine: Option<&'a Engine>,
+}
+
 pub(super) struct FilteredExpansionPlanner {
-    pub(super) remaining: Vec<(usize, f64)>,
-    pub(super) offset: usize,
-    pub(super) next_probe_width: usize,
-    pub(super) metadata_verify_width: usize,
-    pub(super) last_round_all_pruned: bool,
-    pub(super) prev_kth_dist: Option<f64>,
-    pub(super) curr_kth_dist: Option<f64>,
-    pub(super) round_probed: usize,
-    pub(super) round_raw_hits: usize,
-    pub(super) high_sat_expansions: usize,
+    pub(super) plan: FlatExpansionPlan,
 }
 
 impl FilteredExpansionPlanner {
@@ -212,19 +136,10 @@ impl FilteredExpansionPlanner {
             snapshot_age_ms,
         )
         .await?;
-        let next_probe_width = initial_probed.clamp(8, SHARD_FANOUT_CONCURRENCY);
-        let metadata_verify_width = shard_snapshot_fanout(&api.engine);
+        let policy =
+            ExpansionBatchPolicy::for_flat(initial_probed, shard_snapshot_fanout(&api.engine));
         Ok(Self {
-            remaining,
-            offset: 0,
-            next_probe_width,
-            metadata_verify_width,
-            last_round_all_pruned: false,
-            prev_kth_dist: None,
-            curr_kth_dist: None,
-            round_probed: initial_probed,
-            round_raw_hits: initial_raw_hits,
-            high_sat_expansions: 0,
+            plan: FlatExpansionPlan::new(remaining, policy, initial_probed, initial_raw_hits),
         })
     }
 
@@ -234,47 +149,43 @@ impl FilteredExpansionPlanner {
         top_k: usize,
     ) -> Option<Vec<usize>> {
         let curr_kth_dist = merged_payloads.last().map(|p| p.search_hit().distance);
-        let next_shard_dist = self.remaining.get(self.offset).map(|&(_, d)| d);
-        let has_remaining = self.offset < self.remaining.len();
-        if !should_expand_filtered_wave(
-            merged_payloads.len(),
-            top_k,
-            has_remaining,
-            self.round_probed,
-            self.round_raw_hits,
-            self.high_sat_expansions,
-            self.prev_kth_dist,
-            curr_kth_dist,
-            next_shard_dist,
-        ) {
-            return None;
+        self.plan
+            .next_batch(merged_payloads.len(), curr_kth_dist, top_k)
+    }
+
+    pub(super) fn begin_round(
+        &mut self,
+        merged_payloads: &[ShardHitPayload],
+        top_k: usize,
+        record_explain_round: bool,
+    ) -> Option<Vec<usize>> {
+        let batch = self.next_batch(merged_payloads, top_k)?;
+        if record_explain_round {
+            s3v_query::snapshot::explain::record_expansion_round();
         }
-        let capacity = self.round_probed.saturating_mul(top_k);
-        if capacity == 0
-            || (self.round_raw_hits as f64) / (capacity as f64)
-                >= FILTERED_HIGH_SATURATION_THRESHOLD
-        {
-            self.high_sat_expansions += 1;
+        Some(batch)
+    }
+
+    pub(super) fn fold_round(
+        &mut self,
+        target: &mut ExpansionFoldTarget<'_>,
+        top_k: usize,
+        round_probed: usize,
+        extra: VectorProbeOutcome,
+    ) {
+        let batch_raw_hits = extra.effective_raw_hits;
+        if let Some(scanned) = target.scanned.as_deref_mut() {
+            *scanned = scanned.saturating_add(extra.scanned);
         }
-        let remaining_left = self.remaining.len().saturating_sub(self.offset);
-        if remaining_left == 0 {
-            return None;
+        target.merged_payloads.extend(extra.payloads);
+        let current = std::mem::take(target.merged_payloads);
+        *target.merged_payloads = merge_sharded_hit_payloads(current, top_k);
+        let pruned =
+            prune_unreferenced_deferred_contexts(target.deferred_contexts, target.merged_payloads);
+        if let Some(engine) = target.prune_metric_engine {
+            engine.metrics().observe_sharded_pruned_contexts(pruned);
         }
-        let batch_len = if self.last_round_all_pruned {
-            self.metadata_verify_width.min(remaining_left)
-        } else {
-            let take = self.next_probe_width.min(remaining_left);
-            self.next_probe_width = (self.next_probe_width * 2).min(SHARD_FANOUT_CONCURRENCY);
-            take
-        };
-        let end = self.offset + batch_len;
-        let indices: Vec<usize> = self.remaining[self.offset..end]
-            .iter()
-            .map(|&(idx, _)| idx)
-            .collect();
-        self.offset = end;
-        self.curr_kth_dist = curr_kth_dist;
-        Some(indices)
+        self.record_round(round_probed, batch_raw_hits, extra.probed_shards);
     }
 
     pub(super) fn record_round(
@@ -283,10 +194,8 @@ impl FilteredExpansionPlanner {
         round_raw_hits: usize,
         round_actually_probed: usize,
     ) {
-        self.prev_kth_dist = self.curr_kth_dist;
-        self.round_probed = round_probed;
-        self.round_raw_hits = round_raw_hits;
-        self.last_round_all_pruned = round_probed > 0 && round_actually_probed == 0;
+        self.plan
+            .record_round(round_probed, round_raw_hits, round_actually_probed);
     }
 }
 
@@ -468,43 +377,37 @@ pub(in crate::api) async fn resolve_global_tree_routes_with_eligibility(
     Option<Arc<crate::checkpoint::LoadedGlobalReadTree>>,
 )> {
     let shards = record.effective_shards();
-    if eligible.is_some_and(ShardFilterEligibility::is_empty) {
-        return Ok((Some(Vec::new()), None));
-    }
     let max_probes = api.global_tree_shard_probes;
-    if filtered && let Some(eligibility) = eligible.filter(|e| e.pruned_any()) {
-        if eligibility.eligible_count() <= max_probes {
-            return Ok((Some(eligibility.eligible_indices()), None));
+    match decide_initial_routes(
+        shards.len(),
+        max_probes,
+        filtered,
+        eligible.map(ShardFilterEligibility::eligible_count),
+    ) {
+        InitialRouteDecision::ShortCircuitEmpty => return Ok((Some(Vec::new()), None)),
+        InitialRouteDecision::DirectEligible => {
+            return Ok((eligible.map(ShardFilterEligibility::eligible_indices), None));
         }
-    } else if shards.len() <= max_probes {
-        return Ok((None, None));
+        InitialRouteDecision::AllShards => return Ok((None, None)),
+        InitialRouteDecision::ConsultTree => {}
     }
+    let fallback = || {
+        filtered
+            .then(|| {
+                eligible
+                    .filter(|e| e.pruned_any())
+                    .map(ShardFilterEligibility::eligible_indices)
+            })
+            .flatten()
+    };
     let Some(tree) = api
         .load_cached_global_tree(&record.id.tenant, &record.id.index)
         .await?
     else {
-        return Ok((
-            filtered
-                .then(|| {
-                    eligible
-                        .filter(|e| e.pruned_any())
-                        .map(ShardFilterEligibility::eligible_indices)
-                })
-                .flatten(),
-            None,
-        ));
+        return Ok((fallback(), None));
     };
     if !global_tree_matches_record(&tree, record) {
-        return Ok((
-            filtered
-                .then(|| {
-                    eligible
-                        .filter(|e| e.pruned_any())
-                        .map(ShardFilterEligibility::eligible_indices)
-                })
-                .flatten(),
-            None,
-        ));
+        return Ok((fallback(), None));
     }
     let routed = shard_target_indices(
         shards.len(),
@@ -518,21 +421,12 @@ pub(in crate::api) async fn resolve_global_tree_routes_with_eligibility(
         )),
     );
     if routed.is_empty() {
-        return Ok((
-            filtered
-                .then(|| {
-                    eligible
-                        .filter(|e| e.pruned_any())
-                        .map(ShardFilterEligibility::eligible_indices)
-                })
-                .flatten(),
-            None,
-        ));
+        return Ok((fallback(), None));
     }
-    if !filtered && routed.len() >= shards.len() {
-        return Ok((None, None));
+    match finalize_tree_routes(shards.len(), filtered, routed) {
+        None => Ok((None, None)),
+        Some(routed) => Ok((Some(routed), Some(tree))),
     }
-    Ok((Some(routed), Some(tree)))
 }
 
 pub(super) async fn resolve_global_tree_routes_with_tree(
@@ -547,49 +441,14 @@ pub(super) async fn resolve_global_tree_routes_with_tree(
     resolve_global_tree_routes_with_eligibility(api, record, vector, filtered, None).await
 }
 
-pub(in crate::api) fn global_rerank_limits(
-    configured_rerank: Option<usize>,
-    top_k: usize,
-) -> (usize, usize) {
-    let base = configured_rerank.unwrap_or(96);
-    // Explicit per-shard configs (e.g. Some(64)) expect single-shard headroom; grant 2x
-    // across multi-shard pools before global pruning so recall stays high while capping
-    // total rerank work far below `targets.len() * base`.
-    let global_budget = if configured_rerank.is_some() {
-        base.saturating_mul(2)
-    } else {
-        base
-    }
-    .max(top_k.saturating_mul(4));
-    let per_shard_gather = (global_budget / 2)
-        .max(top_k.saturating_mul(2))
-        .min(global_budget);
-    (global_budget, per_shard_gather)
-}
-
-pub(in crate::api) fn sharded_per_shard_rerank(
-    global_rerank: usize,
-    probed_shards: usize,
-    top_k: usize,
-) -> Option<usize> {
-    if probed_shards <= 2 || global_rerank == 0 {
-        return None;
-    }
-    Some(
-        (global_rerank.saturating_mul(2) / probed_shards)
-            .max(top_k.saturating_mul(2))
-            .min(global_rerank),
-    )
-}
-
+#[cfg(test)]
 #[inline]
 pub(super) fn global_rerank_wave_width(engine: &Engine, filtered: bool) -> usize {
-    let op_fanout = shard_engine_op_fanout(engine);
-    if filtered {
-        op_fanout.min(shard_cpu_fanout(engine)).max(1)
-    } else {
-        op_fanout.max(1)
-    }
+    super::planner::rerank_wave_width(
+        shard_engine_op_fanout(engine),
+        shard_cpu_fanout(engine),
+        filtered,
+    )
 }
 
 pub(super) struct GlobalRerankPlan {
@@ -626,34 +485,33 @@ impl GlobalRerankPlan {
         filtered: bool,
         shared_cutoff: Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
     ) -> Self {
-        let (global_rerank_budget, unfiltered_gather) =
-            global_rerank_limits(engine.compact_rerank(), top_k);
-        let per_shard_gather = if filtered {
-            sharded_per_shard_rerank(engine.compact_rerank().unwrap_or(128), target_len, top_k)
-                .unwrap_or(unfiltered_gather)
-                .max(top_k.saturating_mul(2).min(global_rerank_budget))
-        } else {
-            unfiltered_gather
-        };
-        let chunk_width = global_rerank_wave_width(engine, filtered);
+        let budget = RerankBudgetPlan::compute(RerankBudgetInput {
+            configured_rerank: engine.compact_rerank(),
+            target_len,
+            top_k,
+            filtered,
+            op_fanout: shard_engine_op_fanout(engine),
+            cpu_fanout: shard_cpu_fanout(engine),
+            global_approx_cutoff_enabled: engine.global_approx_cutoff_enabled(),
+            has_caller_cutoff: shared_cutoff.is_some(),
+            caller_cutoff_seeded: shared_cutoff
+                .as_ref()
+                .is_some_and(|cutoff| cutoff.is_seeded()),
+        });
         let shared_cutoff = shared_cutoff.or_else(|| {
-            (engine.global_approx_cutoff_enabled() && target_len > 1).then(|| {
+            budget.create_shared_cutoff.then(|| {
                 Arc::new(s3v_query::snapshot::GlobalApproxCutoff::new(
-                    global_rerank_budget,
+                    budget.global_rerank_budget,
                 ))
             })
         });
-        let suppress_local_pruning = !should_use_global_rerank(target_len)
-            && !shared_cutoff
-                .as_ref()
-                .is_some_and(|cutoff| cutoff.is_seeded());
         Self {
-            global_rerank_budget,
-            per_shard_gather,
-            chunk_width,
+            global_rerank_budget: budget.global_rerank_budget,
+            per_shard_gather: budget.per_shard_gather,
+            chunk_width: budget.chunk_width,
             shared_cutoff,
             isolate_wave_cutoff: false,
-            suppress_local_pruning,
+            suppress_local_pruning: budget.suppress_local_pruning,
         }
     }
 
