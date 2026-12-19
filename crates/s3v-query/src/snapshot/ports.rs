@@ -447,6 +447,19 @@ impl<'a> CandidateFrame<'a> {
     }
 
     #[inline]
+    pub(crate) fn skips_excluded_before_scoring(&self, eligible_mask: Option<&[u64]>) -> bool {
+        eligible_mask.is_some()
+            && matches!(
+                self.inner,
+                CandidateFrameInner::Decoded(page)
+                    if matches!(
+                        page.encoding(),
+                        s3v_index::Encoding::Int8 | s3v_index::Encoding::OneBit
+                    )
+            )
+    }
+
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn score_threshold_with_cluster_scorer_masked<F, V>(
         &self,

@@ -3280,7 +3280,7 @@ fn score_compact_frame(
         *candidates_truncated = true;
     }
     let scored_rows = if track_scored {
-        if ctx.has_changed {
+        if ctx.has_changed && frame.skips_excluded_before_scoring(eligible_mask) {
             frame.count_scored_rows(ctx.vector.len(), eligible_mask, |key| {
                 ctx.changed.contains(key) || ctx.ownership.is_some_and(|owner| !owner.owns_key(key))
             })? as u64
@@ -8033,6 +8033,116 @@ mod global_rerank_tests {
             assert_eq!(
                 scored.scored_rows, expected_scored,
                 "case {name}: valid mask must exclude skipped rows from scored_rows"
+            );
+        }
+
+        // Plaintext masked Int8, decoded unmasked Int8, and decoded masked ExRaBitQ4 all compute
+        // distance before invoking exclusion checks, so scored_rows must reflect all 2 rows scored.
+        let unmasked_target = SelectedClusterTarget {
+            index: target.index,
+            member: target.member,
+            center: ClusterCenter::Shared(Arc::from(target.center.as_deref().unwrap())),
+            c_rot: None,
+            q_rel_norm_sq: target.q_rel_norm_sq,
+            local: target.local,
+            page_count: target.page_count,
+            page_row_offset: target.page_row_offset,
+            eligible_mask: None,
+            eligible_mask_rows: 0,
+            eligible_mask_ones: 0,
+            eligible_mask_all_proven: false,
+            proven_mask: None,
+            proven_all_match_rows: None,
+            expected_persistent_rows: None,
+        };
+        let exrabitq_payload = compact_candidates::encode(
+            Encoding::ExRaBitQ4,
+            target.center.as_deref().unwrap(),
+            dim,
+            [(0u32, &docs[0]), (1u32, &docs[1])],
+        )
+        .unwrap();
+        let exrabitq_decoded =
+            compact_candidates::decode_owned(&exrabitq_payload, Encoding::ExRaBitQ4, dim).unwrap();
+        for (name, encoding, frame, frame_target, words) in [
+            (
+                "plaintext_masked_int8",
+                Encoding::Int8,
+                CandidateFrame::from_plaintext(&payload, Encoding::Int8),
+                &target,
+                &mask_words[..],
+            ),
+            (
+                "decoded_unmasked_int8",
+                Encoding::Int8,
+                CandidateFrame::from_decoded(&decoded),
+                &unmasked_target,
+                &[][..],
+            ),
+            (
+                "decoded_masked_exrabitq4",
+                Encoding::ExRaBitQ4,
+                CandidateFrame::from_decoded(&exrabitq_decoded),
+                &target,
+                &mask_words[..],
+            ),
+        ] {
+            let ctx = CompactScoreContext {
+                metric: Metric::Euclidean,
+                vector: &query,
+                prevalidated_query_norm: Some(prepared.query_norm()),
+                q_rot: None,
+                cursor: 10,
+                limit: 4,
+                top_k: 2,
+                overlay_eligible: 0,
+                has_changed: true,
+                changed: &changed_one,
+                ownership: None,
+                has_filter: true,
+            };
+            let mut cluster_scratch =
+                s3v_index::compact_candidates::ClusterScoringScratch::default();
+            let workspace = SharedCompactWorkspaceBudget::with_capacity(
+                8 * 1024 * 1024,
+                Arc::new(crate::snapshot::UnitObserver),
+            )
+            .unwrap();
+            let mut candidates = workspace.candidates(4).unwrap();
+            let mut cutoff = f64::INFINITY;
+            let mut truncated = false;
+            let mut masked_skipped = 0usize;
+            let mut scorer = cluster_scratch
+                .prepare(
+                    encoding,
+                    dim,
+                    frame_target.center.as_deref(),
+                    ctx.metric,
+                    ctx.vector,
+                    ctx.prevalidated_query_norm,
+                    ctx.q_rot,
+                    None,
+                    Some(frame_target.q_rel_norm_sq),
+                    None,
+                )
+                .unwrap();
+            let scored = score_compact_frame(
+                &ctx,
+                frame_target,
+                &frame,
+                &mut scorer,
+                &mut cutoff,
+                &mut candidates,
+                &mut truncated,
+                &mut masked_skipped,
+                words,
+                &[],
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                scored.scored_rows, 2,
+                "case {name}: kernel scores both rows before exclusion checks"
             );
         }
     }
