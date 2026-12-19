@@ -10913,3 +10913,210 @@ async fn group_directory_wiring_zero_false_exclusions_on_late_wal_delete_ttl_and
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn group_directory_eligibility_releases_snapshot_cache_lock_for_concurrent_foreground_hits() {
+    use crate::api::ApiConfig;
+    use crate::checkpoint::MemberShardSummaryInput;
+    use crate::metadata::Metadata;
+    use crate::model::{Document, IndexSchema, Metric};
+    use s3v_format::checkpoint::PageFilter;
+    use s3v_index::centroid_blocks::ClusterFilterHints;
+
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let blobs = Arc::new(
+        crate::storage::ObjectStoreBlob::with_limits(store, 32, Duration::from_secs(5)).unwrap(),
+    );
+    let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+    let catalog = Arc::new(crate::catalog::MemoryCatalog::new(metadata.clone()));
+    let engine = Arc::new(
+        Engine::new(metadata.clone(), blobs.clone()).with_checkpoint_cache(32 * 1024 * 1024),
+    );
+    let principal = Principal::local("gd-lock-tenant".into()).unwrap();
+    let other_principal = Principal::local("unrelated-tenant".into()).unwrap();
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 4,
+        metric: Metric::Cosine,
+    };
+
+    // Seed an unrelated foreground index in the eventual snapshot cache.
+    let other_id = IndexId {
+        tenant: "unrelated-tenant".into(),
+        index: "foreground-idx".into(),
+    };
+    engine
+        .create_index(&other_principal, &other_id, &schema)
+        .await
+        .unwrap();
+    let other_snap = metadata.snapshot(&other_id).await.unwrap();
+    engine.seed_cached_eventual_snapshot_for_test(&other_id, other_snap);
+
+    let shard_count = 4usize;
+    let record = {
+        use s3v_catalog::Catalog;
+        catalog
+            .create_bucket(principal.tenant(), "bucket")
+            .await
+            .unwrap();
+        catalog
+            .create_sharded_index(
+                principal.tenant(),
+                "bucket",
+                "gd-lock",
+                &schema,
+                Vec::new(),
+                shard_count,
+            )
+            .await
+            .unwrap()
+    };
+    let shards = record.effective_shards().to_vec();
+    let mut members = Vec::with_capacity(shard_count);
+    let mut writers = Vec::with_capacity(shard_count);
+
+    for (i, shard_id) in shards.iter().enumerate() {
+        engine
+            .create_index(&principal, shard_id, &schema)
+            .await
+            .unwrap();
+        let writer = engine
+            .claim_writer(&principal, shard_id, "w-gd-lock")
+            .await
+            .unwrap();
+        let mut meta = BTreeMap::new();
+        meta.insert("tag".into(), serde_json::json!("base"));
+        let doc = Document {
+            key: format!("base-{i}"),
+            vector: vec![1.0, 0.0, 0.0, 0.0],
+            metadata: meta,
+            text: None,
+        };
+        engine
+            .apply(
+                &principal,
+                shard_id,
+                &writer,
+                &format!("lock-base-{i}"),
+                vec![Mutation::Upsert {
+                    document: doc.clone(),
+                }],
+            )
+            .await
+            .unwrap();
+        engine
+            .checkpoint(&principal, shard_id, &writer, 0)
+            .await
+            .unwrap();
+        let snap = metadata.snapshot(shard_id).await.unwrap();
+        let manifest = snap.manifest.as_ref().expect("manifest");
+        let vdoc = crate::model::VersionedDocument {
+            sequence: snap.cursor,
+            document: doc,
+        };
+        let pf = PageFilter::from_records(std::iter::once(&vdoc));
+        let mut hints = ClusterFilterHints::default();
+        hints.observe_metadata(&vdoc.document.metadata);
+        members.push(MemberShardSummaryInput {
+            shard: i as u16,
+            generation: manifest.generation,
+            covered_wal_position: manifest.indexed_through,
+            has_delta_overlay: false,
+            page_filter: Some(pf),
+            filter_hints: Some(hints),
+        });
+        engine.seed_cached_eventual_snapshot_for_test(shard_id, snap);
+        writers.push(writer);
+    }
+
+    // Advance shard 2 with a late WAL write so group 1 (shards 2,3) must stay eligible
+    // while group 0 (shards 0,1) is proven empty.
+    let mut rare_meta = BTreeMap::new();
+    rare_meta.insert("tag".into(), serde_json::json!("rare"));
+    engine
+        .apply(
+            &principal,
+            &shards[2],
+            &writers[2],
+            "lock-late-wal",
+            vec![Mutation::Upsert {
+                document: Document {
+                    key: "late-rare-2".into(),
+                    vector: vec![1.0, 0.0, 0.0, 0.0],
+                    metadata: rare_meta,
+                    text: None,
+                },
+            }],
+        )
+        .await
+        .unwrap();
+    let stale_snap = metadata.snapshot(&shards[2]).await.unwrap();
+    engine.seed_cached_eventual_snapshot_for_test(&shards[2], stale_snap);
+
+    let api = Arc::new(
+        Api::new(
+            engine.clone(),
+            catalog,
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "gd-lock-reader".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let binding = Api::group_directory_binding_for_record(&record);
+    let (dir, _) = api
+        .refresh_group_directory_from_member_summaries(binding.clone(), 2, &members, 1_000)
+        .unwrap();
+    let rare_filter = Filter::Eq {
+        field: "tag".into(),
+        value: serde_json::json!("rare"),
+    };
+
+    // During group eligibility evaluation, a concurrent foreground eventual-cache
+    // hit (which takes the write lock for LRU promotion) completes immediately.
+    let (hook_tx, hook_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let eval_engine = engine.clone();
+    let eval_shards = shards.clone();
+    let eval_dir = dir.clone();
+    let eval_binding = binding.clone();
+    let eval_filter = rare_filter.clone();
+    let eval_handle = std::thread::spawn(move || {
+        ShardFilterEligibility::from_eventual_cache_with_group_directory_with_hook(
+            &eval_engine,
+            &eval_shards,
+            10_000,
+            Some(&eval_filter),
+            Some((eval_dir.as_ref(), &eval_binding)),
+            move || {
+                hook_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            },
+        )
+    });
+
+    hook_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let fg_hit = tokio::time::timeout(
+        Duration::from_secs(2),
+        engine.select_query_snapshot_admitted(
+            &other_principal,
+            &other_id,
+            ReadConsistency::Eventual {
+                max_staleness_ms: 10_000,
+            },
+        ),
+    )
+    .await
+    .expect("foreground eventual-cache hit must not block on group evaluation")
+    .expect("foreground eventual-cache hit succeeds");
+    assert_eq!(fg_hit.0.cursor, 0);
+    release_tx.send(()).unwrap();
+
+    let elig = eval_handle.join().unwrap().unwrap();
+    assert!(!elig.allows(0));
+    assert!(!elig.allows(1));
+    assert!(elig.allows(2));
+    assert!(elig.allows(3));
+}

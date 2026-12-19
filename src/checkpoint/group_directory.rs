@@ -19,12 +19,19 @@ use s3v_filter::Filter;
 use s3v_format::{
     ShardBitSet, VirtualPartitionMap,
     checkpoint::{CompiledPageFilter, PageFilter},
-    sharding::validate_logical_shard_count,
+    sharding::{MAX_LOGICAL_SHARDS, validate_logical_shard_count},
 };
-use s3v_index::centroid_blocks::ClusterFilterHints;
-use serde::{Deserialize, Serialize};
+use s3v_index::centroid_blocks::{ClusterFieldHint, ClusterFilterHints, MAX_FILTER_HINT_FIELDS};
+use serde::{
+    Deserialize, Serialize,
+    de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor},
+};
 use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    fmt,
     io::{self, BufReader, Cursor, Read, Write},
+    marker::PhantomData,
     num::NonZeroUsize,
     sync::Arc,
 };
@@ -69,7 +76,7 @@ pub struct GroupDirectoryHead {
 }
 
 /// Conservative summary over one disjoint group of physical shards.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupSummary {
     pub group_id: u32,
@@ -167,10 +174,29 @@ impl GroupSummary {
         }
         true
     }
+
+    fn may_match_validated(&self, compiled: &CompiledPageFilter, filter: &Filter) -> bool {
+        if !self.complete || self.has_delta_overlay {
+            return true;
+        }
+        let (Some(agg), Some(hints)) = (&self.aggregate_page_filter, &self.merged_hints) else {
+            return true;
+        };
+        if hints.fields_truncated {
+            return true;
+        }
+        if !compiled.is_always_true() && !compiled.may_match(agg) {
+            return false;
+        }
+        if !hints.may_match_filter(filter) {
+            return false;
+        }
+        true
+    }
 }
 
 /// Versioned manifest describing a complete disjoint group partition over `0..shard_count`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupDirectoryManifest {
     pub format_version: u32,
@@ -184,6 +210,533 @@ pub struct GroupDirectoryManifest {
     pub group_size: usize,
     pub groups: Vec<GroupSummary>,
     pub created_at_ms: u64,
+}
+
+struct ManifestSeqBudgets {
+    groups: Cell<usize>,
+    shards: Cell<usize>,
+    shard_generations: Cell<usize>,
+    covered_wal_positions: Cell<usize>,
+}
+
+impl Default for ManifestSeqBudgets {
+    fn default() -> Self {
+        Self {
+            groups: Cell::new(MAX_LOGICAL_SHARDS),
+            shards: Cell::new(MAX_LOGICAL_SHARDS),
+            shard_generations: Cell::new(MAX_LOGICAL_SHARDS),
+            covered_wal_positions: Cell::new(MAX_LOGICAL_SHARDS),
+        }
+    }
+}
+
+struct BoundedBudgetVecSeed<'a, T> {
+    budget: &'a Cell<usize>,
+    label: &'static str,
+    _marker: PhantomData<T>,
+}
+
+impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for BoundedBudgetVecSeed<'_, T> {
+    type Value = Vec<T>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        struct SeqVisitor<'a, T> {
+            budget: &'a Cell<usize>,
+            label: &'static str,
+            _marker: PhantomData<T>,
+        }
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for SeqVisitor<'_, T> {
+            type Value = Vec<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(
+                    f,
+                    "a sequence for {} within remaining budget {}",
+                    self.label,
+                    self.budget.get()
+                )
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut remaining = self.budget.get();
+                let reserve = seq.size_hint().unwrap_or(0).min(remaining);
+                let mut items = Vec::with_capacity(reserve);
+                loop {
+                    if remaining == 0 {
+                        if seq.next_element::<IgnoredAny>()?.is_some() {
+                            return Err(de::Error::custom(format!(
+                                "group directory {} exceeds maximum length {MAX_LOGICAL_SHARDS}",
+                                self.label
+                            )));
+                        }
+                        break;
+                    }
+                    match seq.next_element::<T>()? {
+                        Some(item) => {
+                            remaining -= 1;
+                            self.budget.set(remaining);
+                            items.push(item);
+                        }
+                        None => break,
+                    }
+                }
+                Ok(items)
+            }
+        }
+
+        deserializer.deserialize_seq(SeqVisitor {
+            budget: self.budget,
+            label: self.label,
+            _marker: PhantomData,
+        })
+    }
+}
+
+fn deserialize_bounded_hint_fields<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, ClusterFieldHint>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoundedFieldsVisitor;
+
+    impl<'de> Visitor<'de> for BoundedFieldsVisitor {
+        type Value = BTreeMap<String, ClusterFieldHint>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "a map of at most {MAX_FILTER_HINT_FIELDS} field hints")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut fields = BTreeMap::new();
+            let mut seen_entries = 0usize;
+            loop {
+                if seen_entries >= MAX_FILTER_HINT_FIELDS {
+                    if map.next_key::<IgnoredAny>()?.is_some() {
+                        return Err(de::Error::custom(format!(
+                            "group directory filter hints exceed maximum field count {MAX_FILTER_HINT_FIELDS}"
+                        )));
+                    }
+                    break;
+                }
+                let Some(key) = map.next_key::<String>()? else {
+                    break;
+                };
+                if fields.contains_key(&key) {
+                    return Err(de::Error::custom(
+                        "duplicate field in group directory filter hints",
+                    ));
+                }
+                let value = map.next_value::<ClusterFieldHint>()?;
+                fields.insert(key, value);
+                seen_entries += 1;
+            }
+            Ok(fields)
+        }
+    }
+
+    deserializer.deserialize_map(BoundedFieldsVisitor)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoundedClusterFilterHints {
+    row_count: u64,
+    #[serde(default, deserialize_with = "deserialize_bounded_hint_fields")]
+    fields: BTreeMap<String, ClusterFieldHint>,
+    #[serde(default)]
+    fields_truncated: bool,
+}
+
+fn deserialize_bounded_merged_hints<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<ClusterFilterHints>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<BoundedClusterFilterHints>::deserialize(deserializer).map(|opt| {
+        opt.map(|bounded| ClusterFilterHints {
+            row_count: bounded.row_count,
+            fields: bounded.fields,
+            fields_truncated: bounded.fields_truncated,
+        })
+    })
+}
+
+struct BoundedMergedHints(Option<ClusterFilterHints>);
+
+impl<'de> Deserialize<'de> for BoundedMergedHints {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        deserialize_bounded_merged_hints(deserializer).map(Self)
+    }
+}
+
+struct GroupSummarySeed<'a>(&'a ManifestSeqBudgets);
+
+impl<'de> DeserializeSeed<'de> for GroupSummarySeed<'_> {
+    type Value = GroupSummary;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            GroupId,
+            Shards,
+            ShardGenerations,
+            CoveredWalPositions,
+            HasDeltaOverlay,
+            Complete,
+            AggregatePageFilter,
+            MergedHints,
+        }
+
+        const FIELDS: &[&str] = &[
+            "group_id",
+            "shards",
+            "shard_generations",
+            "covered_wal_positions",
+            "has_delta_overlay",
+            "complete",
+            "aggregate_page_filter",
+            "merged_hints",
+        ];
+
+        struct GroupSummaryVisitor<'a>(&'a ManifestSeqBudgets);
+
+        impl<'de> Visitor<'de> for GroupSummaryVisitor<'_> {
+            type Value = GroupSummary;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("struct GroupSummary")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut group_id = None;
+                let mut shards = None;
+                let mut shard_generations = None;
+                let mut covered_wal_positions = None;
+                let mut has_delta_overlay = None;
+                let mut complete = None;
+                let mut aggregate_page_filter = None;
+                let mut merged_hints = None;
+
+                while let Some(key) = map.next_key::<Field>()? {
+                    match key {
+                        Field::GroupId => {
+                            if group_id.is_some() {
+                                return Err(de::Error::duplicate_field("group_id"));
+                            }
+                            group_id = Some(map.next_value::<u32>()?);
+                        }
+                        Field::Shards => {
+                            if shards.is_some() {
+                                return Err(de::Error::duplicate_field("shards"));
+                            }
+                            shards = Some(map.next_value_seed(BoundedBudgetVecSeed::<u16> {
+                                budget: &self.0.shards,
+                                label: "shards",
+                                _marker: PhantomData,
+                            })?);
+                        }
+                        Field::ShardGenerations => {
+                            if shard_generations.is_some() {
+                                return Err(de::Error::duplicate_field("shard_generations"));
+                            }
+                            shard_generations =
+                                Some(map.next_value_seed(BoundedBudgetVecSeed::<u64> {
+                                    budget: &self.0.shard_generations,
+                                    label: "shard_generations",
+                                    _marker: PhantomData,
+                                })?);
+                        }
+                        Field::CoveredWalPositions => {
+                            if covered_wal_positions.is_some() {
+                                return Err(de::Error::duplicate_field("covered_wal_positions"));
+                            }
+                            covered_wal_positions =
+                                Some(map.next_value_seed(BoundedBudgetVecSeed::<u64> {
+                                    budget: &self.0.covered_wal_positions,
+                                    label: "covered_wal_positions",
+                                    _marker: PhantomData,
+                                })?);
+                        }
+                        Field::HasDeltaOverlay => {
+                            if has_delta_overlay.is_some() {
+                                return Err(de::Error::duplicate_field("has_delta_overlay"));
+                            }
+                            has_delta_overlay = Some(map.next_value::<bool>()?);
+                        }
+                        Field::Complete => {
+                            if complete.is_some() {
+                                return Err(de::Error::duplicate_field("complete"));
+                            }
+                            complete = Some(map.next_value::<bool>()?);
+                        }
+                        Field::AggregatePageFilter => {
+                            if aggregate_page_filter.is_some() {
+                                return Err(de::Error::duplicate_field("aggregate_page_filter"));
+                            }
+                            aggregate_page_filter = Some(map.next_value::<Option<PageFilter>>()?);
+                        }
+                        Field::MergedHints => {
+                            if merged_hints.is_some() {
+                                return Err(de::Error::duplicate_field("merged_hints"));
+                            }
+                            merged_hints = Some(map.next_value::<BoundedMergedHints>()?.0);
+                        }
+                    }
+                }
+
+                Ok(GroupSummary {
+                    group_id: group_id.ok_or_else(|| de::Error::missing_field("group_id"))?,
+                    shards: shards.ok_or_else(|| de::Error::missing_field("shards"))?,
+                    shard_generations: shard_generations
+                        .ok_or_else(|| de::Error::missing_field("shard_generations"))?,
+                    covered_wal_positions: covered_wal_positions
+                        .ok_or_else(|| de::Error::missing_field("covered_wal_positions"))?,
+                    has_delta_overlay: has_delta_overlay
+                        .ok_or_else(|| de::Error::missing_field("has_delta_overlay"))?,
+                    complete: complete.ok_or_else(|| de::Error::missing_field("complete"))?,
+                    aggregate_page_filter: aggregate_page_filter.flatten(),
+                    merged_hints: merged_hints.flatten(),
+                })
+            }
+        }
+
+        deserializer.deserialize_struct("GroupSummary", FIELDS, GroupSummaryVisitor(self.0))
+    }
+}
+
+struct BoundedGroupsVecSeed<'a>(&'a ManifestSeqBudgets);
+
+impl<'de> DeserializeSeed<'de> for BoundedGroupsVecSeed<'_> {
+    type Value = Vec<GroupSummary>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        struct SeqVisitor<'a>(&'a ManifestSeqBudgets);
+
+        impl<'de> Visitor<'de> for SeqVisitor<'_> {
+            type Value = Vec<GroupSummary>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "a sequence of at most {MAX_LOGICAL_SHARDS} groups")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut remaining = self.0.groups.get();
+                let reserve = seq.size_hint().unwrap_or(0).min(remaining);
+                let mut items = Vec::with_capacity(reserve);
+                loop {
+                    if remaining == 0 {
+                        if seq.next_element::<IgnoredAny>()?.is_some() {
+                            return Err(de::Error::custom(format!(
+                                "group directory groups exceeds maximum length {MAX_LOGICAL_SHARDS}"
+                            )));
+                        }
+                        break;
+                    }
+                    match seq.next_element_seed(GroupSummarySeed(self.0))? {
+                        Some(item) => {
+                            remaining -= 1;
+                            self.0.groups.set(remaining);
+                            items.push(item);
+                        }
+                        None => break,
+                    }
+                }
+                Ok(items)
+            }
+        }
+
+        deserializer.deserialize_seq(SeqVisitor(self.0))
+    }
+}
+
+struct GroupDirectoryManifestSeed<'a>(&'a ManifestSeqBudgets);
+
+impl<'de> DeserializeSeed<'de> for GroupDirectoryManifestSeed<'_> {
+    type Value = GroupDirectoryManifest;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            FormatVersion,
+            Tenant,
+            LogicalIndex,
+            ShardCount,
+            PartitionMapVersion,
+            PartitionMapDigest,
+            GroupSize,
+            Groups,
+            CreatedAtMs,
+        }
+
+        const FIELDS: &[&str] = &[
+            "format_version",
+            "tenant",
+            "logical_index",
+            "shard_count",
+            "partition_map_version",
+            "partition_map_digest",
+            "group_size",
+            "groups",
+            "created_at_ms",
+        ];
+
+        struct ManifestVisitor<'a>(&'a ManifestSeqBudgets);
+
+        impl<'de> Visitor<'de> for ManifestVisitor<'_> {
+            type Value = GroupDirectoryManifest;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("struct GroupDirectoryManifest")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut format_version = None;
+                let mut tenant = None;
+                let mut logical_index = None;
+                let mut shard_count = None;
+                let mut partition_map_version = None;
+                let mut partition_map_digest = None;
+                let mut group_size = None;
+                let mut groups = None;
+                let mut created_at_ms = None;
+
+                while let Some(key) = map.next_key::<Field>()? {
+                    match key {
+                        Field::FormatVersion => {
+                            if format_version.is_some() {
+                                return Err(de::Error::duplicate_field("format_version"));
+                            }
+                            format_version = Some(map.next_value::<u32>()?);
+                        }
+                        Field::Tenant => {
+                            if tenant.is_some() {
+                                return Err(de::Error::duplicate_field("tenant"));
+                            }
+                            tenant = Some(map.next_value::<String>()?);
+                        }
+                        Field::LogicalIndex => {
+                            if logical_index.is_some() {
+                                return Err(de::Error::duplicate_field("logical_index"));
+                            }
+                            logical_index = Some(map.next_value::<String>()?);
+                        }
+                        Field::ShardCount => {
+                            if shard_count.is_some() {
+                                return Err(de::Error::duplicate_field("shard_count"));
+                            }
+                            shard_count = Some(map.next_value::<usize>()?);
+                        }
+                        Field::PartitionMapVersion => {
+                            if partition_map_version.is_some() {
+                                return Err(de::Error::duplicate_field("partition_map_version"));
+                            }
+                            partition_map_version = Some(map.next_value::<Option<u64>>()?);
+                        }
+                        Field::PartitionMapDigest => {
+                            if partition_map_digest.is_some() {
+                                return Err(de::Error::duplicate_field("partition_map_digest"));
+                            }
+                            partition_map_digest = Some(map.next_value::<Option<String>>()?);
+                        }
+                        Field::GroupSize => {
+                            if group_size.is_some() {
+                                return Err(de::Error::duplicate_field("group_size"));
+                            }
+                            let value = map.next_value::<usize>()?;
+                            validate_group_size(value).map_err(|_| {
+                                de::Error::custom(format!(
+                                    "group directory group_size must be 1..={MAX_LOGICAL_SHARDS}"
+                                ))
+                            })?;
+                            group_size = Some(value);
+                        }
+                        Field::Groups => {
+                            if groups.is_some() {
+                                return Err(de::Error::duplicate_field("groups"));
+                            }
+                            groups = Some(map.next_value_seed(BoundedGroupsVecSeed(self.0))?);
+                        }
+                        Field::CreatedAtMs => {
+                            if created_at_ms.is_some() {
+                                return Err(de::Error::duplicate_field("created_at_ms"));
+                            }
+                            created_at_ms = Some(map.next_value::<u64>()?);
+                        }
+                    }
+                }
+
+                Ok(GroupDirectoryManifest {
+                    format_version: format_version
+                        .ok_or_else(|| de::Error::missing_field("format_version"))?,
+                    tenant: tenant.ok_or_else(|| de::Error::missing_field("tenant"))?,
+                    logical_index: logical_index
+                        .ok_or_else(|| de::Error::missing_field("logical_index"))?,
+                    shard_count: shard_count
+                        .ok_or_else(|| de::Error::missing_field("shard_count"))?,
+                    partition_map_version: partition_map_version.flatten(),
+                    partition_map_digest: partition_map_digest.flatten(),
+                    group_size: group_size.ok_or_else(|| de::Error::missing_field("group_size"))?,
+                    groups: groups.ok_or_else(|| de::Error::missing_field("groups"))?,
+                    created_at_ms: created_at_ms
+                        .ok_or_else(|| de::Error::missing_field("created_at_ms"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_struct("GroupDirectoryManifest", FIELDS, ManifestVisitor(self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for GroupSummary {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let budgets = ManifestSeqBudgets::default();
+        GroupSummarySeed(&budgets).deserialize(deserializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for GroupDirectoryManifest {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let budgets = ManifestSeqBudgets::default();
+        GroupDirectoryManifestSeed(&budgets).deserialize(deserializer)
+    }
 }
 
 /// Identity and topology binding that a [`GroupDirectory`] must match before any
@@ -302,6 +855,7 @@ pub struct GroupEligibilityResult {
 pub struct GroupDirectory {
     manifest: GroupDirectoryManifest,
     heap_bytes: usize,
+    validated: bool,
 }
 
 impl GroupDirectory {
@@ -312,6 +866,7 @@ impl GroupDirectory {
         Ok(Self {
             manifest,
             heap_bytes,
+            validated: true,
         })
     }
 
@@ -322,7 +877,17 @@ impl GroupDirectory {
         Ok(Self {
             manifest,
             heap_bytes,
+            validated: true,
         })
+    }
+
+    /// Returns `true` when this directory's encoded binding matches `binding`.
+    pub fn matches_binding(&self, binding: &GroupDirectoryBinding) -> bool {
+        self.manifest.tenant == binding.tenant
+            && self.manifest.logical_index == binding.logical_index
+            && self.manifest.shard_count == binding.shard_count
+            && self.manifest.partition_map_version == binding.partition_map_version
+            && self.manifest.partition_map_digest == binding.partition_map_digest
     }
 
     /// Returns the underlying validated manifest.
@@ -509,6 +1074,15 @@ fn merge_group_summary(group_id: u32, members: &[&MemberShardSummaryInput]) -> G
     }
 }
 
+fn validate_group_size(group_size: usize) -> Result<()> {
+    if !(1..=MAX_LOGICAL_SHARDS).contains(&group_size) {
+        return Err(corrupt(&format!(
+            "group directory group_size must be 1..={MAX_LOGICAL_SHARDS}"
+        )));
+    }
+    Ok(())
+}
+
 /// Validates every structural and fail-closed invariant of a [`GroupDirectoryManifest`].
 pub fn validate_group_directory_manifest(manifest: &GroupDirectoryManifest) -> Result<()> {
     if manifest.format_version != GROUP_DIRECTORY_FORMAT_VERSION {
@@ -521,9 +1095,7 @@ pub fn validate_group_directory_manifest(manifest: &GroupDirectoryManifest) -> R
         return Err(corrupt("group directory logical_index must be non-empty"));
     }
     validate_logical_shard_count(manifest.shard_count).map_err(|msg| corrupt(&msg))?;
-    if manifest.group_size == 0 {
-        return Err(corrupt("group directory group_size must be >= 1"));
-    }
+    validate_group_size(manifest.group_size)?;
     if let Some(digest) = &manifest.partition_map_digest
         && digest.is_empty()
     {
@@ -575,9 +1147,7 @@ pub fn build_group_directory(
     created_at_ms: u64,
 ) -> Result<Arc<GroupDirectory>> {
     validate_binding(&binding)?;
-    if group_size == 0 {
-        return Err(corrupt("group directory group_size must be >= 1"));
-    }
+    validate_group_size(group_size)?;
     let indexed = index_members(binding.shard_count, members)?;
 
     let group_count = binding.shard_count.div_ceil(group_size);
@@ -626,6 +1196,7 @@ pub fn refresh_group_directory_incremental(
     updated_at_ms: u64,
 ) -> Result<IncrementalRefreshResult> {
     validate_binding(binding)?;
+    validate_group_size(current.manifest.group_size)?;
     if current.manifest.tenant != binding.tenant
         || current.manifest.logical_index != binding.logical_index
         || current.manifest.shard_count != binding.shard_count
@@ -640,7 +1211,8 @@ pub fn refresh_group_directory_incremental(
 
     let mut groups = Vec::with_capacity(current.manifest.groups.len());
     let mut rebuilt_groups = 0usize;
-    let mut chunk_members = Vec::with_capacity(current.manifest.group_size);
+    let mut chunk_members =
+        Vec::with_capacity(current.manifest.group_size.min(binding.shard_count));
 
     for existing in &current.manifest.groups {
         if topology_changed || group_is_dirty(existing, &indexed) {
@@ -1118,6 +1690,9 @@ impl GroupDirectoryCache {
         directory: Arc<GroupDirectory>,
         expected_epoch: u64,
     ) -> bool {
+        if !directory.validated {
+            return false;
+        }
         if self.current_epoch(&key) != expected_epoch {
             self.rejected_stale_inserts = self.rejected_stale_inserts.saturating_add(1);
             return false;
@@ -1203,12 +1778,7 @@ fn evaluate_group_eligibility_inner<F>(
 where
     F: FnMut(u16, u64, u64) -> bool,
 {
-    if dir.manifest.tenant != binding.tenant
-        || dir.manifest.logical_index != binding.logical_index
-        || dir.manifest.shard_count != binding.shard_count
-        || dir.manifest.partition_map_version != binding.partition_map_version
-        || dir.manifest.partition_map_digest != binding.partition_map_digest
-    {
+    if !dir.matches_binding(binding) {
         return all_eligible_result(
             binding.shard_count,
             dir.manifest.groups.len(),
@@ -1216,7 +1786,7 @@ where
         );
     }
 
-    if validate_group_directory_manifest(&dir.manifest).is_err() {
+    if !dir.validated && validate_group_directory_manifest(&dir.manifest).is_err() {
         return all_eligible_result(
             binding.shard_count,
             dir.manifest.groups.len(),
@@ -1231,47 +1801,67 @@ where
     let mut excluded_shards = 0usize;
 
     for group in &dir.manifest.groups {
-        let verdict =
-            if !group.is_structurally_valid(dir.manifest.shard_count, dir.manifest.group_size) {
-                GroupEligibilityVerdict::Eligible(GroupFallbackReason::CorruptOrInvalid)
-            } else if group.has_delta_overlay {
-                GroupEligibilityVerdict::Eligible(GroupFallbackReason::HasDeltaOverlay)
-            } else if !group.complete {
-                GroupEligibilityVerdict::Eligible(GroupFallbackReason::IncompleteGroup)
+        let verdict = if !dir.validated
+            && !group.is_structurally_valid(dir.manifest.shard_count, dir.manifest.group_size)
+        {
+            GroupEligibilityVerdict::Eligible(GroupFallbackReason::CorruptOrInvalid)
+        } else if group.has_delta_overlay {
+            GroupEligibilityVerdict::Eligible(GroupFallbackReason::HasDeltaOverlay)
+        } else if !group.complete {
+            GroupEligibilityVerdict::Eligible(GroupFallbackReason::IncompleteGroup)
+        } else if dir.validated {
+            if ttl_expired {
+                GroupEligibilityVerdict::Eligible(GroupFallbackReason::TtlExpired)
             } else {
-                match (&group.aggregate_page_filter, &group.merged_hints) {
-                    (None, _) | (_, None) => {
-                        GroupEligibilityVerdict::Eligible(GroupFallbackReason::MissingSummary)
-                    }
-                    (Some(_), Some(hints)) if !hints.is_valid() => {
-                        GroupEligibilityVerdict::Eligible(GroupFallbackReason::CorruptOrInvalid)
-                    }
-                    (Some(_), Some(hints)) if hints.fields_truncated => {
-                        GroupEligibilityVerdict::Eligible(GroupFallbackReason::IncompleteGroup)
-                    }
-                    (Some(_), Some(_)) if ttl_expired => {
-                        GroupEligibilityVerdict::Eligible(GroupFallbackReason::TtlExpired)
-                    }
-                    (Some(_), Some(_)) => {
-                        let all_fresh = group.shards.iter().enumerate().all(|(pos, &shard)| {
-                            fresh_check(
-                                shard,
-                                group.shard_generations[pos],
-                                group.covered_wal_positions[pos],
-                            )
-                        });
-                        if !all_fresh {
-                            GroupEligibilityVerdict::Eligible(
-                                GroupFallbackReason::StaleOrUnverifiedMember,
-                            )
-                        } else if !group.may_match(&compiled, filter) {
-                            GroupEligibilityVerdict::ProvenEmpty
-                        } else {
-                            GroupEligibilityVerdict::Eligible(GroupFallbackReason::FilterMayMatch)
-                        }
+                let all_fresh = group.shards.iter().enumerate().all(|(pos, &shard)| {
+                    fresh_check(
+                        shard,
+                        group.shard_generations[pos],
+                        group.covered_wal_positions[pos],
+                    )
+                });
+                if !all_fresh {
+                    GroupEligibilityVerdict::Eligible(GroupFallbackReason::StaleOrUnverifiedMember)
+                } else if !group.may_match_validated(&compiled, filter) {
+                    GroupEligibilityVerdict::ProvenEmpty
+                } else {
+                    GroupEligibilityVerdict::Eligible(GroupFallbackReason::FilterMayMatch)
+                }
+            }
+        } else {
+            match (&group.aggregate_page_filter, &group.merged_hints) {
+                (None, _) | (_, None) => {
+                    GroupEligibilityVerdict::Eligible(GroupFallbackReason::MissingSummary)
+                }
+                (Some(_), Some(hints)) if !hints.is_valid() => {
+                    GroupEligibilityVerdict::Eligible(GroupFallbackReason::CorruptOrInvalid)
+                }
+                (Some(_), Some(hints)) if hints.fields_truncated => {
+                    GroupEligibilityVerdict::Eligible(GroupFallbackReason::IncompleteGroup)
+                }
+                (Some(_), Some(_)) if ttl_expired => {
+                    GroupEligibilityVerdict::Eligible(GroupFallbackReason::TtlExpired)
+                }
+                (Some(_), Some(_)) => {
+                    let all_fresh = group.shards.iter().enumerate().all(|(pos, &shard)| {
+                        fresh_check(
+                            shard,
+                            group.shard_generations[pos],
+                            group.covered_wal_positions[pos],
+                        )
+                    });
+                    if !all_fresh {
+                        GroupEligibilityVerdict::Eligible(
+                            GroupFallbackReason::StaleOrUnverifiedMember,
+                        )
+                    } else if !group.may_match(&compiled, filter) {
+                        GroupEligibilityVerdict::ProvenEmpty
+                    } else {
+                        GroupEligibilityVerdict::Eligible(GroupFallbackReason::FilterMayMatch)
                     }
                 }
-            };
+            }
+        };
 
         if verdict == GroupEligibilityVerdict::ProvenEmpty {
             excluded_groups = excluded_groups.saturating_add(1);
@@ -1370,6 +1960,34 @@ fn decode_group_directory_head(bytes: &[u8]) -> Result<GroupDirectoryHead> {
     Ok(head)
 }
 
+fn validate_group_directory_head(
+    head: &GroupDirectoryHead,
+    tenant: &str,
+    logical_index: &str,
+    head_etag: Option<&str>,
+    require_etag: bool,
+) -> Result<()> {
+    if head.format_version != GROUP_DIRECTORY_FORMAT_VERSION {
+        return Err(corrupt("unsupported group directory head format_version"));
+    }
+    let directory_uuid = uuid::Uuid::parse_str(&head.directory_uuid)
+        .ok()
+        .filter(|parsed| parsed.to_string() == head.directory_uuid)
+        .ok_or_else(|| corrupt("group directory head UUID invalid"))?;
+    let expected_manifest_key =
+        s3v_format::layout::group_directory_manifest_key(tenant, logical_index, directory_uuid)
+            .map_err(Error::from)?;
+    if head.manifest.key != expected_manifest_key {
+        return Err(corrupt("group directory head manifest key mismatch"));
+    }
+    if require_etag && head_etag.is_none_or(str::is_empty) {
+        return Err(corrupt(
+            "group directory head missing ETag for successor CAS",
+        ));
+    }
+    Ok(())
+}
+
 /// Loads and validates an optional persisted [`GroupDirectory`] under
 /// `v1/tenants/{tenant}/group-directories/{logical_index}/`.
 ///
@@ -1385,19 +2003,7 @@ pub async fn load_group_directory(
         return Ok(None);
     };
     let head = decode_group_directory_head(&head_bytes)?;
-    if head.format_version != GROUP_DIRECTORY_FORMAT_VERSION {
-        return Err(corrupt("unsupported group directory head format_version"));
-    }
-    let directory_uuid = uuid::Uuid::parse_str(&head.directory_uuid)
-        .ok()
-        .filter(|parsed| parsed.to_string() == head.directory_uuid)
-        .ok_or_else(|| corrupt("group directory head UUID invalid"))?;
-    let expected_manifest_key =
-        s3v_format::layout::group_directory_manifest_key(tenant, logical_index, directory_uuid)
-            .map_err(Error::from)?;
-    if head.manifest.key != expected_manifest_key {
-        return Err(corrupt("group directory head manifest key mismatch"));
-    }
+    validate_group_directory_head(&head, tenant, logical_index, head_etag.as_deref(), false)?;
     let manifest_bytes = blobs.get(&head.manifest).await?;
     let manifest = decode_group_directory_manifest(&manifest_bytes)?;
     if manifest.tenant != tenant || manifest.logical_index != logical_index {
@@ -1435,6 +2041,13 @@ pub async fn publish_group_directory(
         (Some(_), None) => return Err(Error::Fenced),
         (Some(expected), Some((head_bytes, etag))) => {
             let current = decode_group_directory_head(&head_bytes)?;
+            validate_group_directory_head(
+                &current,
+                &manifest.tenant,
+                &manifest.logical_index,
+                etag.as_deref(),
+                true,
+            )?;
             if current.directory_uuid != expected {
                 return Err(Error::Fenced);
             }
@@ -1463,10 +2076,8 @@ pub async fn publish_group_directory(
 mod tests {
     use super::*;
     use s3v_format::{ShardRouting, VirtualPartitionMap};
-    use s3v_index::centroid_blocks::{ClusterFieldHint, MAX_FILTER_HINT_FIELDS};
     use s3v_proto::{Document, IndexId, VersionedDocument};
     use serde_json::{Number, Value, json};
-    use std::collections::BTreeMap;
 
     fn make_doc(id: &str, metadata: BTreeMap<String, Value>) -> VersionedDocument {
         VersionedDocument {
@@ -2054,6 +2665,7 @@ mod tests {
             let corrupt_dir = GroupDirectory {
                 manifest: corrupt_manifest,
                 heap_bytes: 0,
+                validated: false,
             };
             let res = evaluate_group_eligibility(&corrupt_dir, &binding, &filter, |_, _, _| true);
             assert_eq!(res.excluded_shards, 0);
@@ -2463,5 +3075,448 @@ mod tests {
             load_group_directory(&blobs, "tenant-a", "idx-a").await,
             Err(Error::Corrupt(_))
         ));
+    }
+
+    #[test]
+    fn group_size_bounds_enforced_and_group_size_above_shard_count_allowed() {
+        let small_binding = make_binding(4);
+        let small_members: Vec<MemberShardSummaryInput> = (0..4usize)
+            .map(|s| member_from_docs(s as u16, 1, s as u64, &sample_docs_for_shard(s)))
+            .collect();
+
+        // Valid: group_size > shard_count (within MAX_LOGICAL_SHARDS) works everywhere.
+        let oversized_group =
+            build_group_directory(small_binding.clone(), 64, &small_members, 1_000)
+                .expect("group_size > shard_count within MAX_LOGICAL_SHARDS must be valid");
+        assert_eq!(oversized_group.group_size(), 64);
+        assert_eq!(oversized_group.groups().len(), 1);
+        assert_eq!(oversized_group.groups()[0].shards, vec![0, 1, 2, 3]);
+        let encoded = encode_group_directory_manifest(oversized_group.manifest()).unwrap();
+        let decoded = decode_group_directory_manifest(&encoded).unwrap();
+        assert_eq!(decoded, *oversized_group.manifest());
+        let refreshed = refresh_group_directory_incremental(
+            &oversized_group,
+            &small_binding,
+            &small_members,
+            2_000,
+        )
+        .unwrap();
+        assert_eq!(refreshed.rebuilt_groups, 0);
+        assert_eq!(refreshed.directory.groups(), oversized_group.groups());
+
+        // Invalid: 0, MAX_LOGICAL_SHARDS + 1, usize::MAX rejected across entry points.
+        for bad_group_size in [0usize, MAX_LOGICAL_SHARDS + 1, usize::MAX] {
+            assert!(
+                build_group_directory(small_binding.clone(), bad_group_size, &small_members, 1_000)
+                    .is_err(),
+                "build must reject group_size={bad_group_size}"
+            );
+
+            let mut manifest = oversized_group.manifest().clone();
+            manifest.group_size = bad_group_size;
+            assert!(
+                validate_group_directory_manifest(&manifest).is_err(),
+                "validate must reject group_size={bad_group_size}"
+            );
+
+            let json = serde_json::to_vec(&manifest).unwrap();
+            assert!(
+                decode_group_directory_manifest(&json).is_err(),
+                "decode must reject group_size={bad_group_size}"
+            );
+
+            let unvalidated = GroupDirectory {
+                manifest,
+                heap_bytes: 0,
+                validated: false,
+            };
+            assert!(
+                refresh_group_directory_incremental(
+                    &unvalidated,
+                    &small_binding,
+                    &small_members,
+                    2_000
+                )
+                .is_err(),
+                "incremental refresh must reject group_size={bad_group_size}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_manifest_decoding_rejects_excess_collections_and_hint_fields() {
+        let frame_zstd = |json: &[u8]| -> Vec<u8> {
+            let compressed = zstd::bulk::compress(json, GROUP_DIRECTORY_ZSTD_LEVEL).unwrap();
+            let mut framed =
+                Vec::with_capacity(GROUP_DIRECTORY_ZSTD_HEADER_BYTES + compressed.len());
+            framed.extend_from_slice(GROUP_DIRECTORY_ZSTD_MAGIC);
+            framed.extend_from_slice(&(json.len() as u32).to_le_bytes());
+            framed.extend_from_slice(&compressed);
+            framed
+        };
+
+        // 1. Oversized `groups` array (MAX_LOGICAL_SHARDS + 1).
+        let excessive_groups: Vec<Value> = (0..=MAX_LOGICAL_SHARDS).map(|_| json!({})).collect();
+        let groups_json = serde_json::to_vec(&json!({
+            "format_version": GROUP_DIRECTORY_FORMAT_VERSION,
+            "tenant": "tenant-a",
+            "logical_index": "idx-a",
+            "shard_count": 4,
+            "group_size": 4,
+            "groups": excessive_groups,
+            "created_at_ms": 1
+        }))
+        .unwrap();
+        assert!(decode_group_directory_manifest(&groups_json).is_err());
+        assert!(decode_group_directory_manifest(&frame_zstd(&groups_json)).is_err());
+
+        // 2. Oversized compressible `shards` / `shard_generations` / `covered_wal_positions`
+        // inside a zstd frame (fits easily inside MAX_BATCH_BYTES).
+        let huge_zeros = vec![0u64; 100_000];
+        for field in ["shards", "shard_generations", "covered_wal_positions"] {
+            let mut group = json!({
+                "group_id": 0,
+                "shards": [0],
+                "shard_generations": [1],
+                "covered_wal_positions": [1],
+                "has_delta_overlay": false,
+                "complete": false
+            });
+            group
+                .as_object_mut()
+                .unwrap()
+                .insert(field.into(), json!(huge_zeros));
+            let payload = serde_json::to_vec(&json!({
+                "format_version": GROUP_DIRECTORY_FORMAT_VERSION,
+                "tenant": "tenant-a",
+                "logical_index": "idx-a",
+                "shard_count": 4,
+                "group_size": 4,
+                "groups": [group],
+                "created_at_ms": 1
+            }))
+            .unwrap();
+            let framed = frame_zstd(&payload);
+            assert!(
+                framed.len() < MAX_BATCH_BYTES,
+                "zstd payload for {field} must stay under object cap"
+            );
+            assert!(
+                decode_group_directory_manifest(&framed).is_err(),
+                "excessive {field} array must be rejected"
+            );
+        }
+
+        // 3. Cross-group sum exceeding MAX_LOGICAL_SHARDS rejected immediately.
+        let half_plus_one: Vec<u16> = (0..(MAX_LOGICAL_SHARDS / 2 + 1))
+            .map(|i| i as u16)
+            .collect();
+        let cross_group_json = serde_json::to_vec(&json!({
+            "format_version": GROUP_DIRECTORY_FORMAT_VERSION,
+            "tenant": "tenant-a",
+            "logical_index": "idx-a",
+            "shard_count": MAX_LOGICAL_SHARDS,
+            "group_size": MAX_LOGICAL_SHARDS,
+            "groups": [
+                {
+                    "group_id": 0,
+                    "shards": half_plus_one,
+                    "shard_generations": [],
+                    "covered_wal_positions": [],
+                    "has_delta_overlay": false,
+                    "complete": false
+                },
+                {
+                    "group_id": 1,
+                    "shards": half_plus_one,
+                    "shard_generations": [],
+                    "covered_wal_positions": [],
+                    "has_delta_overlay": false,
+                    "complete": false
+                }
+            ],
+            "created_at_ms": 1
+        }))
+        .unwrap();
+        assert!(decode_group_directory_manifest(&cross_group_json).is_err());
+
+        // 4. Oversized `merged_hints.fields` map (> MAX_FILTER_HINT_FIELDS) and duplicate key.
+        let mut too_many_fields = serde_json::Map::new();
+        for i in 0..=MAX_FILTER_HINT_FIELDS {
+            too_many_fields.insert(
+                format!("f{i}"),
+                json!({ "present_count": 1, "numeric_count": 0 }),
+            );
+        }
+        let excess_hints_json = serde_json::to_vec(&json!({
+            "format_version": GROUP_DIRECTORY_FORMAT_VERSION,
+            "tenant": "tenant-a",
+            "logical_index": "idx-a",
+            "shard_count": 1,
+            "group_size": 1,
+            "groups": [{
+                "group_id": 0,
+                "shards": [0],
+                "shard_generations": [1],
+                "covered_wal_positions": [1],
+                "has_delta_overlay": false,
+                "complete": false,
+                "merged_hints": {
+                    "row_count": 1,
+                    "fields": too_many_fields
+                }
+            }],
+            "created_at_ms": 1
+        }))
+        .unwrap();
+        assert!(decode_group_directory_manifest(&excess_hints_json).is_err());
+
+        let dup_hint_key_json = br#"{"format_version":1,"tenant":"tenant-a","logical_index":"idx-a","shard_count":1,"group_size":1,"groups":[{"group_id":0,"shards":[0],"shard_generations":[1],"covered_wal_positions":[1],"has_delta_overlay":false,"complete":false,"merged_hints":{"row_count":1,"fields":{"a":{"present_count":1},"a":{"present_count":1}}}}],"created_at_ms":1}"#;
+        assert!(decode_group_directory_manifest(dup_hint_key_json).is_err());
+
+        // 5. Exact MAX_FILTER_HINT_FIELDS boundary succeeds.
+        let mut exact_fields = serde_json::Map::new();
+        for i in 0..MAX_FILTER_HINT_FIELDS {
+            exact_fields.insert(
+                format!("f{i}"),
+                json!({ "present_count": 1, "numeric_count": 0 }),
+            );
+        }
+        let exact_hints_json = serde_json::to_vec(&json!({
+            "format_version": GROUP_DIRECTORY_FORMAT_VERSION,
+            "tenant": "tenant-a",
+            "logical_index": "idx-a",
+            "shard_count": 1,
+            "group_size": 1,
+            "groups": [{
+                "group_id": 0,
+                "shards": [0],
+                "shard_generations": [1],
+                "covered_wal_positions": [1],
+                "has_delta_overlay": false,
+                "complete": false,
+                "merged_hints": {
+                    "row_count": 1,
+                    "fields": exact_fields
+                }
+            }],
+            "created_at_ms": 1
+        }))
+        .unwrap();
+        let exact_decoded = decode_group_directory_manifest(&exact_hints_json).unwrap();
+        assert_eq!(
+            exact_decoded.groups[0]
+                .merged_hints
+                .as_ref()
+                .unwrap()
+                .fields
+                .len(),
+            MAX_FILTER_HINT_FIELDS
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_group_directory_rejects_unsupported_head_version_invalid_head_and_missing_etag()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RecordingBlobStore {
+            inner: crate::storage::ObjectStoreBlob,
+            override_etag: std::sync::Mutex<Option<Option<String>>>,
+            puts: AtomicUsize,
+            cas_puts: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl BlobStore for RecordingBlobStore {
+            async fn put(&self, key: &str, bytes: Bytes) -> Result<ObjectRef> {
+                self.puts.fetch_add(1, Ordering::SeqCst);
+                self.inner.put(key, bytes).await
+            }
+            async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
+                self.inner.get(reference).await
+            }
+            async fn read_cas_bytes(&self, key: &str) -> Result<Option<(Bytes, Option<String>)>> {
+                let res = self.inner.read_cas_bytes(key).await?;
+                Ok(res.map(|(bytes, etag)| {
+                    let etag = self.override_etag.lock().unwrap().clone().unwrap_or(etag);
+                    (bytes, etag)
+                }))
+            }
+            async fn cas_put_bytes(
+                &self,
+                key: &str,
+                bytes: Bytes,
+                expected_etag: Option<&str>,
+            ) -> Result<()> {
+                self.cas_puts.fetch_add(1, Ordering::SeqCst);
+                self.inner.cas_put_bytes(key, bytes, expected_etag).await
+            }
+        }
+
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let inner = crate::storage::ObjectStoreBlob::with_limits(
+            store,
+            16,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        let blobs = RecordingBlobStore {
+            inner,
+            override_etag: std::sync::Mutex::new(None),
+            puts: AtomicUsize::new(0),
+            cas_puts: AtomicUsize::new(0),
+        };
+        let (_, _, _, dir) = build_fixture(16, 8);
+        let head_key = s3v_format::layout::group_directory_head_key("tenant-a", "idx-a").unwrap();
+
+        let head1 = publish_group_directory(&blobs, &dir, None, 1_000)
+            .await
+            .expect("initial publish");
+        let (_, etag1) = blobs
+            .inner
+            .read_cas_bytes(&head_key)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 1. Missing ETag on successor publish fails before any put or CAS write.
+        for bad_etag in [None, Some(String::new())] {
+            *blobs.override_etag.lock().unwrap() = Some(bad_etag);
+            let puts_before = blobs.puts.load(Ordering::SeqCst);
+            let cas_before = blobs.cas_puts.load(Ordering::SeqCst);
+            let err = publish_group_directory(&blobs, &dir, Some(&head1.directory_uuid), 1_500)
+                .await
+                .expect_err("missing/empty ETag must fail closed");
+            assert!(matches!(err, Error::Corrupt(_)));
+            assert_eq!(blobs.puts.load(Ordering::SeqCst), puts_before);
+            assert_eq!(blobs.cas_puts.load(Ordering::SeqCst), cas_before);
+        }
+        *blobs.override_etag.lock().unwrap() = None;
+
+        // 2. Future format_version head cannot be overwritten even with matching UUID.
+        let mut future_head = head1.clone();
+        future_head.format_version = GROUP_DIRECTORY_FORMAT_VERSION + 1;
+        blobs
+            .inner
+            .cas_put_bytes(
+                &head_key,
+                Bytes::from(serde_json::to_vec(&future_head).unwrap()),
+                etag1.as_deref(),
+            )
+            .await
+            .unwrap();
+        let (_, etag_future) = blobs
+            .inner
+            .read_cas_bytes(&head_key)
+            .await
+            .unwrap()
+            .unwrap();
+        let puts_before = blobs.puts.load(Ordering::SeqCst);
+        let cas_before = blobs.cas_puts.load(Ordering::SeqCst);
+        let err = publish_group_directory(&blobs, &dir, Some(&future_head.directory_uuid), 2_000)
+            .await
+            .expect_err("unsupported head version must fail closed");
+        assert!(matches!(err, Error::Corrupt(_)));
+        assert_eq!(blobs.puts.load(Ordering::SeqCst), puts_before);
+        assert_eq!(blobs.cas_puts.load(Ordering::SeqCst), cas_before);
+        // Confirm future head stayed untouched.
+        let (still_bytes, _) = blobs
+            .inner
+            .read_cas_bytes(&head_key)
+            .await
+            .unwrap()
+            .unwrap();
+        let still_head = decode_group_directory_head(&still_bytes).unwrap();
+        assert_eq!(
+            still_head.format_version,
+            GROUP_DIRECTORY_FORMAT_VERSION + 1
+        );
+
+        // 3. Non-canonical UUID and wrong manifest key fail closed before writes.
+        let mut bad_uuid_head = head1.clone();
+        bad_uuid_head.directory_uuid = head1.directory_uuid.to_uppercase();
+        blobs
+            .inner
+            .cas_put_bytes(
+                &head_key,
+                Bytes::from(serde_json::to_vec(&bad_uuid_head).unwrap()),
+                etag_future.as_deref(),
+            )
+            .await
+            .unwrap();
+        let (_, etag_bad_uuid) = blobs
+            .inner
+            .read_cas_bytes(&head_key)
+            .await
+            .unwrap()
+            .unwrap();
+        let puts_before = blobs.puts.load(Ordering::SeqCst);
+        let cas_before = blobs.cas_puts.load(Ordering::SeqCst);
+        assert!(matches!(
+            publish_group_directory(&blobs, &dir, Some(&bad_uuid_head.directory_uuid), 2_100).await,
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(blobs.puts.load(Ordering::SeqCst), puts_before);
+        assert_eq!(blobs.cas_puts.load(Ordering::SeqCst), cas_before);
+
+        let mut wrong_key_head = head1.clone();
+        wrong_key_head.manifest.key = "v1/tenants/other/group-directories/idx/manifest".into();
+        blobs
+            .inner
+            .cas_put_bytes(
+                &head_key,
+                Bytes::from(serde_json::to_vec(&wrong_key_head).unwrap()),
+                etag_bad_uuid.as_deref(),
+            )
+            .await
+            .unwrap();
+        let (_, etag_wrong_key) = blobs
+            .inner
+            .read_cas_bytes(&head_key)
+            .await
+            .unwrap()
+            .unwrap();
+        let puts_before = blobs.puts.load(Ordering::SeqCst);
+        let cas_before = blobs.cas_puts.load(Ordering::SeqCst);
+        assert!(matches!(
+            publish_group_directory(&blobs, &dir, Some(&wrong_key_head.directory_uuid), 2_200)
+                .await,
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(blobs.puts.load(Ordering::SeqCst), puts_before);
+        assert_eq!(blobs.cas_puts.load(Ordering::SeqCst), cas_before);
+
+        // 4. Restoring valid v1 head allows successor publish again.
+        blobs
+            .inner
+            .cas_put_bytes(
+                &head_key,
+                Bytes::from(serde_json::to_vec(&head1).unwrap()),
+                etag_wrong_key.as_deref(),
+            )
+            .await
+            .unwrap();
+        let head2 = publish_group_directory(&blobs, &dir, Some(&head1.directory_uuid), 2_300)
+            .await
+            .expect("valid v1 head successor publish should succeed");
+        assert_ne!(head2.directory_uuid, head1.directory_uuid);
+    }
+
+    #[test]
+    fn group_directory_cache_rejects_unvalidated_directory() {
+        let (_, _, _, valid_dir) = build_fixture(16, 8);
+        let unvalidated = Arc::new(GroupDirectory {
+            manifest: valid_dir.manifest().clone(),
+            heap_bytes: valid_dir.heap_bytes(),
+            validated: false,
+        });
+        let key = GroupDirectoryCacheKey::new("tenant-a", "idx-a");
+        let mut cache = GroupDirectoryCache::new(MAX_GROUP_DIRECTORY_BYTES);
+        let epoch = cache.current_epoch(&key);
+        assert!(!cache.insert(key.clone(), unvalidated, epoch));
+        assert!(cache.is_empty());
+        assert!(cache.insert(key, valid_dir, epoch));
+        assert_eq!(cache.len(), 1);
     }
 }

@@ -1701,25 +1701,23 @@ impl Engine {
         )
     }
 
-    /// Peeks cached eventual snapshot `(age_ms, MemberCutState)` metadata for a
-    /// batch of shards under one read lock, without issuing object I/O or
-    /// inspecting per-shard filter summary caches.
-    pub(crate) fn with_cached_eventual_snapshot_cuts<R>(
+    /// Collects cached eventual snapshot `(age_ms, MemberCutState)` metadata for
+    /// `shards` under a short read lock and releases the lock before returning.
+    pub(crate) fn cached_eventual_snapshot_cuts(
         &self,
+        shards: &[IndexId],
         max_staleness_ms: u64,
-        f: impl FnOnce(
-            &mut dyn FnMut(&IndexId) -> Option<(u64, crate::checkpoint::MemberCutState)>,
-        ) -> R,
-    ) -> R {
-        if !self.ram_cache_enabled {
-            let mut none = |_id: &IndexId| None;
-            return f(&mut none);
+    ) -> Vec<Option<(u64, crate::checkpoint::MemberCutState)>> {
+        let mut cuts = vec![None; shards.len()];
+        if !self.ram_cache_enabled || shards.is_empty() {
+            return cuts;
         }
         let max_age = Duration::from_millis(max_staleness_ms);
         let cache = self.eventual_snapshot_cache.read();
-        let mut lookup = |id: &IndexId| {
-            cache.peek(id).and_then(|(fetched_at, snapshot)| {
-                let elapsed = fetched_at.elapsed();
+        let now = std::time::Instant::now();
+        for (slot, id) in cuts.iter_mut().zip(shards.iter()) {
+            *slot = cache.peek(id).and_then(|(fetched_at, snapshot)| {
+                let elapsed = now.saturating_duration_since(*fetched_at);
                 if elapsed > max_age {
                     return None;
                 }
@@ -1738,9 +1736,9 @@ impl Engine {
                         has_newer_wal,
                     },
                 ))
-            })
-        };
-        f(&mut lookup)
+            });
+        }
+        cuts
     }
 
     #[doc(hidden)]

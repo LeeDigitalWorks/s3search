@@ -270,6 +270,49 @@ impl ShardFilterEligibility {
             &crate::checkpoint::GroupDirectoryBinding,
         )>,
     ) -> Option<Self> {
+        Self::from_eventual_cache_with_group_directory_inner(
+            engine,
+            shards,
+            max_staleness_ms,
+            filter,
+            group_directory,
+            || {},
+        )
+    }
+
+    #[cfg(test)]
+    pub(in crate::api) fn from_eventual_cache_with_group_directory_with_hook(
+        engine: &Engine,
+        shards: &[IndexId],
+        max_staleness_ms: u64,
+        filter: Option<&Filter>,
+        group_directory: Option<(
+            &crate::checkpoint::GroupDirectory,
+            &crate::checkpoint::GroupDirectoryBinding,
+        )>,
+        during_group_eval: impl FnOnce(),
+    ) -> Option<Self> {
+        Self::from_eventual_cache_with_group_directory_inner(
+            engine,
+            shards,
+            max_staleness_ms,
+            filter,
+            group_directory,
+            during_group_eval,
+        )
+    }
+
+    fn from_eventual_cache_with_group_directory_inner(
+        engine: &Engine,
+        shards: &[IndexId],
+        max_staleness_ms: u64,
+        filter: Option<&Filter>,
+        group_directory: Option<(
+            &crate::checkpoint::GroupDirectory,
+            &crate::checkpoint::GroupDirectoryBinding,
+        )>,
+        during_group_eval: impl FnOnce(),
+    ) -> Option<Self> {
         let active_filter = filter?;
         let Some((dir, binding)) = group_directory else {
             return Self::from_eventual_cache(
@@ -279,7 +322,7 @@ impl ShardFilterEligibility {
                 Some(active_filter),
             );
         };
-        if binding.shard_count != shards.len() {
+        if binding.shard_count != shards.len() || !dir.matches_binding(binding) {
             return Self::from_eventual_cache(
                 engine,
                 shards,
@@ -288,26 +331,32 @@ impl ShardFilterEligibility {
             );
         }
 
+        let cuts = engine.cached_eventual_snapshot_cuts(shards, max_staleness_ms);
+        let mut during_group_eval = Some(during_group_eval);
         let mut shard_age_ms = vec![0u64; shards.len()];
-        let group_result = engine.with_cached_eventual_snapshot_cuts(max_staleness_ms, |peek| {
-            crate::checkpoint::evaluate_group_eligibility(
-                dir,
-                binding,
-                active_filter,
-                |shard, expected_gen, covered_wal| {
-                    let idx = usize::from(shard);
-                    let Some((age_ms, cut)) = shards.get(idx).and_then(&mut *peek) else {
-                        return false;
-                    };
-                    if crate::checkpoint::check_member_cut(Some(cut), expected_gen, covered_wal) {
-                        shard_age_ms[idx] = age_ms;
-                        true
-                    } else {
-                        false
-                    }
-                },
-            )
-        });
+        let group_result = crate::checkpoint::evaluate_group_eligibility(
+            dir,
+            binding,
+            active_filter,
+            |shard, expected_gen, covered_wal| {
+                if let Some(hook) = during_group_eval.take() {
+                    hook();
+                }
+                let idx = usize::from(shard);
+                let Some((age_ms, cut)) = cuts.get(idx).and_then(|c| *c) else {
+                    return false;
+                };
+                if crate::checkpoint::check_member_cut(Some(cut), expected_gen, covered_wal) {
+                    shard_age_ms[idx] = age_ms;
+                    true
+                } else {
+                    false
+                }
+            },
+        );
+        if let Some(hook) = during_group_eval.take() {
+            hook();
+        }
 
         if group_result.excluded_groups == 0 {
             return Self::from_eventual_cache(
