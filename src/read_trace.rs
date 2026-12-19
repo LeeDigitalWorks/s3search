@@ -448,14 +448,15 @@ pub(crate) fn object_family(key: &str) -> &'static str {
     match parts.nth(1) {
         Some("wal") => "wal",
         Some("checkpoints") => match parts.nth(1) {
-            Some("centroids" | "packed-centroids" | "compact-centroids" | "scaled-postings") => {
-                "posting"
-            }
-            Some("centroid-rerank") => "rerank",
+            Some(
+                "centroids" | "packed-centroids" | "compact-centroids" | "scaled-postings"
+                | "l1-postings",
+            ) => "posting",
+            Some("centroid-rerank" | "l1-rerank") => "rerank",
             Some("records" | "packed-records") => "records",
             Some("candidate-bundles") => "candidate_bundle",
-            Some("scaled-centers") => "centers",
-            Some("manifest") => "manifest",
+            Some("scaled-centers" | "l0-centers" | "l1-centers") => "centers",
+            Some("manifest" | "l1-dir" | "l1-filters") => "manifest",
             Some("text") => "text",
             _ => "other",
         },
@@ -687,5 +688,116 @@ mod tests {
         assert_eq!(maintenance.phases.len(), 1);
         assert_eq!(maintenance.phases[0].name, "maintain_open");
         assert!(!active());
+    }
+
+    #[test]
+    fn object_family_attributes_hierarchical_flat_and_unknown_keys() {
+        use s3v_query::snapshot::IoFamily;
+
+        const CASES: &[(&str, &str, IoFamily)] = &[
+            // Hierarchical IVF checkpoint prefixes
+            (
+                "v1/tenants/t/indexes/i/checkpoints/c/l1-postings/0/2/1",
+                "posting",
+                IoFamily::Posting,
+            ),
+            (
+                "v1/tenants/t/indexes/i/checkpoints/c/l1-dir/0",
+                "manifest",
+                IoFamily::Checkpoint,
+            ),
+            (
+                "v1/tenants/t/indexes/i/checkpoints/c/l1-filters/0",
+                "manifest",
+                IoFamily::Checkpoint,
+            ),
+            (
+                "v1/tenants/t/indexes/i/checkpoints/c/l0-centers/0",
+                "centers",
+                IoFamily::Checkpoint,
+            ),
+            (
+                "v1/tenants/t/indexes/i/checkpoints/c/l1-centers/0/1",
+                "centers",
+                IoFamily::Checkpoint,
+            ),
+            (
+                "v1/tenants/t/indexes/i/checkpoints/c/l1-rerank/0/2/0",
+                "rerank",
+                IoFamily::Posting,
+            ),
+            // Existing flat/WAL checkpoint prefixes
+            ("v1/tenants/t/indexes/i/wal/slots/1", "wal", IoFamily::Wal),
+            (
+                "v1/tenants/t/indexes/i/checkpoints/c/centroids/0/0",
+                "posting",
+                IoFamily::Posting,
+            ),
+            (
+                "v1/tenants/t/indexes/i/checkpoints/c/packed-centroids/0/0",
+                "posting",
+                IoFamily::Posting,
+            ),
+            (
+                "v1/tenants/t/indexes/i/checkpoints/c/compact-centroids/0/0",
+                "posting",
+                IoFamily::Posting,
+            ),
+            (
+                "v1/tenants/t/indexes/i/checkpoints/c/scaled-postings/0/0",
+                "posting",
+                IoFamily::Posting,
+            ),
+            (
+                "v1/tenants/t/indexes/i/checkpoints/c/centroid-rerank/0/0",
+                "rerank",
+                IoFamily::Posting,
+            ),
+            (
+                "v1/tenants/t/indexes/i/checkpoints/c/candidate-bundles/0/0",
+                "candidate_bundle",
+                IoFamily::Posting,
+            ),
+            (
+                "v1/tenants/t/indexes/i/checkpoints/c/records/0",
+                "records",
+                IoFamily::Checkpoint,
+            ),
+            (
+                "v1/tenants/t/indexes/i/checkpoints/c/packed-records/0",
+                "records",
+                IoFamily::Checkpoint,
+            ),
+            (
+                "v1/tenants/t/indexes/i/checkpoints/c/scaled-centers/0",
+                "centers",
+                IoFamily::Checkpoint,
+            ),
+            (
+                "v1/tenants/t/indexes/i/checkpoints/c/manifest",
+                "manifest",
+                IoFamily::Checkpoint,
+            ),
+            (
+                "v1/tenants/t/indexes/i/checkpoints/c/text/0",
+                "text",
+                IoFamily::Checkpoint,
+            ),
+            // Unknown / malformed fallbacks
+            (
+                "v1/tenants/t/indexes/i/checkpoints/c/unknown-family/0",
+                "other",
+                IoFamily::Other,
+            ),
+            ("v1/tenants/t/indexes/i/other/0", "other", IoFamily::Other),
+            ("unexpected/path", "other", IoFamily::Other),
+            ("", "other", IoFamily::Other),
+        ];
+
+        for &(key, expected_label, expected_family) in CASES {
+            let label = object_family(key);
+            assert_eq!(label, expected_label, "key={key}");
+            assert_eq!(IoFamily::from_label(label), expected_family, "key={key}");
+        }
     }
 }

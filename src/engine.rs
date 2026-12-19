@@ -38,7 +38,10 @@ mod text_cache;
 pub const DEFAULT_EVENTUAL_MAX_STALENESS_MS: u64 = 2_000;
 pub const MIN_EVENTUAL_MAX_STALENESS_MS: u64 = 100;
 pub const MAX_EVENTUAL_MAX_STALENESS_MS: u64 = 30_000;
-const EVENTUAL_SNAPSHOT_CACHE_ENTRIES: usize = 2048;
+const WAL_DEBT_FIRST_SEEN_ENTRIES: usize = 2048;
+const EVENTUAL_SNAPSHOT_CACHE_ENTRIES: usize = 8_192;
+const MIN_EVENTUAL_SNAPSHOT_CACHE_ENTRIES: usize = 1;
+const MAX_EVENTUAL_SNAPSHOT_CACHE_ENTRIES: usize = 32_768;
 // Size background SWR refreshes for 512-shard indexes across striped buckets so
 // half-TTL refreshes can progress without over-subscribing foreground metadata I/O.
 const EVENTUAL_SNAPSHOT_BG_CONCURRENCY: usize = 64;
@@ -365,7 +368,7 @@ impl Engine {
             strong_snapshot_coalescer: LinearizableCoalescer::default(),
             strong_open_coalescer: LinearizableCoalescer::default(),
             wal_debt_first_seen: parking_lot::Mutex::new(lru::LruCache::new(
-                std::num::NonZeroUsize::new(EVENTUAL_SNAPSHOT_CACHE_ENTRIES)
+                std::num::NonZeroUsize::new(WAL_DEBT_FIRST_SEEN_ENTRIES)
                     .expect("wal debt cache entry cap must be non-zero"),
             )),
             ram_cache_enabled: false,
@@ -410,6 +413,17 @@ impl Engine {
             queue_delay_ewma: Arc::new(s3v_query::snapshot::QueueDelayEwma::new()),
             cell_placement: None,
         })
+    }
+
+    /// Configure the bounded LRU entry cap for cached eventual-read snapshots
+    /// (clamped to `1..=32_768`).
+    pub fn with_eventual_snapshot_cache_entries(self, cap: usize) -> Self {
+        let clamped = cap.clamp(
+            MIN_EVENTUAL_SNAPSHOT_CACHE_ENTRIES,
+            MAX_EVENTUAL_SNAPSHOT_CACHE_ENTRIES,
+        );
+        self.eventual_snapshot_cache.write().resize(clamped);
+        self
     }
 
     /// Attach a cell placement + writer-epoch fence enforced before durable writes and claims.

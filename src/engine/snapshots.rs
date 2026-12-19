@@ -58,45 +58,74 @@ impl std::ops::DerefMut for CachedSnapshot {
 }
 
 pub(crate) struct EventualSnapshotCache {
-    entries: HashMap<IndexId, (std::time::Instant, CachedSnapshot)>,
-    cap: usize,
+    entries: lru::LruCache<IndexId, (std::time::Instant, CachedSnapshot)>,
 }
 
 impl EventualSnapshotCache {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        let clamped = cap.clamp(
+            super::MIN_EVENTUAL_SNAPSHOT_CACHE_ENTRIES,
+            super::MAX_EVENTUAL_SNAPSHOT_CACHE_ENTRIES,
+        );
         Self {
-            entries: HashMap::new(),
-            cap: super::EVENTUAL_SNAPSHOT_CACHE_ENTRIES,
+            entries: lru::LruCache::new(
+                std::num::NonZeroUsize::new(clamped)
+                    .expect("eventual snapshot cache cap is clamped to >= 1"),
+            ),
         }
     }
 
-    pub(crate) fn get(&self, id: &IndexId) -> Option<&(std::time::Instant, CachedSnapshot)> {
+    pub(crate) fn new() -> Self {
+        Self::with_capacity(super::EVENTUAL_SNAPSHOT_CACHE_ENTRIES)
+    }
+
+    pub(crate) fn resize(&mut self, cap: usize) {
+        let clamped = cap.clamp(
+            super::MIN_EVENTUAL_SNAPSHOT_CACHE_ENTRIES,
+            super::MAX_EVENTUAL_SNAPSHOT_CACHE_ENTRIES,
+        );
+        self.entries.resize(
+            std::num::NonZeroUsize::new(clamped)
+                .expect("eventual snapshot cache cap is clamped to >= 1"),
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cap(&self) -> usize {
+        self.entries.cap().get()
+    }
+
+    pub(crate) fn get(&mut self, id: &IndexId) -> Option<&(std::time::Instant, CachedSnapshot)> {
         self.entries.get(id)
     }
 
     pub(crate) fn peek(&self, id: &IndexId) -> Option<&(std::time::Instant, CachedSnapshot)> {
-        self.entries.get(id)
+        self.entries.peek(id)
     }
 
+    #[cfg(test)]
     pub(crate) fn put(&mut self, id: IndexId, value: (std::time::Instant, CachedSnapshot)) {
-        if self.cap == 0 {
-            return;
-        }
-        if !self.entries.contains_key(&id)
-            && self.entries.len() >= self.cap
-            && let Some(evict_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (fetched_at, _))| *fetched_at)
-                .map(|(k, _)| k.clone())
+        self.entries.put(id, value);
+    }
+
+    pub(crate) fn put_if_not_older(
+        &mut self,
+        id: IndexId,
+        value: (std::time::Instant, CachedSnapshot),
+    ) -> bool {
+        if self
+            .entries
+            .peek(&id)
+            .is_some_and(|(_, existing)| value.1.cursor < existing.cursor)
         {
-            self.entries.remove(&evict_key);
+            return false;
         }
-        self.entries.insert(id, value);
+        self.entries.put(id, value);
+        true
     }
 
     pub(crate) fn pop(&mut self, id: &IndexId) -> Option<(std::time::Instant, CachedSnapshot)> {
-        self.entries.remove(id)
+        self.entries.pop(id)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -108,10 +137,24 @@ impl EventualSnapshotCache {
         self.entries.len()
     }
 
+    pub(crate) fn backdate_timestamps(&mut self, age: Duration) {
+        for (_, (ts, _)) in self.entries.iter_mut() {
+            *ts = ts.checked_sub(age).unwrap_or(*ts);
+        }
+    }
+
     pub(crate) fn retain_evict_tenant(&mut self, tenant: &str) -> usize {
-        let before = self.entries.len();
-        self.entries.retain(|id, _| id.tenant != tenant);
-        before - self.entries.len()
+        let victims: Vec<IndexId> = self
+            .entries
+            .iter()
+            .filter(|(id, _)| id.tenant == tenant)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut removed = 0;
+        for id in victims {
+            removed += usize::from(self.entries.pop(&id).is_some());
+        }
+        removed
     }
 }
 
@@ -1392,7 +1435,7 @@ impl Engine {
                 if self.ram_cache_enabled {
                     let max_age = Duration::from_millis(max_staleness_ms);
                     let hit = {
-                        let cache = self.eventual_snapshot_cache.read();
+                        let mut cache = self.eventual_snapshot_cache.write();
                         cache.get(id).and_then(|(fetched_at, snapshot)| {
                             let elapsed = fetched_at.elapsed();
                             (elapsed <= max_age).then(|| {
@@ -1436,14 +1479,8 @@ impl Engine {
                         let snapshot = CachedSnapshot::new(snapshot);
                         if self.ram_cache_enabled {
                             let mut cache = self.eventual_snapshot_cache.write();
-                            let epoch_current =
-                                self.eviction_epochs.epoch_of_index(id) == fill_epoch;
-                            let should_store = epoch_current
-                                && cache
-                                    .peek(id)
-                                    .is_none_or(|(_, existing)| snapshot.cursor >= existing.cursor);
-                            if should_store {
-                                cache.put(id.clone(), (fetched_at, snapshot.clone()));
+                            if self.eviction_epochs.epoch_of_index(id) == fill_epoch {
+                                cache.put_if_not_older(id.clone(), (fetched_at, snapshot.clone()));
                             }
                         }
                         Ok::<_, Error>((fetched_at, snapshot))
@@ -1581,12 +1618,8 @@ impl Engine {
             {
                 let fresh = CachedSnapshot::new(fresh);
                 let mut cache = cache.write();
-                if eviction_epochs.epoch_of_index(&id) == fill_epoch
-                    && cache
-                        .peek(&id)
-                        .is_none_or(|(_, existing)| fresh.cursor >= existing.cursor)
-                {
-                    cache.put(id.clone(), (std::time::Instant::now(), fresh));
+                if eviction_epochs.epoch_of_index(&id) == fill_epoch {
+                    cache.put_if_not_older(id.clone(), (std::time::Instant::now(), fresh));
                 }
             }
         });
@@ -1670,9 +1703,9 @@ impl Engine {
 
     #[doc(hidden)]
     pub fn backdate_eventual_snapshot_timestamps(&self, age: Duration) {
-        for (ts, _) in self.eventual_snapshot_cache.write().entries.values_mut() {
-            *ts = ts.checked_sub(age).unwrap_or(*ts);
-        }
+        self.eventual_snapshot_cache
+            .write()
+            .backdate_timestamps(age);
     }
 
     #[cfg(test)]
@@ -2500,5 +2533,141 @@ mod tests {
             engine.eventual_snapshot_bg_inflight.lock().is_empty(),
             "subsequent valid-epoch background refresh must unregister cleanly"
         );
+    }
+
+    fn test_snapshot(cursor: u64) -> CachedSnapshot {
+        CachedSnapshot::new(Snapshot {
+            wal_floor: 0,
+            cursor,
+            manifest: None,
+            slot_cut: None,
+            wal: Vec::new(),
+            schema: IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 4,
+                metric: Metric::Cosine,
+            },
+        })
+    }
+
+    fn shard_id(i: usize) -> IndexId {
+        IndexId {
+            tenant: "t".into(),
+            index: format!("shard-{i:04}"),
+        }
+    }
+
+    #[test]
+    fn eventual_snapshot_cache_retains_4096_shards_under_default_cap() {
+        let mut cache = EventualSnapshotCache::new();
+        assert_eq!(cache.cap(), 8_192);
+        let now = std::time::Instant::now();
+        for i in 0..4_096 {
+            cache.put(shard_id(i), (now, test_snapshot(i as u64)));
+        }
+        assert_eq!(cache.len(), 4_096);
+        for i in 0..4_096 {
+            let entry = cache
+                .peek(&shard_id(i))
+                .expect("shard must remain cached under 8192 cap");
+            assert_eq!(entry.1.cursor, i as u64);
+        }
+    }
+
+    #[test]
+    fn eventual_snapshot_cache_lru_eviction_promotes_on_get_not_peek() {
+        let mut cache = EventualSnapshotCache::with_capacity(3);
+        let now = std::time::Instant::now();
+        let id0 = shard_id(0);
+        let id1 = shard_id(1);
+        let id2 = shard_id(2);
+        let id3 = shard_id(3);
+        let id4 = shard_id(4);
+
+        cache.put(id0.clone(), (now, test_snapshot(0)));
+        cache.put(id1.clone(), (now, test_snapshot(1)));
+        cache.put(id2.clone(), (now, test_snapshot(2)));
+
+        // peek must NOT promote id0; inserting id3 evicts LRU id0.
+        assert_eq!(cache.peek(&id0).unwrap().1.cursor, 0);
+        cache.put(id3.clone(), (now, test_snapshot(3)));
+        assert!(cache.peek(&id0).is_none(), "peek must not promote id0");
+        assert_eq!(cache.len(), 3);
+
+        // get MUST promote id1; inserting id4 evicts LRU id2 instead of id1.
+        assert_eq!(cache.get(&id1).unwrap().1.cursor, 1);
+        cache.put(id4.clone(), (now, test_snapshot(4)));
+        assert!(cache.peek(&id2).is_none(), "LRU id2 must be evicted");
+        assert!(cache.peek(&id1).is_some(), "promoted id1 must remain");
+        assert!(cache.peek(&id3).is_some());
+        assert!(cache.peek(&id4).is_some());
+    }
+
+    #[test]
+    fn eventual_snapshot_cache_builder_clamps_and_decouples_wal_debt() {
+        let metadata = Arc::new(MemoryMetadata::default());
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let engine = Engine::new(metadata, blobs);
+        assert_eq!(engine.eventual_snapshot_cache.read().cap(), 8_192);
+        assert_eq!(engine.wal_debt_first_seen.lock().cap().get(), 2_048);
+
+        let engine = engine.with_eventual_snapshot_cache_entries(0);
+        assert_eq!(engine.eventual_snapshot_cache.read().cap(), 1);
+        let engine = engine.with_eventual_snapshot_cache_entries(16_384);
+        assert_eq!(engine.eventual_snapshot_cache.read().cap(), 16_384);
+        let engine = engine.with_eventual_snapshot_cache_entries(usize::MAX);
+        assert_eq!(engine.eventual_snapshot_cache.read().cap(), 32_768);
+        assert_eq!(engine.wal_debt_first_seen.lock().cap().get(), 2_048);
+    }
+
+    #[test]
+    fn eventual_snapshot_cache_cursor_monotonicity_rejects_older_cursor() {
+        let mut cache = EventualSnapshotCache::with_capacity(2);
+        let id = shard_id(0);
+        let t0 = std::time::Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+
+        assert!(cache.put_if_not_older(id.clone(), (t0, test_snapshot(10))));
+        assert!(!cache.put_if_not_older(id.clone(), (t1, test_snapshot(9))));
+        let (ts, snap) = cache.peek(&id).unwrap();
+        assert_eq!(
+            *ts, t0,
+            "rejected older cursor must not overwrite timestamp"
+        );
+        assert_eq!(snap.cursor, 10);
+
+        assert!(cache.put_if_not_older(id.clone(), (t1, test_snapshot(10))));
+        assert_eq!(cache.peek(&id).unwrap().0, t1);
+        assert!(cache.put_if_not_older(id.clone(), (t1, test_snapshot(12))));
+        assert_eq!(cache.peek(&id).unwrap().1.cursor, 12);
+    }
+
+    #[test]
+    fn backdate_eventual_snapshot_timestamps_ages_entries_without_changing_order() {
+        let metadata = Arc::new(MemoryMetadata::default());
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let engine = Engine::new(metadata, blobs).with_eventual_snapshot_cache_entries(2);
+        let id0 = shard_id(0);
+        let id1 = shard_id(1);
+        let id2 = shard_id(2);
+
+        engine.seed_cached_eventual_snapshot_for_test(&id0, test_snapshot(1).into_snapshot());
+        engine.seed_cached_eventual_snapshot_for_test(&id1, test_snapshot(2).into_snapshot());
+        let before0 = engine.eventual_snapshot_cache.read().peek(&id0).unwrap().0;
+        let before1 = engine.eventual_snapshot_cache.read().peek(&id1).unwrap().0;
+
+        let delta = Duration::from_secs(5);
+        engine.backdate_eventual_snapshot_timestamps(delta);
+
+        let after0 = engine.eventual_snapshot_cache.read().peek(&id0).unwrap().0;
+        let after1 = engine.eventual_snapshot_cache.read().peek(&id1).unwrap().0;
+        assert_eq!(before0.duration_since(after0), delta);
+        assert_eq!(before1.duration_since(after1), delta);
+
+        // LRU order is preserved: id0 is still evicted before id1.
+        engine.seed_cached_eventual_snapshot_for_test(&id2, test_snapshot(3).into_snapshot());
+        assert!(!engine.has_cached_eventual_snapshot_for_test(&id0));
+        assert!(engine.has_cached_eventual_snapshot_for_test(&id1));
+        assert!(engine.has_cached_eventual_snapshot_for_test(&id2));
     }
 }
