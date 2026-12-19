@@ -3852,6 +3852,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                 }
                                 Ok::<_, Error>((result.lexical_stats, result.hits, shard_docs))
                             }
+                            .boxed()
                         }),
                 )
                 .buffer_unordered(shard_cpu_fanout(engine));
@@ -4089,6 +4090,7 @@ pub(super) async fn execute_native_query_sharded_with_budget(
                                         vec_outcome,
                                     ))
                                 }
+                                .boxed()
                             }))
                             .buffer_unordered(
                                 (engine.cpu_tasks() / 2).clamp(1, SHARD_FANOUT_CONCURRENCY),

@@ -1214,8 +1214,8 @@ impl NativeApi {
             super::sharded::new_request_hedge_budget(&self.engine, consistency);
         let mut verify_catalog = from_cache;
         let (response, meter_stats) = loop {
-            match self
-                .execute_query_with_optional_explain(
+            let attempt_result = if options.explain {
+                self.execute_query_with_options_explain(
                     principal,
                     &record,
                     request.clone(),
@@ -1224,7 +1224,18 @@ impl NativeApi {
                     &request_hedge_budget,
                 )
                 .await
-            {
+            } else {
+                self.execute_query_with_options_attempt(
+                    principal,
+                    &record,
+                    request.clone(),
+                    options.clone(),
+                    verify_catalog,
+                    &request_hedge_budget,
+                )
+                .await
+            };
+            match attempt_result {
                 Ok(outcome) => break outcome,
                 Err(error @ (Error::NotFound | Error::Corrupt(_))) if verify_catalog => {
                     verify_catalog = false;
@@ -1822,38 +1833,6 @@ impl NativeApi {
         })
     }
 
-    async fn execute_query_with_optional_explain(
-        &self,
-        principal: &Principal,
-        record: &IndexRecord,
-        request: NativeQueryRequest,
-        options: NativeQueryOptions,
-        verify_catalog: bool,
-        request_hedge_budget: &std::sync::atomic::AtomicUsize,
-    ) -> Result<(NativeQueryResponse, QueryMeterStats)> {
-        if options.explain {
-            return self
-                .execute_query_with_options_explain(
-                    principal,
-                    record,
-                    request,
-                    options,
-                    verify_catalog,
-                    request_hedge_budget,
-                )
-                .await;
-        }
-        self.execute_query_with_options_attempt(
-            principal,
-            record,
-            request,
-            options,
-            verify_catalog,
-            request_hedge_budget,
-        )
-        .await
-    }
-
     async fn execute_query_with_options_attempt(
         &self,
         principal: &Principal,
@@ -2161,21 +2140,34 @@ impl NativeApi {
                 s3v_query::snapshot::explain::saturating_u64_us(started.elapsed().as_micros()),
             );
         }
-        let query_fut = self.execute_query_on_snapshot(
-            record,
-            snapshot,
-            options.consistency,
-            snapshot_age_ms,
-            request,
-            options.text_fields,
-            options.facets,
-        );
         if s3v_query::snapshot::explain::is_active() {
-            s3v_query::snapshot::explain::scope_shard(0, 0, query_fut)
-                .boxed()
-                .await
+            s3v_query::snapshot::explain::scope_shard(
+                0,
+                0,
+                self.execute_query_on_snapshot(
+                    record,
+                    snapshot,
+                    options.consistency,
+                    snapshot_age_ms,
+                    request,
+                    options.text_fields,
+                    options.facets,
+                )
+                .boxed(),
+            )
+            .boxed()
+            .await
         } else {
-            query_fut.await
+            self.execute_query_on_snapshot(
+                record,
+                snapshot,
+                options.consistency,
+                snapshot_age_ms,
+                request,
+                options.text_fields,
+                options.facets,
+            )
+            .await
         }
     }
 
