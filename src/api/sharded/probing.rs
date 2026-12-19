@@ -882,14 +882,21 @@ impl Drop for StageBPageStatsGuard<'_> {
     }
 }
 
+pub(super) type FilteredSnapshotTargets = (Vec<usize>, Vec<(IndexId, Snapshot)>);
+
 /// Filters out snapshots proven empty for `filter` while preserving each surviving
 /// target's original ordinal from `orig_ordinals` (or its input position).
+/// Checks `deadline` before compiling/evaluating the filter and before each target.
 pub(super) fn filter_non_empty_snapshot_targets(
     engine: &Engine,
     targets: Vec<(IndexId, Snapshot)>,
     orig_ordinals: Option<&[usize]>,
     filter: Option<&Filter>,
-) -> (Vec<usize>, Vec<(IndexId, Snapshot)>) {
+    deadline: tokio::time::Instant,
+) -> Result<FilteredSnapshotTargets> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(Error::Dependency("query deadline exceeded".into()));
+    }
     let indexed = targets.into_iter().enumerate().map(|(i, (shard_id, cut))| {
         let ord = orig_ordinals.and_then(|o| o.get(i).copied()).unwrap_or(i);
         (ord, shard_id, cut)
@@ -899,6 +906,9 @@ pub(super) fn filter_non_empty_snapshot_targets(
     if let Some(active_filter) = filter {
         let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
         for (ord, shard_id, cut) in indexed {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::Dependency("query deadline exceeded".into()));
+            }
             if !engine.shard_filter_definitely_empty_on_snapshot_compiled(
                 &shard_id,
                 &cut,
@@ -911,11 +921,17 @@ pub(super) fn filter_non_empty_snapshot_targets(
         }
     } else {
         for (ord, shard_id, cut) in indexed {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::Dependency("query deadline exceeded".into()));
+            }
             surviving_ordinals.push(ord);
             surviving_targets.push((shard_id, cut));
         }
     }
-    (surviving_ordinals, surviving_targets)
+    if tokio::time::Instant::now() >= deadline {
+        return Err(Error::Dependency("query deadline exceeded".into()));
+    }
+    Ok((surviving_ordinals, surviving_targets))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1522,7 +1538,7 @@ pub(super) async fn probe_vector_snapshots_with_owner(
     shared_cutoff: Option<Arc<s3v_query::snapshot::GlobalApproxCutoff>>,
 ) -> Result<VectorProbeOutcome> {
     let (surviving_ordinals, targets) =
-        filter_non_empty_snapshot_targets(engine, targets, None, filter);
+        filter_non_empty_snapshot_targets(engine, targets, None, filter, deadline)?;
     probe_vector_snapshots_prefiltered(
         engine,
         targets,

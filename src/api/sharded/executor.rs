@@ -424,10 +424,16 @@ pub(super) async fn execute_vector_snapshot_probe(
     deferred_contexts: &mut Vec<Option<ShardDeferredContext>>,
 ) -> Result<ShardedExecutionOutcome> {
     let original_len = targets.len();
+    if tokio::time::Instant::now() >= ctx.deadline {
+        return Err(deadline_exceeded());
+    }
     let (surviving_ordinals, surviving_targets, surviving_hints) = if filter.is_some() {
         let (ords, filtered_targets) =
-            filter_non_empty_snapshot_targets(engine, targets, None, filter);
+            filter_non_empty_snapshot_targets(engine, targets, None, filter, ctx.deadline)?;
         if filtered_targets.is_empty() {
+            if tokio::time::Instant::now() >= ctx.deadline {
+                return Err(deadline_exceeded());
+            }
             return Ok(ShardedExecutionOutcome {
                 probe: VectorProbeOutcome::default(),
                 stats: ShardedExecutionStats {
@@ -2760,6 +2766,168 @@ mod tests {
         assert_eq!(
             f_sc_out.stats.fallback_reason,
             Some(GroupExecutionFallback::CoordinatedGlobalRerank)
+        );
+    }
+
+    #[tokio::test]
+    async fn filtered_snapshot_prefilter_enforces_deadline_across_exclusion_states() {
+        let shard_count = 6usize;
+        let (engine, _principal, _record, _shards, snapshots) = build_compact_sharded_engine(
+            "t-prefilter-deadline",
+            shard_count,
+            32,
+            true,
+            |s, row| {
+                let mut vector = vec![0.0_f32; 64];
+                vector[0] = (s as f32) * 0.25 + (row as f32) * 0.01 + 0.05;
+                let metadata = BTreeMap::from([
+                    ("shard".into(), serde_json::json!(s)),
+                    ("row".into(), serde_json::json!(row)),
+                ]);
+                (format!("s{s}-doc-{row:04}"), vector, metadata)
+            },
+        )
+        .await;
+
+        let filter_exclude_all = Filter::Eq {
+            field: "shard".into(),
+            value: serde_json::json!(999),
+        };
+        let filter_some_survive = Filter::Eq {
+            field: "shard".into(),
+            value: serde_json::json!(2),
+        };
+        let query = vec![0.0_f32; 64];
+        let top_k = 3usize;
+        let valid_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+
+        // Warm shard filter summaries so both filters prune deterministically.
+        for filter in [&filter_exclude_all, &filter_some_survive] {
+            let hedge = AtomicUsize::new(0);
+            let ctx = ShardedExecutionContext::flat(top_k, false, valid_deadline, &hedge, None);
+            let mut deferred = Vec::new();
+            let _ = execute_vector_snapshot_probe(
+                &engine,
+                snapshots.clone(),
+                None,
+                &query,
+                top_k,
+                Some(filter),
+                ReadConsistency::Strong,
+                None,
+                &ctx,
+                &mut deferred,
+            )
+            .await
+            .expect("warmup with valid deadline must succeed");
+        }
+
+        // Valid deadline with all targets excluded returns empty outcome with zero probes.
+        let hedge_ok = AtomicUsize::new(0);
+        let ctx_ok = ShardedExecutionContext::flat(top_k, false, valid_deadline, &hedge_ok, None);
+        let mut deferred_ok = Vec::new();
+        let out_ok = execute_vector_snapshot_probe(
+            &engine,
+            snapshots.clone(),
+            None,
+            &query,
+            top_k,
+            Some(&filter_exclude_all),
+            ReadConsistency::Strong,
+            None,
+            &ctx_ok,
+            &mut deferred_ok,
+        )
+        .await
+        .expect("valid deadline all-excluded must succeed");
+        assert_eq!(out_ok.probe.probed_shards, 0);
+        assert!(out_ok.probe.payloads.is_empty());
+
+        let expired_deadline = tokio::time::Instant::now() - Duration::from_millis(1);
+        let cases: &[(&str, ShardedExecutionMode, &Filter)] = &[
+            (
+                "flat_expired_all_excluded",
+                ShardedExecutionMode::Flat,
+                &filter_exclude_all,
+            ),
+            (
+                "flat_expired_some_survive",
+                ShardedExecutionMode::Flat,
+                &filter_some_survive,
+            ),
+            (
+                "grouped_fallback_expired_all_excluded",
+                ShardedExecutionMode::Grouped { group_size: 2 },
+                &filter_exclude_all,
+            ),
+            (
+                "grouped_fallback_expired_some_survive",
+                ShardedExecutionMode::Grouped { group_size: 2 },
+                &filter_some_survive,
+            ),
+        ];
+
+        for &(name, mode, filter) in cases {
+            let hedge = AtomicUsize::new(0);
+            let ctx = ShardedExecutionContext {
+                mode,
+                top_k,
+                has_facets: false,
+                is_hybrid_pre_fusion: false,
+                scores_globally_comparable: true,
+                tie_dedup_safe: true,
+                deadline: expired_deadline,
+                request_hedge_budget: &hedge,
+                shared_cutoff: None,
+            };
+            let mut deferred = Vec::new();
+            let err = match execute_vector_snapshot_probe(
+                &engine,
+                snapshots.clone(),
+                None,
+                &query,
+                top_k,
+                Some(filter),
+                ReadConsistency::Strong,
+                None,
+                &ctx,
+                &mut deferred,
+            )
+            .await
+            {
+                Ok(_) => panic!("case '{name}' must fail with deadline error"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(&err, Error::Dependency(msg) if msg == "query deadline exceeded"),
+                "case '{name}' returned unexpected error: {err:?}"
+            );
+        }
+
+        // Direct expansion probe helper also enforces the deadline when all targets are excluded.
+        let hedge_direct = AtomicUsize::new(0);
+        let mut deferred_direct = Vec::new();
+        let direct_err = match crate::api::sharded::probing::probe_vector_snapshots_with_owner(
+            &engine,
+            snapshots,
+            &query,
+            top_k,
+            Some(&filter_exclude_all),
+            ReadConsistency::Strong,
+            expired_deadline,
+            None,
+            &mut deferred_direct,
+            &hedge_direct,
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("direct probe with expired deadline must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(&direct_err, Error::Dependency(msg) if msg == "query deadline exceeded"),
+            "direct probe returned unexpected error: {direct_err:?}"
         );
     }
 }
