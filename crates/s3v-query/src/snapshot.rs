@@ -148,6 +148,8 @@ pub struct SnapshotRecords {
     pub records: BTreeMap<String, VersionedDocument>,
 }
 
+type L0FilterHintPayload = Option<Arc<Vec<Option<s3v_index::centroid_blocks::ClusterFilterHints>>>>;
+
 // This cache is scoped to one engine and its storage configuration. A caller
 // must select and protect a snapshot before looking up any of its objects.
 pub struct SnapshotCache {
@@ -184,10 +186,7 @@ pub struct SnapshotCache {
     centroid_directories: ReadCache<CheckpointKey, ProtectedView>,
     shard_filter_summaries: ReadCache<CheckpointKey, cache::CachedShardFilterSummary>,
     l0_filter_summaries: ReadCache<HierarchicalPartitionKey, cache::CachedL0FilterSummary>,
-    l0_filter_hint_loads: CoalescedLoads<
-        CheckpointKey,
-        Option<Arc<Vec<Option<s3v_index::centroid_blocks::ClusterFilterHints>>>>,
-    >,
+    l0_filter_hint_loads: CoalescedLoads<(CheckpointKey, u64), L0FilterHintPayload>,
     centroid_directory_loads: CoalescedLoads<CheckpointKey, (TrackedArc<ProtectedView>, u64)>,
     canonical_manifest_loads: CoalescedLoads<CheckpointKey, cache::CanonicalManifestFlightResult>,
     centroid_pages: ReadCache<CheckpointPageKey, CentroidPageData>,
@@ -238,6 +237,8 @@ pub struct SnapshotCache {
     after_record_canonical_check_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     on_canonical_publish_locked_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    l0_summary_rebuilds: std::sync::atomic::AtomicUsize,
     filtered_pages: ReadCache<FilteredPageKey, FilteredPage>,
     filtered_reads: Semaphore,
 }
