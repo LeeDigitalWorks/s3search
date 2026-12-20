@@ -75,6 +75,22 @@ struct Entry {
     _index_bytes: OwnedSemaphorePermit,
 }
 
+impl Entry {
+    /// Drops capacity permits (and payload) before returning the completion channel so a
+    /// woken caller immediately resubmitting never races against permit release.
+    fn into_complete_releasing_permits(self) -> oneshot::Sender<Result<(), WriteError>> {
+        let Entry {
+            complete,
+            _slot,
+            _pod_bytes,
+            _index_bytes,
+            ..
+        } = self;
+        drop((_slot, _pod_bytes, _index_bytes));
+        complete
+    }
+}
+
 struct Cancellation {
     lane: Arc<WriteLane>,
     id: String,
@@ -316,57 +332,70 @@ impl IndexQueue {
     }
 
     fn ready(&self, limits: GroupLimits, engine: &Engine) -> Next {
-        let mut pending = self.pending.lock().expect("write queue");
-        let now = Instant::now();
-        while pending
-            .writes
-            .front()
-            .is_some_and(|entry| entry.expires <= now)
-        {
-            let expired = pending.writes.pop_front().expect("expired queue head");
-            let _ = expired
-                .complete
-                .send(Err(WriteError::from_rejection(engine, "wait_timeout")));
-        }
-        let Some(first) = pending.writes.front() else {
-            pending.publishing = false;
-            return Next::Idle;
-        };
-        if first.write.put_bytes.is_none() || first.bytes > limits.bytes {
-            return Next::Publish(pending.writes.drain(..1).collect());
-        }
-
-        let mut members = 1;
-        let mut bytes = first.bytes;
-        let mut mutations = first.write.mutations.len();
-        for entry in pending.writes.iter().skip(1).take(limits.members - 1) {
-            // Replacing the two enclosing array brackets with a comma saves
-            // one encoded byte when joining the members' mutation lists.
-            let next_bytes = bytes + entry.bytes - 1;
-            let next_mutations = mutations + entry.write.mutations.len();
-            if entry.write.predecessor != first.write.predecessor
-                || entry.write.min_fence_epoch != first.write.min_fence_epoch
-                || entry.write.put_bytes.is_none()
-                || next_bytes > limits.bytes
-                || next_mutations > MAX_MUTATIONS
+        let mut expired_senders = Vec::new();
+        let next = {
+            let mut pending = self.pending.lock().expect("write queue");
+            let now = Instant::now();
+            while pending
+                .writes
+                .front()
+                .is_some_and(|entry| entry.expires <= now)
             {
-                break;
+                let expired = pending.writes.pop_front().expect("expired queue head");
+                expired_senders.push(expired.into_complete_releasing_permits());
             }
-            members += 1;
-            bytes = next_bytes;
-            mutations = next_mutations;
+            let Some(first) = pending.writes.front() else {
+                pending.publishing = false;
+                return {
+                    drop(pending);
+                    for complete in expired_senders {
+                        let _ =
+                            complete.send(Err(WriteError::from_rejection(engine, "wait_timeout")));
+                    }
+                    Next::Idle
+                };
+            };
+            if first.write.put_bytes.is_none() || first.bytes > limits.bytes {
+                Next::Publish(pending.writes.drain(..1).collect())
+            } else {
+                let mut members = 1;
+                let mut bytes = first.bytes;
+                let mut mutations = first.write.mutations.len();
+                for entry in pending.writes.iter().skip(1).take(limits.members - 1) {
+                    // Replacing the two enclosing array brackets with a comma saves
+                    // one encoded byte when joining the members' mutation lists.
+                    let next_bytes = bytes + entry.bytes - 1;
+                    let next_mutations = mutations + entry.write.mutations.len();
+                    if entry.write.predecessor != first.write.predecessor
+                        || entry.write.min_fence_epoch != first.write.min_fence_epoch
+                        || entry.write.put_bytes.is_none()
+                        || next_bytes > limits.bytes
+                        || next_mutations > MAX_MUTATIONS
+                    {
+                        break;
+                    }
+                    members += 1;
+                    bytes = next_bytes;
+                    mutations = next_mutations;
+                }
+                let deadline = first.queued_at + limits.idle_fill;
+                if members > 1
+                    && now < deadline
+                    && members == pending.writes.len()
+                    && members < limits.members
+                    && bytes < limits.bytes
+                    && mutations < MAX_MUTATIONS
+                {
+                    Next::Collect(deadline)
+                } else {
+                    Next::Publish(pending.writes.drain(..members).collect())
+                }
+            }
+        };
+        for complete in expired_senders {
+            let _ = complete.send(Err(WriteError::from_rejection(engine, "wait_timeout")));
         }
-        let deadline = first.queued_at + limits.idle_fill;
-        if members > 1
-            && now < deadline
-            && members == pending.writes.len()
-            && members < limits.members
-            && bytes < limits.bytes
-            && mutations < MAX_MUTATIONS
-        {
-            return Next::Collect(deadline);
-        }
-        Next::Publish(pending.writes.drain(..members).collect())
+        next
     }
 }
 
@@ -486,47 +515,59 @@ impl Publisher {
             // as individual writes. An ambiguous write is never split.
             if !matches!(&result, Err(err) if err.failure.status == 400) {
                 let published_members = if result.is_ok() { group.len() } else { 0 };
-                for entry in group {
-                    let _ = entry.complete.send(result.clone());
+                let senders: Vec<_> = group
+                    .into_iter()
+                    .map(Entry::into_complete_releasing_permits)
+                    .collect();
+                for complete in senders {
+                    let _ = complete.send(result.clone());
                 }
                 return published_members;
             }
             singleton_kind = "fallback";
         }
         for entry in group {
-            let is_put = entry.write.put_bytes.is_some();
+            let Entry {
+                write,
+                bytes,
+                queued_at,
+                collection_wait,
+                complete,
+                _slot,
+                _pod_bytes,
+                _index_bytes,
+                ..
+            } = entry;
+            let is_put = write.put_bytes.is_some();
             if is_put {
                 self.engine
                     .metrics()
-                    .observe_commit_wait(entry.write.arrived.elapsed());
+                    .observe_commit_wait(write.arrived.elapsed());
                 self.engine.metrics().observe_put_group(1);
             }
             let started = (is_put && fifo_put_trace::enabled()).then(Instant::now);
             let (result, publication_scope_id) = self
                 .commit(
-                    entry.write.predecessor.as_ref(),
-                    entry.write.min_fence_epoch,
-                    &entry.write.id,
-                    entry.write.mutations,
-                    entry.write.fresh_server_id,
+                    write.predecessor.as_ref(),
+                    write.min_fence_epoch,
+                    &write.id,
+                    write.mutations,
+                    write.fresh_server_id,
                 )
                 .await;
             if let Some(started) = started {
                 publication_trace(
-                    &entry.write.id,
+                    &write.id,
                     publication_scope_id,
                     singleton_kind,
-                    entry.bytes,
+                    bytes,
                     started,
-                    [(
-                        entry.write.id.as_str(),
-                        entry.queued_at,
-                        entry.collection_wait,
-                    )],
+                    [(write.id.as_str(), queued_at, collection_wait)],
                     &result,
                 );
             }
-            let _ = entry.complete.send(result);
+            drop((_slot, _pod_bytes, _index_bytes));
+            let _ = complete.send(result);
         }
         0
     }
@@ -1283,5 +1324,87 @@ mod tests {
         assert!(should_emit_queue_trace(503, &counter));
         assert!(should_emit_queue_trace(500, &counter));
         assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 512);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sequential_writes_with_single_pod_slot_never_hit_spurious_capacity() {
+        let engine = Arc::new(test_engine());
+        let id = IndexId {
+            tenant: "tenant-seq-slot".into(),
+            index: "idx".into(),
+        };
+        let principal = Principal::local(id.tenant.clone()).unwrap();
+        engine
+            .create_index(
+                &principal,
+                &id,
+                &crate::model::IndexSchema {
+                    version: 1,
+                    dimension: 2,
+                    metric: crate::model::Metric::Euclidean,
+                },
+            )
+            .await
+            .unwrap();
+        let mut queue = GroupQueue::new(
+            Duration::from_millis(5),
+            DEFAULT_QUEUE_GROUP_BYTES,
+            Duration::ZERO,
+        );
+        queue.set_capacity(1, 1);
+        let lane = lane(&WriteAdmission::default(), 0);
+        for iter in 0..50usize {
+            let mut w = write(iter, 1);
+            w.id = uuid::Uuid::new_v4().to_string();
+            let ticket = queue
+                .enqueue(&lane, w, 64)
+                .unwrap_or_else(|err| panic!("iteration {iter} hit spurious {err}"));
+            let start_publisher = ticket.start_publisher;
+            let publisher = Publisher {
+                finish_groups: None,
+                engine: engine.clone(),
+                owner: "writer".into(),
+                principal: principal.clone(),
+                id: id.clone(),
+            };
+            if start_publisher {
+                let lane_c = lane.clone();
+                let limits = queue.limits;
+                tokio::spawn(async move { publisher.run(lane_c, limits).await });
+            }
+            ticket
+                .wait(&engine)
+                .await
+                .unwrap_or_else(|err| panic!("iteration {iter} failed: {err:?}"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_entry_releases_permits_before_signaling_wait_timeout() {
+        let engine = Arc::new(test_engine());
+        let mut queue = GroupQueue::new(
+            Duration::from_millis(10),
+            DEFAULT_QUEUE_GROUP_BYTES,
+            Duration::ZERO,
+        );
+        queue.set_capacity(1, 1);
+        let lane = lane(&WriteAdmission::default(), 0);
+        let mut first_write = write(1, 1);
+        first_write.id = uuid::Uuid::new_v4().to_string();
+        let first_ticket = queue.enqueue(&lane, first_write, 64).unwrap();
+        tokio::time::advance(lane.wait + queue.limits.delay + Duration::from_millis(1)).await;
+        assert!(matches!(
+            lane.queue.ready(queue.limits, &engine),
+            Next::Idle
+        ));
+        let err = first_ticket.wait(&engine).await.unwrap_err();
+        assert_eq!(err.failure.status, 429);
+        assert_eq!(queue.slots.available_permits(), 1);
+        let mut second_write = write(2, 1);
+        second_write.id = uuid::Uuid::new_v4().to_string();
+        let second_ticket = queue
+            .enqueue(&lane, second_write, 64)
+            .expect("slot must already be released when wait_timeout is signaled");
+        drop((second_ticket, lane));
     }
 }
