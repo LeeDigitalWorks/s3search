@@ -465,6 +465,7 @@ impl ShardFilterEligibility {
         ))
     }
 
+    #[cfg(test)]
     pub(in crate::api) fn from_eventual_cache(
         engine: &Engine,
         shards: &[IndexId],
@@ -510,6 +511,7 @@ impl ShardFilterEligibility {
     /// returning `Eligible(_)` falls back cleanly to
     /// `shard_filter_definitely_empty_cached_eventual_compiled` so zero false
     /// exclusions occur.
+    #[cfg(test)]
     pub(in crate::api) fn from_eventual_cache_with_group_directory(
         engine: &Engine,
         shards: &[IndexId],

@@ -1526,6 +1526,7 @@ impl Engine {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn select_query_snapshot_admitted_with_freshness_proof(
         &self,
         principal: &Principal,

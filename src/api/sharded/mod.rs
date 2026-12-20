@@ -21,6 +21,8 @@ use self::planner::{ExpansionBatchPolicy, FlatExpansionPlan, RerankBudgetInput, 
 use self::planner::{SHARD_FANOUT_CONCURRENCY, shard_target_indices, should_use_global_rerank};
 #[allow(unused_imports)]
 pub(super) use self::routing::{global_rerank_limits, sharded_per_shard_rerank};
+#[cfg(test)]
+use self::snapshots::select_sharded_query_snapshots_for;
 pub(super) use self::{
     mutations::{
         ensure_shards_marked_active_before_write, list_vectors_sharded,
@@ -29,8 +31,7 @@ pub(super) use self::{
     probing::new_request_hedge_budget,
     routing::{ShardFilterEligibility, resolve_global_tree_routes_with_eligibility},
     snapshots::{
-        select_sharded_query_snapshots, select_sharded_query_snapshots_for,
-        select_sharded_query_snapshots_for_with_freshness_proof,
+        select_sharded_query_snapshots, select_sharded_query_snapshots_for_with_freshness_proof,
         select_sharded_query_snapshots_for_with_freshness_proof_stats,
     },
 };

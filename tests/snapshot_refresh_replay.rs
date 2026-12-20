@@ -2465,7 +2465,10 @@ async fn failed_and_absent_singleflight_coalesces_across_waiters_with_exact_stat
     let mut abs_joins = 0usize;
     for h in abs_handles {
         let (res, stats) = h.await.expect("join");
-        assert!(res.expect("absent is ok").is_none());
+        assert!(matches!(
+            res.expect("absent is ok"),
+            s3search::checkpoint::snapshot_freshness::FreshnessCacheOutcome::Absent
+        ));
         if stats.singleflight_join {
             abs_joins += 1;
             assert_eq!(stats.head_gets, 0);
@@ -2498,7 +2501,10 @@ async fn failed_and_absent_singleflight_coalesces_across_waiters_with_exact_stat
     let (ok_res, ok_stats) = cache
         .get_or_refresh_with_stats(store.as_ref(), &binding, "inc-1", Duration::from_secs(60))
         .await;
-    assert!(ok_res.expect("retry succeeds").is_some());
+    assert!(matches!(
+        ok_res.expect("retry succeeds"),
+        s3search::checkpoint::snapshot_freshness::FreshnessCacheOutcome::Proof(_)
+    ));
     assert_eq!(ok_stats.head_gets, 1);
     assert_eq!(ok_stats.bitmap_gets, 1);
 }

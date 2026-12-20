@@ -1301,6 +1301,11 @@ pub fn freshness_bitmap_key(
     epoch: u64,
     uuid: uuid::Uuid,
 ) -> Result<String> {
+    if epoch == 0 {
+        return Err(Error::Invalid(
+            "freshness bitmap epoch must be positive".into(),
+        ));
+    }
     s3v_format::layout::validate_resource_id(tenant).map_err(Error::from)?;
     s3v_format::layout::validate_resource_id(logical_index).map_err(Error::from)?;
     let key = format!(
@@ -1853,6 +1858,7 @@ pub struct FreshnessGcReport {
     pub skipped_live: usize,
     pub skipped_recent_epoch: usize,
     pub skipped_grace: usize,
+    pub skipped_malformed: usize,
 }
 
 const MAX_FRESHNESS_GC_SCAN: usize = 4096;
@@ -1869,7 +1875,7 @@ fn parse_freshness_bitmap_epoch(tenant: &str, logical_index: &str, key: &str) ->
         return None;
     }
     let epoch = epoch_str.parse::<u64>().ok()?;
-    if format!("{epoch:020}") != epoch_str {
+    if epoch == 0 || format!("{epoch:020}") != epoch_str {
         return None;
     }
     uuid::Uuid::parse_str(uuid_str)
@@ -1946,6 +1952,7 @@ pub async fn gc_unreferenced_freshness_bitmaps(
             continue;
         }
         let Some(epoch) = parse_freshness_bitmap_epoch(tenant, logical_index, &key) else {
+            report.skipped_malformed += 1;
             continue;
         };
         if epoch >= cur_head.epoch {
@@ -2057,6 +2064,17 @@ pub struct VerifiedIndexFreshnessProof {
     pub bitmap: Arc<ChangedShardBitmap>,
 }
 
+/// Outcome of one [`IndexFreshnessCache::get_or_refresh_with_stats`] call.
+///
+/// Distinguishes an authoritative absence (`NotFound`) from a concurrent cache
+/// invalidation race so callers only negative-cache true absence.
+#[derive(Clone, Debug)]
+pub enum FreshnessCacheOutcome {
+    Proof(Arc<VerifiedIndexFreshnessProof>),
+    Absent,
+    Invalidated,
+}
+
 /// Observable fetch statistics for one [`IndexFreshnessCache::get_or_refresh`] call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IndexFreshnessFetchStats {
@@ -2149,6 +2167,7 @@ struct FlightOutcome {
 enum FlightCellOutcome {
     Proof(FlightOutcome),
     Absent,
+    Invalidated,
     Failed(FlightErrorKind),
 }
 
@@ -2402,10 +2421,7 @@ impl IndexFreshnessCache {
         expected_binding: &FreshnessBinding,
         expected_incarnation: &str,
         max_staleness: Duration,
-    ) -> (
-        Result<Option<Arc<VerifiedIndexFreshnessProof>>>,
-        IndexFreshnessFetchStats,
-    ) {
+    ) -> (Result<FreshnessCacheOutcome>, IndexFreshnessFetchStats) {
         if let Err(err) = expected_binding.validate() {
             return (Err(err), IndexFreshnessFetchStats::default());
         }
@@ -2448,7 +2464,10 @@ impl IndexFreshnessCache {
                 && cached.incarnation == expected_incarnation
                 && cached.verified_at.elapsed() <= max_staleness
             {
-                return (Ok(Some(cached)), IndexFreshnessFetchStats::default());
+                return (
+                    Ok(FreshnessCacheOutcome::Proof(cached)),
+                    IndexFreshnessFetchStats::default(),
+                );
             }
 
             let flight_key = FlightKey {
@@ -2486,10 +2505,8 @@ impl IndexFreshnessCache {
         let _waiter_guard = WaiterGuard(&flight.waiters);
 
         let mut is_leader = false;
-        let mut leader_outcome: Option<(
-            Result<Option<Arc<VerifiedIndexFreshnessProof>>>,
-            IndexFreshnessFetchStats,
-        )> = None;
+        let mut leader_outcome: Option<(Result<FreshnessCacheOutcome>, IndexFreshnessFetchStats)> =
+            None;
         let flight_ref = Arc::clone(&flight);
         let cell_outcome = flight
             .cell
@@ -2513,11 +2530,14 @@ impl IndexFreshnessCache {
                         false,
                     );
                     let cell_val = match &res {
-                        Ok(Some(proof)) => FlightCellOutcome::Proof(FlightOutcome {
-                            proof: Arc::clone(proof),
-                            reused_bitmap: stats.reused_bitmap,
-                        }),
-                        Ok(None) => FlightCellOutcome::Absent,
+                        Ok(FreshnessCacheOutcome::Proof(proof)) => {
+                            FlightCellOutcome::Proof(FlightOutcome {
+                                proof: Arc::clone(proof),
+                                reused_bitmap: stats.reused_bitmap,
+                            })
+                        }
+                        Ok(FreshnessCacheOutcome::Absent) => FlightCellOutcome::Absent,
+                        Ok(FreshnessCacheOutcome::Invalidated) => FlightCellOutcome::Invalidated,
                         Err(err) => FlightCellOutcome::Failed(FlightErrorKind::from_error(err)),
                     };
                     *leader_outcome_ref = Some((res, stats));
@@ -2541,13 +2561,25 @@ impl IndexFreshnessCache {
                     singleflight_join: true,
                 };
                 if still_fresh {
-                    (Ok(Some(Arc::clone(&outcome.proof))), stats)
+                    (
+                        Ok(FreshnessCacheOutcome::Proof(Arc::clone(&outcome.proof))),
+                        stats,
+                    )
                 } else {
-                    (Ok(None), stats)
+                    (Ok(FreshnessCacheOutcome::Invalidated), stats)
                 }
             }
             FlightCellOutcome::Absent => (
-                Ok(None),
+                Ok(FreshnessCacheOutcome::Absent),
+                IndexFreshnessFetchStats {
+                    head_gets: 0,
+                    bitmap_gets: 0,
+                    reused_bitmap: false,
+                    singleflight_join: true,
+                },
+            ),
+            FlightCellOutcome::Invalidated => (
+                Ok(FreshnessCacheOutcome::Invalidated),
                 IndexFreshnessFetchStats {
                     head_gets: 0,
                     bitmap_gets: 0,
@@ -2583,7 +2615,10 @@ impl IndexFreshnessCache {
         let (res, stats) = self
             .get_or_refresh_with_stats(blobs, expected_binding, expected_incarnation, max_staleness)
             .await;
-        res.map(|opt| opt.map(|proof| (proof, stats)))
+        match res? {
+            FreshnessCacheOutcome::Proof(proof) => Ok(Some((proof, stats))),
+            FreshnessCacheOutcome::Absent | FreshnessCacheOutcome::Invalidated => Ok(None),
+        }
     }
 
     fn finalize_fetch(
@@ -2593,10 +2628,7 @@ impl IndexFreshnessCache {
         flight: Option<&Arc<RefreshFlight>>,
         fetched: RawFetchResult,
         singleflight_join: bool,
-    ) -> (
-        Result<Option<Arc<VerifiedIndexFreshnessProof>>>,
-        IndexFreshnessFetchStats,
-    ) {
+    ) -> (Result<FreshnessCacheOutcome>, IndexFreshnessFetchStats) {
         let RawFetchResult {
             result,
             head_gets,
@@ -2615,14 +2647,14 @@ impl IndexFreshnessCache {
                     state.remove_flight_if_same(f);
                 }
                 if state.current_inv_epoch(cache_key) != inv_epoch {
-                    return (Ok(None), stats);
+                    return (Ok(FreshnessCacheOutcome::Invalidated), stats);
                 }
                 let inserted =
                     state.insert_proof_if_fresh(cache_key.clone(), inv_epoch, Arc::clone(&proof));
                 if !inserted {
-                    return (Ok(None), stats);
+                    return (Ok(FreshnessCacheOutcome::Invalidated), stats);
                 }
-                (Ok(Some(proof)), stats)
+                (Ok(FreshnessCacheOutcome::Proof(proof)), stats)
             }
             Ok(None) => {
                 let mut state = self.state.lock();
@@ -2631,7 +2663,7 @@ impl IndexFreshnessCache {
                     state.remove_flight_if_same(f);
                 }
                 (
-                    Ok(None),
+                    Ok(FreshnessCacheOutcome::Absent),
                     IndexFreshnessFetchStats {
                         head_gets,
                         bitmap_gets,
@@ -3340,6 +3372,91 @@ mod tests {
                 vec![2; 4],
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn freshness_bitmap_key_and_parser_reject_zero_epoch() {
+        let uuid = uuid::Uuid::new_v4();
+        assert!(freshness_bitmap_key("tenant-a", "idx-a", 0, uuid).is_err());
+        let valid = freshness_bitmap_key("tenant-a", "idx-a", 1, uuid).unwrap();
+        assert_eq!(
+            parse_freshness_bitmap_epoch("tenant-a", "idx-a", &valid),
+            Some(1)
+        );
+        let zero_key = format!(
+            "v1/tenants/tenant-a/indexes/idx-a/snapshot-freshness/bitmaps/{:020}/{uuid}",
+            0u64
+        );
+        assert_eq!(
+            parse_freshness_bitmap_epoch("tenant-a", "idx-a", &zero_key),
+            None
+        );
+    }
+
+    #[test]
+    fn finalize_fetch_distinguishes_invalidation_race_from_authoritative_absence() {
+        let cache = IndexFreshnessCache::default();
+        let binding = sample_binding(8);
+        let cache_key =
+            IndexFreshnessCacheKey::new(binding.tenant.clone(), binding.logical_index.clone());
+        let inv_epoch = cache.state.lock().current_inv_epoch(&cache_key);
+        let bitmap = Arc::new(
+            ChangedShardBitmap::new(
+                binding.clone(),
+                1,
+                ShardBitSet::new(8),
+                vec![1; 8],
+                vec![0; 8],
+            )
+            .unwrap(),
+        );
+        let proof = Arc::new(VerifiedIndexFreshnessProof {
+            verified_at: Instant::now(),
+            binding,
+            incarnation: "idx:1".into(),
+            epoch: 1,
+            bitmap_ref: ObjectRef {
+                key: "v1/tenants/t/indexes/idx/snapshot-freshness/bitmaps/00000000000000000001/00000000-0000-0000-0000-000000000001".into(),
+                bytes: 64,
+                sha256: "a".repeat(64),
+            },
+            bitmap,
+        });
+
+        // Simulate concurrent invalidation between fetch start and finalize.
+        cache.invalidate_index(&cache_key.tenant, &cache_key.logical_index);
+        let (raced, _) = cache.finalize_fetch(
+            &cache_key,
+            inv_epoch,
+            None,
+            RawFetchResult {
+                result: Ok(Some((proof, false))),
+                head_gets: 1,
+                bitmap_gets: 1,
+            },
+            false,
+        );
+        assert!(
+            matches!(raced.unwrap(), FreshnessCacheOutcome::Invalidated),
+            "invalidation race during proof fetch must return Invalidated, not Absent"
+        );
+
+        let cur_epoch = cache.state.lock().current_inv_epoch(&cache_key);
+        let (absent, _) = cache.finalize_fetch(
+            &cache_key,
+            cur_epoch,
+            None,
+            RawFetchResult {
+                result: Ok(None),
+                head_gets: 1,
+                bitmap_gets: 0,
+            },
+            false,
+        );
+        assert!(
+            matches!(absent.unwrap(), FreshnessCacheOutcome::Absent),
+            "authoritative NotFound must return Absent"
         );
     }
 }

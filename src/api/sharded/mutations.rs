@@ -696,6 +696,8 @@ pub(in crate::api) async fn write_mutations_sharded(
         drop(stream);
         if saw_fenced {
             if active.virtual_partition_map.is_some() && retry < MAX_REBALANCE_FENCE_RETRIES {
+                // Release in reverse acquisition order before catalog I/O and retry.
+                drop(freshness_write_guard);
                 drop(rebalance_guard);
                 let fresh = api
                     .catalog

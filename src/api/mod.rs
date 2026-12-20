@@ -1766,8 +1766,9 @@ pub struct Api {
     // Tracks logical indexes already verified to have no clean `FreshnessHead` (or marked
     // all-active) when `freshness_authority_enabled == false`, keeping steady-state overhead zero.
     // Leaf lock: never acquire other cache/engine locks while holding `disabled_freshness_checked`.
-    disabled_freshness_checked:
-        Arc<parking_lot::Mutex<LruCache<crate::checkpoint::GroupDirectoryCacheKey, ()>>>,
+    disabled_freshness_checked: Arc<
+        parking_lot::Mutex<LruCache<crate::checkpoint::GroupDirectoryCacheKey, std::time::Instant>>,
+    >,
     // Per-index async RwLock synchronizing writers (read lock) with `publish_freshness_authority`
     // (write lock). Weak refs pruned lazily like `rebalance_fences`.
     // Lock ordering: acquire `rebalance_fences` before `freshness_write_fences` when holding both.
@@ -3102,7 +3103,16 @@ impl Api {
         logical_index: &str,
     ) -> bool {
         let key = crate::checkpoint::GroupDirectoryCacheKey::new(tenant, logical_index);
-        self.disabled_freshness_checked.lock().get(&key).is_some()
+        let now = std::time::Instant::now();
+        let mut checked = self.disabled_freshness_checked.lock();
+        match checked.peek(&key).copied() {
+            Some(until) if now < until => true,
+            Some(_) => {
+                checked.pop(&key);
+                false
+            }
+            None => false,
+        }
     }
 
     pub(in crate::api) fn mark_disabled_freshness_checked(
@@ -3110,8 +3120,12 @@ impl Api {
         tenant: &str,
         logical_index: &str,
     ) {
+        const DISABLED_FRESHNESS_CHECKED_TTL: Duration = Duration::from_secs(2);
         let key = crate::checkpoint::GroupDirectoryCacheKey::new(tenant, logical_index);
-        self.disabled_freshness_checked.lock().put(key, ());
+        self.disabled_freshness_checked.lock().put(
+            key,
+            std::time::Instant::now() + DISABLED_FRESHNESS_CHECKED_TTL,
+        );
     }
 
     pub(in crate::api) fn freshness_write_fence(
@@ -3184,7 +3198,7 @@ impl Api {
             metrics.observe_index_freshness_refresh_singleflight_join();
         }
         match result {
-            Ok(Some(proof)) => {
+            Ok(crate::checkpoint::snapshot_freshness::FreshnessCacheOutcome::Proof(proof)) => {
                 self.freshness_absent_until.lock().pop(&absent_key);
                 if !stats.singleflight_join {
                     if stats.reused_bitmap {
@@ -3196,7 +3210,7 @@ impl Api {
                 metrics.observe_index_freshness_refresh_ok();
                 Some(proof)
             }
-            Ok(None) => {
+            Ok(crate::checkpoint::snapshot_freshness::FreshnessCacheOutcome::Absent) => {
                 if max_staleness_ms > 0 {
                     const FRESHNESS_ABSENT_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(2);
                     self.freshness_absent_until.lock().put(
@@ -3204,6 +3218,11 @@ impl Api {
                         std::time::Instant::now() + FRESHNESS_ABSENT_NEGATIVE_CACHE_TTL,
                     );
                 }
+                metrics.observe_index_freshness_refresh_fallback();
+                None
+            }
+            Ok(crate::checkpoint::snapshot_freshness::FreshnessCacheOutcome::Invalidated) => {
+                // Concurrent invalidation race is NOT authoritative absence; do not negative-cache.
                 metrics.observe_index_freshness_refresh_fallback();
                 None
             }
@@ -16969,5 +16988,30 @@ mod tests {
         cache.invalidate_tenant("t2");
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.used_bytes(), 0);
+    }
+
+    #[test]
+    fn disabled_freshness_checked_expires_after_ttl() {
+        let mut checked = LruCache::new(std::num::NonZeroUsize::new(8).unwrap());
+        let key = crate::checkpoint::GroupDirectoryCacheKey::new("t-dis", "idx-dis");
+        let expired = std::time::Instant::now() - Duration::from_millis(1);
+        checked.put(key.clone(), expired);
+        let now = std::time::Instant::now();
+        let valid = match checked.peek(&key).copied() {
+            Some(until) if now < until => true,
+            Some(_) => {
+                checked.pop(&key);
+                false
+            }
+            None => false,
+        };
+        assert!(
+            !valid,
+            "expired disabled_freshness_checked entry must re-trigger check"
+        );
+        assert!(
+            checked.peek(&key).is_none(),
+            "expired entry must be evicted"
+        );
     }
 }

@@ -581,6 +581,7 @@ impl Api {
                 fresh_server_id,
                 true,
             )
+            .boxed()
             .await
             .map_err(|err| err.failure)?;
             self.record_usage(UsageEvent {
@@ -731,6 +732,7 @@ impl Api {
                 fresh_server_id,
                 false,
             )
+            .boxed()
             .await
             .map_err(|err| err.failure)?;
             self.record_usage(UsageEvent {

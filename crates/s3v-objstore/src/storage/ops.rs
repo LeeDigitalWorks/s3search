@@ -502,7 +502,7 @@ impl ObjectStoreBlob {
             || epoch_str
                 .parse::<u64>()
                 .ok()
-                .is_none_or(|epoch| format!("{epoch:020}") != epoch_str)
+                .is_none_or(|epoch| epoch == 0 || format!("{epoch:020}") != epoch_str)
         {
             return Err(Error::Invalid(
                 "freshness bitmap orphan key epoch segment invalid".into(),
