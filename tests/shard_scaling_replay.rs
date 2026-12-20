@@ -1146,6 +1146,344 @@ fn group_directory_ab_scaling_replay_4096() {
     });
 }
 
+async fn run_warm_three_eligible_p99_sample(
+    shard_count: usize,
+    group_size: usize,
+    iters: usize,
+) -> (f64, f64, f64, f64, f64, f64, usize, usize) {
+    let store = Arc::new(LatencyCountedObjectStore::new());
+    let blobs = Arc::new(
+        ObjectStoreBlob::with_limits(store.clone(), 256, Duration::from_secs(30))
+            .expect("blob store"),
+    );
+    let metadata = Arc::new(MemoryMetadata::default());
+    let catalog = Arc::new(MemoryCatalog::new(metadata.clone()));
+    let setup_engine =
+        Arc::new(Engine::new(metadata.clone(), blobs.clone()).with_vector_only_checkpoints(true));
+    let setup_api = Arc::new(
+        Api::new(
+            setup_engine,
+            catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "warm-p99-writer".into(),
+            },
+        )
+        .expect("setup api"),
+    );
+    let setup_native = NativeApi::new(setup_api);
+    let principal = Principal::local(format!("warm-p99-tenant-{shard_count}")).expect("principal");
+    let ns = NamespaceRef {
+        namespace: format!("warm-p99-idx-{shard_count}"),
+        index: "default".into(),
+    };
+    let dim = 32usize;
+    let schema = IndexSchema {
+        version: 1,
+        dimension: dim,
+        metric: Metric::Cosine,
+    };
+    let record = setup_native
+        .create_namespace_with_options(
+            &principal,
+            &ns,
+            &schema,
+            Vec::new(),
+            Some(shard_count),
+            ShardRouting::HashTag,
+        )
+        .await
+        .expect("create namespace");
+
+    let docs_per_shard = 16usize;
+    let total_docs = shard_count * docs_per_shard;
+    let seed = 0x7099_1000u64 ^ (shard_count as u64);
+    let hier_opts = HierarchicalTrainingOptions {
+        target_posting_bytes: 4_096,
+        l0_clusters: 2,
+        l1_per_l0: 4,
+        samples_per_centroid: 8,
+        seed,
+        ..HierarchicalTrainingOptions::default()
+    };
+    let bulk_cfg = BulkLoadConfig {
+        encoding: BulkEncoding::RaBitQ,
+        placement: BulkPlacement::ClusterAffinity,
+        local_rerank: true,
+        seed,
+        writer_owner: "warm-p99-writer".into(),
+        hierarchical_options: hier_opts,
+        ..BulkLoadConfig::default()
+    };
+    bulk_load_shards(
+        blobs.as_ref(),
+        metadata.as_ref(),
+        &record,
+        0,
+        shard_count.try_into().expect("shard count fits u16"),
+        &BulkInputSource::Synthetic { count: total_docs },
+        &bulk_cfg,
+        Arc::new(Semaphore::new(16)),
+        Arc::new(Metrics::default()),
+    )
+    .await
+    .expect("bulk load");
+    let l0_clusters = (shard_count / 16).clamp(16, 128);
+    build_and_publish_global_read_tree(
+        blobs.as_ref(),
+        metadata.as_ref(),
+        principal.tenant(),
+        &record.id.index,
+        &record.schema,
+        record.effective_shards(),
+        l0_clusters,
+        2,
+    )
+    .await
+    .expect("publish global read tree");
+    let members = build_member_summaries_for_synthetic_cluster_affinity(
+        metadata.as_ref(),
+        record.effective_shards(),
+        dim,
+    )
+    .await;
+
+    let reader_engine = Arc::new(
+        Engine::with_limits(
+            metadata,
+            blobs,
+            EngineLimits {
+                operations: 512,
+                cpu_tasks: 64,
+                background_operations: 8,
+            },
+        )
+        .expect("reader engine")
+        .with_vector_only_checkpoints(true)
+        .with_checkpoint_cache(64 * 1024 * 1024)
+        .with_shared_checkpoint_loads(true)
+        .with_centroid_probes(16)
+        .with_hierarchical_l0_probes(4)
+        .expect("l0 probes")
+        .with_compact_rerank(Some(128))
+        .with_protected_ann_reads(16),
+    );
+    let api_off = Arc::new(
+        Api::new(
+            reader_engine.clone(),
+            catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "warm-p99-reader-off".into(),
+            },
+        )
+        .expect("api off")
+        .with_group_directory_enabled(false),
+    );
+    let api_on = Arc::new(
+        Api::new(
+            reader_engine.clone(),
+            catalog,
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "warm-p99-reader-on".into(),
+            },
+        )
+        .expect("api on")
+        .with_group_directory_enabled(true),
+    );
+    let binding = s3search::checkpoint::GroupDirectoryBinding::new(
+        &record.id.tenant,
+        &record.id.index,
+        shard_count,
+        None,
+        None,
+    );
+    api_on
+        .refresh_group_directory_from_member_summaries(binding, group_size, &members, 1_000)
+        .expect("refresh group directory");
+
+    let native_off = NativeApi::new(api_off);
+    let native_on = NativeApi::new(api_on);
+    let ev_opts = NativeQueryOptions {
+        consistency: ReadConsistency::Eventual {
+            max_staleness_ms: 30_000,
+        },
+        explain: false,
+        ..NativeQueryOptions::default()
+    };
+    let ev_explain = NativeQueryOptions {
+        consistency: ReadConsistency::Eventual {
+            max_staleness_ms: 30_000,
+        },
+        explain: true,
+        ..NativeQueryOptions::default()
+    };
+    let qvec = make_unit_vec(dim, 888);
+    let warm_req = NativeQueryRequest {
+        namespace: ns.clone(),
+        mode: NativeQueryMode::Vector,
+        vector: Some(qvec.clone()),
+        text_query: None,
+        top_k: 10,
+        filter: Some(Filter::NumericEq {
+            field: "shard".into(),
+            value: (-1).into(),
+        }),
+        fusion: Default::default(),
+        include_vector: false,
+        include_metadata: false,
+        include_text: false,
+    };
+    let _ = native_off
+        .query_with_options(&principal, warm_req.clone(), ev_opts.clone())
+        .await
+        .expect("warm summaries");
+
+    let req = NativeQueryRequest {
+        filter: Some(Filter::In {
+            field: "shard".into(),
+            values: vec![json!(0), json!(1), json!(2)],
+        }),
+        ..warm_req
+    };
+    let diag_off = native_off
+        .query_with_options(&principal, req.clone(), ev_explain.clone())
+        .await
+        .expect("diag off");
+    let diag_on = native_on
+        .query_with_options(&principal, req.clone(), ev_explain)
+        .await
+        .expect("diag on");
+    let keys_off: Vec<&str> = diag_off.hits.iter().map(|h| h.key.as_str()).collect();
+    let keys_on: Vec<&str> = diag_on.hits.iter().map(|h| h.key.as_str()).collect();
+    assert_eq!(
+        keys_on, keys_off,
+        "warm p99 parity mismatch for n={shard_count}"
+    );
+    let elig_off = diag_off
+        .explain
+        .expect("explain off")
+        .observed
+        .eligible_shards;
+    let elig_on = diag_on
+        .explain
+        .expect("explain on")
+        .observed
+        .eligible_shards;
+
+    // Warm caches for both paths before timing.
+    for _ in 0..8 {
+        let _ = native_off
+            .query_with_options(&principal, req.clone(), ev_opts.clone())
+            .await
+            .expect("prewarm off");
+        let _ = native_on
+            .query_with_options(&principal, req.clone(), ev_opts.clone())
+            .await
+            .expect("prewarm on");
+    }
+
+    let mut off_ms = Vec::with_capacity(iters);
+    let mut on_ms = Vec::with_capacity(iters);
+    for i in 0..iters {
+        let mut iter_req = req.clone();
+        iter_req.vector = Some(make_unit_vec(dim, 10_000 + i as u64));
+        if i % 2 == 0 {
+            let t0 = Instant::now();
+            let _ = native_off
+                .query_with_options(&principal, iter_req.clone(), ev_opts.clone())
+                .await
+                .expect("timed off");
+            off_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let t1 = Instant::now();
+            let _ = native_on
+                .query_with_options(&principal, iter_req, ev_opts.clone())
+                .await
+                .expect("timed on");
+            on_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+        } else {
+            let t1 = Instant::now();
+            let _ = native_on
+                .query_with_options(&principal, iter_req.clone(), ev_opts.clone())
+                .await
+                .expect("timed on");
+            on_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+            let t0 = Instant::now();
+            let _ = native_off
+                .query_with_options(&principal, iter_req, ev_opts.clone())
+                .await
+                .expect("timed off");
+            off_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    (
+        percentile_ms(&off_ms, 0.50),
+        percentile_ms(&off_ms, 0.95),
+        percentile_ms(&off_ms, 0.99),
+        percentile_ms(&on_ms, 0.50),
+        percentile_ms(&on_ms, 0.95),
+        percentile_ms(&on_ms, 0.99),
+        elig_off,
+        elig_on,
+    )
+}
+
+#[test]
+#[ignore = "measures 512..=4096 warm 3-eligible-shard p99 ratio for flat vs GroupDirectory; invoke with --release -- --ignored --nocapture"]
+fn warm_three_eligible_p99_scaling_replay_512_to_4096() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async {
+        println!("\n--- Warm 3-Eligible-Shard p99 Scaling Replay (512..=4096, iters=64) ---");
+        println!(
+            "{:>6} {:>6} {:>7} {:>8} {:>8} {:>8} {:>8}",
+            "shards", "gd", "elig", "p50_ms", "p95_ms", "p99_ms", "vs_512"
+        );
+        let mut base_off_p99 = 0.0f64;
+        let mut base_on_p99 = 0.0f64;
+        for &n in &SHARD_COUNTS_CORE {
+            let (off50, off95, off99, on50, on95, on99, elig_off, elig_on) =
+                run_warm_three_eligible_p99_sample(n, DEFAULT_GROUP_DIRECTORY_GROUP_SIZE, 64).await;
+            if n == 512 {
+                base_off_p99 = off99;
+                base_on_p99 = on99;
+            }
+            let r_off = if base_off_p99 > 0.0 {
+                off99 / base_off_p99
+            } else {
+                0.0
+            };
+            let r_on = if base_on_p99 > 0.0 {
+                on99 / base_on_p99
+            } else {
+                0.0
+            };
+            println!(
+                "{n:>6} {:>6} {elig_off:>7} {off50:>8.3} {off95:>8.3} {off99:>8.3} {r_off:>7.2}x",
+                "false"
+            );
+            println!(
+                "{n:>6} {:>6} {elig_on:>7} {on50:>8.3} {on95:>8.3} {on99:>8.3} {r_on:>7.2}x",
+                "true"
+            );
+            if n == 4096 {
+                println!(
+                    "target_check_4096_vs_512_le_1.25x: flat={r_off:.2}x ({}) group_dir={r_on:.2}x ({})",
+                    if r_off <= 1.25 { "PASS" } else { "MISS" },
+                    if r_on <= 1.25 { "PASS" } else { "MISS" },
+                );
+            }
+        }
+    });
+}
+
 // ============================================================================
 // Straggler quorum-delay replay (single- and multi-wave)
 // ============================================================================
