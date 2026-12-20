@@ -2095,6 +2095,7 @@ impl Engine {
                     if verdict
                         == crate::checkpoint::snapshot_freshness::FreshnessVerdict::VerifiedUnchanged
                     {
+                        self.metrics.observe_index_freshness_shards_verified(1);
                         proof.verified_at
                     } else {
                         observe_freshness_verdict(&self.metrics, verdict);

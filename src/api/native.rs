@@ -539,12 +539,41 @@ impl NativeApi {
         namespace: &NamespaceRef,
     ) -> Result<FreshnessPublishResult> {
         use futures::{StreamExt, TryStreamExt};
+        if !self.api.freshness_authority_enabled() {
+            return Err(Error::Invalid(
+                "freshness authority is disabled on this server".into(),
+            ));
+        }
+        let _op_permit = self
+            .api
+            .operations
+            .try_acquire()
+            .map_err(|_| Error::Capacity("request concurrency exceeded".into()))?;
         validate_namespace(namespace)?;
-        let record = self
+        let initial_record = self
             .catalog
             .get_index(principal.tenant(), &namespace.namespace, &namespace.index)
             .await
             .map_err(catalog_error)?;
+        // Check engine admission before modifying any durable authority state.
+        drop(self.engine.admit_operation()?);
+
+        // Lock order: rebalance_fences (read) -> freshness_write_fences (write).
+        let rebalance_fence = self.api.rebalance_fence(
+            &initial_record.id.tenant,
+            &initial_record.bucket,
+            &initial_record.name,
+        );
+        let _rebalance_guard = rebalance_fence.read_owned().await;
+        let record = self
+            .api
+            .resolve_fenced_record(&rebalance_fence, &initial_record)
+            .await?;
+        let freshness_fence =
+            self.api
+                .freshness_write_fence(&record.id.tenant, &record.bucket, &record.name);
+        let _pub_write_guard = freshness_fence.write_owned().await;
+
         let shards = record.effective_shards();
         if shards.is_empty() {
             return Err(Error::Invalid("index has no shards".into()));
@@ -568,7 +597,68 @@ impl NativeApi {
                     })?;
                     (existing, etag)
                 }
-                _ => {
+                Some((existing, version)) if existing.index_incarnation != incarnation => {
+                    let old_etag = version.filter(|tag| !tag.is_empty()).ok_or_else(|| {
+                        Error::Corrupt("freshness head missing ETag for incarnation reset".into())
+                    })?;
+                    crate::checkpoint::snapshot_freshness::reset_freshness_authority_for_new_incarnation(
+                        blobs,
+                        existing.epoch,
+                        &old_etag,
+                        &binding,
+                        &incarnation,
+                        self.api.now_ms(),
+                    )
+                    .await?;
+                    let (reloaded, reloaded_ver) =
+                        crate::checkpoint::snapshot_freshness::load_freshness_head(
+                            blobs,
+                            &binding.tenant,
+                            &binding.logical_index,
+                        )
+                        .await?
+                        .ok_or(Error::GenerationConflict)?;
+                    if reloaded.binding != binding || reloaded.index_incarnation != incarnation {
+                        return Err(Error::GenerationConflict);
+                    }
+                    let etag = reloaded_ver.filter(|tag| !tag.is_empty()).ok_or_else(|| {
+                        Error::Corrupt("freshness head missing ETag for CAS publish".into())
+                    })?;
+                    (reloaded, etag)
+                }
+                Some((existing, _)) => {
+                    let authorized = record.last_committed_rebalance.as_ref().is_some_and(|r| {
+                        existing.binding.partition_map_version == Some(r.from_version)
+                            && binding.partition_map_version == Some(r.to_version)
+                    });
+                    if !authorized {
+                        return Err(Error::Fenced);
+                    }
+                    crate::checkpoint::snapshot_freshness::transition_freshness_authority_for_topology(
+                        blobs,
+                        &existing.binding,
+                        &binding,
+                        &incarnation,
+                        self.api.now_ms(),
+                    )
+                    .await?;
+                    let (reloaded, reloaded_ver) =
+                        crate::checkpoint::snapshot_freshness::load_freshness_head(
+                            blobs,
+                            &binding.tenant,
+                            &binding.logical_index,
+                        )
+                        .await?
+                        .ok_or(Error::GenerationConflict)?;
+                    if reloaded.binding != binding || reloaded.index_incarnation != incarnation {
+                        return Err(Error::GenerationConflict);
+                    }
+                    let etag = reloaded_ver.filter(|tag| !tag.is_empty()).ok_or_else(|| {
+                        Error::Corrupt("freshness head missing ETag for CAS publish".into())
+                    })?;
+                    (reloaded, etag)
+                }
+                None => {
                     let all_active = vec![(0u64, 0u64, true); shards.len()];
                     let barrier_ms = self.api.now_ms();
                     crate::checkpoint::snapshot_freshness::publish_initial_freshness_authority(
@@ -586,7 +676,7 @@ impl NativeApi {
                             &binding.logical_index,
                         )
                         .await?
-                        .ok_or_else(|| Error::GenerationConflict)?;
+                        .ok_or(Error::GenerationConflict)?;
                     if existing.binding != binding || existing.index_incarnation != incarnation {
                         return Err(Error::GenerationConflict);
                     }
@@ -597,7 +687,54 @@ impl NativeApi {
                 }
             };
 
+        let base_bitmap = crate::checkpoint::snapshot_freshness::load_freshness_bitmap(
+            blobs,
+            &binding,
+            base_head.epoch,
+            &base_head.bitmap_ref,
+        )
+        .await?;
+
+        // Fence any stale cross-process writer holding an older writer token on active shards
+        // before strong-sampling their committed state. `claim_writer` acquires its own engine
+        // permit, so run this phase without holding an outer engine permit.
         let fanout = self.engine.max_operations().clamp(1, 32);
+        let active_targets: Vec<crate::model::IndexId> = base_bitmap
+            .active_writer_mask()
+            .iter_ones()
+            .filter_map(|idx| shards.get(idx).cloned())
+            .collect();
+        if !active_targets.is_empty() {
+            let writer_owner = self.api.config.writer_owner.clone();
+            let min_fence_epoch =
+                (record.write_fence_epoch > 0).then_some(record.write_fence_epoch);
+            let api = Arc::clone(&self.api);
+            futures::stream::iter(active_targets.into_iter().map(|shard_id| {
+                let engine = Arc::clone(&self.engine);
+                let api = Arc::clone(&api);
+                let principal = principal.clone();
+                let writer_owner = writer_owner.clone();
+                async move {
+                    let predecessor = api
+                        .writer_predecessor(&shard_id)
+                        .map_err(|_| Error::Dependency("writer routing unavailable".into()))?;
+                    let _ = engine
+                        .resolve_publication_writer_with_fence(
+                            &principal,
+                            &shard_id,
+                            &writer_owner,
+                            predecessor.as_ref(),
+                            min_fence_epoch,
+                        )
+                        .await?;
+                    Ok::<_, Error>(())
+                }
+            }))
+            .buffer_unordered(fanout)
+            .try_collect::<Vec<_>>()
+            .await?;
+        }
+
         let _engine_permit = self.engine.admit_operation()?;
         let targets: Vec<(usize, crate::model::IndexId)> =
             shards.iter().cloned().enumerate().collect();
@@ -659,6 +796,15 @@ impl NativeApi {
             .invalidate_index(&record.id.tenant, &record.id.index);
         self.api
             .clear_freshness_absent(&record.id.tenant, &record.id.index);
+        let _ = crate::checkpoint::snapshot_freshness::gc_unreferenced_freshness_bitmaps(
+            blobs,
+            &binding.tenant,
+            &binding.logical_index,
+            now_ms,
+            crate::storage::ORPHAN_GRACE_MS,
+            64,
+        )
+        .await;
         Ok(FreshnessPublishResult {
             namespace: namespace.namespace.clone(),
             epoch: head.epoch,

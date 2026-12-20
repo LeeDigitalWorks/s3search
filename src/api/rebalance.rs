@@ -532,26 +532,51 @@ impl Api {
                     })
                     .collect();
                 drop(page);
-                for chunk in deletes.chunks(MAX_MUTATIONS) {
-                    let write_id = rebalance_batch_write_id(
-                        rebalance_id,
-                        "reclaim",
-                        expected_map_version,
-                        min_fence_epoch.unwrap_or(0),
-                        expected_shard_id,
-                        chunk,
-                    )?;
-                    self.write_fenced_engine(
-                        principal,
-                        expected_shard_id,
-                        &write_id,
-                        chunk.to_vec(),
-                        None,
-                        false,
-                        min_fence_epoch,
-                        Some(Arc::clone(&reclaim_guard)),
-                    )
-                    .await?;
+                if !deletes.is_empty() {
+                    let freshness_fence =
+                        self.freshness_write_fence(principal.tenant(), bucket, index);
+                    let _freshness_write_guard = freshness_fence.read_owned().await;
+                    if self.freshness_authority_enabled() {
+                        let incarnation = Api::freshness_incarnation_for_record(&auth);
+                        super::sharded::ensure_shards_marked_active_before_write(
+                            self.engine.blob_store(),
+                            &auth,
+                            &incarnation,
+                            &[source_shard],
+                            self.now_ms(),
+                        )
+                        .await?;
+                    } else if !self.is_disabled_freshness_checked(&auth.id.tenant, &auth.id.index) {
+                        crate::checkpoint::snapshot_freshness::cas_mark_all_shards_active(
+                            self.engine.blob_store(),
+                            &auth.id.tenant,
+                            &auth.id.index,
+                            self.now_ms(),
+                        )
+                        .await?;
+                        self.mark_disabled_freshness_checked(&auth.id.tenant, &auth.id.index);
+                    }
+                    for chunk in deletes.chunks(MAX_MUTATIONS) {
+                        let write_id = rebalance_batch_write_id(
+                            rebalance_id,
+                            "reclaim",
+                            expected_map_version,
+                            min_fence_epoch.unwrap_or(0),
+                            expected_shard_id,
+                            chunk,
+                        )?;
+                        self.write_fenced_engine(
+                            principal,
+                            expected_shard_id,
+                            &write_id,
+                            chunk.to_vec(),
+                            None,
+                            false,
+                            min_fence_epoch,
+                            Some(Arc::clone(&reclaim_guard)),
+                        )
+                        .await?;
+                    }
                 }
                 reclaimed = reclaimed.saturating_add(deletes.len());
 
@@ -714,6 +739,17 @@ impl Api {
             .await
         {
             Ok(committed) => {
+                let old_binding = Api::freshness_binding_for_record(topology.source_record);
+                let new_binding = Api::freshness_binding_for_record(&committed);
+                let incarnation = Api::freshness_incarnation_for_record(&committed);
+                let _ = crate::checkpoint::snapshot_freshness::transition_freshness_authority_for_topology(
+                    self.engine.blob_store(),
+                    &old_binding,
+                    &new_binding,
+                    &incarnation,
+                    self.now_ms(),
+                )
+                .await;
                 self.refresh_index_after_rebalance(
                     principal.tenant(),
                     bucket,
@@ -746,6 +782,17 @@ impl Api {
                             index,
                             Arc::new(current.clone()),
                         );
+                        let old_binding = Api::freshness_binding_for_record(topology.source_record);
+                        let new_binding = Api::freshness_binding_for_record(&current);
+                        let incarnation = Api::freshness_incarnation_for_record(&current);
+                        let _ = crate::checkpoint::snapshot_freshness::transition_freshness_authority_for_topology(
+                            self.engine.blob_store(),
+                            &old_binding,
+                            &new_binding,
+                            &incarnation,
+                            self.now_ms(),
+                        )
+                        .await;
                         StagedOutcome::Committed(Box::new(current))
                     }
                     Ok(current)

@@ -770,7 +770,7 @@ async fn compact_checkpoint_reranks_reused_legacy_json_pages() {
         indexed_through: 2200,
         object: base,
     };
-    let base_view = checkpoint::protected_view::RootCheckpointFactory
+    let base_view = checkpoint::protected_view::RootCheckpointFactory::default()
         .open_view(&port, &index, &schema, &manifest)
         .await
         .unwrap();

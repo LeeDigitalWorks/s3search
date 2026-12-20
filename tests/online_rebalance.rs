@@ -8059,3 +8059,183 @@ async fn m12_03_rebalance_retry_after_abort_does_not_deduplicate_repair_write() 
         .unwrap();
     assert_eq!(fetched, vec![val_a]);
 }
+
+#[tokio::test]
+async fn online_rebalance_transitions_freshness_head_without_manual_republish() {
+    use s3search::checkpoint::snapshot_freshness::{
+        FreshnessBinding, load_freshness_bitmap, load_freshness_head,
+        reset_freshness_authority_for_new_incarnation,
+    };
+
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let metadata = Arc::new(ObjectMetadata::new(store.clone(), "h3-rebal", None).unwrap());
+    let blobs = Arc::new(ObjectStoreBlob::new(store.clone()).with_conditional_blobs());
+    let catalog =
+        Arc::new(ObjectCatalog::new(store.clone(), "h3-rebal", None, metadata.clone()).unwrap());
+    let engine = Arc::new(Engine::new(metadata, blobs.clone()));
+    let api = Arc::new(
+        Api::new(
+            engine,
+            catalog.clone(),
+            ApiConfig {
+                region: "us-west-2".into(),
+                account_id: "123456789012".into(),
+                writer_owner: "h3_rebal_writer".into(),
+            },
+        )
+        .unwrap()
+        .with_freshness_authority_enabled(true),
+    );
+    let native = Arc::new(NativeApi::new(api.clone()));
+    let principal = Principal::local("tenant-h3-rebal".into()).unwrap();
+    catalog
+        .create_bucket(principal.tenant(), "bkt")
+        .await
+        .unwrap();
+    let ns = NamespaceRef {
+        namespace: "bkt".into(),
+        index: "idx".into(),
+    };
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 8,
+        metric: Metric::Cosine,
+    };
+    let v1 = native
+        .create_namespace_with_virtual_partitions(
+            &principal,
+            &ns,
+            &schema,
+            Vec::new(),
+            4,
+            32,
+            ShardRouting::KeyHash,
+        )
+        .await
+        .unwrap();
+    native
+        .upsert(
+            &principal,
+            NativeUpsertRequest {
+                namespace: ns.clone(),
+                documents: vec![
+                    test_doc("h3-seed-1", 1, "seed1"),
+                    test_doc("h3-seed-2", 2, "seed2"),
+                ],
+                idempotency_key: Some("h3-seed".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let pub1 = native
+        .publish_freshness_authority(&principal, &ns)
+        .await
+        .unwrap();
+    assert_eq!(pub1.shard_count, 4);
+
+    let plan = v1
+        .virtual_partition_map
+        .as_ref()
+        .unwrap()
+        .plan_hot_shard_split(0, 5)
+        .unwrap();
+    let report = api
+        .execute_online_rebalance(
+            &principal,
+            &ns.namespace,
+            &ns.index,
+            &plan,
+            RebalanceOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.to_version, 2);
+
+    let v2 = &report.committed_record;
+    let (head_after, _) = load_freshness_head(blobs.as_ref(), &v2.id.tenant, &v2.id.index)
+        .await
+        .unwrap()
+        .expect("freshness head persists across rebalance");
+    assert_eq!(head_after.binding.shard_count, 5);
+    assert_eq!(head_after.binding.partition_map_version, Some(2));
+    let bitmap_after = load_freshness_bitmap(
+        blobs.as_ref(),
+        &head_after.binding,
+        head_after.epoch,
+        &head_after.bitmap_ref,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bitmap_after.active_writer_mask().count_ones(), 5);
+
+    // Immediate normal write without manual republish succeeds.
+    let doc_post = test_doc("h3-post-cutover", 3, "post");
+    native
+        .upsert(
+            &principal,
+            NativeUpsertRequest {
+                namespace: ns.clone(),
+                documents: vec![doc_post.clone()],
+                idempotency_key: Some("h3-post".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Simulate interrupted transition: head stuck at v1 binding while catalog is at v2.
+    let (cur_head, cur_etag) = load_freshness_head(blobs.as_ref(), &v2.id.tenant, &v2.id.index)
+        .await
+        .unwrap()
+        .unwrap();
+    let v1_binding = FreshnessBinding::from_partition_map(
+        &v1.id.tenant,
+        &v1.id.index,
+        v1.virtual_partition_map.as_ref().unwrap(),
+    );
+    let inc = format!("{}:{}", v2.id.index, v2.created_at_ms);
+    reset_freshness_authority_for_new_incarnation(
+        blobs.as_ref(),
+        cur_head.epoch,
+        cur_etag.as_deref().unwrap(),
+        &v1_binding,
+        &inc,
+        2_000,
+    )
+    .await
+    .unwrap();
+
+    // Next normal write recovers automatically via last_committed_rebalance receipt.
+    let doc_recov = test_doc("h3-recovered", 4, "recov");
+    native
+        .upsert(
+            &principal,
+            NativeUpsertRequest {
+                namespace: ns.clone(),
+                documents: vec![doc_recov.clone()],
+                idempotency_key: Some("h3-recov".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let (recovered_head, _) = load_freshness_head(blobs.as_ref(), &v2.id.tenant, &v2.id.index)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered_head.binding.shard_count, 5);
+    assert_eq!(recovered_head.binding.partition_map_version, Some(2));
+
+    let fetched = native
+        .get(
+            &principal,
+            NativeGetRequest {
+                namespace: ns,
+                keys: vec!["h3-post-cutover".into(), "h3-recovered".into()],
+                include_vector: true,
+                include_metadata: true,
+                include_text: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(fetched, vec![doc_post, doc_recov]);
+}

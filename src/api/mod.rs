@@ -1763,6 +1763,16 @@ pub struct Api {
     freshness_absent_until: Arc<
         parking_lot::Mutex<LruCache<crate::checkpoint::GroupDirectoryCacheKey, std::time::Instant>>,
     >,
+    // Tracks logical indexes already verified to have no clean `FreshnessHead` (or marked
+    // all-active) when `freshness_authority_enabled == false`, keeping steady-state overhead zero.
+    // Leaf lock: never acquire other cache/engine locks while holding `disabled_freshness_checked`.
+    disabled_freshness_checked:
+        Arc<parking_lot::Mutex<LruCache<crate::checkpoint::GroupDirectoryCacheKey, ()>>>,
+    // Per-index async RwLock synchronizing writers (read lock) with `publish_freshness_authority`
+    // (write lock). Weak refs pruned lazily like `rebalance_fences`.
+    // Lock ordering: acquire `rebalance_fences` before `freshness_write_fences` when holding both.
+    freshness_write_fences:
+        std::sync::Mutex<HashMap<IndexCacheKey, std::sync::Weak<tokio::sync::RwLock<()>>>>,
     freshness_authority_enabled: bool,
     warm_hint_tracker: WarmHintLifecycle,
     warm_hint_sem: Arc<Semaphore>,
@@ -2643,6 +2653,17 @@ impl Api {
             }
         }
         {
+            let mut checked = self.disabled_freshness_checked.lock();
+            let doomed: Vec<_> = checked
+                .iter()
+                .filter(|(k, _)| k.tenant == tenant)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in doomed {
+                checked.pop(&key);
+            }
+        }
+        {
             let mut last = self.warm_snapshot_refresh_last_ms.lock();
             let doomed: Vec<_> = last
                 .iter()
@@ -2758,6 +2779,11 @@ impl Api {
                 NonZeroUsize::new(GROUP_DIRECTORY_REFRESH_CACHE_CAP)
                     .expect("non-zero freshness absent cache cap"),
             ))),
+            disabled_freshness_checked: Arc::new(parking_lot::Mutex::new(LruCache::new(
+                NonZeroUsize::new(GROUP_DIRECTORY_REFRESH_CACHE_CAP)
+                    .expect("non-zero disabled freshness checked cache cap"),
+            ))),
+            freshness_write_fences: std::sync::Mutex::new(HashMap::new()),
             freshness_authority_enabled: false,
             warm_hint_tracker: WarmHintLifecycle::default(),
             warm_hint_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_WARM_HINTS)),
@@ -2877,6 +2903,7 @@ impl Api {
         self.index_freshness_cache
             .invalidate_index(tenant, logical_index);
         self.freshness_absent_until.lock().pop(&key);
+        self.disabled_freshness_checked.lock().pop(&key);
         self.warm_snapshot_refresh_last_ms.lock().pop(&key);
         self.group_directory_refresh_last_ms.lock().pop(&key);
     }
@@ -2916,13 +2943,15 @@ impl Api {
         let max_age = Duration::from_millis(max_staleness_ms);
         let now = std::time::Instant::now();
 
-        // Fast path: reuse resident verified view if binding, content_epoch,
-        // eviction_epoch, publish_seq, and overall TTL all still hold.
-        if let Some(view) = self
+        // Fast path: clone the resident view and drop the view lock BEFORE acquiring
+        // `group_directory_cache` / `group_directory_publish_order` (preserves lock order),
+        // then recheck `content_epoch` before returning.
+        let resident_view = self
             .verified_group_directory_views
             .read()
             .peek(&key)
-            .cloned()
+            .cloned();
+        if let Some(view) = resident_view
             && view.content_epoch == content_epoch
             && view.binding == expected_binding
             && view
@@ -2940,7 +2969,10 @@ impl Api {
                     .published_seq_of(&key);
                 (gd.current_epoch(&key), seq)
             };
-            if view.eviction_epoch == cur_epoch && cur_seq == Some(view.publish_seq) {
+            if view.eviction_epoch == cur_epoch
+                && cur_seq == Some(view.publish_seq)
+                && self.engine.eventual_snapshot_content_epoch() == view.content_epoch
+            {
                 return Some(view);
             }
         }
@@ -3038,6 +3070,7 @@ impl Api {
     pub(in crate::api) fn clear_freshness_absent(&self, tenant: &str, logical_index: &str) {
         let key = crate::checkpoint::GroupDirectoryCacheKey::new(tenant, logical_index);
         self.freshness_absent_until.lock().pop(&key);
+        self.disabled_freshness_checked.lock().pop(&key);
     }
 
     pub(in crate::api) fn peek_fresh_index_freshness_proof(
@@ -3061,6 +3094,48 @@ impl Api {
             return None;
         }
         Some(proof)
+    }
+
+    pub(in crate::api) fn is_disabled_freshness_checked(
+        &self,
+        tenant: &str,
+        logical_index: &str,
+    ) -> bool {
+        let key = crate::checkpoint::GroupDirectoryCacheKey::new(tenant, logical_index);
+        self.disabled_freshness_checked.lock().get(&key).is_some()
+    }
+
+    pub(in crate::api) fn mark_disabled_freshness_checked(
+        &self,
+        tenant: &str,
+        logical_index: &str,
+    ) {
+        let key = crate::checkpoint::GroupDirectoryCacheKey::new(tenant, logical_index);
+        self.disabled_freshness_checked.lock().put(key, ());
+    }
+
+    pub(in crate::api) fn freshness_write_fence(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) -> Arc<tokio::sync::RwLock<()>> {
+        let mut guard = self
+            .freshness_write_fences
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let lookup = (tenant, bucket, name);
+        let key_ref: &dyn IndexKeyRef = &lookup;
+        if let Some(existing) = guard.get(key_ref).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        if guard.len() > 128 {
+            guard.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let key = IndexCacheKey(tenant.to_owned(), bucket.to_owned(), name.to_owned());
+        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        guard.insert(key, Arc::downgrade(&lock));
+        lock
     }
 
     pub(in crate::api) async fn refresh_index_freshness_proof(
@@ -3097,23 +3172,26 @@ impl Api {
         let binding = Self::freshness_binding_for_record(record);
         let incarnation = Self::freshness_incarnation_for_record(record);
         let max_age = Duration::from_millis(max_staleness_ms);
-        match self
+        let (result, stats) = self
             .index_freshness_cache
-            .get_or_refresh(self.engine.blob_store(), &binding, &incarnation, max_age)
-            .await
-        {
-            Ok(Some((proof, stats))) => {
+            .get_or_refresh_with_stats(self.engine.blob_store(), &binding, &incarnation, max_age)
+            .await;
+        let total_gets = stats.head_gets.saturating_add(stats.bitmap_gets);
+        if total_gets > 0 {
+            metrics.observe_index_freshness_gets(total_gets);
+        }
+        if stats.singleflight_join {
+            metrics.observe_index_freshness_refresh_singleflight_join();
+        }
+        match result {
+            Ok(Some(proof)) => {
                 self.freshness_absent_until.lock().pop(&absent_key);
-                let total_gets = stats.head_gets.saturating_add(stats.bitmap_gets);
-                if total_gets > 0 {
-                    metrics.observe_index_freshness_gets(total_gets);
-                }
-                if stats.singleflight_join {
-                    metrics.observe_index_freshness_refresh_singleflight_join();
-                } else if stats.reused_bitmap {
-                    metrics.observe_index_freshness_refresh_reused_bitmap();
-                } else if stats.bitmap_gets > 0 {
-                    metrics.observe_index_freshness_refresh_fetched_bitmap();
+                if !stats.singleflight_join {
+                    if stats.reused_bitmap {
+                        metrics.observe_index_freshness_refresh_reused_bitmap();
+                    } else if stats.bitmap_gets > 0 {
+                        metrics.observe_index_freshness_refresh_fetched_bitmap();
+                    }
                 }
                 metrics.observe_index_freshness_refresh_ok();
                 Some(proof)
@@ -3126,7 +3204,6 @@ impl Api {
                         std::time::Instant::now() + FRESHNESS_ABSENT_NEGATIVE_CACHE_TTL,
                     );
                 }
-                metrics.observe_index_freshness_gets(1);
                 metrics.observe_index_freshness_refresh_fallback();
                 None
             }
@@ -3224,12 +3301,6 @@ impl Api {
                 &self.filter_eligibility_cache,
                 Some(proof),
             )?;
-        let verified_count = elig.skipped_count() as u64;
-        if verified_count > 0 {
-            self.engine
-                .metrics()
-                .observe_index_freshness_shards_verified(verified_count);
-        }
         let max_age = Duration::from_millis(max_staleness_ms);
         let now = std::time::Instant::now();
         let needs_refresh = oldest_excluded

@@ -22,7 +22,9 @@ use self::planner::{SHARD_FANOUT_CONCURRENCY, shard_target_indices, should_use_g
 #[allow(unused_imports)]
 pub(super) use self::routing::{global_rerank_limits, sharded_per_shard_rerank};
 pub(super) use self::{
-    mutations::{list_vectors_sharded, write_mutations_sharded},
+    mutations::{
+        ensure_shards_marked_active_before_write, list_vectors_sharded, write_mutations_sharded,
+    },
     probing::new_request_hedge_budget,
     routing::{ShardFilterEligibility, resolve_global_tree_routes_with_eligibility},
     snapshots::{

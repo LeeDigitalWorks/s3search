@@ -222,6 +222,13 @@ async fn send_signed(
 }
 
 async fn setup_api(tenant: &str) -> (Arc<Api>, Arc<SigV4Verifier>) {
+    setup_api_with_freshness(tenant, false).await
+}
+
+async fn setup_api_with_freshness(
+    tenant: &str,
+    freshness_authority_enabled: bool,
+) -> (Arc<Api>, Arc<SigV4Verifier>) {
     let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
     let metadata = Arc::new(
         ObjectMetadata::new(store.clone(), "native-http-test", None)
@@ -243,7 +250,8 @@ async fn setup_api(tenant: &str) -> (Arc<Api>, Arc<SigV4Verifier>) {
                 writer_owner: "native-http-writer".into(),
             },
         )
-        .unwrap(),
+        .unwrap()
+        .with_freshness_authority_enabled(freshness_authority_enabled),
     );
     let verifier = Arc::new(
         SigV4Verifier::new_with_sessions(
@@ -5778,9 +5786,47 @@ async fn native_http_publish_freshness_endpoint_contract() {
     use s3search::auth::BearerAction;
 
     let tenant = "freshness-http-tenant";
-    let (api, base_verifier) = setup_api(tenant).await;
+    // Verify default-disabled server rejects freshness:publish with 400.
+    let (disabled_api, disabled_base_verifier) = setup_api_with_freshness(tenant, false).await;
     let admin_tok = "s3s_live_freshadm_secret_admin_0001";
     let query_tok = "s3s_live_freshqry_secret_query_0002";
+    let disabled_verifier = Arc::new(
+        Arc::try_unwrap(disabled_base_verifier)
+            .ok()
+            .unwrap()
+            .with_bearer_credentials(vec![BearerCredential::new(
+                "freshadm".into(),
+                admin_tok.into(),
+                tenant.into(),
+            )])
+            .unwrap(),
+    );
+    let disabled_server = NativeApiServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        true,
+        disabled_api,
+        disabled_verifier,
+    )
+    .await
+    .unwrap();
+    let disabled_addr = disabled_server.local_addr();
+    let client = reqwest::Client::new();
+    let (status, err, _) = send_bearer(
+        &client,
+        disabled_addr,
+        admin_tok,
+        "POST",
+        "/v1/namespaces/freshness-ns/freshness:publish",
+        None,
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "disabled freshness:publish must return 400: {err:?}"
+    );
+    disabled_server.shutdown().await.unwrap();
+
+    let (api, base_verifier) = setup_api_with_freshness(tenant, true).await;
 
     let mut query_cred = BearerCredential::new("freshqry".into(), query_tok.into(), tenant.into());
     query_cred.actions = Some(vec![BearerAction::Query]);
@@ -5799,7 +5845,6 @@ async fn native_http_publish_freshness_endpoint_contract() {
         .await
         .unwrap();
     let addr = server.local_addr();
-    let client = reqwest::Client::new();
 
     let create_body = serde_json::to_vec(&json!({
         "vector": { "dimension": 2, "metric": "cosine" },

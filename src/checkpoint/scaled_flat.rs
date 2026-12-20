@@ -1053,7 +1053,7 @@ mod tests {
         engine.compact_if_needed(&principal, &id).await.unwrap();
 
         let query_store = crate::storage::query::RootQueryStore::new(store.as_ref());
-        let view = crate::checkpoint::protected_view::RootCheckpointFactory
+        let view = crate::checkpoint::protected_view::RootCheckpointFactory::default()
             .open_view(&query_store, &id, &schema, &manifest)
             .await
             .unwrap();

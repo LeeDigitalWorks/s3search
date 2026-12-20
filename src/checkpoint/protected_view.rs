@@ -36,8 +36,34 @@ use std::{
 };
 
 /// Root composition hook for the protected snapshot executor.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RootCheckpointFactory;
+#[derive(Clone, Default)]
+pub struct RootCheckpointFactory {
+    metrics: Option<Arc<crate::metrics::Metrics>>,
+}
+
+impl std::fmt::Debug for RootCheckpointFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RootCheckpointFactory")
+            .field("has_metrics", &self.metrics.is_some())
+            .finish()
+    }
+}
+
+impl RootCheckpointFactory {
+    pub(crate) fn with_metrics(metrics: Arc<crate::metrics::Metrics>) -> Self {
+        Self {
+            metrics: Some(metrics),
+        }
+    }
+
+    fn wrap_view(&self, checkpoint: Checkpoint) -> RootCheckpointView {
+        let view = RootCheckpointView::new(checkpoint);
+        match self.metrics.as_ref() {
+            Some(metrics) => view.with_metrics(Arc::clone(metrics)),
+            None => view,
+        }
+    }
+}
 
 struct CompactRecordPageEntry {
     sha256: [u8; 32],
@@ -527,7 +553,6 @@ impl RootCheckpointView {
         Self::from_parts(checkpoint, None, None, None)
     }
 
-    #[allow(dead_code)] // Stage B will wire Arc<Metrics> through RootCheckpointFactory.
     fn with_metrics(mut self, metrics: Arc<crate::metrics::Metrics>) -> Self {
         self.metrics = Some(metrics);
         self
@@ -806,7 +831,7 @@ impl ProtectedCheckpointFactory for RootCheckpointFactory {
             .load_scaled_centers(&store)
             .await
             .map_err(QueryError::backend)?;
-        Ok(Arc::new(RootCheckpointView::new(checkpoint)))
+        Ok(Arc::new(self.wrap_view(checkpoint)))
     }
 
     async fn open_canonical_view(
@@ -825,7 +850,7 @@ impl ProtectedCheckpointFactory for RootCheckpointFactory {
         )
         .await
         .map_err(QueryError::backend)?;
-        Ok(Arc::new(RootCheckpointView::new(checkpoint)))
+        Ok(Arc::new(self.wrap_view(checkpoint)))
     }
 
     async fn open_record_view(
@@ -837,7 +862,7 @@ impl ProtectedCheckpointFactory for RootCheckpointFactory {
     ) -> QueryResult<Arc<dyn ProtectedCheckpointView>> {
         let checkpoint =
             read_record_only_manifest(&QueryStore::new(store), id, schema, manifest).await?;
-        Ok(Arc::new(RootCheckpointView::new(checkpoint)))
+        Ok(Arc::new(self.wrap_view(checkpoint)))
     }
 }
 
@@ -2250,7 +2275,7 @@ mod tests {
         .unwrap()
         .unwrap();
         let manifest = test_manifest(object);
-        let factory = RootCheckpointFactory;
+        let factory = RootCheckpointFactory::default();
         let view = factory
             .open_view(&store, &id, &schema, &manifest)
             .await
@@ -2934,7 +2959,7 @@ mod tests {
             indexed_through: 3,
             object,
         };
-        let view = RootCheckpointFactory
+        let view = RootCheckpointFactory::default()
             .open_record_view(&store, &id, &schema, &manifest)
             .await
             .unwrap();
@@ -3049,12 +3074,12 @@ mod tests {
             object: manifest_ref,
         };
         assert!(
-            RootCheckpointFactory
+            RootCheckpointFactory::default()
                 .open_canonical_view(&store, &id, &schema, &manifest)
                 .await
                 .is_err()
         );
-        let record_view = RootCheckpointFactory
+        let record_view = RootCheckpointFactory::default()
             .open_record_view(&store, &id, &schema, &manifest)
             .await
             .unwrap();
@@ -3900,7 +3925,7 @@ mod tests {
         assert!(raw_ckpt.centroid_directory.is_some());
 
         let qstore = crate::storage::query::RootQueryStore::new(store.as_ref());
-        let canonical = RootCheckpointFactory
+        let canonical = RootCheckpointFactory::default()
             .open_canonical_view(&qstore, &id, &schema, &manifest_ref)
             .await
             .unwrap();
@@ -4552,7 +4577,7 @@ mod tests {
             dimension: dim,
             metric: Metric::Cosine,
         };
-        let docs = vec![VersionedDocument {
+        let docs = [VersionedDocument {
             sequence: 1,
             document: Document {
                 key: "cpu-doc-0".into(),

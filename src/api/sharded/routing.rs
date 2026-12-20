@@ -301,6 +301,9 @@ impl ShardFilterEligibility {
         let max_age = std::time::Duration::from_millis(max_staleness_ms);
         let now = std::time::Instant::now();
         if let Some(hit) = cache.lookup(&key, max_age, now) {
+            if engine.eventual_snapshot_content_epoch() != view.content_epoch {
+                return None;
+            }
             return Some(hit);
         }
 

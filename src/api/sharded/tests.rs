@@ -11239,6 +11239,7 @@ impl object_store::ObjectStore for GdGetCountStore {
 
 struct AutoGdFixture {
     metadata: Arc<crate::metadata::memory::MemoryMetadata>,
+    catalog: Arc<crate::catalog::MemoryCatalog>,
     counter: Arc<GdGetCountStore>,
     writer_engine: Arc<Engine>,
     engine: Arc<Engine>,
@@ -11388,7 +11389,7 @@ async fn setup_auto_gd_fixture(tenant: &str, shard_count: usize) -> AutoGdFixtur
     let api = Arc::new(
         Api::new(
             engine.clone(),
-            catalog,
+            catalog.clone(),
             ApiConfig {
                 region: "us-east-1".into(),
                 account_id: "000000000000".into(),
@@ -11400,6 +11401,7 @@ async fn setup_auto_gd_fixture(tenant: &str, shard_count: usize) -> AutoGdFixtur
     );
     AutoGdFixture {
         metadata,
+        catalog,
         counter,
         writer_engine,
         engine,
@@ -11925,6 +11927,36 @@ impl crate::metadata::Metadata for FreshnessCountingMetadata {
         self.inner.claim_writer(id, owner).await
     }
 
+    async fn ensure_api_writer(
+        &self,
+        id: &IndexId,
+        owner: &str,
+    ) -> Result<crate::model::WriterToken> {
+        self.inner.ensure_api_writer(id, owner).await
+    }
+
+    async fn assigned_api_writer(
+        &self,
+        id: &IndexId,
+        expected: &crate::model::WriterToken,
+        successor: &str,
+    ) -> Result<crate::model::WriterToken> {
+        self.inner
+            .assigned_api_writer(id, expected, successor)
+            .await
+    }
+
+    async fn claim_writer_for_fence_epochs(
+        &self,
+        id: &IndexId,
+        owner: &str,
+        required: s3v_commit::WriterFenceEpochs,
+    ) -> Result<crate::model::WriterToken> {
+        self.inner
+            .claim_writer_for_fence_epochs(id, owner, required)
+            .await
+    }
+
     async fn lookup_request(
         &self,
         id: &IndexId,
@@ -12103,7 +12135,7 @@ async fn freshness_authority_end_to_end_post_ttl_and_write_fencing() {
             ApiConfig {
                 region: "us-east-1".into(),
                 account_id: "000000000000".into(),
-                writer_owner: "fresh-api".into(),
+                writer_owner: "w-fresh".into(),
             },
         )
         .unwrap()
@@ -12399,5 +12431,383 @@ async fn freshness_authority_end_to_end_post_ttl_and_write_fencing() {
     assert!(
         matches!(conflict, Error::GenerationConflict),
         "expected GenerationConflict, got {conflict:?}"
+    );
+}
+
+#[tokio::test]
+async fn freshness_publish_waits_for_paused_writer_and_preserves_dirty_bit() {
+    use crate::api::ApiConfig;
+    use crate::api::native::{
+        NamespaceRef, NativeApi, NativeQueryMode, NativeQueryOptions, NativeQueryRequest,
+    };
+    use crate::checkpoint::snapshot_freshness::{
+        cas_mark_shards_active, load_freshness_bitmap, load_freshness_head,
+    };
+    use crate::model::Document;
+    use crate::query::Filter;
+
+    for scenario in ["clean_shard", "already_active_shard", "absent_head"] {
+        let tenant = format!("fresh-c1-{scenario}");
+        let fx = setup_auto_gd_fixture(&tenant, 32).await;
+        let blobs = fx.engine.blob_store();
+        let binding = Api::freshness_binding_for_record(&fx.record);
+        let incarnation = Api::freshness_incarnation_for_record(&fx.record);
+        let ns_ref = NamespaceRef {
+            namespace: "bucket".into(),
+            index: "auto-gd".into(),
+        };
+        let enabled_api = Arc::new(
+            Api::new(
+                fx.writer_engine.clone(),
+                fx.catalog.clone(),
+                ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "w-auto-gd".into(),
+                },
+            )
+            .unwrap()
+            .with_group_directory_enabled(true)
+            .with_freshness_authority_enabled(true),
+        );
+        let native_pub = NativeApi::new(enabled_api.clone());
+
+        if scenario != "absent_head" {
+            let pub0 = native_pub
+                .publish_freshness_authority(&fx.principal, &ns_ref)
+                .await
+                .unwrap();
+            assert_eq!(
+                pub0.active_shards, 0,
+                "{scenario}: initial head must be clean"
+            );
+        }
+        if scenario == "already_active_shard" {
+            cas_mark_shards_active(blobs, &binding, &incarnation, &[7], 1_500)
+                .await
+                .unwrap();
+        }
+
+        // Find a key hashing to shard 7.
+        let key7 = (0..2000)
+            .map(|i| format!("c1-{scenario}-{i}"))
+            .find(|k| s3v_format::shard_for_key(k, 32) == 7)
+            .expect("key hashing to shard 7");
+        let mut meta = BTreeMap::new();
+        meta.insert("tag".into(), serde_json::json!("gamma_c1"));
+        let doc = Document {
+            key: key7.clone(),
+            vector: vec![0.5, 0.5, 0.0, 0.0],
+            metadata: meta,
+            text: None,
+        };
+
+        let pause = super::mutations::FreshnessPostMarkPause::new();
+        let pause_writer = pause.clone();
+        let writer_api = enabled_api.clone();
+        let principal_w = fx.principal.clone();
+        let record_w = fx.record.clone();
+        let writer_task = tokio::spawn(super::mutations::FRESHNESS_POST_MARK_HOOK.scope(
+            pause_writer,
+            async move {
+                super::write_mutations_sharded(
+                    &writer_api,
+                    &principal_w,
+                    &record_w,
+                    "c1-mut-7",
+                    vec![Mutation::Upsert { document: doc }],
+                    false,
+                    true,
+                )
+                .await
+            },
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), pause.entered.notified())
+            .await
+            .expect("writer paused after freshness mark");
+
+        // Publisher must wait on freshness_write_fence until writer finishes committing.
+        let pub_api = enabled_api.clone();
+        let principal_p = fx.principal.clone();
+        let ns_p = ns_ref.clone();
+        let pub_task = tokio::spawn(async move {
+            NativeApi::new(pub_api)
+                .publish_freshness_authority(&principal_p, &ns_p)
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !pub_task.is_finished(),
+            "{scenario}: publisher must block on writer holding freshness_write_fence"
+        );
+
+        pause.release();
+        writer_task.await.unwrap().unwrap();
+        let pub_res = pub_task.await.unwrap().unwrap();
+        assert!(
+            pub_res.active_shards >= 1,
+            "{scenario}: publisher must observe uncompacted WAL on shard 7"
+        );
+
+        let (head, _) = load_freshness_head(blobs, &binding.tenant, &binding.logical_index)
+            .await
+            .unwrap()
+            .expect("head exists");
+        let bitmap = load_freshness_bitmap(blobs, &binding, head.epoch, &head.bitmap_ref)
+            .await
+            .unwrap();
+        assert!(
+            bitmap.active_writer_mask().contains(7),
+            "{scenario}: shard 7 must remain active after publication"
+        );
+
+        // Expire resident snapshots and confirm eventual filtered query sees the new doc.
+        fx.engine
+            .backdate_eventual_snapshot_timestamps(Duration::from_secs(10));
+        let reader_api = Arc::new(
+            Api::new(
+                fx.engine.clone(),
+                fx.catalog.clone(),
+                ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "r-c1".into(),
+                },
+            )
+            .unwrap()
+            .with_group_directory_enabled(true)
+            .with_freshness_authority_enabled(true),
+        );
+        let resp = NativeApi::new(reader_api)
+            .query_with_options(
+                &fx.principal,
+                NativeQueryRequest {
+                    namespace: ns_ref,
+                    mode: NativeQueryMode::Vector,
+                    vector: Some(vec![0.5, 0.5, 0.0, 0.0]),
+                    text_query: None,
+                    top_k: 4,
+                    filter: Some(Filter::Eq {
+                        field: "tag".into(),
+                        value: serde_json::json!("gamma_c1"),
+                    }),
+                    fusion: crate::text::FusionStrategy::default(),
+                    include_vector: false,
+                    include_metadata: true,
+                    include_text: false,
+                },
+                NativeQueryOptions {
+                    consistency: ReadConsistency::Eventual {
+                        max_staleness_ms: 500,
+                    },
+                    ..NativeQueryOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            resp.hits.iter().any(|h| h.key == key7),
+            "{scenario}: eventual query must observe mutated doc on shard 7"
+        );
+    }
+}
+
+#[tokio::test]
+async fn verified_group_directory_fast_path_no_deadlock_and_epoch_fenced() {
+    use crate::query::Filter;
+
+    let fx = setup_auto_gd_fixture("gd-h1-m1-tenant", 32).await;
+    for shard_id in &fx.shards {
+        assert!(fx.engine.prewarm_index_from_storage(shard_id).await);
+    }
+    let members = fx
+        .engine
+        .collect_resident_group_directory_members(&fx.shards, 30_000);
+    let binding = Api::group_directory_binding_for_record(&fx.record);
+    fx.api
+        .refresh_group_directory_from_member_summaries(binding.clone(), 16, &members, 1_000)
+        .unwrap();
+
+    // Populate verified view + eligibility cache.
+    let view = fx
+        .api
+        .get_or_build_verified_group_directory_view(&fx.record, 30_000)
+        .expect("verified view");
+    let filter_beta = Filter::Eq {
+        field: "tag".into(),
+        value: serde_json::json!("beta"),
+    };
+    let (elig, _) = ShardFilterEligibility::from_verified_view_and_cache_with_freshness_proof(
+        &fx.engine,
+        &fx.shards,
+        30_000,
+        &filter_beta,
+        &view,
+        &fx.api.filter_eligibility_cache,
+        None,
+    )
+    .expect("eligibility miss populates cache");
+    assert_eq!(elig.eligible_count(), 16);
+
+    // Concurrent loader + fast-path query loop must complete within deadline (no lock inversion).
+    let api_q = fx.api.clone();
+    let rec_q = fx.record.clone();
+    let query_task = tokio::spawn(async move {
+        for _ in 0..200 {
+            let _ = api_q.get_or_build_verified_group_directory_view(&rec_q, 30_000);
+            tokio::task::yield_now().await;
+        }
+    });
+    let api_l = fx.api.clone();
+    let members_l = members.clone();
+    let binding_l = binding.clone();
+    let loader_task = tokio::spawn(async move {
+        for step in 0..200u64 {
+            let _ = api_l.refresh_group_directory_from_member_summaries(
+                binding_l.clone(),
+                16,
+                &members_l,
+                2_000 + step,
+            );
+            tokio::task::yield_now().await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        query_task.await.unwrap();
+        loader_task.await.unwrap();
+    })
+    .await
+    .expect("verified view fast path and loader must not deadlock");
+
+    // Mutate snapshot cache epoch between view capture and eligibility cache hit -> must fail closed.
+    let stale_view = fx
+        .api
+        .get_or_build_verified_group_directory_view(&fx.record, 30_000)
+        .expect("fresh verified view");
+    let _ = ShardFilterEligibility::from_verified_view_and_cache_with_freshness_proof(
+        &fx.engine,
+        &fx.shards,
+        30_000,
+        &filter_beta,
+        &stale_view,
+        &fx.api.filter_eligibility_cache,
+        None,
+    )
+    .expect("cache populated");
+    fx.engine
+        .backdate_eventual_snapshot_timestamps(Duration::from_secs(1));
+    use crate::metadata::Metadata;
+    let snap0 = fx.metadata.snapshot(&fx.shards[0]).await.unwrap();
+    let mut bumped = snap0.clone();
+    bumped.cursor = bumped.cursor.saturating_add(1);
+    fx.engine
+        .seed_cached_eventual_snapshot_for_test(&fx.shards[0], bumped);
+    assert!(
+        ShardFilterEligibility::from_verified_view_and_cache_with_freshness_proof(
+            &fx.engine,
+            &fx.shards,
+            30_000,
+            &filter_beta,
+            &stale_view,
+            &fx.api.filter_eligibility_cache,
+            None,
+        )
+        .is_none(),
+        "eligibility cache hit must fail closed after content_epoch change"
+    );
+}
+
+#[tokio::test]
+async fn disabled_freshness_authority_blocks_publish_and_marks_all_active_on_first_write() {
+    use crate::api::ApiConfig;
+    use crate::api::native::{NamespaceRef, NativeApi};
+    use crate::checkpoint::snapshot_freshness::{load_freshness_bitmap, load_freshness_head};
+    use crate::model::Document;
+
+    let fx = setup_auto_gd_fixture("fresh-h2-tenant", 32).await;
+    let ns_ref = NamespaceRef {
+        namespace: "bucket".into(),
+        index: "auto-gd".into(),
+    };
+    let enabled_api = Arc::new(
+        Api::new(
+            fx.writer_engine.clone(),
+            fx.catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "w-auto-gd".into(),
+            },
+        )
+        .unwrap()
+        .with_freshness_authority_enabled(true),
+    );
+    let pub0 = NativeApi::new(enabled_api)
+        .publish_freshness_authority(&fx.principal, &ns_ref)
+        .await
+        .unwrap();
+    assert_eq!(pub0.active_shards, 0);
+
+    let disabled_api = Arc::new(
+        Api::new(
+            fx.writer_engine.clone(),
+            fx.catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "w-auto-gd".into(),
+            },
+        )
+        .unwrap()
+        .with_freshness_authority_enabled(false),
+    );
+    let disabled_err = NativeApi::new(disabled_api.clone())
+        .publish_freshness_authority(&fx.principal, &ns_ref)
+        .await
+        .unwrap_err();
+    assert!(matches!(disabled_err, Error::Invalid(_)));
+
+    // First write on a disabled writer must mark ALL shards active in the existing head.
+    super::write_mutations_sharded(
+        &disabled_api,
+        &fx.principal,
+        &fx.record,
+        "disabled-mut-1",
+        vec![Mutation::Upsert {
+            document: Document {
+                key: "disabled-doc-1".into(),
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        }],
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let binding = Api::freshness_binding_for_record(&fx.record);
+    let (head, _) = load_freshness_head(
+        fx.engine.blob_store(),
+        &binding.tenant,
+        &binding.logical_index,
+    )
+    .await
+    .unwrap()
+    .expect("head exists");
+    let bitmap = load_freshness_bitmap(
+        fx.engine.blob_store(),
+        &binding,
+        head.epoch,
+        &head.bitmap_ref,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bitmap.active_writer_mask().count_ones(),
+        32,
+        "disabled writer must mark all shards active before writing under an existing head"
     );
 }

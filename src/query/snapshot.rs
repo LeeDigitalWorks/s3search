@@ -348,7 +348,11 @@ impl SnapshotCache {
     ) -> Self {
         let mut inner = snapshot::SnapshotCache::new_with_replay_cache(
             budget,
-            Arc::new(crate::checkpoint::protected_view::RootCheckpointFactory),
+            Arc::new(
+                crate::checkpoint::protected_view::RootCheckpointFactory::with_metrics(Arc::clone(
+                    &metrics,
+                )),
+            ),
             Arc::new(super::metrics::QueryMetrics(metrics)),
             reuse_replay,
         );
@@ -412,7 +416,11 @@ impl SnapshotCache {
     ) -> Self {
         let mut inner = snapshot::SnapshotCache::new_uncached_with_verified_wal_reuse(
             bytes,
-            Arc::new(crate::checkpoint::protected_view::RootCheckpointFactory),
+            Arc::new(
+                crate::checkpoint::protected_view::RootCheckpointFactory::with_metrics(Arc::clone(
+                    &metrics,
+                )),
+            ),
             Arc::new(super::metrics::QueryMetrics(metrics)),
         );
         inner.set_backend_capacity_classifier(is_root_capacity_error);
@@ -730,7 +738,7 @@ pub async fn materialize_original_snapshot(
 ) -> Result<(SnapshotRecords, Option<TextArchive>)> {
     let (records, archive) = snapshot::materialize_original_snapshot(
         &RootQueryStore::new(blobs),
-        &crate::checkpoint::protected_view::RootCheckpointFactory,
+        &crate::checkpoint::protected_view::RootCheckpointFactory::default(),
         id,
         snapshot,
         cpu,
@@ -751,7 +759,7 @@ pub(crate) async fn materialize_checkpoint_input(
 ) -> Result<SnapshotRecords> {
     snapshot::materialize_checkpoint_input(
         &RootQueryStore::new(blobs),
-        &crate::checkpoint::protected_view::RootCheckpointFactory,
+        &crate::checkpoint::protected_view::RootCheckpointFactory::default(),
         id,
         snapshot,
         cpu,
@@ -789,7 +797,7 @@ pub(crate) async fn materialize_vector_snapshot_observed(
 ) -> Result<(u64, snapshot::TrackedArc<Records>)> {
     snapshot::materialize_vector_snapshot(
         &RootQueryStore::new(blobs).with_route_work(work),
-        &crate::checkpoint::protected_view::RootCheckpointFactory,
+        &crate::checkpoint::protected_view::RootCheckpointFactory::default(),
         id,
         snapshot,
         cpu,
@@ -814,7 +822,7 @@ pub(crate) async fn materialize_vector_keys(
 ) -> Result<SnapshotRecords> {
     snapshot::materialize_vector_keys(
         &RootQueryStore::new(blobs),
-        &crate::checkpoint::protected_view::RootCheckpointFactory,
+        &crate::checkpoint::protected_view::RootCheckpointFactory::default(),
         id,
         snapshot,
         cpu,
@@ -851,7 +859,7 @@ pub(crate) async fn materialize_vector_page(
 ) -> Result<MaterializedVectorPage> {
     snapshot::materialize_vector_page(
         &RootQueryStore::new(blobs),
-        &crate::checkpoint::protected_view::RootCheckpointFactory,
+        &crate::checkpoint::protected_view::RootCheckpointFactory::default(),
         id,
         snapshot,
         cache.map(|cache| &cache.inner),
@@ -897,7 +905,7 @@ pub(crate) async fn search_packed_snapshot_planned(
 ) -> Result<Option<(Vec<crate::query::SearchHit>, Arc<Records>)>> {
     snapshot::search_packed_snapshot_planned(
         &RootQueryStore::new(blobs).with_route_work(work),
-        &crate::checkpoint::protected_view::RootCheckpointFactory,
+        &crate::checkpoint::protected_view::RootCheckpointFactory::default(),
         id,
         snapshot,
         cache.map(|cache| &cache.inner),

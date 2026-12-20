@@ -131,7 +131,7 @@ async fn packed_page_summary_is_conservative_and_auditable() {
         object,
     };
     let query_store = crate::storage::query::RootQueryStore::new(&store);
-    let checkpoint = protected_view::RootCheckpointFactory
+    let checkpoint = protected_view::RootCheckpointFactory::default()
         .open_view(&query_store, &id, &schema, &manifest)
         .await
         .unwrap();
@@ -1464,7 +1464,7 @@ async fn format_16_hierarchical_ivf_int8_local_rerank_roundtrips_and_references_
     assert!(raw.record_directory.is_some());
 
     let query_store = crate::storage::query::RootQueryStore::new(&store);
-    let view = protected_view::RootCheckpointFactory
+    let view = protected_view::RootCheckpointFactory::default()
         .open_view(
             &query_store,
             &id,
@@ -1640,7 +1640,7 @@ async fn format_16_hierarchical_ivf_f32_full_precision_roundtrips_and_cleans_spi
     assert!(!dir.local_rerank);
 
     let query_store = crate::storage::query::RootQueryStore::new(&store);
-    let view = protected_view::RootCheckpointFactory
+    let view = protected_view::RootCheckpointFactory::default()
         .open_view(
             &query_store,
             &id,
@@ -1764,7 +1764,7 @@ async fn format_16_hierarchical_ivf_rabitq_local_rerank_roundtrip_and_protected_
     assert!(dir.local_rerank);
 
     let query_store = crate::storage::query::RootQueryStore::new(&store);
-    let view = protected_view::RootCheckpointFactory
+    let view = protected_view::RootCheckpointFactory::default()
         .open_view(
             &query_store,
             &id,
@@ -1999,7 +1999,7 @@ async fn format_16_l1_delta_append_preserves_l2_overlay_reads_and_compacts_at_th
     );
 
     let query_store = crate::storage::query::RootQueryStore::new(&store);
-    let view = protected_view::RootCheckpointFactory
+    let view = protected_view::RootCheckpointFactory::default()
         .open_view(
             &query_store,
             &id,
@@ -2543,7 +2543,7 @@ async fn hierarchical_ivf_colocated_s3cb_roundtrip_warm_evicted_read_and_validat
     );
 
     let query_store = crate::storage::query::RootQueryStore::new(&store);
-    let view = protected_view::RootCheckpointFactory
+    let view = protected_view::RootCheckpointFactory::default()
         .open_view(
             &query_store,
             &id,
@@ -3075,7 +3075,7 @@ async fn incremental_l1_compaction_reuses_untouched_l0_partitions_preserves_wate
             .is_err()
     );
     let query_store = crate::storage::query::RootQueryStore::new(&store);
-    let view = protected_view::RootCheckpointFactory
+    let view = protected_view::RootCheckpointFactory::default()
         .open_view(
             &query_store,
             &id,
@@ -4549,7 +4549,7 @@ async fn l1_partition_dir_legacy_compat_tamper_rejection_and_budget_priority() {
         object: cp_obj.clone(),
     };
     let query_store = crate::storage::query::RootQueryStore::new(&store);
-    let view = protected_view::RootCheckpointFactory
+    let view = protected_view::RootCheckpointFactory::default()
         .open_view(&query_store, &id, &schema, &manifest_ref)
         .await
         .unwrap();

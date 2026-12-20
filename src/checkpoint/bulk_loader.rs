@@ -2392,7 +2392,7 @@ mod tests {
         );
 
         let query_store = crate::storage::query::RootQueryStore::new(store.as_ref());
-        let view = super::super::protected_view::RootCheckpointFactory
+        let view = super::super::protected_view::RootCheckpointFactory::default()
             .open_view(&query_store, target_id, &schema, &manifest)
             .await
             .unwrap();

@@ -151,6 +151,50 @@ fn stable_chunk_write_id(
     Ok(uuid::Uuid::from_bytes(bytes).to_string())
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(in crate::api) static FRESHNESS_POST_MARK_HOOK: std::sync::Arc<FreshnessPostMarkPause>;
+}
+
+#[cfg(test)]
+pub(in crate::api) struct FreshnessPostMarkPause {
+    pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+    pub released: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl FreshnessPostMarkPause {
+    pub(in crate::api) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            released: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    pub(in crate::api) fn release(&self) {
+        self.released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.release.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+async fn maybe_pause_after_freshness_mark_for_test() {
+    let hook = FRESHNESS_POST_MARK_HOOK.try_with(Clone::clone).ok();
+    if let Some(hook) = hook {
+        hook.entered.notify_waiters();
+        while !hook.released.load(std::sync::atomic::Ordering::SeqCst) {
+            let notified = hook.release.notified();
+            if hook.released.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            notified.await;
+        }
+    }
+}
+
 fn mutation_key(mutation: &Mutation) -> &str {
     match mutation {
         Mutation::Upsert { document } => &document.key,
@@ -378,9 +422,14 @@ pub(in crate::api) async fn write_mutations_sharded(
             break;
         }
 
+        // Lock order: rebalance_fences (read) -> freshness_write_fences (read).
+        let freshness_fence =
+            api.freshness_write_fence(&active.id.tenant, &active.bucket, &active.name);
+        let _freshness_write_guard = freshness_fence.read_owned().await;
+
         if api.freshness_authority_enabled() {
             let incarnation = Api::freshness_incarnation_for_record(active);
-            ensure_shards_marked_active_before_write(
+            if let Err(err) = ensure_shards_marked_active_before_write(
                 api.engine.blob_store(),
                 active,
                 &incarnation,
@@ -388,7 +437,55 @@ pub(in crate::api) async fn write_mutations_sharded(
                 api.now_ms(),
             )
             .await
+            {
+                if matches!(err, Error::Fenced)
+                    && let Some(receipt) = active.last_committed_rebalance.as_ref()
+                    && let Ok(Some((existing, _))) =
+                        crate::checkpoint::snapshot_freshness::load_freshness_head(
+                            api.engine.blob_store(),
+                            &active.id.tenant,
+                            &active.id.index,
+                        )
+                        .await
+                    && existing.index_incarnation == incarnation
+                    && existing.binding.partition_map_version == Some(receipt.from_version)
+                {
+                    let new_binding = Api::freshness_binding_for_record(active);
+                    let _ = crate::checkpoint::snapshot_freshness::transition_freshness_authority_for_topology(
+                        api.engine.blob_store(),
+                        &existing.binding,
+                        &new_binding,
+                        &incarnation,
+                        api.now_ms(),
+                    )
+                    .await
+                    .map_err(WriteError::from_error)?;
+                    ensure_shards_marked_active_before_write(
+                        api.engine.blob_store(),
+                        active,
+                        &incarnation,
+                        &target_shard_ordinals,
+                        api.now_ms(),
+                    )
+                    .await
+                    .map_err(WriteError::from_error)?;
+                } else {
+                    return Err(WriteError::from_error(err));
+                }
+            }
+            #[cfg(test)]
+            maybe_pause_after_freshness_mark_for_test().await;
+        } else if !api.is_disabled_freshness_checked(&active.id.tenant, &active.id.index) {
+            // Disabled-writer safeguard: never write unprotected under an existing clean head.
+            crate::checkpoint::snapshot_freshness::cas_mark_all_shards_active(
+                api.engine.blob_store(),
+                &active.id.tenant,
+                &active.id.index,
+                api.now_ms(),
+            )
+            .await
             .map_err(WriteError::from_error)?;
+            api.mark_disabled_freshness_checked(&active.id.tenant, &active.id.index);
         }
 
         if let Some((receipt_key, payload_digest, map_version)) = receipt_ctx.as_ref() {
