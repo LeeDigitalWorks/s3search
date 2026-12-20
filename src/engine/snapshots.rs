@@ -57,8 +57,25 @@ impl std::ops::DerefMut for CachedSnapshot {
     }
 }
 
+#[inline]
+fn eventual_snapshot_cut_identity(snapshot: &Snapshot) -> (Option<u64>, u64, bool) {
+    match snapshot.manifest.as_ref() {
+        Some(manifest) => {
+            let watermark = manifest.indexed_through;
+            let has_newer_wal = snapshot.cursor > watermark
+                || snapshot
+                    .wal
+                    .iter()
+                    .any(|entry| entry.token.last_sequence > watermark);
+            (Some(manifest.generation), snapshot.cursor, has_newer_wal)
+        }
+        None => (None, snapshot.cursor, true),
+    }
+}
+
 pub(crate) struct EventualSnapshotCache {
     entries: lru::LruCache<IndexId, (std::time::Instant, CachedSnapshot)>,
+    content_epoch: AtomicU64,
 }
 
 impl EventualSnapshotCache {
@@ -72,6 +89,7 @@ impl EventualSnapshotCache {
                 std::num::NonZeroUsize::new(clamped)
                     .expect("eventual snapshot cache cap is clamped to >= 1"),
             ),
+            content_epoch: AtomicU64::new(0),
         }
     }
 
@@ -79,15 +97,45 @@ impl EventualSnapshotCache {
         Self::with_capacity(super::EVENTUAL_SNAPSHOT_CACHE_ENTRIES)
     }
 
+    #[inline]
+    pub(crate) fn content_epoch(&self) -> u64 {
+        self.content_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn bump_content_epoch(&self) {
+        self.content_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    fn push_and_maybe_bump(&mut self, id: IndexId, value: (std::time::Instant, CachedSnapshot)) {
+        let new_cut = eventual_snapshot_cut_identity(&value.1.0);
+        match self.entries.push(id.clone(), value) {
+            Some((evicted_id, (_, old_snap))) => {
+                // Bump on LRU eviction or whenever the cached cut identity changed;
+                // confirming an identical unchanged cut leaves the epoch stable.
+                if evicted_id != id || eventual_snapshot_cut_identity(&old_snap.0) != new_cut {
+                    self.bump_content_epoch();
+                }
+            }
+            None => {
+                self.bump_content_epoch();
+            }
+        }
+    }
+
     pub(crate) fn resize(&mut self, cap: usize) {
         let clamped = cap.clamp(
             super::MIN_EVENTUAL_SNAPSHOT_CACHE_ENTRIES,
             super::MAX_EVENTUAL_SNAPSHOT_CACHE_ENTRIES,
         );
+        let evicted = self.entries.len() > clamped;
         self.entries.resize(
             std::num::NonZeroUsize::new(clamped)
                 .expect("eventual snapshot cache cap is clamped to >= 1"),
         );
+        if evicted {
+            self.bump_content_epoch();
+        }
     }
 
     pub(crate) fn cap(&self) -> usize {
@@ -104,7 +152,7 @@ impl EventualSnapshotCache {
 
     #[cfg(test)]
     pub(crate) fn put(&mut self, id: IndexId, value: (std::time::Instant, CachedSnapshot)) {
-        self.entries.put(id, value);
+        self.push_and_maybe_bump(id, value);
     }
 
     pub(crate) fn put_if_not_older(
@@ -119,16 +167,21 @@ impl EventualSnapshotCache {
         {
             return false;
         }
-        self.entries.put(id, value);
+        self.push_and_maybe_bump(id, value);
         true
     }
 
     pub(crate) fn pop(&mut self, id: &IndexId) -> Option<(std::time::Instant, CachedSnapshot)> {
-        self.entries.pop(id)
+        let removed = self.entries.pop(id);
+        if removed.is_some() {
+            self.bump_content_epoch();
+        }
+        removed
     }
 
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
+        self.bump_content_epoch();
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -138,6 +191,9 @@ impl EventualSnapshotCache {
     pub(crate) fn backdate_timestamps(&mut self, age: Duration) {
         for (_, (ts, _)) in self.entries.iter_mut() {
             *ts = ts.checked_sub(age).unwrap_or(*ts);
+        }
+        if !self.entries.is_empty() {
+            self.bump_content_epoch();
         }
     }
 
@@ -151,6 +207,9 @@ impl EventualSnapshotCache {
         let mut removed = 0;
         for id in victims {
             removed += usize::from(self.entries.pop(&id).is_some());
+        }
+        if removed > 0 {
+            self.bump_content_epoch();
         }
         removed
     }
@@ -534,6 +593,7 @@ impl Engine {
             let mut cache = self.eventual_snapshot_cache.write();
             let mut flights = self.eventual_snapshot_flights.lock();
             let removed = cache.retain_evict_tenant(tenant);
+            cache.bump_content_epoch();
             self.eviction_epochs.bump_tenant(tenant);
             flights.retain(|id, _| id.tenant != tenant);
             removed
@@ -632,6 +692,7 @@ impl Engine {
                 removed += usize::from(cache.pop(id).is_some());
                 flights.remove(id);
             }
+            cache.bump_content_epoch();
             self.eviction_epochs
                 .bump_indexes_preserving(retired, preserved);
             removed
@@ -1785,6 +1846,197 @@ impl Engine {
             &compiled,
             filter,
         )
+    }
+
+    /// Returns the monotonic content epoch advanced on every eventual snapshot
+    /// cut change, LRU eviction, clear, or cache invalidation (NOT on unchanged
+    /// cut confirmation refreshes).
+    pub(crate) fn eventual_snapshot_content_epoch(&self) -> u64 {
+        self.eventual_snapshot_cache.read().content_epoch()
+    }
+
+    /// Checks whether a single shard's cached eventual snapshot proves `filter`
+    /// empty within `max_staleness_ms`, returning its `fetched_at` instant
+    /// without scheduling per-shard background refreshes.
+    pub(crate) fn shard_filter_definitely_empty_cached_eventual_compiled_no_bg(
+        &self,
+        id: &IndexId,
+        max_staleness_ms: u64,
+        compiled: &s3v_format::checkpoint::CompiledPageFilter,
+        filter: &crate::query::Filter,
+    ) -> Option<std::time::Instant> {
+        if !self.ram_cache_enabled {
+            return None;
+        }
+        let max_age = Duration::from_millis(max_staleness_ms);
+        let hit = {
+            let cache = self.eventual_snapshot_cache.read();
+            let now = std::time::Instant::now();
+            cache.peek(id).and_then(|(fetched_at, snapshot)| {
+                (now.saturating_duration_since(*fetched_at) <= max_age)
+                    .then(|| (*fetched_at, Arc::clone(&snapshot.0)))
+            })
+        };
+        if let Some((fetched_at, snapshot)) = hit
+            && self.shard_filter_definitely_empty_on_snapshot_compiled(
+                id,
+                snapshot.as_ref(),
+                compiled,
+                filter,
+            )
+        {
+            return Some(fetched_at);
+        }
+        None
+    }
+
+    /// Verifies per-group member cut freshness for `dir` under one short read
+    /// lock on `eventual_snapshot_cache` without scheduling per-shard background
+    /// refreshes inside the lock.
+    #[cfg(test)]
+    pub(crate) fn verify_group_directory_member_cuts(
+        &self,
+        shards: &[IndexId],
+        dir: &crate::checkpoint::GroupDirectory,
+        max_staleness_ms: u64,
+    ) -> (
+        Vec<crate::checkpoint::group_directory::GroupFreshnessCert>,
+        Option<std::time::Instant>,
+    ) {
+        let (_, certs, oldest) =
+            self.verify_group_directory_member_cuts_with_epoch(shards, dir, max_staleness_ms);
+        (certs, oldest)
+    }
+
+    /// Atomic variant of [`Self::verify_group_directory_member_cuts`] returning
+    /// the cache's `content_epoch` captured under the same read lock.
+    pub(crate) fn verify_group_directory_member_cuts_with_epoch(
+        &self,
+        shards: &[IndexId],
+        dir: &crate::checkpoint::GroupDirectory,
+        max_staleness_ms: u64,
+    ) -> (
+        u64,
+        Vec<crate::checkpoint::group_directory::GroupFreshnessCert>,
+        Option<std::time::Instant>,
+    ) {
+        use crate::checkpoint::group_directory::GroupFreshnessCert;
+        let groups = dir.groups();
+        let mut certs = Vec::with_capacity(groups.len());
+        if !self.ram_cache_enabled || shards.is_empty() {
+            certs.resize(groups.len(), GroupFreshnessCert::UNVERIFIED);
+            return (self.eventual_snapshot_content_epoch(), certs, None);
+        }
+        let max_age = Duration::from_millis(max_staleness_ms);
+        let cache = self.eventual_snapshot_cache.read();
+        let content_epoch = cache.content_epoch();
+        let now = std::time::Instant::now();
+        let mut overall_oldest: Option<std::time::Instant> = None;
+
+        for group in groups {
+            if !group.complete
+                || group.has_delta_overlay
+                || group.shards.is_empty()
+                || group.shard_generations.len() != group.shards.len()
+                || group.covered_wal_positions.len() != group.shards.len()
+            {
+                certs.push(GroupFreshnessCert::UNVERIFIED);
+                continue;
+            }
+            let mut verified = true;
+            let mut group_oldest: Option<std::time::Instant> = None;
+            for (pos, &shard_ord) in group.shards.iter().enumerate() {
+                let Some(id) = shards.get(usize::from(shard_ord)) else {
+                    verified = false;
+                    break;
+                };
+                let Some((fetched_at, snapshot)) = cache.peek(id) else {
+                    verified = false;
+                    break;
+                };
+                if now.saturating_duration_since(*fetched_at) > max_age {
+                    verified = false;
+                    break;
+                }
+                let Some(manifest) = snapshot.manifest.as_ref() else {
+                    verified = false;
+                    break;
+                };
+                let watermark = manifest.indexed_through;
+                let has_newer_wal = snapshot.cursor > watermark
+                    || snapshot
+                        .wal
+                        .iter()
+                        .any(|entry| entry.token.last_sequence > watermark);
+                let cut = crate::checkpoint::MemberCutState {
+                    generation: manifest.generation,
+                    cursor: snapshot.cursor,
+                    has_newer_wal,
+                };
+                if !crate::checkpoint::check_member_cut(
+                    Some(cut),
+                    group.shard_generations[pos],
+                    group.covered_wal_positions[pos],
+                ) {
+                    verified = false;
+                    break;
+                }
+                group_oldest = Some(match group_oldest {
+                    Some(existing) => existing.min(*fetched_at),
+                    None => *fetched_at,
+                });
+            }
+            if verified && let Some(oldest) = group_oldest {
+                overall_oldest = Some(match overall_oldest {
+                    Some(existing) => existing.min(oldest),
+                    None => oldest,
+                });
+                certs.push(GroupFreshnessCert {
+                    verified: true,
+                    oldest_fetched_at: Some(oldest),
+                });
+            } else {
+                certs.push(GroupFreshnessCert::UNVERIFIED);
+            }
+        }
+        (content_epoch, certs, overall_oldest)
+    }
+
+    /// Scans cached eventual snapshot ages under one short read lock and
+    /// schedules staggered background refreshes off-lock for shards whose age
+    /// crossed their deterministic refresh threshold.
+    pub(crate) fn schedule_due_eventual_bg_refreshes(
+        &self,
+        shards: &[IndexId],
+        max_staleness_ms: u64,
+    ) {
+        if !self.ram_cache_enabled || shards.is_empty() {
+            return;
+        }
+        let max_age = Duration::from_millis(max_staleness_ms);
+        if max_age < Duration::from_millis(200) {
+            return;
+        }
+        let mut bg_refresh = Vec::new();
+        {
+            let cache = self.eventual_snapshot_cache.read();
+            let now = std::time::Instant::now();
+            for id in shards {
+                if let Some((fetched_at, _)) = cache.peek(id) {
+                    let elapsed = now.saturating_duration_since(*fetched_at);
+                    if elapsed <= max_age && elapsed >= eventual_bg_refresh_threshold(id, max_age) {
+                        bg_refresh.push((
+                            id.clone(),
+                            elapsed,
+                            self.eviction_epochs.epoch_of_index(id),
+                        ));
+                    }
+                }
+            }
+        }
+        for (id, elapsed, fill_epoch) in bg_refresh {
+            self.maybe_schedule_eventual_bg_refresh(&id, elapsed, max_age, fill_epoch);
+        }
     }
 
     /// Collects cached eventual snapshot `(age_ms, MemberCutState)` metadata for
@@ -3288,5 +3540,185 @@ mod tests {
             2,
             "put_if_not_older must preserve newer cached cursor 2 over empty metadata cursor 0"
         );
+    }
+
+    #[test]
+    fn eventual_snapshot_content_epoch_tracks_cut_changes_and_evictions() {
+        let mut cache = EventualSnapshotCache::with_capacity(2);
+        let base_epoch = cache.content_epoch();
+        let make_snap = |generation: u64, cursor: u64, wal_seq: Option<u64>| {
+            let wal = wal_seq
+                .map(|seq| {
+                    vec![crate::model::WalRef {
+                        object: crate::model::ObjectRef {
+                            key: format!("wal/{seq}"),
+                            sha256: "0".repeat(64),
+                            bytes: 1,
+                        },
+                        token: crate::model::CommitToken {
+                            first_sequence: seq,
+                            last_sequence: seq,
+                        },
+                        request_id: format!("req-{seq}"),
+                        digest: "0".repeat(64),
+                        slot: None,
+                    }]
+                })
+                .unwrap_or_default();
+            CachedSnapshot::new(Snapshot {
+                wal_floor: 0,
+                schema: IndexSchema {
+                    version: FORMAT_VERSION,
+                    dimension: 4,
+                    metric: Metric::Cosine,
+                },
+                cursor,
+                wal,
+                manifest: Some(crate::model::ManifestRef {
+                    format_version: FORMAT_VERSION,
+                    generation,
+                    indexed_through: cursor.saturating_sub(u64::from(wal_seq.is_some())),
+                    object: crate::model::ObjectRef {
+                        key: format!("m/{generation}"),
+                        sha256: "0".repeat(64),
+                        bytes: 1,
+                    },
+                }),
+                slot_cut: None,
+            })
+        };
+        let id_a = IndexId {
+            tenant: "t".into(),
+            index: "a".into(),
+        };
+        let id_b = IndexId {
+            tenant: "t".into(),
+            index: "b".into(),
+        };
+        let id_c = IndexId {
+            tenant: "t".into(),
+            index: "c".into(),
+        };
+        let t0 = std::time::Instant::now();
+
+        // New insert bumps epoch.
+        assert!(cache.put_if_not_older(id_a.clone(), (t0, make_snap(1, 5, None))));
+        let e1 = cache.content_epoch();
+        assert!(e1 > base_epoch);
+
+        // Confirming identical unchanged cut refreshes timestamp without bumping epoch.
+        assert!(cache.put_if_not_older(
+            id_a.clone(),
+            (t0 + Duration::from_secs(1), make_snap(1, 5, None))
+        ));
+        assert_eq!(cache.content_epoch(), e1);
+
+        // Changing cursor / WAL dirtiness / generation bumps epoch.
+        assert!(cache.put_if_not_older(id_a.clone(), (t0, make_snap(1, 6, None))));
+        let e2 = cache.content_epoch();
+        assert!(e2 > e1);
+        assert!(cache.put_if_not_older(id_a.clone(), (t0, make_snap(1, 6, Some(7)))));
+        let e3 = cache.content_epoch();
+        assert!(e3 > e2);
+        assert!(cache.put_if_not_older(id_a.clone(), (t0, make_snap(2, 6, None))));
+        let e4 = cache.content_epoch();
+        assert!(e4 > e3);
+
+        // Filling to cap then evicting LRU bumps epoch.
+        assert!(cache.put_if_not_older(id_b, (t0, make_snap(1, 1, None))));
+        let e5 = cache.content_epoch();
+        assert!(e5 > e4);
+        assert!(cache.put_if_not_older(id_c, (t0, make_snap(1, 1, None))));
+        let e6 = cache.content_epoch();
+        assert!(e6 > e5);
+
+        // Backdate and clear bump epoch.
+        cache.backdate_timestamps(Duration::from_secs(5));
+        let e7 = cache.content_epoch();
+        assert!(e7 > e6);
+        cache.clear();
+        assert!(cache.content_epoch() > e7);
+    }
+
+    #[test]
+    fn verify_group_directory_member_cuts_single_lock_no_bg_refresh() {
+        let metadata = Arc::new(MemoryMetadata::default());
+        let store = Arc::new(InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store));
+        let engine = Engine::new(metadata, blobs)
+            .with_checkpoint_cache(4 * 1024 * 1024)
+            .with_eventual_snapshot_cache_entries(16);
+        let shards: Vec<IndexId> = (0..4)
+            .map(|i| IndexId {
+                tenant: "tenant-cert".into(),
+                index: format!("shard-{i}"),
+            })
+            .collect();
+        let make_snap = |generation: u64, cursor: u64, indexed_through: u64| Snapshot {
+            wal_floor: 0,
+            schema: IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 4,
+                metric: Metric::Cosine,
+            },
+            cursor,
+            wal: Vec::new(),
+            manifest: Some(crate::model::ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation,
+                indexed_through,
+                object: crate::model::ObjectRef {
+                    key: format!("m/{generation}"),
+                    sha256: "0".repeat(64),
+                    bytes: 1,
+                },
+            }),
+            slot_cut: None,
+        };
+        let t_old = std::time::Instant::now() - Duration::from_secs(15);
+        let t_new = std::time::Instant::now();
+        {
+            let mut cache = engine.eventual_snapshot_cache.write();
+            cache.put(
+                shards[0].clone(),
+                (t_old, CachedSnapshot::new(make_snap(1, 2, 2))),
+            );
+            cache.put(
+                shards[1].clone(),
+                (t_new, CachedSnapshot::new(make_snap(1, 2, 2))),
+            );
+            cache.put(
+                shards[2].clone(),
+                (t_new, CachedSnapshot::new(make_snap(1, 3, 2))),
+            );
+            cache.put(
+                shards[3].clone(),
+                (t_new, CachedSnapshot::new(make_snap(1, 2, 2))),
+            );
+        }
+        let members: Vec<crate::checkpoint::MemberShardSummaryInput> = (0..4)
+            .map(|i| crate::checkpoint::MemberShardSummaryInput {
+                shard: i as u16,
+                generation: 1,
+                covered_wal_position: 2,
+                has_delta_overlay: false,
+                page_filter: Some(s3v_format::checkpoint::PageFilter::default()),
+                filter_hints: Some(s3v_index::centroid_blocks::ClusterFilterHints::default()),
+            })
+            .collect();
+        let binding =
+            crate::checkpoint::GroupDirectoryBinding::new("tenant-cert", "logical", 4, None, None);
+        let dir = crate::checkpoint::build_group_directory(binding, 2, &members, 1_000).unwrap();
+
+        let (certs, oldest) = engine.verify_group_directory_member_cuts(&shards, &dir, 30_000);
+        assert_eq!(certs.len(), 2);
+        assert!(certs[0].verified);
+        assert_eq!(certs[0].oldest_fetched_at, Some(t_old));
+        // Shard 2 has cursor=3 > indexed_through=2 (WAL-dirty), so group 1 must be unverified.
+        assert!(!certs[1].verified);
+        assert_eq!(certs[1].oldest_fetched_at, None);
+        assert_eq!(oldest, Some(t_old));
+        // Must not schedule any background refresh during read-lock verification.
+        assert!(engine.eventual_snapshot_bg_inflight.lock().is_empty());
     }
 }

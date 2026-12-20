@@ -60,6 +60,17 @@ async fn resolve_progressive_remaining_shards_with_distances(
     snapshot_age_ms: &mut u64,
 ) -> Result<Vec<(usize, f64)>> {
     let shards = record.effective_shards();
+    if let Some(elig) = eligibility {
+        if elig.eligible_count() == 0 {
+            return Ok(Vec::new());
+        }
+        if routed.len() == elig.eligible_count()
+            && routed.windows(2).all(|w| w[0] < w[1])
+            && routed.iter().all(|&idx| elig.allows(idx))
+        {
+            return Ok(Vec::new());
+        }
+    }
     let owned_tree;
     let tree = match cached_tree {
         Some(tree) => Some(tree),
@@ -204,13 +215,30 @@ impl FilteredExpansionPlanner {
 /// `GlobalReadTree` so proven-empty queries short-circuit without falling back to
 /// exhaustive probing.
 pub(in crate::api) struct ShardFilterEligibility {
-    pub(super) bits: s3v_format::ShardBitSet,
+    pub(super) bits: Arc<s3v_format::ShardBitSet>,
+    sparse_eligible: Option<Arc<[usize]>>,
     shard_count: usize,
     eligible_count: usize,
     skipped_max_age_ms: u64,
 }
 
 impl ShardFilterEligibility {
+    pub(in crate::api) fn from_cached_parts(
+        bits: Arc<s3v_format::ShardBitSet>,
+        sparse_eligible: Arc<[usize]>,
+        shard_count: usize,
+        eligible_count: usize,
+        skipped_max_age_ms: u64,
+    ) -> Self {
+        Self {
+            bits,
+            sparse_eligible: Some(sparse_eligible),
+            shard_count,
+            eligible_count,
+            skipped_max_age_ms,
+        }
+    }
+
     pub(super) fn from_predicate(
         shard_count: usize,
         mut check_skip: impl FnMut(usize) -> Option<u64>,
@@ -227,11 +255,158 @@ impl ShardFilterEligibility {
             }
         }
         Self {
-            bits,
+            bits: Arc::new(bits),
+            sparse_eligible: None,
             shard_count,
             eligible_count,
             skipped_max_age_ms,
         }
+    }
+
+    /// Evaluates negative filter pruning through a [`VerifiedGroupDirectoryView`]
+    /// and bounded [`crate::api::FilterEligibilityCache`].
+    ///
+    /// On cache hit, returns in `O(filter + eligible)` with zero per-member peeks
+    /// and dynamically checks `oldest_excluded_fetched_at` against `max_age`.
+    /// On cache miss, checks groups in `O(groups)` using precomputed freshness
+    /// certificates and inspects individual members ONLY for surviving or
+    /// unverified groups (`O(groups + surviving)`).
+    ///
+    /// Returns `None` (fail closed) on binding mismatch, uncanonicalizable filter,
+    /// all-unverified view, or concurrent `content_epoch` change during miss eval.
+    pub(in crate::api) fn from_verified_view_and_cache(
+        engine: &Engine,
+        shards: &[IndexId],
+        max_staleness_ms: u64,
+        filter: &Filter,
+        view: &crate::checkpoint::group_directory::VerifiedGroupDirectoryView,
+        cache: &crate::api::FilterEligibilityCache,
+    ) -> Option<(Self, Option<std::time::Instant>)> {
+        let dir = view.directory.as_ref();
+        if view.binding.shard_count != shards.len() || !dir.matches_binding(&view.binding) {
+            return None;
+        }
+        let canonical_filter = s3v_query::snapshot::canonicalize_filter(filter)?;
+        let key = crate::api::FilterEligibilityCacheKey {
+            tenant: view.binding.tenant.clone(),
+            logical_index: view.binding.logical_index.clone(),
+            publish_seq: view.publish_seq,
+            content_epoch: view.content_epoch,
+            eviction_epoch: view.eviction_epoch,
+            canonical_filter,
+        };
+        let max_age = std::time::Duration::from_millis(max_staleness_ms);
+        let now = std::time::Instant::now();
+        if let Some(hit) = cache.lookup(&key, max_age, now) {
+            return Some(hit);
+        }
+
+        let group_result =
+            crate::checkpoint::group_directory::evaluate_group_eligibility_with_certs(
+                view, filter, max_age, now,
+            );
+        let group_checks = dir.groups().len() as u64;
+        let all_unverified = !group_result.verdicts.is_empty()
+            && group_result.verdicts.iter().all(|v| {
+                matches!(
+                    v,
+                    crate::checkpoint::GroupEligibilityVerdict::Eligible(
+                        crate::checkpoint::GroupFallbackReason::StaleOrUnverifiedMember
+                            | crate::checkpoint::GroupFallbackReason::TtlExpired
+                            | crate::checkpoint::GroupFallbackReason::BindingMismatch
+                            | crate::checkpoint::GroupFallbackReason::CorruptOrInvalid
+                    )
+                )
+            });
+        if all_unverified {
+            cache.record_miss(group_checks, 0);
+            return None;
+        }
+
+        let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(filter);
+        let mut bits = s3v_format::ShardBitSet::new(shards.len());
+        let mut sparse = Vec::new();
+        let mut oldest_excluded: Option<std::time::Instant> = None;
+        let mut member_peeks = 0u64;
+
+        for ((group, verdict), cert) in dir
+            .groups()
+            .iter()
+            .zip(group_result.verdicts.iter())
+            .zip(view.group_certs.iter())
+        {
+            if *verdict == crate::checkpoint::GroupEligibilityVerdict::ProvenEmpty {
+                let Some(group_oldest) = cert.oldest_fetched_at else {
+                    cache.record_miss(group_checks, member_peeks);
+                    return None;
+                };
+                oldest_excluded = Some(match oldest_excluded {
+                    Some(existing) => existing.min(group_oldest),
+                    None => group_oldest,
+                });
+            } else {
+                for &shard_ord in &group.shards {
+                    let idx = usize::from(shard_ord);
+                    member_peeks = member_peeks.saturating_add(1);
+                    if let Some(fetched_at) = engine
+                        .shard_filter_definitely_empty_cached_eventual_compiled_no_bg(
+                            &shards[idx],
+                            max_staleness_ms,
+                            &compiled,
+                            filter,
+                        )
+                    {
+                        oldest_excluded = Some(match oldest_excluded {
+                            Some(existing) => existing.min(fetched_at),
+                            None => fetched_at,
+                        });
+                    } else {
+                        bits.insert(idx);
+                        sparse.push(idx);
+                    }
+                }
+            }
+        }
+        cache.record_miss(group_checks, member_peeks);
+
+        // Fail closed if the snapshot cache changed while inspecting surviving groups.
+        if engine.eventual_snapshot_content_epoch() != view.content_epoch {
+            return None;
+        }
+        let eligible_count = sparse.len();
+        let skipped_max_age_ms = if eligible_count < shards.len() {
+            let oldest = oldest_excluded?;
+            let elapsed = now.saturating_duration_since(oldest);
+            if elapsed > max_age {
+                return None;
+            }
+            elapsed.as_millis() as u64
+        } else {
+            0
+        };
+        let bits = Arc::new(bits);
+        let sparse_eligible: Arc<[usize]> = Arc::from(sparse.into_boxed_slice());
+        cache.insert(
+            key,
+            crate::api::CachedFilterEligibility {
+                eligible_bits: Arc::clone(&bits),
+                sparse_eligible: Arc::clone(&sparse_eligible),
+                shard_count: shards.len(),
+                eligible_count,
+                oldest_excluded_fetched_at: oldest_excluded,
+                charged_bytes: 0,
+            },
+        );
+        Some((
+            Self {
+                bits,
+                sparse_eligible: Some(sparse_eligible),
+                shard_count: shards.len(),
+                eligible_count,
+                skipped_max_age_ms,
+            },
+            oldest_excluded,
+        ))
     }
 
     pub(in crate::api) fn from_eventual_cache(
@@ -372,7 +547,8 @@ impl ShardFilterEligibility {
         {
             let skipped_max_age_ms = shard_age_ms.into_iter().max().unwrap_or(0);
             return Some(Self {
-                bits: s3v_format::ShardBitSet::new(shards.len()),
+                bits: Arc::new(s3v_format::ShardBitSet::new(shards.len())),
+                sparse_eligible: Some(Arc::from([])),
                 shard_count: shards.len(),
                 eligible_count: 0,
                 skipped_max_age_ms,
@@ -381,7 +557,7 @@ impl ShardFilterEligibility {
 
         let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
         let mut bits = s3v_format::ShardBitSet::new(shards.len());
-        let mut eligible_count = 0usize;
+        let mut sparse = Vec::new();
         let mut skipped_max_age_ms = 0u64;
         for (group, verdict) in dir.groups().iter().zip(group_result.verdicts.iter()) {
             if *verdict == crate::checkpoint::GroupEligibilityVerdict::ProvenEmpty {
@@ -402,13 +578,15 @@ impl ShardFilterEligibility {
                         skipped_max_age_ms = skipped_max_age_ms.max(skipped_age);
                     } else {
                         bits.insert(idx);
-                        eligible_count += 1;
+                        sparse.push(idx);
                     }
                 }
             }
         }
+        let eligible_count = sparse.len();
         Some(Self {
-            bits,
+            bits: Arc::new(bits),
+            sparse_eligible: Some(Arc::from(sparse.into_boxed_slice())),
             shard_count: shards.len(),
             eligible_count,
             skipped_max_age_ms,
@@ -466,6 +644,9 @@ impl ShardFilterEligibility {
     }
 
     pub(in crate::api) fn eligible_indices(&self) -> Vec<usize> {
+        if let Some(sparse) = &self.sparse_eligible {
+            return sparse.to_vec();
+        }
         let mut out = Vec::with_capacity(self.eligible_count);
         out.extend(self.bits.iter_ones());
         out

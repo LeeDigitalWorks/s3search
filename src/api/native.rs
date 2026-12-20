@@ -1862,34 +1862,61 @@ impl NativeApi {
                         .expect("validated vector query input");
                     let eligibility = match options.consistency {
                         ReadConsistency::Eventual { max_staleness_ms } => {
-                            let active_filter = request.filter.as_ref();
-                            let cached_group_dir = active_filter.and_then(|_| {
-                                self.api
-                                    .cached_group_directory(&record.id.tenant, &record.id.index)
-                            });
-                            let group_binding = cached_group_dir
-                                .as_ref()
-                                .map(|_| super::Api::group_directory_binding_for_record(record));
-                            let elig = super::sharded::ShardFilterEligibility::from_eventual_cache_with_group_directory(
-                                &self.engine,
-                                record.effective_shards(),
-                                max_staleness_ms,
-                                active_filter,
-                                cached_group_dir
-                                    .as_deref()
-                                    .zip(group_binding.as_ref()),
-                            );
-                            if active_filter.is_some()
-                                && self.api.group_directory_enabled()
-                                && record.effective_shards().len()
-                                    >= super::GROUP_DIRECTORY_MIN_SHARDS
-                            {
-                                self.api.maybe_refresh_group_directory_from_resident_cache(
-                                    record,
-                                    max_staleness_ms,
-                                );
+                            if let Some(active_filter) = request.filter.as_ref() {
+                                if let Some((warm_elig, needs_refresh)) =
+                                    self.api.resolve_warm_filter_eligibility(
+                                        record,
+                                        max_staleness_ms,
+                                        active_filter,
+                                    )
+                                {
+                                    if needs_refresh {
+                                        self.api.maybe_schedule_warm_snapshot_refresh(
+                                            record,
+                                            max_staleness_ms,
+                                        );
+                                        if record.effective_shards().len()
+                                            >= super::GROUP_DIRECTORY_MIN_SHARDS
+                                        {
+                                            self.api
+                                                .maybe_refresh_group_directory_from_resident_cache(
+                                                    record,
+                                                    max_staleness_ms,
+                                                );
+                                        }
+                                    }
+                                    Some(warm_elig)
+                                } else {
+                                    let cached_group_dir = self.api.cached_group_directory(
+                                        &record.id.tenant,
+                                        &record.id.index,
+                                    );
+                                    let group_binding = cached_group_dir.as_ref().map(|_| {
+                                        super::Api::group_directory_binding_for_record(record)
+                                    });
+                                    let elig = super::sharded::ShardFilterEligibility::from_eventual_cache_with_group_directory(
+                                        &self.engine,
+                                        record.effective_shards(),
+                                        max_staleness_ms,
+                                        Some(active_filter),
+                                        cached_group_dir
+                                            .as_deref()
+                                            .zip(group_binding.as_ref()),
+                                    );
+                                    if self.api.group_directory_enabled()
+                                        && record.effective_shards().len()
+                                            >= super::GROUP_DIRECTORY_MIN_SHARDS
+                                    {
+                                        self.api.maybe_refresh_group_directory_from_resident_cache(
+                                            record,
+                                            max_staleness_ms,
+                                        );
+                                    }
+                                    elig
+                                }
+                            } else {
+                                None
                             }
-                            elig
                         }
                         ReadConsistency::Strong => None,
                     };

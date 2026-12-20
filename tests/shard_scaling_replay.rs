@@ -1307,7 +1307,7 @@ async fn run_warm_three_eligible_p99_sample(
         .expect("refresh group directory");
 
     let native_off = NativeApi::new(api_off);
-    let native_on = NativeApi::new(api_on);
+    let native_on = NativeApi::new(api_on.clone());
     let ev_opts = NativeQueryOptions {
         consistency: ReadConsistency::Eventual {
             max_staleness_ms: 30_000,
@@ -1348,14 +1348,14 @@ async fn run_warm_three_eligible_p99_sample(
             field: "shard".into(),
             values: vec![json!(0), json!(1), json!(2)],
         }),
-        ..warm_req
+        ..warm_req.clone()
     };
     let diag_off = native_off
         .query_with_options(&principal, req.clone(), ev_explain.clone())
         .await
         .expect("diag off");
     let diag_on = native_on
-        .query_with_options(&principal, req.clone(), ev_explain)
+        .query_with_options(&principal, req.clone(), ev_explain.clone())
         .await
         .expect("diag on");
     let keys_off: Vec<&str> = diag_off.hits.iter().map(|h| h.key.as_str()).collect();
@@ -1397,6 +1397,8 @@ async fn run_warm_three_eligible_p99_sample(
             .expect("prewarm on");
     }
 
+    // (a) Repeated warm 3-eligible-shard filter across varied query vectors.
+    api_on.reset_warm_eligibility_stats();
     let mut off_ms = Vec::with_capacity(iters);
     let mut on_ms = Vec::with_capacity(iters);
     for i in 0..iters {
@@ -1438,6 +1440,137 @@ async fn run_warm_three_eligible_p99_sample(
             "warm p99 parity mismatch for n={shard_count} iter={i}"
         );
     }
+    let (hits, misses, member_peeks, group_checks) = api_on.warm_eligibility_stats();
+    assert_eq!(
+        hits, iters as u64,
+        "expected {iters} warm eligibility hits for n={shard_count}, got hits={hits} misses={misses}"
+    );
+    assert_eq!(
+        misses, 0,
+        "expected 0 warm eligibility misses on repeated warm filter for n={shard_count}, got {misses}"
+    );
+    assert_eq!(
+        member_peeks, 0,
+        "expected 0 member peeks on warm eligibility hits for n={shard_count}, got {member_peeks}"
+    );
+    assert_eq!(
+        group_checks, 0,
+        "expected 0 group checks on warm eligibility hits for n={shard_count}, got {group_checks}"
+    );
+
+    // (b) Rotating selective filters exercise the O(groups + surviving) miss path.
+    let group_count = shard_count.div_ceil(group_size);
+    let rotating_filters = group_count.min(8);
+    api_on.reset_warm_eligibility_stats();
+    for g in 0..rotating_filters {
+        let base = g * group_size;
+        let mut rot_req = req.clone();
+        rot_req.vector = Some(make_unit_vec(dim, 20_000 + g as u64));
+        rot_req.filter = Some(Filter::In {
+            field: "shard".into(),
+            values: vec![json!(base), json!(base + 1), json!(base + 2)],
+        });
+        let rot_on = native_on
+            .query_with_options(&principal, rot_req.clone(), ev_opts.clone())
+            .await
+            .expect("rotating filter on");
+        if g == 0 || g + 1 == rotating_filters {
+            let rot_off = native_off
+                .query_with_options(&principal, rot_req, ev_opts.clone())
+                .await
+                .expect("rotating filter off");
+            let rot_keys_off: Vec<&str> = rot_off.hits.iter().map(|h| h.key.as_str()).collect();
+            let rot_keys_on: Vec<&str> = rot_on.hits.iter().map(|h| h.key.as_str()).collect();
+            assert_eq!(
+                rot_keys_on, rot_keys_off,
+                "rotating filter parity mismatch for n={shard_count} g={g}"
+            );
+        }
+    }
+    let (rot_hits, rot_misses, rot_peeks, rot_groups) = api_on.warm_eligibility_stats();
+    assert!(
+        rot_misses >= rotating_filters.saturating_sub(1) as u64,
+        "expected rotating filter misses for n={shard_count}: hits={rot_hits} misses={rot_misses}"
+    );
+    assert!(
+        rot_groups > 0,
+        "expected group checks on rotating filter misses for n={shard_count}"
+    );
+    let full_scan_peeks = (rot_misses as usize).saturating_mul(shard_count) as u64;
+    assert!(
+        rot_peeks < full_scan_peeks / 2,
+        "expected O(groups + surviving) peeks << full scan for n={shard_count}: peeks={rot_peeks} full={full_scan_peeks}"
+    );
+
+    // (c) Direct engine content-epoch / eviction invalidation recovery.
+    // Bypass Api::evict_tenant_cache to verify content_epoch fences stale views.
+    let _ = reader_engine.evict_tenant_cache(principal.tenant());
+    api_on.reset_warm_eligibility_stats();
+    let cold_on = native_on
+        .query_with_options(&principal, req.clone(), ev_opts.clone())
+        .await
+        .expect("cold post-evict on");
+    let cold_off = native_off
+        .query_with_options(&principal, req.clone(), ev_opts.clone())
+        .await
+        .expect("cold post-evict off");
+    let cold_keys_on: Vec<&str> = cold_on.hits.iter().map(|h| h.key.as_str()).collect();
+    let cold_keys_off: Vec<&str> = cold_off.hits.iter().map(|h| h.key.as_str()).collect();
+    assert_eq!(
+        cold_keys_on, cold_keys_off,
+        "cold post-evict parity mismatch for n={shard_count}"
+    );
+    let (cold_hits, _, _, _) = api_on.warm_eligibility_stats();
+    assert_eq!(
+        cold_hits, 0,
+        "expected 0 warm hits immediately after engine eviction for n={shard_count}"
+    );
+    // Re-warm all shards and verify exact elig=3 and warm-hit recovery.
+    let _ = native_off
+        .query_with_options(&principal, warm_req, ev_opts.clone())
+        .await
+        .expect("rewarm summaries");
+    api_on.reset_warm_eligibility_stats();
+    let post_evict_on = native_on
+        .query_with_options(&principal, req.clone(), ev_explain)
+        .await
+        .expect("post-rewarm on");
+    let pe_keys_on: Vec<&str> = post_evict_on.hits.iter().map(|h| h.key.as_str()).collect();
+    assert_eq!(
+        pe_keys_on, cold_keys_off,
+        "post-rewarm parity mismatch for n={shard_count}"
+    );
+    let pe_elig_on = post_evict_on
+        .explain
+        .expect("post-rewarm explain on")
+        .observed
+        .eligible_shards;
+    assert_eq!(
+        pe_elig_on, 3,
+        "expected recovered exact elig=3 after engine eviction+rewarm for n={shard_count}, got {pe_elig_on}"
+    );
+    let (_, pe_misses, _, _) = api_on.warm_eligibility_stats();
+    assert_eq!(
+        pe_misses, 1,
+        "expected cache miss immediately after rewarm for n={shard_count}, got {pe_misses}"
+    );
+    api_on.reset_warm_eligibility_stats();
+    let recovered_on = native_on
+        .query_with_options(&principal, req, ev_opts)
+        .await
+        .expect("recovered warm hit");
+    let rec_keys_on: Vec<&str> = recovered_on.hits.iter().map(|h| h.key.as_str()).collect();
+    assert_eq!(
+        rec_keys_on, cold_keys_off,
+        "recovered warm hit parity mismatch for n={shard_count}"
+    );
+    let (rec_hits, rec_misses, rec_peeks, _) = api_on.warm_eligibility_stats();
+    assert_eq!(
+        (rec_hits, rec_misses, rec_peeks),
+        (1, 0, 0),
+        "expected clean warm hit recovery for n={shard_count}"
+    );
+
     (
         percentile_ms(&off_ms, 0.50),
         percentile_ms(&off_ms, 0.95),

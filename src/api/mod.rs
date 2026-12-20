@@ -82,7 +82,236 @@ const WARM_HINT_TASK_DEADLINE: Duration = Duration::from_secs(30);
 const GROUP_DIRECTORY_REFRESH_COOLDOWN_MS: u64 = 2_000;
 const GROUP_DIRECTORY_REFRESH_CACHE_CAP: usize = 256;
 const GROUP_DIRECTORY_PUBLISH_ORDER_CAP: usize = 1_024;
+const VERIFIED_GROUP_DIRECTORY_VIEWS_CAP: usize = 256;
+const WARM_SNAPSHOT_REFRESH_COOLDOWN_MS: u64 = 2_000;
+const WARM_SNAPSHOT_REFRESH_CACHE_CAP: usize = 256;
+const FILTER_ELIGIBILITY_CACHE_MAX_ENTRIES: usize = 1_024;
+const FILTER_ELIGIBILITY_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 const GROUP_DIRECTORY_REFRESH_MAX_IN_FLIGHT: usize = 4;
+
+/// Diagnostic counters covering the warm verified-view eligibility path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct WarmEligibilityStats {
+    pub(super) hits: u64,
+    pub(super) misses: u64,
+    pub(super) member_peeks: u64,
+    pub(super) group_checks: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct FilterEligibilityCacheKey {
+    pub(super) tenant: String,
+    pub(super) logical_index: String,
+    pub(super) publish_seq: u64,
+    pub(super) content_epoch: u64,
+    pub(super) eviction_epoch: u64,
+    pub(super) canonical_filter: Arc<[u8]>,
+}
+
+impl FilterEligibilityCacheKey {
+    fn key_heap_bytes(&self) -> usize {
+        size_of::<Self>()
+            .saturating_add(self.tenant.capacity())
+            .saturating_add(self.logical_index.capacity())
+            .saturating_add(self.canonical_filter.len())
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct CachedFilterEligibility {
+    pub(super) eligible_bits: Arc<s3v_format::ShardBitSet>,
+    pub(super) sparse_eligible: Arc<[usize]>,
+    pub(super) shard_count: usize,
+    pub(super) eligible_count: usize,
+    pub(super) oldest_excluded_fetched_at: Option<std::time::Instant>,
+    pub(super) charged_bytes: usize,
+}
+
+struct FilterEligibilityCacheInner {
+    max_entries: usize,
+    max_bytes: usize,
+    used_bytes: usize,
+    entries: LruCache<FilterEligibilityCacheKey, CachedFilterEligibility>,
+}
+
+impl FilterEligibilityCacheInner {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            max_bytes,
+            used_bytes: 0,
+            entries: LruCache::unbounded(),
+        }
+    }
+
+    fn remove_key(&mut self, key: &FilterEligibilityCacheKey) {
+        if let Some(removed) = self.entries.pop(key) {
+            self.used_bytes = self.used_bytes.saturating_sub(removed.charged_bytes);
+        }
+    }
+
+    fn insert(&mut self, key: FilterEligibilityCacheKey, mut value: CachedFilterEligibility) {
+        let charged = key
+            .key_heap_bytes()
+            .saturating_add(size_of::<CachedFilterEligibility>())
+            .saturating_add(value.shard_count.div_ceil(8))
+            .saturating_add(
+                value
+                    .sparse_eligible
+                    .len()
+                    .saturating_mul(size_of::<usize>()),
+            );
+        if charged > self.max_bytes {
+            return;
+        }
+        value.charged_bytes = charged;
+        self.remove_key(&key);
+        while self.entries.len() >= self.max_entries
+            || self.used_bytes.saturating_add(charged) > self.max_bytes
+        {
+            let Some((_, evicted)) = self.entries.pop_lru() else {
+                break;
+            };
+            self.used_bytes = self.used_bytes.saturating_sub(evicted.charged_bytes);
+        }
+        self.used_bytes = self.used_bytes.saturating_add(charged);
+        self.entries.put(key, value);
+    }
+}
+
+/// Bounded LRU cache mapping exact canonicalized filters + directory/content/
+/// eviction fences to precomputed sparse shard eligibility sets.
+///
+/// Leaf lock: callers must never acquire any other cache or engine lock while
+/// holding this cache's internal mutex.
+pub(super) struct FilterEligibilityCache {
+    inner: parking_lot::Mutex<FilterEligibilityCacheInner>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    member_peeks: AtomicU64,
+    group_checks: AtomicU64,
+}
+
+impl Default for FilterEligibilityCache {
+    fn default() -> Self {
+        Self::new(
+            FILTER_ELIGIBILITY_CACHE_MAX_ENTRIES,
+            FILTER_ELIGIBILITY_CACHE_MAX_BYTES,
+        )
+    }
+}
+
+impl FilterEligibilityCache {
+    pub(super) fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            inner: parking_lot::Mutex::new(FilterEligibilityCacheInner::new(
+                max_entries,
+                max_bytes,
+            )),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            member_peeks: AtomicU64::new(0),
+            group_checks: AtomicU64::new(0),
+        }
+    }
+
+    pub(in crate::api) fn lookup(
+        &self,
+        key: &FilterEligibilityCacheKey,
+        max_age: Duration,
+        now: std::time::Instant,
+    ) -> Option<(sharded::ShardFilterEligibility, Option<std::time::Instant>)> {
+        let mut inner = self.inner.lock();
+        let entry = inner.entries.get(key)?;
+        let skipped_max_age_ms = if entry.eligible_count < entry.shard_count {
+            let oldest = entry.oldest_excluded_fetched_at?;
+            let elapsed = now.saturating_duration_since(oldest);
+            if elapsed > max_age {
+                return None;
+            }
+            elapsed.as_millis() as u64
+        } else {
+            0
+        };
+        let elig = sharded::ShardFilterEligibility::from_cached_parts(
+            Arc::clone(&entry.eligible_bits),
+            Arc::clone(&entry.sparse_eligible),
+            entry.shard_count,
+            entry.eligible_count,
+            skipped_max_age_ms,
+        );
+        let oldest_excluded = entry.oldest_excluded_fetched_at;
+        drop(inner);
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Some((elig, oldest_excluded))
+    }
+
+    pub(super) fn insert(&self, key: FilterEligibilityCacheKey, value: CachedFilterEligibility) {
+        self.inner.lock().insert(key, value);
+    }
+
+    pub(super) fn record_miss(&self, group_checks: u64, member_peeks: u64) {
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        if group_checks > 0 {
+            self.group_checks.fetch_add(group_checks, Ordering::Relaxed);
+        }
+        if member_peeks > 0 {
+            self.member_peeks.fetch_add(member_peeks, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn invalidate_index(&self, tenant: &str, logical_index: &str) {
+        let mut inner = self.inner.lock();
+        let victims: Vec<FilterEligibilityCacheKey> = inner
+            .entries
+            .iter()
+            .filter(|(k, _)| k.tenant == tenant && k.logical_index == logical_index)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in victims {
+            inner.remove_key(&key);
+        }
+    }
+
+    pub(super) fn invalidate_tenant(&self, tenant: &str) {
+        let mut inner = self.inner.lock();
+        let victims: Vec<FilterEligibilityCacheKey> = inner
+            .entries
+            .iter()
+            .filter(|(k, _)| k.tenant == tenant)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in victims {
+            inner.remove_key(&key);
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn len(&self) -> usize {
+        self.inner.lock().entries.len()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn used_bytes(&self) -> usize {
+        self.inner.lock().used_bytes
+    }
+
+    pub(super) fn stats(&self) -> WarmEligibilityStats {
+        WarmEligibilityStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            member_peeks: self.member_peeks.load(Ordering::Relaxed),
+            group_checks: self.group_checks.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(super) fn reset_stats(&self) {
+        self.hits.store(0, Ordering::Relaxed);
+        self.misses.store(0, Ordering::Relaxed);
+        self.member_peeks.store(0, Ordering::Relaxed);
+        self.group_checks.store(0, Ordering::Relaxed);
+    }
+}
 const GROUP_DIRECTORY_AUTO_GROUP_SIZE: usize = 16;
 pub(super) const GROUP_DIRECTORY_MIN_SHARDS: usize = 32;
 // Matches INDEX_RECORD_CACHE_TTL (30s).
@@ -194,6 +423,23 @@ impl GroupDirectoryPublishOrder {
             self.floor_seq = self.floor_seq.max(evicted_seq);
         }
     }
+
+    fn published_seq_of(&self, key: &crate::checkpoint::GroupDirectoryCacheKey) -> Option<u64> {
+        self.published_seq.peek(key).copied()
+    }
+}
+
+#[inline]
+fn crosses_warm_bg_refresh_threshold(
+    oldest_fetched_at: std::time::Instant,
+    max_age: Duration,
+    now: std::time::Instant,
+) -> bool {
+    if max_age < Duration::from_millis(200) {
+        return false;
+    }
+    let elapsed = now.saturating_duration_since(oldest_fetched_at);
+    elapsed.as_nanos().saturating_mul(10) >= max_age.as_nanos().saturating_mul(4)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1490,10 +1736,23 @@ pub struct Api {
     global_tree_inflight: GlobalTreeInflightMap,
     global_tree_bg_inflight: Arc<std::sync::Mutex<HashSet<GlobalTreeKey>>>,
     global_tree_bg_sem: Arc<Semaphore>,
-    // Lock order: `group_directory_cache` -> `group_directory_publish_order`.
-    // Never acquire other cache/engine locks while holding either lock.
+    // Lock order: `group_directory_cache` -> `group_directory_publish_order`
+    // -> `verified_group_directory_views` -> `filter_eligibility_cache`.
+    // Never acquire other cache/engine locks while holding any of these locks.
     group_directory_cache: Arc<RwLock<crate::checkpoint::GroupDirectoryCache>>,
     group_directory_publish_order: Arc<parking_lot::Mutex<GroupDirectoryPublishOrder>>,
+    verified_group_directory_views: Arc<
+        parking_lot::RwLock<
+            LruCache<
+                crate::checkpoint::GroupDirectoryCacheKey,
+                Arc<crate::checkpoint::group_directory::VerifiedGroupDirectoryView>,
+            >,
+        >,
+    >,
+    filter_eligibility_cache: Arc<FilterEligibilityCache>,
+    // Leaf lock: never acquire other cache/engine locks while holding `warm_snapshot_refresh_last_ms`.
+    warm_snapshot_refresh_last_ms:
+        Arc<parking_lot::Mutex<LruCache<crate::checkpoint::GroupDirectoryCacheKey, u64>>>,
     // Leaf lock: never acquire other cache/engine locks while holding `group_directory_refresh_last_ms`.
     group_directory_refresh_last_ms:
         Arc<parking_lot::Mutex<LruCache<crate::checkpoint::GroupDirectoryCacheKey, u64>>>,
@@ -2354,6 +2613,29 @@ impl Api {
             .expect("group directory cache lock")
             .invalidate_tenant(tenant);
         {
+            let mut views = self.verified_group_directory_views.write();
+            let doomed: Vec<_> = views
+                .iter()
+                .filter(|(k, _)| k.tenant == tenant)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in doomed {
+                views.pop(&key);
+            }
+        }
+        self.filter_eligibility_cache.invalidate_tenant(tenant);
+        {
+            let mut last = self.warm_snapshot_refresh_last_ms.lock();
+            let doomed: Vec<_> = last
+                .iter()
+                .filter(|(k, _)| k.tenant == tenant)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in doomed {
+                last.pop(&key);
+            }
+        }
+        {
             let mut last = self.group_directory_refresh_last_ms.lock();
             let doomed: Vec<_> = last
                 .iter()
@@ -2436,6 +2718,15 @@ impl Api {
             group_directory_publish_order: Arc::new(parking_lot::Mutex::new(
                 GroupDirectoryPublishOrder::new(GROUP_DIRECTORY_PUBLISH_ORDER_CAP),
             )),
+            verified_group_directory_views: Arc::new(parking_lot::RwLock::new(LruCache::new(
+                NonZeroUsize::new(VERIFIED_GROUP_DIRECTORY_VIEWS_CAP)
+                    .expect("non-zero verified group directory views cap"),
+            ))),
+            filter_eligibility_cache: Arc::new(FilterEligibilityCache::default()),
+            warm_snapshot_refresh_last_ms: Arc::new(parking_lot::Mutex::new(LruCache::new(
+                NonZeroUsize::new(WARM_SNAPSHOT_REFRESH_CACHE_CAP)
+                    .expect("non-zero warm snapshot refresh cache cap"),
+            ))),
             group_directory_refresh_last_ms: Arc::new(parking_lot::Mutex::new(LruCache::new(
                 NonZeroUsize::new(GROUP_DIRECTORY_REFRESH_CACHE_CAP)
                     .expect("non-zero group directory refresh cache cap"),
@@ -2554,7 +2845,178 @@ impl Api {
             .write()
             .expect("group directory cache lock")
             .invalidate(&key);
+        self.verified_group_directory_views.write().pop(&key);
+        self.filter_eligibility_cache
+            .invalidate_index(tenant, logical_index);
+        self.warm_snapshot_refresh_last_ms.lock().pop(&key);
         self.group_directory_refresh_last_ms.lock().pop(&key);
+    }
+
+    /// Snapshot of diagnostic counters `(hits, misses, member_peeks, group_checks)`
+    /// for the warm verified-view eligibility path.
+    #[doc(hidden)]
+    pub fn warm_eligibility_stats(&self) -> (u64, u64, u64, u64) {
+        let s = self.filter_eligibility_cache.stats();
+        (s.hits, s.misses, s.member_peeks, s.group_checks)
+    }
+
+    /// Resets diagnostic counters for the warm verified-view eligibility path.
+    #[doc(hidden)]
+    pub fn reset_warm_eligibility_stats(&self) {
+        self.filter_eligibility_cache.reset_stats();
+    }
+
+    pub(crate) fn get_or_build_verified_group_directory_view(
+        &self,
+        record: &IndexRecord,
+        max_staleness_ms: u64,
+    ) -> Option<Arc<crate::checkpoint::group_directory::VerifiedGroupDirectoryView>> {
+        if !self.group_directory_enabled {
+            return None;
+        }
+        let shards = record.effective_shards();
+        let key = crate::checkpoint::GroupDirectoryCacheKey::new(
+            record.id.tenant.as_str(),
+            record.id.index.as_str(),
+        );
+        let expected_binding = Self::group_directory_binding_for_record(record);
+        if expected_binding.shard_count != shards.len() {
+            return None;
+        }
+        let content_epoch = self.engine.eventual_snapshot_content_epoch();
+        let max_age = Duration::from_millis(max_staleness_ms);
+        let now = std::time::Instant::now();
+
+        // Fast path: reuse resident verified view if binding, content_epoch,
+        // eviction_epoch, publish_seq, and overall TTL all still hold.
+        if let Some(view) = self
+            .verified_group_directory_views
+            .read()
+            .peek(&key)
+            .cloned()
+            && view.content_epoch == content_epoch
+            && view.binding == expected_binding
+            && view
+                .oldest_verified_at
+                .is_some_and(|oldest| now.saturating_duration_since(oldest) <= max_age)
+        {
+            let (cur_epoch, cur_seq) = {
+                let gd = self
+                    .group_directory_cache
+                    .read()
+                    .expect("group directory cache lock");
+                let seq = self
+                    .group_directory_publish_order
+                    .lock()
+                    .published_seq_of(&key);
+                (gd.current_epoch(&key), seq)
+            };
+            if view.eviction_epoch == cur_epoch && cur_seq == Some(view.publish_seq) {
+                return Some(view);
+            }
+        }
+
+        // Slow path: snapshot current group directory metadata under read locks,
+        // verify member cuts under one short Engine read lock, then re-verify
+        // directory fences before caching.
+        let (dir, eviction_epoch, publish_seq) = {
+            let gd = self
+                .group_directory_cache
+                .read()
+                .expect("group directory cache lock");
+            let (dir, epoch) = gd.peek_current(&key)?;
+            let seq = self
+                .group_directory_publish_order
+                .lock()
+                .published_seq_of(&key)?;
+            (dir, epoch, seq)
+        };
+        if !dir.matches_binding(&expected_binding) {
+            return None;
+        }
+        let (verified_content_epoch, certs, oldest_verified_at) = self
+            .engine
+            .verify_group_directory_member_cuts_with_epoch(shards, &dir, max_staleness_ms);
+        oldest_verified_at?;
+
+        let view = Arc::new(
+            crate::checkpoint::group_directory::VerifiedGroupDirectoryView {
+                binding: expected_binding,
+                publish_seq,
+                content_epoch: verified_content_epoch,
+                eviction_epoch,
+                directory: dir,
+                group_certs: Arc::from(certs.into_boxed_slice()),
+                oldest_verified_at,
+            },
+        );
+        // Lock order: group_directory_cache -> group_directory_publish_order
+        // -> verified_group_directory_views.
+        let gd = self
+            .group_directory_cache
+            .read()
+            .expect("group directory cache lock");
+        let cur_seq = self
+            .group_directory_publish_order
+            .lock()
+            .published_seq_of(&key);
+        if gd.current_epoch(&key) == eviction_epoch && cur_seq == Some(publish_seq) {
+            self.verified_group_directory_views
+                .write()
+                .put(key, Arc::clone(&view));
+            Some(view)
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::api) fn resolve_warm_filter_eligibility(
+        &self,
+        record: &IndexRecord,
+        max_staleness_ms: u64,
+        filter: &crate::query::Filter,
+    ) -> Option<(sharded::ShardFilterEligibility, bool)> {
+        let view = self.get_or_build_verified_group_directory_view(record, max_staleness_ms)?;
+        let (elig, oldest_excluded) =
+            sharded::ShardFilterEligibility::from_verified_view_and_cache(
+                &self.engine,
+                record.effective_shards(),
+                max_staleness_ms,
+                filter,
+                &view,
+                &self.filter_eligibility_cache,
+            )?;
+        let max_age = Duration::from_millis(max_staleness_ms);
+        let now = std::time::Instant::now();
+        let needs_refresh = oldest_excluded
+            .is_some_and(|oldest| crosses_warm_bg_refresh_threshold(oldest, max_age, now));
+        Some((elig, needs_refresh))
+    }
+
+    pub(crate) fn maybe_schedule_warm_snapshot_refresh(
+        &self,
+        record: &IndexRecord,
+        max_staleness_ms: u64,
+    ) {
+        let key = crate::checkpoint::GroupDirectoryCacheKey::new(
+            record.id.tenant.as_str(),
+            record.id.index.as_str(),
+        );
+        let now_ms = self.now_ms();
+        {
+            let mut last = self.warm_snapshot_refresh_last_ms.lock();
+            if let Some(&prev_ms) = last.peek(&key)
+                && now_ms.saturating_sub(prev_ms) < WARM_SNAPSHOT_REFRESH_COOLDOWN_MS
+            {
+                return;
+            }
+            last.put(key, now_ms);
+        }
+        let engine = Arc::clone(&self.engine);
+        let shards = record.effective_shards().to_vec();
+        tokio::spawn(async move {
+            engine.schedule_due_eventual_bg_refreshes(&shards, max_staleness_ms);
+        });
     }
 
     /// Builds or incrementally refreshes the cached [`GroupDirectory`] for `binding`
@@ -2569,16 +3031,24 @@ impl Api {
         members: &[crate::checkpoint::MemberShardSummaryInput],
         updated_at_ms: u64,
     ) -> crate::Result<(Arc<crate::checkpoint::GroupDirectory>, usize)> {
-        refresh_group_directory_with_epoch(
+        let res = refresh_group_directory_with_epoch(
             &self.group_directory_cache,
             &self.group_directory_publish_order,
-            binding,
+            binding.clone(),
             group_size,
             members,
             updated_at_ms,
             None,
             None,
-        )
+        )?;
+        let key = crate::checkpoint::GroupDirectoryCacheKey::new(
+            binding.tenant.as_str(),
+            binding.logical_index.as_str(),
+        );
+        self.verified_group_directory_views.write().pop(&key);
+        self.filter_eligibility_cache
+            .invalidate_index(&binding.tenant, &binding.logical_index);
+        Ok(res)
     }
 
     #[cfg(test)]
@@ -2692,7 +3162,10 @@ impl Api {
             }
             let inserted = cache.insert(key.clone(), Arc::clone(&loaded.directory), epoch);
             if inserted {
-                order.record_published(key, publish_seq);
+                order.record_published(key.clone(), publish_seq);
+                self.verified_group_directory_views.write().pop(&key);
+                self.filter_eligibility_cache
+                    .invalidate_index(&key.tenant, &key.logical_index);
             }
             inserted
         };
@@ -15984,5 +16457,107 @@ mod tests {
 
         drop((guard_older, guard_other, guard_newer));
         assert_eq!(in_flight.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn filter_eligibility_cache_bounds_dynamic_ttl_and_exact_keys() {
+        let cache = FilterEligibilityCache::new(2, 1024);
+        let now = std::time::Instant::now();
+        let make_key = |tenant: &str, idx: &str, seq: u64, content: u64, filt: &[u8]| {
+            FilterEligibilityCacheKey {
+                tenant: tenant.into(),
+                logical_index: idx.into(),
+                publish_seq: seq,
+                content_epoch: content,
+                eviction_epoch: 1,
+                canonical_filter: Arc::from(filt),
+            }
+        };
+        let make_val = |eligible: usize, oldest: Option<std::time::Instant>| {
+            let mut bits = s3v_format::ShardBitSet::new(8);
+            let mut sparse = Vec::new();
+            for i in 0..eligible {
+                bits.insert(i);
+                sparse.push(i);
+            }
+            CachedFilterEligibility {
+                eligible_bits: Arc::new(bits),
+                sparse_eligible: Arc::from(sparse.into_boxed_slice()),
+                shard_count: 8,
+                eligible_count: eligible,
+                oldest_excluded_fetched_at: oldest,
+                charged_bytes: 0,
+            }
+        };
+
+        let k1 = make_key("t1", "i1", 1, 10, b"filter-a");
+        let k2 = make_key("t1", "i1", 1, 10, b"filter-b");
+        let k3 = make_key("t1", "i1", 1, 10, b"filter-c");
+        let k_all_elig = make_key("t2", "i2", 1, 10, b"filter-all");
+        let k_no_ts = make_key("t2", "i2", 1, 10, b"filter-nots");
+
+        cache.insert(k1.clone(), make_val(2, Some(now)));
+        cache.insert(k2.clone(), make_val(3, Some(now)));
+        assert_eq!(cache.len(), 2);
+
+        // Exact key lookup hits with dynamic age; wrong content_epoch misses.
+        let (elig, _) = cache
+            .lookup(&k1, Duration::from_secs(5), now + Duration::from_millis(25))
+            .expect("k1 should hit");
+        assert_eq!(elig.eligible_indices(), vec![0, 1]);
+        assert!(elig.skipped_max_age_ms() >= 25);
+        assert!(
+            cache
+                .lookup(
+                    &make_key("t1", "i1", 1, 11, b"filter-a"),
+                    Duration::from_secs(5),
+                    now
+                )
+                .is_none()
+        );
+        // Expired TTL misses dynamically even without mutating the entry.
+        assert!(
+            cache
+                .lookup(
+                    &k1,
+                    Duration::from_millis(10),
+                    now + Duration::from_millis(20)
+                )
+                .is_none()
+        );
+
+        // LRU eviction keeps k1 (promoted by lookup above) and evicts k2.
+        cache.insert(k3.clone(), make_val(1, Some(now)));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.lookup(&k1, Duration::from_secs(5), now).is_some());
+        assert!(cache.lookup(&k2, Duration::from_secs(5), now).is_none());
+        assert!(cache.lookup(&k3, Duration::from_secs(5), now).is_some());
+
+        // Excluded entry missing oldest_excluded_fetched_at fails closed.
+        cache.invalidate_index("t1", "i1");
+        assert_eq!(cache.len(), 0);
+        cache.insert(k_no_ts.clone(), make_val(2, None));
+        assert!(
+            cache
+                .lookup(&k_no_ts, Duration::from_secs(5), now)
+                .is_none()
+        );
+
+        // All-eligible entry needs no excluded timestamp.
+        cache.insert(k_all_elig.clone(), make_val(8, None));
+        let (all_elig, _) = cache
+            .lookup(
+                &k_all_elig,
+                Duration::from_secs(0),
+                now + Duration::from_secs(60),
+            )
+            .expect("all-eligible entry should remain valid");
+        assert_eq!(all_elig.eligible_count(), 8);
+        assert_eq!(all_elig.skipped_max_age_ms(), 0);
+
+        // Tenant invalidation clears all entries for t2.
+        cache.invalidate_tenant("t2");
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.used_bytes(), 0);
     }
 }

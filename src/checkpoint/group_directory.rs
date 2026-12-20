@@ -866,6 +866,44 @@ pub struct GroupEligibilityResult {
     pub excluded_shards: usize,
 }
 
+/// Per-group freshness certificate captured from resident snapshot cuts under a
+/// single read lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupFreshnessCert {
+    pub verified: bool,
+    pub oldest_fetched_at: Option<std::time::Instant>,
+}
+
+impl GroupFreshnessCert {
+    /// Fail-closed unverified certificate used when any member is missing,
+    /// stale, WAL-dirty, generation-mismatched, or the group is incomplete.
+    pub const UNVERIFIED: Self = Self {
+        verified: false,
+        oldest_fetched_at: None,
+    };
+
+    #[inline]
+    pub fn is_fresh_at(&self, max_age: std::time::Duration, now: std::time::Instant) -> bool {
+        self.verified
+            && self
+                .oldest_fetched_at
+                .is_some_and(|oldest| now.saturating_duration_since(oldest) <= max_age)
+    }
+}
+
+/// Immutable snapshot of a validated [`GroupDirectory`] paired with its
+/// publication/content/eviction fences and per-group freshness certificates.
+#[derive(Clone, Debug)]
+pub struct VerifiedGroupDirectoryView {
+    pub binding: GroupDirectoryBinding,
+    pub publish_seq: u64,
+    pub content_epoch: u64,
+    pub eviction_epoch: u64,
+    pub directory: Arc<GroupDirectory>,
+    pub group_certs: Arc<[GroupFreshnessCert]>,
+    pub oldest_verified_at: Option<std::time::Instant>,
+}
+
 /// Validated immutable group directory held behind `Arc` in caches and readers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GroupDirectory {
@@ -1697,6 +1735,13 @@ impl GroupDirectoryCache {
         Some((dir, current))
     }
 
+    /// Reads `key` at its current epoch without mutating LRU order.
+    pub fn peek_current(&self, key: &GroupDirectoryCacheKey) -> Option<(Arc<GroupDirectory>, u64)> {
+        let current = self.current_epoch(key);
+        let entry = self.entries.peek(key)?;
+        (entry.eviction_epoch == current).then(|| (Arc::clone(&entry.directory), current))
+    }
+
     /// Inserts `directory` for `key` iff `expected_epoch` still matches the
     /// key's current eviction epoch and the entry fits within `max_bytes`.
     /// Evicts LRU entries (and advances their eviction epochs) to stay within budget.
@@ -1913,6 +1958,106 @@ where
     F: FnMut(u16, u64, u64) -> bool,
 {
     evaluate_group_eligibility_inner(dir, binding, filter, fresh_check, false)
+}
+
+/// Evaluates group eligibility in `O(groups)` using precomputed per-group
+/// freshness certificates, performing zero per-member callbacks on verified
+/// fresh groups.
+pub fn evaluate_group_eligibility_with_certs(
+    view: &VerifiedGroupDirectoryView,
+    filter: &Filter,
+    max_age: std::time::Duration,
+    now: std::time::Instant,
+) -> GroupEligibilityResult {
+    let dir = view.directory.as_ref();
+    if !dir.matches_binding(&view.binding) {
+        return all_eligible_result(
+            view.binding.shard_count,
+            dir.manifest.groups.len(),
+            GroupFallbackReason::BindingMismatch,
+        );
+    }
+    if !dir.validated && validate_group_directory_manifest(&dir.manifest).is_err() {
+        return all_eligible_result(
+            view.binding.shard_count,
+            dir.manifest.groups.len(),
+            GroupFallbackReason::CorruptOrInvalid,
+        );
+    }
+    if view.group_certs.len() != dir.manifest.groups.len() {
+        return all_eligible_result(
+            view.binding.shard_count,
+            dir.manifest.groups.len(),
+            GroupFallbackReason::StaleOrUnverifiedMember,
+        );
+    }
+
+    let compiled = CompiledPageFilter::compile(filter);
+    let mut eligible_bits = ShardBitSet::new(view.binding.shard_count);
+    let mut verdicts = Vec::with_capacity(dir.manifest.groups.len());
+    let mut excluded_groups = 0usize;
+    let mut excluded_shards = 0usize;
+
+    for (group, cert) in dir.manifest.groups.iter().zip(view.group_certs.iter()) {
+        let verdict = if !dir.validated
+            && !group.is_structurally_valid(dir.manifest.shard_count, dir.manifest.group_size)
+        {
+            GroupEligibilityVerdict::Eligible(GroupFallbackReason::CorruptOrInvalid)
+        } else if group.has_delta_overlay {
+            GroupEligibilityVerdict::Eligible(GroupFallbackReason::HasDeltaOverlay)
+        } else if !group.complete {
+            GroupEligibilityVerdict::Eligible(GroupFallbackReason::IncompleteGroup)
+        } else if !cert.verified {
+            GroupEligibilityVerdict::Eligible(GroupFallbackReason::StaleOrUnverifiedMember)
+        } else if let Some(oldest) = cert.oldest_fetched_at {
+            if now.saturating_duration_since(oldest) > max_age {
+                GroupEligibilityVerdict::Eligible(GroupFallbackReason::TtlExpired)
+            } else if dir.validated {
+                if !group.may_match_validated(&compiled, filter) {
+                    GroupEligibilityVerdict::ProvenEmpty
+                } else {
+                    GroupEligibilityVerdict::Eligible(GroupFallbackReason::FilterMayMatch)
+                }
+            } else {
+                match (&group.aggregate_page_filter, &group.merged_hints) {
+                    (None, _) | (_, None) => {
+                        GroupEligibilityVerdict::Eligible(GroupFallbackReason::MissingSummary)
+                    }
+                    (Some(_), Some(hints)) if !hints.is_valid() => {
+                        GroupEligibilityVerdict::Eligible(GroupFallbackReason::CorruptOrInvalid)
+                    }
+                    (Some(_), Some(hints)) if hints.fields_truncated => {
+                        GroupEligibilityVerdict::Eligible(GroupFallbackReason::IncompleteGroup)
+                    }
+                    (Some(_), Some(_)) if !group.may_match(&compiled, filter) => {
+                        GroupEligibilityVerdict::ProvenEmpty
+                    }
+                    (Some(_), Some(_)) => {
+                        GroupEligibilityVerdict::Eligible(GroupFallbackReason::FilterMayMatch)
+                    }
+                }
+            }
+        } else {
+            GroupEligibilityVerdict::Eligible(GroupFallbackReason::StaleOrUnverifiedMember)
+        };
+
+        if verdict == GroupEligibilityVerdict::ProvenEmpty {
+            excluded_groups = excluded_groups.saturating_add(1);
+            excluded_shards = excluded_shards.saturating_add(group.shards.len());
+        } else {
+            for &shard in &group.shards {
+                eligible_bits.insert(usize::from(shard));
+            }
+        }
+        verdicts.push(verdict);
+    }
+
+    GroupEligibilityResult {
+        eligible_bits,
+        verdicts,
+        excluded_groups,
+        excluded_shards,
+    }
 }
 
 /// Convenience wrapper applying [`GroupFreshnessMode`] with optional per-member
@@ -3558,5 +3703,76 @@ mod tests {
         assert!(cache.is_empty());
         assert!(cache.insert(key, valid_dir, epoch));
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn evaluate_group_eligibility_with_certs_enforces_freshness_and_fences() {
+        let (binding, _, _, dir) = build_fixture(16, 4);
+        let now = std::time::Instant::now();
+        let fresh = GroupFreshnessCert {
+            verified: true,
+            oldest_fetched_at: Some(now - std::time::Duration::from_secs(2)),
+        };
+        let expired = GroupFreshnessCert {
+            verified: true,
+            oldest_fetched_at: Some(now - std::time::Duration::from_secs(45)),
+        };
+        let missing_ts = GroupFreshnessCert {
+            verified: true,
+            oldest_fetched_at: None,
+        };
+        let view = VerifiedGroupDirectoryView {
+            binding: binding.clone(),
+            publish_seq: 1,
+            content_epoch: 1,
+            eviction_epoch: 0,
+            directory: dir,
+            group_certs: Arc::from(vec![
+                fresh,
+                expired,
+                GroupFreshnessCert::UNVERIFIED,
+                missing_ts,
+            ]),
+            oldest_verified_at: expired.oldest_fetched_at,
+        };
+        let no_match_filter = Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("never-present"),
+        };
+        let res = evaluate_group_eligibility_with_certs(
+            &view,
+            &no_match_filter,
+            std::time::Duration::from_secs(30),
+            now,
+        );
+        assert_eq!(res.verdicts[0], GroupEligibilityVerdict::ProvenEmpty);
+        assert_eq!(
+            res.verdicts[1],
+            GroupEligibilityVerdict::Eligible(GroupFallbackReason::TtlExpired)
+        );
+        assert_eq!(
+            res.verdicts[2],
+            GroupEligibilityVerdict::Eligible(GroupFallbackReason::StaleOrUnverifiedMember)
+        );
+        assert_eq!(
+            res.verdicts[3],
+            GroupEligibilityVerdict::Eligible(GroupFallbackReason::StaleOrUnverifiedMember)
+        );
+        assert_eq!(res.excluded_groups, 1);
+        assert_eq!(res.excluded_shards, 4);
+
+        // Wrong binding fails closed across all groups.
+        let mut bad_view = view.clone();
+        bad_view.binding = GroupDirectoryBinding::new("other", "idx", 16, None, None);
+        let bad_res = evaluate_group_eligibility_with_certs(
+            &bad_view,
+            &no_match_filter,
+            std::time::Duration::from_secs(30),
+            now,
+        );
+        assert_eq!(bad_res.excluded_groups, 0);
+        assert!(bad_res.verdicts.iter().all(|&v| {
+            v == GroupEligibilityVerdict::Eligible(GroupFallbackReason::BindingMismatch)
+        }));
     }
 }
