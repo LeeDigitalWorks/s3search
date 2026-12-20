@@ -180,6 +180,8 @@ pub struct ExplainIoFamilyBreakdown {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExplainTimingsUs {
     pub total: u64,
+    #[serde(default)]
+    pub request_decode: u64,
     pub admit_wait: u64,
     pub routing_plan: u64,
     pub snapshot_select: u64,
@@ -187,6 +189,8 @@ pub struct ExplainTimingsUs {
     pub wave_quorum_gap_max: u64,
     pub stage_b_merge: u64,
     pub facet_compute: u64,
+    #[serde(default)]
+    pub response_encode: u64,
 }
 
 #[derive(Default)]
@@ -260,6 +264,7 @@ pub struct QueryExplainCollector {
     io_posting: AtomicFamilyCounters,
     io_checkpoint: AtomicFamilyCounters,
     io_other: AtomicFamilyCounters,
+    time_request_decode_us: AtomicU64,
     time_admit_wait_us: AtomicU64,
     time_routing_plan_us: AtomicU64,
     time_snapshot_select_us: AtomicU64,
@@ -267,6 +272,7 @@ pub struct QueryExplainCollector {
     time_wave_quorum_gap_max_us: AtomicU64,
     time_stage_b_merge_us: AtomicU64,
     time_facet_compute_us: AtomicU64,
+    time_response_encode_us: AtomicU64,
 }
 
 impl Default for QueryExplainCollector {
@@ -299,6 +305,7 @@ impl QueryExplainCollector {
             io_posting: AtomicFamilyCounters::default(),
             io_checkpoint: AtomicFamilyCounters::default(),
             io_other: AtomicFamilyCounters::default(),
+            time_request_decode_us: AtomicU64::new(0),
             time_admit_wait_us: AtomicU64::new(0),
             time_routing_plan_us: AtomicU64::new(0),
             time_snapshot_select_us: AtomicU64::new(0),
@@ -306,6 +313,7 @@ impl QueryExplainCollector {
             time_wave_quorum_gap_max_us: AtomicU64::new(0),
             time_stage_b_merge_us: AtomicU64::new(0),
             time_facet_compute_us: AtomicU64::new(0),
+            time_response_encode_us: AtomicU64::new(0),
         }
     }
 
@@ -452,6 +460,7 @@ impl QueryExplainCollector {
                 },
                 timings_us: ExplainTimingsUs {
                     total: total_us,
+                    request_decode: self.time_request_decode_us.load(Relaxed),
                     admit_wait: self.time_admit_wait_us.load(Relaxed),
                     routing_plan: self.time_routing_plan_us.load(Relaxed),
                     snapshot_select: self.time_snapshot_select_us.load(Relaxed),
@@ -459,6 +468,7 @@ impl QueryExplainCollector {
                     wave_quorum_gap_max: self.time_wave_quorum_gap_max_us.load(Relaxed),
                     stage_b_merge: self.time_stage_b_merge_us.load(Relaxed),
                     facet_compute: self.time_facet_compute_us.load(Relaxed),
+                    response_encode: self.time_response_encode_us.load(Relaxed),
                 },
             },
         }
@@ -654,6 +664,11 @@ pub fn record_replay_cache_hit() {
 }
 
 #[inline]
+pub fn record_request_decode_us(us: u64) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.time_request_decode_us.fetch_add(us, Relaxed));
+}
+
+#[inline]
 pub fn record_admit_wait_us(us: u64) {
     let _ = ACTIVE_EXPLAIN.try_with(|c| c.time_admit_wait_us.fetch_add(us, Relaxed));
 }
@@ -686,6 +701,11 @@ pub fn record_stage_b_merge_us(us: u64) {
 #[inline]
 pub fn record_facet_compute_us(us: u64) {
     let _ = ACTIVE_EXPLAIN.try_with(|c| c.time_facet_compute_us.fetch_add(us, Relaxed));
+}
+
+#[inline]
+pub fn record_response_encode_us(us: u64) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| c.time_response_encode_us.fetch_add(us, Relaxed));
 }
 
 #[cfg(test)]
@@ -865,5 +885,47 @@ mod tests {
             .map(|d| (d.routed_round, d.shard_index))
             .collect();
         assert_eq!(ordinals, vec![(0, 0), (0, 2), (1, 1)]);
+    }
+
+    #[tokio::test]
+    async fn timings_us_records_request_decode_and_response_encode_and_serde_defaults() {
+        record_request_decode_us(11);
+        record_response_encode_us(22);
+
+        let collector = Arc::new(QueryExplainCollector::new());
+        let explain = scope(Arc::clone(&collector), async {
+            record_request_decode_us(17);
+            record_request_decode_us(25);
+            record_response_encode_us(31);
+            record_response_encode_us(9);
+            collector.finish()
+        })
+        .await;
+
+        assert_eq!(explain.schema_version, EXPLAIN_SCHEMA_VERSION);
+        assert_eq!(explain.observed.timings_us.request_decode, 42);
+        assert_eq!(explain.observed.timings_us.response_encode, 40);
+
+        let json = serde_json::to_vec(&explain.observed.timings_us).expect("serialize timings_us");
+        let round_tripped: ExplainTimingsUs =
+            serde_json::from_slice(&json).expect("deserialize timings_us");
+        assert_eq!(round_tripped, explain.observed.timings_us);
+
+        let legacy_json = br#"{
+            "total": 100,
+            "admit_wait": 5,
+            "routing_plan": 10,
+            "snapshot_select": 15,
+            "shard_probe": 50,
+            "wave_quorum_gap_max": 3,
+            "stage_b_merge": 12,
+            "facet_compute": 5
+        }"#;
+        let legacy: ExplainTimingsUs =
+            serde_json::from_slice(legacy_json).expect("deserialize legacy timings_us");
+        assert_eq!(legacy.total, 100);
+        assert_eq!(legacy.request_decode, 0);
+        assert_eq!(legacy.response_encode, 0);
+        assert_eq!(legacy.shard_probe, 50);
     }
 }

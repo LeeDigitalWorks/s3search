@@ -58,6 +58,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     net::SocketAddr,
     sync::{Arc, atomic::AtomicU64},
+    time::Instant,
 };
 
 /// Content type for binary vector query requests on `POST /v1/namespaces/{namespace}/query`.
@@ -3063,6 +3064,47 @@ fn ok_response<T: Serialize>(
     }
 }
 
+fn ok_response_with_explain_encode_timing(
+    status: u16,
+    body: &mut WireQueryBody,
+    capacity_hint: usize,
+    request_id: String,
+) -> WireResponse {
+    let encode_started = Instant::now();
+    let first = serialize_json_with_capacity(&*body, capacity_hint);
+    let encode_us =
+        s3v_query::snapshot::explain::saturating_u64_us(encode_started.elapsed().as_micros());
+    match first {
+        Ok(bytes) if bytes.len() <= MAX_BATCH_BYTES => {
+            if encode_us == 0 {
+                return WireResponse {
+                    status,
+                    body: Bytes::from(bytes),
+                    error_code: None,
+                    request_id,
+                    resource_id: None,
+                    retry_after_ms: None,
+                };
+            }
+            if let Some(explain) = body.explain.as_deref_mut() {
+                explain.observed.timings_us.response_encode = encode_us;
+            }
+            ok_response(
+                status,
+                &*body,
+                capacity_hint.max(bytes.len().saturating_add(24)),
+                request_id,
+            )
+        }
+        _ => native_wire_error(
+            400,
+            "ValidationException",
+            "Response exceeds 1 MiB; request fewer vectors or fields",
+            request_id,
+        ),
+    }
+}
+
 struct RoutePayload<'a> {
     body: &'a [u8],
     content_type: Option<&'a str>,
@@ -3300,6 +3342,7 @@ async fn execute_route(
             }
         }
         NativeRoute::QueryNamespace(namespace) => {
+            let decode_started = Instant::now();
             let parsed: QueryBody = if is_binary_query_content_type(content_type) {
                 match parse_binary_query_body(body) {
                     Ok(parsed) => parsed,
@@ -3311,6 +3354,11 @@ async fn execute_route(
                     Err(failure) => return route_error_response(failure, request_id),
                 }
             };
+            let request_decode_us = parsed.explain.then(|| {
+                s3v_query::snapshot::explain::saturating_u64_us(
+                    decode_started.elapsed().as_micros(),
+                )
+            });
             let consistency = match parse_wire_consistency(
                 parsed.consistency,
                 parsed.max_staleness_ms,
@@ -3338,9 +3386,19 @@ async fn execute_route(
                 .await
             {
                 Ok(resp) => {
-                    let wire_body = wire_query_body(resp);
+                    let mut wire_body = wire_query_body(resp);
                     let capacity_hint = estimate_query_body_bytes(&wire_body);
-                    ok_response(200, &wire_body, capacity_hint, request_id)
+                    if let Some(explain) = wire_body.explain.as_deref_mut() {
+                        explain.observed.timings_us.request_decode = request_decode_us.unwrap_or(0);
+                        ok_response_with_explain_encode_timing(
+                            200,
+                            &mut wire_body,
+                            capacity_hint,
+                            request_id,
+                        )
+                    } else {
+                        ok_response(200, &wire_body, capacity_hint, request_id)
+                    }
                 }
                 Err(error) => native_error_response(error, request_id, false),
             }
