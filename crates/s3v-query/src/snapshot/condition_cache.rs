@@ -2,8 +2,9 @@
 //!
 //! Safety invariants:
 //! - Stores only **proven-empty** decisions (never matching-row masks or positive hits).
-//! - Keyed by `(tenant, index, checkpoint_generation, partition_id, schema_fingerprint,
-//!   canonical_predicate_bytes)`.
+//! - Keyed by `(tenant, index, manifest, partition_id, schema_fingerprint,
+//!   canonical_predicate_bytes)`, where `manifest` binds the complete immutable
+//!   [`ManifestRef`](s3v_proto::ManifestRef) identity.
 //! - Consults and inserts are gated on `wal_overlay_empty == true` and an exact
 //!   eviction-generation match checked under lock so concurrent evictions cannot race
 //!   with stale inserts or reads.
@@ -14,8 +15,10 @@
 
 use lru::LruCache;
 use parking_lot::Mutex;
-use s3v_filter::{Filter, MAX_FILTER_DEPTH, MAX_FILTER_NODES, is_finite_scalar};
-use s3v_proto::{IndexSchema, Metric};
+use s3v_filter::{
+    Filter, MAX_FILTER_DEPTH, MAX_FILTER_LIST_LEN, MAX_FILTER_NODES, is_finite_scalar,
+};
+use s3v_proto::{IndexSchema, ManifestRef, Metric};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -90,7 +93,7 @@ fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
 pub struct ConditionKeyParts<'a> {
     pub tenant: &'a str,
     pub index: &'a str,
-    pub checkpoint_generation: u64,
+    pub manifest: &'a ManifestRef,
     pub partition_id: u64,
     pub schema_fingerprint: u64,
     pub canonical_predicate: &'a Arc<[u8]>,
@@ -101,7 +104,7 @@ impl ConditionKeyParts<'_> {
         ConditionCacheKey {
             tenant: Arc::from(self.tenant),
             index: Arc::from(self.index),
-            checkpoint_generation: self.checkpoint_generation,
+            manifest: self.manifest.clone(),
             partition_id: self.partition_id,
             schema_fingerprint: self.schema_fingerprint,
             canonical_predicate: Arc::clone(self.canonical_predicate),
@@ -114,7 +117,7 @@ impl ConditionKeyParts<'_> {
 pub struct ConditionCacheKey {
     pub tenant: Arc<str>,
     pub index: Arc<str>,
-    pub checkpoint_generation: u64,
+    pub manifest: ManifestRef,
     pub partition_id: u64,
     pub schema_fingerprint: u64,
     pub canonical_predicate: Arc<[u8]>,
@@ -127,6 +130,8 @@ impl ConditionCacheKey {
         FIXED_ENTRY_OVERHEAD_BYTES
             .saturating_add(self.tenant.len())
             .saturating_add(self.index.len())
+            .saturating_add(self.manifest.object.key.len())
+            .saturating_add(self.manifest.object.sha256.len())
             .saturating_add(self.canonical_predicate.len())
     }
 }
@@ -208,6 +213,9 @@ impl CacheState {
     }
 }
 
+#[cfg(test)]
+type TestEvictHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Bounded LRU negative cache recording only proven-empty L1 partitions.
 pub struct PartitionConditionCache {
     max_global_bytes: usize,
@@ -221,6 +229,8 @@ pub struct PartitionConditionCache {
     bypasses_wal_dirty: AtomicU64,
     bypasses_unsupported: AtomicU64,
     state: Mutex<CacheState>,
+    #[cfg(test)]
+    after_evict_gen_bump: Mutex<Option<TestEvictHook>>,
 }
 
 impl Default for PartitionConditionCache {
@@ -247,6 +257,21 @@ impl PartitionConditionCache {
             bypasses_wal_dirty: AtomicU64::new(0),
             bypasses_unsupported: AtomicU64::new(0),
             state: Mutex::new(CacheState::new()),
+            #[cfg(test)]
+            after_evict_gen_bump: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    fn set_after_evict_gen_bump_hook(&self, hook: Option<TestEvictHook>) {
+        *self.after_evict_gen_bump.lock() = hook;
+    }
+
+    #[cfg(test)]
+    fn run_after_evict_gen_bump_hook(&self) {
+        let hook = self.after_evict_gen_bump.lock().clone();
+        if let Some(hook) = hook {
+            hook();
         }
     }
 
@@ -480,21 +505,25 @@ impl PartitionConditionCache {
     ///
     /// Returns the number of evicted entries.
     pub fn evict_tenant(&self, tenant: &str) -> usize {
-        self.eviction_generation.fetch_add(1, Ordering::AcqRel);
         let evicted = {
             let mut state = self.state.lock();
-            let Some(tenant_lru) = state.per_tenant.remove(tenant) else {
-                return 0;
-            };
-            let mut count = 0usize;
-            for (key, ()) in tenant_lru {
-                if let Some(meta) = state.global.pop(&key) {
-                    state.live_bytes = state.live_bytes.saturating_sub(meta.charge);
-                    count += 1;
+            let count = if let Some(tenant_lru) = state.per_tenant.remove(tenant) {
+                let mut count = 0usize;
+                for (key, ()) in tenant_lru {
+                    if let Some(meta) = state.global.pop(&key) {
+                        state.live_bytes = state.live_bytes.saturating_sub(meta.charge);
+                        count += 1;
+                    }
                 }
-            }
-            state.tenant_bytes.remove(tenant);
-            self.live_bytes.store(state.live_bytes, Ordering::Release);
+                state.tenant_bytes.remove(tenant);
+                self.live_bytes.store(state.live_bytes, Ordering::Release);
+                count
+            } else {
+                0
+            };
+            self.eviction_generation.fetch_add(1, Ordering::AcqRel);
+            #[cfg(test)]
+            self.run_after_evict_gen_bump_hook();
             count
         };
         if evicted > 0 {
@@ -507,24 +536,28 @@ impl PartitionConditionCache {
     ///
     /// Returns the number of evicted entries.
     pub fn evict_index(&self, tenant: &str, index: &str) -> usize {
-        self.eviction_generation.fetch_add(1, Ordering::AcqRel);
         let evicted = {
             let mut state = self.state.lock();
-            let to_remove: Vec<ConditionCacheKey> = match state.per_tenant.get(tenant) {
-                Some(tenant_lru) => tenant_lru
+            let count = if let Some(tenant_lru) = state.per_tenant.get(tenant) {
+                let to_remove: Vec<ConditionCacheKey> = tenant_lru
                     .iter()
                     .filter(|(k, ())| k.index.as_ref() == index)
                     .map(|(k, ())| k.clone())
-                    .collect(),
-                None => return 0,
-            };
-            let mut count = 0usize;
-            for key in to_remove {
-                if state.remove_key(&key).is_some() {
-                    count += 1;
+                    .collect();
+                let mut count = 0usize;
+                for key in to_remove {
+                    if state.remove_key(&key).is_some() {
+                        count += 1;
+                    }
                 }
-            }
-            self.live_bytes.store(state.live_bytes, Ordering::Release);
+                self.live_bytes.store(state.live_bytes, Ordering::Release);
+                count
+            } else {
+                0
+            };
+            self.eviction_generation.fetch_add(1, Ordering::AcqRel);
+            #[cfg(test)]
+            self.run_after_evict_gen_bump_hook();
             count
         };
         if evicted > 0 {
@@ -646,7 +679,7 @@ fn encode_canonical_node(filter: &Filter, depth: usize, nodes: &mut usize) -> Op
             encode_number(&mut out, value)?;
         }
         Filter::In { field, values } | Filter::Nin { field, values } => {
-            if values.is_empty() {
+            if values.is_empty() || values.len() > MAX_FILTER_LIST_LEN {
                 return None;
             }
             let op = match filter {
@@ -680,7 +713,10 @@ fn encode_canonical_node(filter: &Filter, depth: usize, nodes: &mut usize) -> Op
             push_checked(&mut out, &[u8::from(*exists)])?;
         }
         Filter::And { filters } | Filter::Or { filters } => {
-            if filters.is_empty() {
+            if filters.is_empty()
+                || filters.len() > MAX_FILTER_NODES
+                || (*nodes).checked_add(filters.len())? > MAX_FILTER_NODES
+            {
                 return None;
             }
             let is_and = matches!(filter, Filter::And { .. });
@@ -720,14 +756,22 @@ fn collect_bool_children(
         match (is_and, child) {
             (true, Filter::And { filters: nested }) => {
                 *nodes = nodes.checked_add(1)?;
-                if *nodes > MAX_FILTER_NODES || nested.is_empty() {
+                if *nodes > MAX_FILTER_NODES
+                    || nested.is_empty()
+                    || nested.len() > MAX_FILTER_NODES
+                    || (*nodes).checked_add(nested.len())? > MAX_FILTER_NODES
+                {
                     return None;
                 }
                 collect_bool_children(nested, true, depth + 1, nodes, out)?;
             }
             (false, Filter::Or { filters: nested }) => {
                 *nodes = nodes.checked_add(1)?;
-                if *nodes > MAX_FILTER_NODES || nested.is_empty() {
+                if *nodes > MAX_FILTER_NODES
+                    || nested.is_empty()
+                    || nested.len() > MAX_FILTER_NODES
+                    || (*nodes).checked_add(nested.len())? > MAX_FILTER_NODES
+                {
                     return None;
                 }
                 collect_bool_children(nested, false, depth + 1, nodes, out)?;
@@ -744,6 +788,7 @@ fn collect_bool_children(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use s3v_proto::ObjectRef;
     use serde_json::json;
 
     fn sample_schema(version: u32, dimension: usize, metric: Metric) -> IndexSchema {
@@ -751,6 +796,41 @@ mod tests {
             version,
             dimension,
             metric,
+        }
+    }
+
+    fn sample_manifest(generation: u64, key: &str, sha256: &str, bytes: u64) -> ManifestRef {
+        ManifestRef {
+            format_version: s3v_proto::FORMAT_VERSION,
+            generation,
+            indexed_through: generation.saturating_mul(100),
+            object: ObjectRef {
+                key: key.into(),
+                sha256: sha256.into(),
+                bytes,
+            },
+        }
+    }
+
+    fn make_key_with_manifest(
+        cache: &PartitionConditionCache,
+        tenant: &str,
+        index: &str,
+        manifest: &ManifestRef,
+        partition_id: u64,
+        schema: &IndexSchema,
+        filter: &Filter,
+    ) -> ConditionCacheKey {
+        let canonical = cache
+            .canonicalize_predicate(filter)
+            .expect("filter should canonicalize");
+        ConditionCacheKey {
+            tenant: Arc::from(tenant),
+            index: Arc::from(index),
+            manifest: manifest.clone(),
+            partition_id,
+            schema_fingerprint: schema_fingerprint(schema),
+            canonical_predicate: canonical,
         }
     }
 
@@ -763,17 +843,21 @@ mod tests {
         schema: &IndexSchema,
         filter: &Filter,
     ) -> ConditionCacheKey {
-        let canonical = cache
-            .canonicalize_predicate(filter)
-            .expect("filter should canonicalize");
-        ConditionCacheKey {
-            tenant: Arc::from(tenant),
-            index: Arc::from(index),
-            checkpoint_generation: generation,
+        let manifest = sample_manifest(
+            generation,
+            &format!("checkpoints/{tenant}/{index}/g{generation}/manifest"),
+            &format!("{generation:064x}"),
+            64,
+        );
+        make_key_with_manifest(
+            cache,
+            tenant,
+            index,
+            &manifest,
             partition_id,
-            schema_fingerprint: schema_fingerprint(schema),
-            canonical_predicate: canonical,
-        }
+            schema,
+            filter,
+        )
     }
 
     #[test]
@@ -852,6 +936,187 @@ mod tests {
         assert!(!cache.is_proven_empty(&key_schema_ver, true, ev_gen));
         assert!(!cache.is_proven_empty(&key_schema_dim, true, ev_gen));
         assert!(!cache.is_proven_empty(&key_schema_metric, true, ev_gen));
+    }
+
+    #[test]
+    fn manifest_identity_isolates_cache_keys_and_charges_bytes() {
+        let cache = PartitionConditionCache::new(64 * 1024, 32 * 1024);
+        let schema = sample_schema(1, 8, Metric::Cosine);
+        let filter = Filter::Eq {
+            field: "k".into(),
+            value: json!("v"),
+        };
+        let ev_gen = cache.eviction_generation();
+        let base_manifest = sample_manifest(10, "checkpoints/t1/idx1/m1", &"a".repeat(64), 128);
+        let mut diff_format = base_manifest.clone();
+        diff_format.format_version = base_manifest.format_version + 1;
+        let mut diff_indexed_through = base_manifest.clone();
+        diff_indexed_through.indexed_through = base_manifest.indexed_through + 1;
+        let mut diff_obj_key = base_manifest.clone();
+        diff_obj_key.object.key = "checkpoints/t1/idx1/m2".into();
+        let mut diff_obj_sha = base_manifest.clone();
+        diff_obj_sha.object.sha256 = "b".repeat(64);
+        let mut diff_obj_bytes = base_manifest.clone();
+        diff_obj_bytes.object.bytes = 256;
+
+        let base_key =
+            make_key_with_manifest(&cache, "t1", "idx1", &base_manifest, 4, &schema, &filter);
+        assert!(cache.insert_proven_empty(base_key.clone(), true, ev_gen));
+        assert_eq!(
+            cache.live_bytes(),
+            FIXED_ENTRY_OVERHEAD_BYTES
+                + "t1".len()
+                + "idx1".len()
+                + base_manifest.object.key.len()
+                + base_manifest.object.sha256.len()
+                + base_key.canonical_predicate.len()
+        );
+        assert!(cache.is_proven_empty(&base_key, true, ev_gen));
+
+        for (name, other_manifest) in [
+            ("format_version", diff_format),
+            ("indexed_through", diff_indexed_through),
+            ("object_key", diff_obj_key),
+            ("object_sha256", diff_obj_sha),
+            ("object_bytes", diff_obj_bytes),
+        ] {
+            let other_key =
+                make_key_with_manifest(&cache, "t1", "idx1", &other_manifest, 4, &schema, &filter);
+            assert!(
+                !cache.is_proven_empty(&other_key, true, ev_gen),
+                "distinct manifest field {name} must not hit cached proof"
+            );
+        }
+    }
+
+    fn assert_eviction_holds_state_lock_at_gen_bump(
+        evict_action: fn(&PartitionConditionCache) -> usize,
+        evict_label: &str,
+        expected_evicted: usize,
+        expect_t1_i1_survives: bool,
+        expect_t1_i2_survives: bool,
+    ) {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let cache = Arc::new(PartitionConditionCache::new(64 * 1024, 32 * 1024));
+        let schema = sample_schema(1, 8, Metric::Cosine);
+        let filter = Filter::Eq {
+            field: "k".into(),
+            value: json!("v"),
+        };
+        let gen0 = cache.eviction_generation();
+
+        let t1_i1 = make_key(&cache, "t1", "idx1", 1, 0, &schema, &filter);
+        let t1_i2 = make_key(&cache, "t1", "idx2", 1, 0, &schema, &filter);
+        let t2_i1 = make_key(&cache, "t2", "idx1", 1, 0, &schema, &filter);
+        assert!(cache.insert_proven_empty(t1_i1.clone(), true, gen0));
+        assert!(cache.insert_proven_empty(t1_i2.clone(), true, gen0));
+        assert!(cache.insert_proven_empty(t2_i1.clone(), true, gen0));
+
+        let expected_remaining_bytes = t2_i1.charge_bytes()
+            + if expect_t1_i1_survives {
+                t1_i1.charge_bytes()
+            } else {
+                0
+            }
+            + if expect_t1_i2_survives {
+                t1_i2.charge_bytes()
+            } else {
+                0
+            };
+
+        let (bumped_tx, bumped_rx) = mpsc::sync_channel(0);
+        let (checked_tx, checked_rx) = mpsc::sync_channel(0);
+        let checked_rx = Mutex::new(checked_rx);
+        cache.set_after_evict_gen_bump_hook(Some(Arc::new(move || {
+            bumped_tx
+                .send(())
+                .expect("signal reader after generation bump");
+            checked_rx
+                .lock()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("wait for concurrent reader check");
+        })));
+
+        let reader_cache = Arc::clone(&cache);
+        let r_t1_i1 = t1_i1.clone();
+        let r_t1_i2 = t1_i2.clone();
+        let r_t2_i1 = t2_i1.clone();
+        let reader_label = evict_label.to_string();
+        let reader = std::thread::spawn(move || {
+            bumped_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("receive generation bump signal");
+            let seen_gen = reader_cache.eviction_generation();
+            assert_eq!(seen_gen, gen0 + 1, "{reader_label}: expected bumped gen");
+            assert!(
+                reader_cache.state.try_lock().is_none(),
+                "{reader_label}: state mutex must remain held while G+1 is published"
+            );
+            assert_eq!(
+                reader_cache.live_bytes(),
+                expected_remaining_bytes,
+                "{reader_label}: live_bytes must reflect eviction before G+1 is published"
+            );
+            checked_tx.send(()).expect("release evictor hook");
+
+            // Once eviction releases the lock, G+1 must never observe removed entries.
+            assert_eq!(
+                reader_cache.is_proven_empty(&r_t1_i1, true, seen_gen),
+                expect_t1_i1_survives,
+                "{reader_label}: unexpected t1_i1 residency under G+1"
+            );
+            assert_eq!(
+                reader_cache.is_proven_empty(&r_t1_i2, true, seen_gen),
+                expect_t1_i2_survives,
+                "{reader_label}: unexpected t1_i2 residency under G+1"
+            );
+            assert!(
+                reader_cache.is_proven_empty(&r_t2_i1, true, seen_gen),
+                "{reader_label}: t2_i1 must remain resident under G+1"
+            );
+        });
+
+        let evicted = evict_action(&cache);
+        reader.join().expect("reader thread completes cleanly");
+        cache.set_after_evict_gen_bump_hook(None);
+
+        assert_eq!(evicted, expected_evicted, "{evict_label}: evicted count");
+        assert_eq!(cache.eviction_generation(), gen0 + 1);
+        assert_eq!(cache.live_bytes(), expected_remaining_bytes);
+    }
+
+    #[test]
+    fn evict_tenant_holds_state_lock_when_advancing_generation() {
+        assert_eviction_holds_state_lock_at_gen_bump(
+            |cache| cache.evict_tenant("t1"),
+            "evict_tenant",
+            2,
+            false,
+            false,
+        );
+    }
+
+    #[test]
+    fn evict_index_holds_state_lock_when_advancing_generation() {
+        assert_eviction_holds_state_lock_at_gen_bump(
+            |cache| cache.evict_index("t1", "idx1"),
+            "evict_index",
+            1,
+            false,
+            true,
+        );
+    }
+
+    #[test]
+    fn evict_absent_tenant_or_index_still_advances_generation_under_lock() {
+        let cache = PartitionConditionCache::new(64 * 1024, 32 * 1024);
+        let gen0 = cache.eviction_generation();
+        assert_eq!(cache.evict_tenant("missing-tenant"), 0);
+        assert_eq!(cache.eviction_generation(), gen0 + 1);
+        assert_eq!(cache.evict_index("missing-tenant", "missing-index"), 0);
+        assert_eq!(cache.eviction_generation(), gen0 + 2);
     }
 
     #[test]
@@ -964,6 +1229,148 @@ mod tests {
         }
         assert_eq!(cache.stats().bypasses_unsupported, 6);
         assert_eq!(cache.live_bytes(), 0);
+    }
+
+    #[test]
+    fn canonicalize_filter_enforces_list_and_boolean_limits() {
+        let cache = PartitionConditionCache::new(64 * 1024, 32 * 1024);
+        let leaf = |i: usize| Filter::Eq {
+            field: "k".into(),
+            value: json!(i as i64),
+        };
+        let list_values = |n: usize| (0..n).map(|i| json!(i as i64)).collect::<Vec<_>>();
+        let bool_children = |n: usize| (0..n).map(leaf).collect::<Vec<_>>();
+
+        let cases = vec![
+            (
+                "in_at_limit",
+                Filter::In {
+                    field: "k".into(),
+                    values: list_values(MAX_FILTER_LIST_LEN),
+                },
+                true,
+            ),
+            (
+                "in_above_limit",
+                Filter::In {
+                    field: "k".into(),
+                    values: list_values(MAX_FILTER_LIST_LEN + 1),
+                },
+                false,
+            ),
+            (
+                "in_oversized",
+                Filter::In {
+                    field: "k".into(),
+                    values: vec![json!(1); 100_000],
+                },
+                false,
+            ),
+            (
+                "nin_at_limit",
+                Filter::Nin {
+                    field: "k".into(),
+                    values: list_values(MAX_FILTER_LIST_LEN),
+                },
+                true,
+            ),
+            (
+                "nin_above_limit",
+                Filter::Nin {
+                    field: "k".into(),
+                    values: list_values(MAX_FILTER_LIST_LEN + 1),
+                },
+                false,
+            ),
+            (
+                "nin_oversized",
+                Filter::Nin {
+                    field: "k".into(),
+                    values: vec![json!(1); 100_000],
+                },
+                false,
+            ),
+            (
+                "and_at_limit",
+                Filter::And {
+                    filters: bool_children(MAX_FILTER_NODES - 1),
+                },
+                true,
+            ),
+            (
+                "and_above_limit",
+                Filter::And {
+                    filters: bool_children(MAX_FILTER_NODES),
+                },
+                false,
+            ),
+            (
+                "and_oversized",
+                Filter::And {
+                    filters: (0..10_000).map(leaf).collect(),
+                },
+                false,
+            ),
+            (
+                "or_at_limit",
+                Filter::Or {
+                    filters: bool_children(MAX_FILTER_NODES - 1),
+                },
+                true,
+            ),
+            (
+                "or_above_limit",
+                Filter::Or {
+                    filters: bool_children(MAX_FILTER_NODES),
+                },
+                false,
+            ),
+            (
+                "or_oversized",
+                Filter::Or {
+                    filters: (0..10_000).map(leaf).collect(),
+                },
+                false,
+            ),
+            (
+                "nested_and_above_limit",
+                Filter::And {
+                    filters: vec![
+                        leaf(0),
+                        Filter::And {
+                            filters: bool_children(MAX_FILTER_NODES - 2),
+                        },
+                    ],
+                },
+                false,
+            ),
+            (
+                "nested_or_above_limit",
+                Filter::Or {
+                    filters: vec![
+                        leaf(0),
+                        Filter::Or {
+                            filters: bool_children(MAX_FILTER_NODES - 2),
+                        },
+                    ],
+                },
+                false,
+            ),
+        ];
+
+        let mut expected_bypasses = 0u64;
+        for (name, filter, expect_some) in cases {
+            let result = cache.canonicalize_predicate(&filter);
+            assert_eq!(
+                result.is_some(),
+                expect_some,
+                "unexpected canonicalization result for case {name}"
+            );
+            if !expect_some {
+                expected_bypasses += 1;
+            }
+        }
+        assert_eq!(cache.stats().bypasses_unsupported, expected_bypasses);
     }
 
     #[test]
@@ -1167,6 +1574,7 @@ mod tests {
         let baseline_repeated_elapsed = baseline_repeated_start.elapsed();
         assert_eq!(baseline_rejected, QUERIES * PARTITIONS);
 
+        let bench_manifest = sample_manifest(1, "checkpoints/bench/m1", &"1".repeat(64), 64);
         let cache_repeated = PartitionConditionCache::default();
         let gen_rep = cache_repeated.eviction_generation();
         let cached_repeated_start = Instant::now();
@@ -1179,7 +1587,7 @@ mod tests {
                 let parts = ConditionKeyParts {
                     tenant: "bench-tenant",
                     index: "bench-index",
-                    checkpoint_generation: 1,
+                    manifest: &bench_manifest,
                     partition_id: p as u64,
                     schema_fingerprint: schema_fp,
                     canonical_predicate: &canon,
@@ -1220,7 +1628,7 @@ mod tests {
                 let parts = ConditionKeyParts {
                     tenant: "bench-tenant",
                     index: "bench-index",
-                    checkpoint_generation: 1,
+                    manifest: &bench_manifest,
                     partition_id: p as u64,
                     schema_fingerprint: schema_fp,
                     canonical_predicate: &canon,

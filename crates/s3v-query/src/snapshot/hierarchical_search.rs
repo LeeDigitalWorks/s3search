@@ -94,7 +94,7 @@ impl ActiveConditionCache {
         ConditionKeyParts {
             tenant: &key.index.tenant,
             index: &key.index.index,
-            checkpoint_generation: key.manifest.generation,
+            manifest: &key.manifest,
             partition_id: l0 as u64,
             schema_fingerprint: self.schema_fp,
             canonical_predicate: &self.canonical_predicate,
@@ -5839,6 +5839,235 @@ mod persistent_posting_filter_hierarchical_tests {
             reranked > 16,
             "mixed exact-prefix + unproven-tail extra-L0 must use expanded rerank, got {reranked}"
         );
+    }
+
+    #[tokio::test]
+    async fn condition_cache_isolates_distinct_manifests_sharing_generation() {
+        use s3v_format::{
+            PostingFilterClusterBinding, PostingFilterLayoutBinding,
+            compute_posting_filter_layout_sha256,
+        };
+
+        let id = IndexId {
+            tenant: "t-manifest".into(),
+            index: "idx-manifest".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let make_manifest = |suffix: &str, sha_char: &str| ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 7,
+            indexed_through: 100,
+            object: ObjectRef {
+                key: format!("checkpoints/manifest-iso/{suffix}"),
+                sha256: sha_char.repeat(64),
+                bytes: 64,
+            },
+        };
+        let manifest_empty = make_manifest("m1", "a");
+        let manifest_match = make_manifest("m2", "b");
+
+        let build_fixture = |label: &str, tag_value: &str, doc_key: &str| {
+            let doc = VersionedDocument {
+                sequence: 1,
+                document: Document {
+                    key: doc_key.into(),
+                    vector: vec![0.0, 0.0],
+                    metadata: BTreeMap::from([("tag".into(), serde_json::json!(tag_value))]),
+                    text: None,
+                },
+            };
+            let docs = vec![doc];
+            let center = vec![0.0, 0.0];
+            let payload = compact_candidates::encode(
+                Encoding::Int8,
+                &center,
+                2,
+                docs.iter().map(|d| (0u32, d)),
+            )
+            .unwrap();
+            let owned = compact_candidates::decode_owned(&payload, Encoding::Int8, 2).unwrap();
+            let cand_ref = ObjectRef {
+                key: format!("cand-{label}"),
+                bytes: payload.len() as u64,
+                sha256: "c".repeat(64),
+            };
+            let rerank_ref = ObjectRef {
+                key: format!("rerank-{label}"),
+                bytes: 128,
+                sha256: "d".repeat(64),
+            };
+            let layout_sha = compute_posting_filter_layout_sha256(&PostingFilterLayoutBinding {
+                index: &id,
+                schema: &schema,
+                l0: 0,
+                watermark: 100,
+                clusters: &[PostingFilterClusterBinding {
+                    row_count: docs.len() as u32,
+                    posting_pages: std::slice::from_ref(&cand_ref),
+                    posting_row_offsets: &[0],
+                }],
+            });
+            let encoded_pf = encode_posting_filter_index(
+                0,
+                100,
+                layout_sha,
+                &[PostingFilterClusterInput {
+                    rows: &docs,
+                    posting_row_offsets: &[0],
+                }],
+                PostingFilterEncodeOptions::default(),
+            )
+            .unwrap()
+            .unwrap();
+            let pf_ref = PostingFilterRef {
+                object: ObjectRef {
+                    key: format!("pf-{label}"),
+                    sha256: "e".repeat(64),
+                    bytes: encoded_pf.len() as u64,
+                },
+                plaintext_bytes: encoded_pf.len() as u32,
+                row_count: docs.len() as u32,
+                layout_sha256: layout_sha,
+            };
+            let pf_index =
+                Arc::new(decode_posting_filter_index(encoded_pf, 0, 100, layout_sha).unwrap());
+            let cluster = Cluster {
+                center: center.clone(),
+                pages: vec![cand_ref.clone()],
+                encoding: Some(Encoding::Int8),
+                rerank_pages: vec![rerank_ref.clone()],
+                filter_terms: None,
+                filter_hints: None,
+                colocated_rerank: false,
+                columnar_rerank_meta: Vec::new(),
+                posting_row_offsets: vec![0],
+                rerank_range_descriptors: Vec::new(),
+            };
+            let partition = Arc::new(
+                HierarchicalL1Partition::new(0, vec![cluster], Some(Encoding::Int8), true)
+                    .with_posting_filters(Some(pf_ref)),
+            );
+            let pf_loads = Arc::new(AtomicUsize::new(0));
+            let candidate_reads = Arc::new(AtomicUsize::new(0));
+            let view: ProtectedView = Arc::new(HierPostingFilterView {
+                l0_centers: vec![center],
+                partitions: BTreeMap::from([(0, partition)]),
+                posting_filters: BTreeMap::from([(0, pf_index)]),
+                batches: BTreeMap::from([(
+                    cand_ref.key,
+                    Arc::new(HierOwnedBatch { page: owned }) as Arc<dyn ProtectedCandidateBatch>,
+                )]),
+                rerank_pages: BTreeMap::from([(rerank_ref.key, docs)]),
+                posting_filter_loads: Arc::clone(&pf_loads),
+                candidate_reads: Arc::clone(&candidate_reads),
+                has_delta_overlay: false,
+            });
+            (view, pf_loads, candidate_reads)
+        };
+
+        let (view_empty, pf_loads_empty, _) = build_fixture("m1", "other", "doc-other");
+        let (view_match, pf_loads_match, cand_reads_match) =
+            build_fixture("m2", "target", "doc-match");
+
+        let cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(HierEmptyFactory),
+            Arc::new(UnitObserver),
+        );
+        cache.centroid_directories.remember(
+            CheckpointKey::new(id.clone(), schema.clone(), manifest_empty.clone()),
+            view_empty,
+            1024,
+        );
+        cache.centroid_directories.remember(
+            CheckpointKey::new(id.clone(), schema.clone(), manifest_match.clone()),
+            view_match,
+            1024,
+        );
+
+        let cond_cache = Arc::new(PartitionConditionCache::default());
+        let wal_budget = SharedWalBatchBudget::new(Arc::new(UnitObserver));
+        let cpu = Arc::new(Semaphore::new(2));
+        let ws =
+            SharedCompactWorkspaceBudget::with_capacity(8 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let filter = s3v_filter::Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("target"),
+        };
+        let query_vec = [0.0_f32, 0.0];
+        let req = CentroidQuery {
+            vector: &query_vec,
+            top_k: 4,
+            probes: 1,
+            filter: Some(&filter),
+        };
+        let make_snapshot = |manifest: &ManifestRef| Snapshot {
+            cursor: 100,
+            schema: schema.clone(),
+            wal_floor: 100,
+            slot_cut: None,
+            manifest: Some(manifest.clone()),
+            wal: Vec::new(),
+        };
+
+        // Manifest 1 proves partition 0 empty for tag == "target" and inserts into condition cache.
+        let (hits_empty, _) = with_condition_cache(
+            Arc::clone(&cond_cache),
+            search_hierarchical_snapshot(
+                &HierNoopStore,
+                &id,
+                &make_snapshot(&manifest_empty),
+                &cache,
+                &wal_budget,
+                Arc::clone(&cpu),
+                &ws,
+                None,
+                req,
+                1,
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(hits_empty.is_empty());
+        assert_eq!(pf_loads_empty.load(Ordering::SeqCst), 1);
+        assert_eq!(cond_cache.stats().inserts, 1);
+
+        // Manifest 2 shares (tenant, index, generation, dimension, metric, partition_id)
+        // with Manifest 1 but has a matching row: must NOT hit Manifest 1's proven-empty entry.
+        let (hits_match, _) = with_condition_cache(
+            Arc::clone(&cond_cache),
+            search_hierarchical_snapshot(
+                &HierNoopStore,
+                &id,
+                &make_snapshot(&manifest_match),
+                &cache,
+                &wal_budget,
+                cpu,
+                &ws,
+                None,
+                req,
+                1,
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(hits_match.len(), 1);
+        assert_eq!(hits_match[0].key, "doc-match");
+        assert_eq!(pf_loads_match.load(Ordering::SeqCst), 1);
+        assert_eq!(cand_reads_match.load(Ordering::SeqCst), 1);
+        let stats = cond_cache.stats();
+        assert_eq!(stats.hits, 0);
+        assert_eq!(stats.misses, 2);
+        assert_eq!(stats.inserts, 1);
     }
 }
 
