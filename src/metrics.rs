@@ -191,6 +191,7 @@ pub struct MetricsInner {
     eventual_bg_refresh_ok: IntCounter,
     eventual_bg_refresh_error: IntCounter,
     eventual_bg_refresh_fenced: IntCounter,
+    eventual_bg_refresh_superseded: IntCounter,
     eventual_bg_refresh_gets: IntCounter,
     eventual_bg_refresh_get_errors: IntCounter,
 }
@@ -1277,6 +1278,7 @@ impl Default for MetricsInner {
         let eventual_bg_refresh_ok = eventual_bg_refresh.with_label_values(&["ok"]);
         let eventual_bg_refresh_error = eventual_bg_refresh.with_label_values(&["error"]);
         let eventual_bg_refresh_fenced = eventual_bg_refresh.with_label_values(&["fenced"]);
+        let eventual_bg_refresh_superseded = eventual_bg_refresh.with_label_values(&["superseded"]);
         let eventual_bg_refresh_gets = IntCounter::new(
             "s3search_eventual_bg_refresh_gets_total",
             "Backend object-store GET attempts issued by eventual snapshot background refreshes.",
@@ -1399,6 +1401,7 @@ impl Default for MetricsInner {
             eventual_bg_refresh_ok,
             eventual_bg_refresh_error,
             eventual_bg_refresh_fenced,
+            eventual_bg_refresh_superseded,
             eventual_bg_refresh_gets,
             eventual_bg_refresh_get_errors,
         }
@@ -2257,6 +2260,10 @@ impl Metrics {
         self.inner.eventual_bg_refresh_fenced.inc();
     }
 
+    pub(crate) fn observe_eventual_bg_refresh_superseded(&self) {
+        self.inner.eventual_bg_refresh_superseded.inc();
+    }
+
     pub(crate) fn observe_eventual_bg_refresh_gets(&self, gets: u64, errors: u64) {
         if gets > 0 {
             self.inner.eventual_bg_refresh_gets.inc_by(gets);
@@ -2501,12 +2508,14 @@ mod inner_unit_tests {
         metrics.observe_eventual_bg_refresh_ok();
         metrics.observe_eventual_bg_refresh_error();
         metrics.observe_eventual_bg_refresh_fenced();
+        metrics.observe_eventual_bg_refresh_superseded();
         metrics.observe_eventual_bg_refresh_gets(5, 1);
         let text = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
         assert!(text.contains("s3search_eventual_bg_refresh_total{outcome=\"attempt\"} 2\n"));
         assert!(text.contains("s3search_eventual_bg_refresh_total{outcome=\"ok\"} 1\n"));
         assert!(text.contains("s3search_eventual_bg_refresh_total{outcome=\"error\"} 1\n"));
         assert!(text.contains("s3search_eventual_bg_refresh_total{outcome=\"fenced\"} 1\n"));
+        assert!(text.contains("s3search_eventual_bg_refresh_total{outcome=\"superseded\"} 1\n"));
         assert!(text.contains("s3search_eventual_bg_refresh_gets_total 5\n"));
         assert!(text.contains("s3search_eventual_bg_refresh_get_errors_total 1\n"));
     }

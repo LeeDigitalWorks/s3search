@@ -1693,11 +1693,15 @@ impl Engine {
             .await;
             match result {
                 Ok(fresh) => {
-                    metrics.observe_eventual_bg_refresh_ok();
                     let fresh = CachedSnapshot::new(fresh);
                     let mut cache = cache.write();
-                    if eviction_epochs.epoch_of_index(&id) == fill_epoch {
-                        cache.put_if_not_older(id.clone(), (std::time::Instant::now(), fresh));
+                    if eviction_epochs.epoch_of_index(&id) != fill_epoch {
+                        metrics.observe_eventual_bg_refresh_fenced();
+                    } else if cache.put_if_not_older(id.clone(), (std::time::Instant::now(), fresh))
+                    {
+                        metrics.observe_eventual_bg_refresh_ok();
+                    } else {
+                        metrics.observe_eventual_bg_refresh_superseded();
                     }
                 }
                 Err(_) => {
@@ -3040,6 +3044,120 @@ mod tests {
         assert!(encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"ok\"} 1\n"));
         assert!(encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"error\"} 0\n"));
         assert!(encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"fenced\"} 0\n"));
+        assert!(encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"superseded\"} 0\n"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn eventual_bg_refresh_outcomes_distinguish_post_io_fenced_and_superseded() {
+        use crate::metadata::Metadata as _;
+        let metadata = Arc::new(BarrierMetadata::new(1, 0));
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let engine = Engine::new(metadata.clone(), blobs);
+        let id = shard_id(42);
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        metadata.create_index(&id, &schema).await.unwrap();
+
+        let max_age = Duration::from_secs(10);
+        let threshold = eventual_bg_refresh_threshold(&id, max_age);
+        let initial_epoch = engine.current_index_eviction_epoch(&id);
+
+        // Post-I/O eviction mismatch must record `fenced`, not `ok`.
+        engine.maybe_schedule_eventual_bg_refresh(&id, threshold, max_age, initial_epoch);
+        tokio::time::timeout(Duration::from_secs(5), metadata.snapshot_entered.notified())
+            .await
+            .expect("background refresh should enter snapshot()");
+        engine.evict_retired_physical_index_cache(&id);
+        metadata.snapshot_release.notify_one();
+        for _ in 0..256 {
+            if engine.eventual_snapshot_bg_inflight.lock().is_empty() {
+                let encoded = String::from_utf8(engine.metrics.encode_for_test().unwrap()).unwrap();
+                if encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"fenced\"} 1\n") {
+                    break;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !engine.has_cached_eventual_snapshot_for_test(&id),
+            "post-eviction background refresh must not populate eventual_snapshot_cache"
+        );
+        let encoded = String::from_utf8(engine.metrics.encode_for_test().unwrap()).unwrap();
+        assert!(
+            encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"attempt\"} 1\n"),
+            "{encoded}"
+        );
+        assert!(
+            encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"fenced\"} 1\n"),
+            "post-I/O eviction mismatch must count as fenced: {encoded}"
+        );
+        assert!(
+            encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"ok\"} 0\n"),
+            "post-I/O eviction mismatch must not count as ok: {encoded}"
+        );
+        assert!(
+            encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"superseded\"} 0\n"),
+            "{encoded}"
+        );
+        assert!(
+            encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"error\"} 0\n"),
+            "{encoded}"
+        );
+
+        // Older-cursor rejection from `put_if_not_older` must record `superseded`, not `ok`.
+        let post_evict_epoch = engine.current_index_eviction_epoch(&id);
+        assert_ne!(initial_epoch, post_evict_epoch);
+        engine
+            .eventual_snapshot_cache
+            .write()
+            .put(id.clone(), (std::time::Instant::now(), test_snapshot(5)));
+        engine.maybe_schedule_eventual_bg_refresh(&id, threshold, max_age, post_evict_epoch);
+        for _ in 0..256 {
+            if engine.eventual_snapshot_bg_inflight.lock().is_empty() {
+                let encoded = String::from_utf8(engine.metrics.encode_for_test().unwrap()).unwrap();
+                if encoded
+                    .contains("s3search_eventual_bg_refresh_total{outcome=\"superseded\"} 1\n")
+                {
+                    break;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            engine
+                .eventual_snapshot_cache
+                .read()
+                .peek(&id)
+                .unwrap()
+                .1
+                .cursor,
+            5,
+            "older metadata snapshot must not overwrite newer cached cursor"
+        );
+        let encoded = String::from_utf8(engine.metrics.encode_for_test().unwrap()).unwrap();
+        assert!(
+            encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"attempt\"} 2\n"),
+            "{encoded}"
+        );
+        assert!(
+            encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"fenced\"} 1\n"),
+            "{encoded}"
+        );
+        assert!(
+            encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"superseded\"} 1\n"),
+            "older-cursor rejection must count as superseded: {encoded}"
+        );
+        assert!(
+            encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"ok\"} 0\n"),
+            "older-cursor rejection must not count as ok: {encoded}"
+        );
+        assert!(
+            encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"error\"} 0\n"),
+            "{encoded}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3096,7 +3214,7 @@ mod tests {
 
         for _ in 0..256 {
             let encoded = String::from_utf8(engine.metrics.encode_for_test().unwrap()).unwrap();
-            if encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"ok\"} 1\n")
+            if encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"superseded\"} 1\n")
                 && engine.eventual_snapshot_bg_inflight.lock().is_empty()
             {
                 break;
@@ -3109,8 +3227,12 @@ mod tests {
             "only the fresh shard past its stagger threshold should schedule bg refresh: {encoded}"
         );
         assert!(
-            encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"ok\"} 1\n"),
-            "scheduled bg refresh should complete: {encoded}"
+            encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"superseded\"} 1\n"),
+            "older metadata cursor rejected by put_if_not_older should count as superseded: {encoded}"
+        );
+        assert!(
+            encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"ok\"} 0\n"),
+            "superseded bg refresh must not count as ok: {encoded}"
         );
         // Stale shard must remain absent from cache after cut inspection.
         assert_eq!(

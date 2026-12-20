@@ -1374,6 +1374,16 @@ async fn run_warm_three_eligible_p99_sample(
         .expect("explain on")
         .observed
         .eligible_shards;
+    // Flat per-shard Bloom summaries may admit false positives on `shard IN (0, 1, 2)`,
+    // whereas GroupDirectory prunes proven-empty groups so exactly 3 shards remain eligible.
+    assert!(
+        elig_off >= 3,
+        "expected flat summary eligible shards >= 3 for n={shard_count}, got {elig_off}"
+    );
+    assert_eq!(
+        elig_on, 3,
+        "expected GroupDirectory eligible shards == 3 for n={shard_count}, got {elig_on}"
+    );
 
     // Warm caches for both paths before timing.
     for _ in 0..8 {
@@ -1392,33 +1402,41 @@ async fn run_warm_three_eligible_p99_sample(
     for i in 0..iters {
         let mut iter_req = req.clone();
         iter_req.vector = Some(make_unit_vec(dim, 10_000 + i as u64));
-        if i % 2 == 0 {
+        let (resp_off, resp_on) = if i % 2 == 0 {
             let t0 = Instant::now();
-            let _ = native_off
+            let resp_off = native_off
                 .query_with_options(&principal, iter_req.clone(), ev_opts.clone())
                 .await
                 .expect("timed off");
             off_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
             let t1 = Instant::now();
-            let _ = native_on
+            let resp_on = native_on
                 .query_with_options(&principal, iter_req, ev_opts.clone())
                 .await
                 .expect("timed on");
             on_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+            (resp_off, resp_on)
         } else {
             let t1 = Instant::now();
-            let _ = native_on
+            let resp_on = native_on
                 .query_with_options(&principal, iter_req.clone(), ev_opts.clone())
                 .await
                 .expect("timed on");
             on_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
             let t0 = Instant::now();
-            let _ = native_off
+            let resp_off = native_off
                 .query_with_options(&principal, iter_req, ev_opts.clone())
                 .await
                 .expect("timed off");
             off_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-        }
+            (resp_off, resp_on)
+        };
+        let iter_keys_off: Vec<&str> = resp_off.hits.iter().map(|h| h.key.as_str()).collect();
+        let iter_keys_on: Vec<&str> = resp_on.hits.iter().map(|h| h.key.as_str()).collect();
+        assert_eq!(
+            iter_keys_on, iter_keys_off,
+            "warm p99 parity mismatch for n={shard_count} iter={i}"
+        );
     }
     (
         percentile_ms(&off_ms, 0.50),
@@ -1441,7 +1459,13 @@ fn warm_three_eligible_p99_scaling_replay_512_to_4096() {
         .build()
         .expect("tokio runtime");
     rt.block_on(async {
-        println!("\n--- Warm 3-Eligible-Shard p99 Scaling Replay (512..=4096, iters=64) ---");
+        let measured_iters = 256usize;
+        println!(
+            "\n--- Warm 3-Eligible-Shard p99 Scaling Replay (512..=4096, iters={measured_iters}) ---"
+        );
+        println!(
+            "note: flat Bloom summaries may admit false positives (elig >= 3); GroupDirectory achieves exact elig=3"
+        );
         println!(
             "{:>6} {:>6} {:>7} {:>8} {:>8} {:>8} {:>8}",
             "shards", "gd", "elig", "p50_ms", "p95_ms", "p99_ms", "vs_512"
@@ -1450,7 +1474,12 @@ fn warm_three_eligible_p99_scaling_replay_512_to_4096() {
         let mut base_on_p99 = 0.0f64;
         for &n in &SHARD_COUNTS_CORE {
             let (off50, off95, off99, on50, on95, on99, elig_off, elig_on) =
-                run_warm_three_eligible_p99_sample(n, DEFAULT_GROUP_DIRECTORY_GROUP_SIZE, 64).await;
+                run_warm_three_eligible_p99_sample(
+                    n,
+                    DEFAULT_GROUP_DIRECTORY_GROUP_SIZE,
+                    measured_iters,
+                )
+                .await;
             if n == 512 {
                 base_off_p99 = off99;
                 base_on_p99 = on99;
@@ -1492,11 +1521,19 @@ fn warm_three_eligible_p99_scaling_replay_512_to_4096() {
 struct StragglerAttemptCounters {
     primary_attempts: usize,
     hedge_attempts: usize,
+    repeat_attempts: usize,
     primary_bytes: usize,
     hedge_bytes: usize,
+    repeat_bytes: usize,
     cancellations: usize,
     peak_in_flight: usize,
     slow_triggers: usize,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct KeyAttemptState {
+    total: usize,
+    in_flight: usize,
 }
 
 #[derive(Debug)]
@@ -1505,14 +1542,18 @@ struct StragglerObjectStore {
     slow_shard_fragment: Mutex<Option<String>>,
     base_get_delay_us: AtomicU64,
     slow_get_delay_us: AtomicU64,
-    /// Per-query map tracking GET attempt ordinals per object key.
-    key_attempts: Mutex<HashMap<String, usize>>,
+    /// Per-query map tracking GET attempt counts and active in-flight concurrency per `key#range`.
+    /// Overlapping concurrent reads of the same `key#range` are counted as `hedge_attempts`,
+    /// whereas sequential re-reads after completion are counted as `repeat_attempts`.
+    key_attempts: Mutex<HashMap<String, KeyAttemptState>>,
     slow_triggered_key: Mutex<Option<String>>,
     delay_enabled: AtomicBool,
     primary_attempts: AtomicUsize,
     hedge_attempts: AtomicUsize,
+    repeat_attempts: AtomicUsize,
     primary_bytes: AtomicUsize,
     hedge_bytes: AtomicUsize,
+    repeat_bytes: AtomicUsize,
     cancellations: AtomicUsize,
     slow_triggers: AtomicUsize,
     in_flight: AtomicUsize,
@@ -1531,8 +1572,10 @@ impl StragglerObjectStore {
             delay_enabled: AtomicBool::new(false),
             primary_attempts: AtomicUsize::new(0),
             hedge_attempts: AtomicUsize::new(0),
+            repeat_attempts: AtomicUsize::new(0),
             primary_bytes: AtomicUsize::new(0),
             hedge_bytes: AtomicUsize::new(0),
+            repeat_bytes: AtomicUsize::new(0),
             cancellations: AtomicUsize::new(0),
             slow_triggers: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
@@ -1565,8 +1608,10 @@ impl StragglerObjectStore {
             .expect("slow triggered key lock") = None;
         self.primary_attempts.store(0, Ordering::SeqCst);
         self.hedge_attempts.store(0, Ordering::SeqCst);
+        self.repeat_attempts.store(0, Ordering::SeqCst);
         self.primary_bytes.store(0, Ordering::SeqCst);
         self.hedge_bytes.store(0, Ordering::SeqCst);
+        self.repeat_bytes.store(0, Ordering::SeqCst);
         self.cancellations.store(0, Ordering::SeqCst);
         self.slow_triggers.store(0, Ordering::SeqCst);
         self.in_flight.store(0, Ordering::SeqCst);
@@ -1577,8 +1622,10 @@ impl StragglerObjectStore {
         StragglerAttemptCounters {
             primary_attempts: self.primary_attempts.load(Ordering::SeqCst),
             hedge_attempts: self.hedge_attempts.load(Ordering::SeqCst),
+            repeat_attempts: self.repeat_attempts.load(Ordering::SeqCst),
             primary_bytes: self.primary_bytes.load(Ordering::SeqCst),
             hedge_bytes: self.hedge_bytes.load(Ordering::SeqCst),
+            repeat_bytes: self.repeat_bytes.load(Ordering::SeqCst),
             cancellations: self.cancellations.load(Ordering::SeqCst),
             peak_in_flight: self.peak_in_flight.load(Ordering::SeqCst),
             slow_triggers: self.slow_triggers.load(Ordering::SeqCst),
@@ -1595,11 +1642,21 @@ impl fmt::Display for StragglerObjectStore {
 struct StragglerReadGuard<'a> {
     in_flight: &'a AtomicUsize,
     cancellations: &'a AtomicUsize,
+    key_attempts: &'a Mutex<HashMap<String, KeyAttemptState>>,
+    attempt_key: String,
     completed: bool,
 }
 
 impl Drop for StragglerReadGuard<'_> {
     fn drop(&mut self) {
+        if let Some(state) = self
+            .key_attempts
+            .lock()
+            .expect("key attempts lock")
+            .get_mut(&self.attempt_key)
+        {
+            state.in_flight = state.in_flight.saturating_sub(1);
+        }
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
         if !self.completed {
             self.cancellations.fetch_add(1, Ordering::SeqCst);
@@ -1644,15 +1701,21 @@ impl ObjectStore for StragglerObjectStore {
             None => "full".to_owned(),
         };
         let attempt_key = format!("{key}#{range_tag}");
-        let attempt_ordinal = {
+        let (is_first, overlaps_inflight) = {
             let mut map = self.key_attempts.lock().expect("key attempts lock");
-            let entry = map.entry(attempt_key.clone()).or_insert(0);
-            *entry += 1;
-            *entry
+            let entry = map.entry(attempt_key.clone()).or_default();
+            let is_first = entry.total == 0;
+            let overlaps_inflight = entry.in_flight > 0;
+            entry.total += 1;
+            entry.in_flight += 1;
+            (is_first, overlaps_inflight)
         };
-        let is_hedge_dup = attempt_ordinal > 1;
+        let is_hedge_dup = !is_first && overlaps_inflight;
+        let is_repeat_read = !is_first && !overlaps_inflight;
         if is_hedge_dup {
             self.hedge_attempts.fetch_add(1, Ordering::SeqCst);
+        } else if is_repeat_read {
+            self.repeat_attempts.fetch_add(1, Ordering::SeqCst);
         } else {
             self.primary_attempts.fetch_add(1, Ordering::SeqCst);
         }
@@ -1662,6 +1725,8 @@ impl ObjectStore for StragglerObjectStore {
         let mut guard = StragglerReadGuard {
             in_flight: &self.in_flight,
             cancellations: &self.cancellations,
+            key_attempts: &self.key_attempts,
+            attempt_key: attempt_key.clone(),
             completed: false,
         };
 
@@ -1675,7 +1740,7 @@ impl ObjectStore for StragglerObjectStore {
         // `l1-postings/` loads are single-flight coalesced by `SnapshotCache`, whereas rerank
         // reads under `reuse_replay = false` race primary vs hedge duplicate GETs directly.
         let is_data_key = key.contains("/l1-rerank/") || options.range.is_some();
-        let delay_us = if is_slow_shard && is_data_key && !is_hedge_dup {
+        let delay_us = if is_slow_shard && is_data_key && !overlaps_inflight {
             let mut triggered = self
                 .slow_triggered_key
                 .lock()
@@ -1696,9 +1761,11 @@ impl ObjectStore for StragglerObjectStore {
 
         let res = self.inner.get_opts(location, options).await?;
         guard.completed = true;
-        let bytes = res.meta.size as usize;
+        let bytes = res.range.end.saturating_sub(res.range.start) as usize;
         if is_hedge_dup {
             self.hedge_bytes.fetch_add(bytes, Ordering::SeqCst);
+        } else if is_repeat_read {
+            self.repeat_bytes.fetch_add(bytes, Ordering::SeqCst);
         } else {
             self.primary_bytes.fetch_add(bytes, Ordering::SeqCst);
         }
@@ -1978,15 +2045,17 @@ async fn run_straggler_quorum_scenario(
         hedge_delay.as_millis()
     );
     println!(
-        "{:>22} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8} {:>7} {:>7} {:>7} {:>8} {:>6} {:>6} {:>8}",
+        "{:>22} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8} {:>8} {:>7} {:>7} {:>7} {:>8} {:>6} {:>6} {:>8}",
         "mode",
         "p50_ms",
         "p95_ms",
         "p99_ms",
         "prim",
         "hedge",
+        "rep",
         "prim_B",
         "hedge_B",
+        "rep_B",
         "cancels",
         "overlap",
         "steals",
@@ -2054,9 +2123,7 @@ async fn run_straggler_quorum_scenario(
 
         let mut latencies_ms = Vec::with_capacity(iterations);
         let mut total_counters = StragglerAttemptCounters::default();
-        let mut last_hits_keys = Vec::new();
-        let mut last_best_dist = f64::MAX;
-        let mut last_cutoff_dist = f64::MAX;
+        let mut recall_at_10 = 0.0_f64;
 
         // Track prometheus deltas across only the measured iterations.
         let prom_before = engine
@@ -2069,7 +2136,7 @@ async fn run_straggler_quorum_scenario(
         let hw_before = prometheus_stage_event_count(&prom_before, "hedge_won");
         let hs_before = prometheus_stage_event_count(&prom_before, "hedge_suppressed_pressure");
 
-        for _ in 0..iterations {
+        for iter_idx in 0..iterations {
             // Manifests, centroid directories, and candidate batches were warmed above; with
             // `reuse_replay = false`, columnar rerank range reads remain uncached and uncoalesced
             // so straggler hedging genuinely races primary vs duplicate GETs.
@@ -2084,23 +2151,70 @@ async fn run_straggler_quorum_scenario(
             let c = store.snapshot_counters();
             total_counters.primary_attempts += c.primary_attempts;
             total_counters.hedge_attempts += c.hedge_attempts;
+            total_counters.repeat_attempts += c.repeat_attempts;
             total_counters.primary_bytes += c.primary_bytes;
             total_counters.hedge_bytes += c.hedge_bytes;
+            total_counters.repeat_bytes += c.repeat_bytes;
             total_counters.cancellations += c.cancellations;
             total_counters.peak_in_flight = total_counters.peak_in_flight.max(c.peak_in_flight);
             total_counters.slow_triggers += c.slow_triggers;
 
-            assert_eq!(resp.hits.len(), top_k, "expected top_k={top_k} hits");
+            // Verify complete ordered result set on every measured iteration (outside timing).
             assert_eq!(
-                resp.hits[0].key, best_key,
-                "slow shard best hit missing in mode={} scenario={scenario_name}",
+                resp.hits.len(),
+                top_k,
+                "expected top_k={top_k} hits (mode={}, iter={iter_idx})",
                 mode.label
             );
-            last_best_dist = resp.hits[0].distance.expect("best hit distance present");
-            last_cutoff_dist = resp.hits[top_k - 1]
+            assert_eq!(
+                resp.hits[0].key, best_key,
+                "slow shard best hit missing in mode={} scenario={scenario_name} iter={iter_idx}",
+                mode.label
+            );
+            let best_dist = resp.hits[0].distance.expect("best hit distance present");
+            let cutoff_dist = resp.hits[top_k - 1]
                 .distance
                 .expect("cutoff hit distance present");
-            last_hits_keys = resp.hits.iter().map(|h| h.key.clone()).collect();
+            assert!(
+                (best_dist - 0.01).abs() < 0.005,
+                "expected best distance ~0.01, got {best_dist} (mode={}, iter={iter_idx})",
+                mode.label
+            );
+            assert!(
+                (cutoff_dist - 0.30).abs() < 0.01,
+                "expected cutoff tie distance ~0.30, got {cutoff_dist} (mode={}, iter={iter_idx})",
+                mode.label
+            );
+
+            let hits_keys: Vec<String> = resp.hits.iter().map(|h| h.key.clone()).collect();
+            let hit_set: HashSet<&str> = hits_keys.iter().map(String::as_str).collect();
+            let strictly_better_found = ground_truth_keys
+                .iter()
+                .filter(|k| hit_set.contains(k.as_str()))
+                .count();
+            let has_cutoff_tie = hits_keys[top_k - 1].contains("__cutoff_tie_");
+            let iter_recall_at_10 =
+                if strictly_better_found == ground_truth_keys.len() && has_cutoff_tie {
+                    1.0
+                } else {
+                    (strictly_better_found as f64) / (top_k as f64)
+                };
+            assert_eq!(
+                iter_recall_at_10, 1.0,
+                "expected exact recall@10 == 1.0 (mode={}, iter={iter_idx}, found={strictly_better_found}, hits={hits_keys:?})",
+                mode.label
+            );
+            recall_at_10 = iter_recall_at_10;
+
+            if let Some(expected) = &baseline_keys {
+                assert_eq!(
+                    &hits_keys, expected,
+                    "cutoff tie-breaking or result order diverged for mode={} scenario={scenario_name} iter={iter_idx}",
+                    mode.label
+                );
+            } else {
+                baseline_keys = Some(hits_keys);
+            }
         }
 
         let prom_after = engine
@@ -2115,57 +2229,21 @@ async fn run_straggler_quorum_scenario(
         let hedge_suppressed =
             prometheus_stage_event_count(&prom_after, "hedge_suppressed_pressure") - hs_before;
 
-        assert!(
-            (last_best_dist - 0.01).abs() < 0.005,
-            "expected best distance ~0.01, got {last_best_dist} (mode={})",
-            mode.label
-        );
-        assert!(
-            (last_cutoff_dist - 0.30).abs() < 0.01,
-            "expected cutoff tie distance ~0.30, got {last_cutoff_dist} (mode={})",
-            mode.label
-        );
-
-        let hit_set: HashSet<&str> = last_hits_keys.iter().map(String::as_str).collect();
-        let strictly_better_found = ground_truth_keys
-            .iter()
-            .filter(|k| hit_set.contains(k.as_str()))
-            .count();
-        let has_cutoff_tie = last_hits_keys[top_k - 1].contains("__cutoff_tie_");
-        let recall_at_10 = if strictly_better_found == ground_truth_keys.len() && has_cutoff_tie {
-            1.0
-        } else {
-            (strictly_better_found as f64) / (top_k as f64)
-        };
-        assert_eq!(
-            recall_at_10, 1.0,
-            "expected exact recall@10 == 1.0 (mode={}, found={strictly_better_found}, hits={last_hits_keys:?})",
-            mode.label
-        );
-
-        if let Some(expected) = &baseline_keys {
-            assert_eq!(
-                &last_hits_keys, expected,
-                "cutoff tie-breaking or result order diverged for mode={} scenario={scenario_name}",
-                mode.label
-            );
-        } else {
-            baseline_keys = Some(last_hits_keys);
-        }
-
         let p50_ms = percentile_ms(&latencies_ms, 0.50);
         let p95_ms = percentile_ms(&latencies_ms, 0.95);
         let p99_ms = percentile_ms(&latencies_ms, 0.99);
         println!(
-            "{:>22} {:>7.1} {:>7.1} {:>7.1} {:>7} {:>7} {:>8} {:>8} {:>7} {:>7} {:>7} {:>8} {:>6} {:>6} {:>8.3}",
+            "{:>22} {:>7.1} {:>7.1} {:>7.1} {:>7} {:>7} {:>7} {:>8} {:>8} {:>8} {:>7} {:>7} {:>7} {:>8} {:>6} {:>6} {:>8.3}",
             mode.label,
             p50_ms,
             p95_ms,
             p99_ms,
             total_counters.primary_attempts,
             total_counters.hedge_attempts,
+            total_counters.repeat_attempts,
             total_counters.primary_bytes,
             total_counters.hedge_bytes,
+            total_counters.repeat_bytes,
             total_counters.cancellations,
             overlap_events,
             work_steal_events,
@@ -2187,6 +2265,71 @@ async fn run_straggler_quorum_scenario(
     }
 
     results
+}
+
+#[test]
+fn straggler_object_store_counts_range_bytes_and_separates_repeats_from_hedges() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async {
+        let store = Arc::new(StragglerObjectStore::new());
+        let path = Path::from("tenant/indexes/shard-0/l1-rerank/blob");
+        store
+            .put_opts(
+                &path,
+                PutPayload::from(vec![7u8; 1024]),
+                PutOptions::default(),
+            )
+            .await
+            .expect("put object");
+        store.configure_straggler("shard-0", Duration::ZERO, Duration::from_millis(40));
+        store.begin_query(true);
+
+        let opts = GetOptions {
+            range: Some(object_store::GetRange::Bounded(10..74)),
+            ..GetOptions::default()
+        };
+
+        // Launch primary and wait briefly inside the slow GET, then launch an overlapping read.
+        let s1 = Arc::clone(&store);
+        let p1 = path.clone();
+        let o1 = opts.clone();
+        let primary = tokio::spawn(async move {
+            let res = s1.get_opts(&p1, o1).await.expect("primary get");
+            res.bytes().await.expect("primary bytes")
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while store.in_flight.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("primary get should enter in_flight");
+        let overlap = store
+            .get_opts(&path, opts.clone())
+            .await
+            .expect("overlap get");
+        let overlap_bytes = overlap.bytes().await.expect("overlap bytes");
+        let primary_bytes = primary.await.expect("primary join");
+        assert_eq!(primary_bytes.len(), 64);
+        assert_eq!(overlap_bytes.len(), 64);
+
+        // Sequential re-read after both in-flight GETs completed counts as a repeat, not a hedge.
+        let repeat = store.get_opts(&path, opts).await.expect("repeat get");
+        let repeat_bytes = repeat.bytes().await.expect("repeat bytes");
+        assert_eq!(repeat_bytes.len(), 64);
+
+        let c = store.snapshot_counters();
+        assert_eq!(c.primary_attempts, 1);
+        assert_eq!(c.primary_bytes, 64);
+        assert_eq!(c.hedge_attempts, 1);
+        assert_eq!(c.hedge_bytes, 64);
+        assert_eq!(c.repeat_attempts, 1);
+        assert_eq!(c.repeat_bytes, 64);
+    });
 }
 
 #[test]
