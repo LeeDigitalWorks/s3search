@@ -74,6 +74,7 @@ impl Strategy {
 
 struct WorldState {
     binding: FreshnessBinding,
+    expected_epoch: u64,
     cached_cuts: Vec<Option<MemberCutState>>,
     auth_generations: Vec<u64>,
     auth_wal_positions: Vec<u64>,
@@ -172,6 +173,7 @@ impl WorldState {
 
         Self {
             binding,
+            expected_epoch: 55,
             cached_cuts,
             auth_generations,
             auth_wal_positions,
@@ -328,7 +330,14 @@ fn run_refresh(
                     FreshnessVerdict::MustFetchAuthoritative(
                         s3search::checkpoint::FreshnessFallbackReason::Corrupt,
                     ),
-                    |bm| bm.verify_member_unchanged(query_binding, s, world.cached_cuts[s]),
+                    |bm| {
+                        bm.verify_member_unchanged(
+                            query_binding,
+                            world.expected_epoch,
+                            s,
+                            world.cached_cuts[s],
+                        )
+                    },
                 );
                 if verdict.is_verified_unchanged() {
                     if world.is_shard_stale_or_active(s) {
@@ -365,11 +374,22 @@ fn run_refresh(
             let mut stale_skips = 0usize;
             for s in 0..n {
                 let group_idx = s / GROUP_SIZE;
+                let expected_group_id = u32::try_from(group_idx).expect("group id fits u32");
+                let expected_shard_start = group_idx * GROUP_SIZE;
                 let verdict = decoded.get(group_idx).and_then(Option::as_ref).map_or(
                     FreshnessVerdict::MustFetchAuthoritative(
                         s3search::checkpoint::FreshnessFallbackReason::Corrupt,
                     ),
-                    |gr| gr.verify_member_unchanged(query_binding, s, world.cached_cuts[s]),
+                    |gr| {
+                        gr.verify_member_unchanged(
+                            query_binding,
+                            world.expected_epoch,
+                            expected_group_id,
+                            expected_shard_start,
+                            s,
+                            world.cached_cuts[s],
+                        )
+                    },
                 );
                 if verdict.is_verified_unchanged() {
                     if world.is_shard_stale_or_active(s) {
@@ -543,6 +563,138 @@ fn corrupt_or_mismatched_metadata_fails_closed_to_full_refresh() {
         1,
     );
     assert_eq!(gr_corrupt.total_gets(), 4 + 64 * 2);
+}
+
+#[test]
+fn stale_epoch_and_group_mismatch_fail_closed_with_zero_stale_skips() {
+    let idle = ReadConsistency::Eventual {
+        max_staleness_ms: MAX_STALENESS_MS,
+        idle_ms: LONG_IDLE_MS,
+    };
+
+    // Case 1: structurally valid stale-epoch bitmap and group refs matching older cached cuts
+    // while authoritative state advanced with an intervening mutation and writer activation.
+    let mut world = WorldState::build(256, 0, 0x606);
+    world.expected_epoch = 56;
+    world.auth_generations[12] += 1;
+    world.auth_wal_positions[77] += 8;
+    world.active_writers.insert(195);
+
+    let bm_stale = run_refresh(
+        &world,
+        Strategy::ChangedShardBitmap,
+        idle,
+        &world.binding,
+        1,
+    );
+    assert_eq!(bm_stale.stale_skips, 0);
+    assert_eq!(bm_stale.total_gets(), 1 + 256 * 2);
+
+    let gr_stale = run_refresh(
+        &world,
+        Strategy::GroupGenerationRef,
+        idle,
+        &world.binding,
+        1,
+    );
+    assert_eq!(gr_stale.stale_skips, 0);
+    assert_eq!(gr_stale.total_gets(), 4 + 256 * 2);
+
+    // Case 2: mixed publication epochs across groups.
+    // Groups 0 and 2 are fresh at epoch 56; groups 1 and 3 stay at stale epoch 55,
+    // and group 3 also hides an intervening mutation and writer activation.
+    let mut mixed_world = WorldState::build(256, 0, 0x707);
+    let old_group_bytes = mixed_world.group_ref_bytes.clone();
+    mixed_world.expected_epoch = 56;
+    let new_gens = mixed_world.auth_generations.clone();
+    let new_wals = mixed_world.auth_wal_positions.clone();
+    let new_active = mixed_world.active_writers.clone();
+    let fresh_groups = build_group_generation_refs(
+        &mixed_world.binding,
+        56,
+        GROUP_SIZE,
+        &new_active,
+        &new_gens,
+        &new_wals,
+    )
+    .expect("build fresh group refs");
+    mixed_world.group_ref_bytes = vec![
+        fresh_groups[0].encode().expect("encode g0").to_vec(),
+        old_group_bytes[1].clone(),
+        fresh_groups[2].encode().expect("encode g2").to_vec(),
+        old_group_bytes[3].clone(),
+    ];
+    // Inject epoch-56 mutation and writer activation inside stale group 3.
+    mixed_world.auth_generations[200] += 1;
+    mixed_world.active_writers.insert(210);
+
+    let gr_mixed = run_refresh(
+        &mixed_world,
+        Strategy::GroupGenerationRef,
+        idle,
+        &mixed_world.binding,
+        2,
+    );
+    assert_eq!(gr_mixed.stale_skips, 0);
+    assert_eq!(gr_mixed.total_gets(), 4 + (64 + 64) * 2);
+
+    // Case 3: swapped group objects both carrying the authoritative epoch 56
+    // must fail closed on group_id / shard_start mismatch.
+    let mut swapped_world = WorldState::build(256, 0, 0x808);
+    swapped_world.expected_epoch = 56;
+    let fresh_groups = build_group_generation_refs(
+        &swapped_world.binding,
+        56,
+        GROUP_SIZE,
+        &swapped_world.active_writers,
+        &swapped_world.auth_generations,
+        &swapped_world.auth_wal_positions,
+    )
+    .expect("build fresh groups");
+    swapped_world.group_ref_bytes = fresh_groups
+        .iter()
+        .map(|g| g.encode().expect("encode").to_vec())
+        .collect();
+    swapped_world.group_ref_bytes.swap(0, 1);
+
+    let gr_swapped = run_refresh(
+        &swapped_world,
+        Strategy::GroupGenerationRef,
+        idle,
+        &swapped_world.binding,
+        3,
+    );
+    assert_eq!(gr_swapped.stale_skips, 0);
+    assert_eq!(gr_swapped.total_gets(), 4 + (64 + 64) * 2);
+
+    // Also confirm direct fallback reason for mismatched group_id and shard_start.
+    let group_1 = &fresh_groups[1];
+    assert_eq!(
+        group_1.verify_member_unchanged(
+            &swapped_world.binding,
+            56,
+            0,
+            64,
+            64,
+            swapped_world.cached_cuts[64],
+        ),
+        FreshnessVerdict::MustFetchAuthoritative(
+            s3search::checkpoint::FreshnessFallbackReason::GroupMismatch,
+        )
+    );
+    assert_eq!(
+        group_1.verify_member_unchanged(
+            &swapped_world.binding,
+            56,
+            1,
+            0,
+            64,
+            swapped_world.cached_cuts[64],
+        ),
+        FreshnessVerdict::MustFetchAuthoritative(
+            s3search::checkpoint::FreshnessFallbackReason::GroupMismatch,
+        )
+    );
 }
 
 #[test]

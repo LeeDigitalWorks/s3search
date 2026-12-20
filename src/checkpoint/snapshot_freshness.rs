@@ -13,11 +13,14 @@
 //! Safety invariant: [`ChangedShardBitmap::verify_member_unchanged`] and
 //! [`GroupGenerationRef::verify_member_unchanged`] return
 //! [`FreshnessVerdict::VerifiedUnchanged`] ONLY when the format version and
-//! full binding match, the shard ordinal is in bounds, the active-writer bit
-//! for the shard is clear, a cached [`MemberCutState`] is supplied, its
-//! generation and cursor exactly match the recorded `(generation,
-//! covered_wal_position)`, and `has_newer_wal` is `false`. Every other state
-//! returns [`FreshnessVerdict::MustFetchAuthoritative`].
+//! full binding match, the encoded publication epoch matches the caller's
+//! authoritative `expected_epoch` (and for [`GroupGenerationRef`], `group_id`
+//! and `shard_start` match the caller's expected group identity and range),
+//! the shard ordinal is in bounds, the active-writer bit for the shard is
+//! clear, a cached [`MemberCutState`] is supplied, its generation and cursor
+//! exactly match the recorded `(generation, covered_wal_position)`, and
+//! `has_newer_wal` is `false`. Every other state returns
+//! [`FreshnessVerdict::MustFetchAuthoritative`].
 
 use super::{
     MAX_BATCH_BYTES, corrupt, group_directory::MemberCutState, virtual_partition_map_digest,
@@ -151,6 +154,8 @@ fn validate_binding_str(value: &str, field: &str) -> Result<()> {
 pub enum FreshnessFallbackReason {
     BindingMismatch,
     UnsupportedVersion,
+    EpochMismatch,
+    GroupMismatch,
     Corrupt,
     MissingShard,
     ActiveWriter,
@@ -395,9 +400,14 @@ impl ChangedShardBitmap {
     }
 
     /// Strictly fail-closed check proving whether `shard` is unchanged relative to `cached_cut`.
+    ///
+    /// Callers must obtain `expected_epoch` from an authoritative source or a
+    /// verified publication identity before relying on
+    /// [`FreshnessVerdict::VerifiedUnchanged`] to skip any storage read.
     pub fn verify_member_unchanged(
         &self,
         binding: &FreshnessBinding,
+        expected_epoch: u64,
         shard: usize,
         cached_cut: Option<MemberCutState>,
     ) -> FreshnessVerdict {
@@ -409,6 +419,11 @@ impl ChangedShardBitmap {
         if self.binding != *binding {
             return FreshnessVerdict::MustFetchAuthoritative(
                 FreshnessFallbackReason::BindingMismatch,
+            );
+        }
+        if self.epoch != expected_epoch {
+            return FreshnessVerdict::MustFetchAuthoritative(
+                FreshnessFallbackReason::EpochMismatch,
             );
         }
         let n = self.binding.shard_count;
@@ -708,9 +723,17 @@ impl GroupGenerationRef {
     }
 
     /// Strictly fail-closed check proving whether `shard` is unchanged relative to `cached_cut`.
+    ///
+    /// Callers must obtain `expected_epoch`, `expected_group_id`, and
+    /// `expected_shard_start` from an authoritative source or a verified
+    /// publication identity before relying on
+    /// [`FreshnessVerdict::VerifiedUnchanged`] to skip any storage read.
     pub fn verify_member_unchanged(
         &self,
         binding: &FreshnessBinding,
+        expected_epoch: u64,
+        expected_group_id: u32,
+        expected_shard_start: usize,
         shard: usize,
         cached_cut: Option<MemberCutState>,
     ) -> FreshnessVerdict {
@@ -722,6 +745,16 @@ impl GroupGenerationRef {
         if self.binding != *binding {
             return FreshnessVerdict::MustFetchAuthoritative(
                 FreshnessFallbackReason::BindingMismatch,
+            );
+        }
+        if self.epoch != expected_epoch {
+            return FreshnessVerdict::MustFetchAuthoritative(
+                FreshnessFallbackReason::EpochMismatch,
+            );
+        }
+        if self.group_id != expected_group_id || self.shard_start != expected_shard_start {
+            return FreshnessVerdict::MustFetchAuthoritative(
+                FreshnessFallbackReason::GroupMismatch,
             );
         }
         if !(1..=MAX_GROUP_GEN_REF_GROUP_SIZE).contains(&self.shard_count_in_group)
@@ -1268,6 +1301,7 @@ mod tests {
     fn changed_shard_bitmap_verify_fail_closed() {
         let binding = sample_binding(1025);
         let bitmap = build_sample_bitmap(1025);
+        let epoch = bitmap.epoch();
         let matching_cut = |s: usize| MemberCutState {
             generation: 100 + s as u64,
             cursor: 500 + s as u64 * 3,
@@ -1275,27 +1309,35 @@ mod tests {
         };
 
         assert_eq!(
-            bitmap.verify_member_unchanged(&binding, 0, Some(matching_cut(0))),
+            bitmap.verify_member_unchanged(&binding, epoch, 0, Some(matching_cut(0))),
             FreshnessVerdict::VerifiedUnchanged
         );
         assert_eq!(
-            bitmap.verify_member_unchanged(&binding, 1023, Some(matching_cut(1023))),
+            bitmap.verify_member_unchanged(&binding, epoch, 1023, Some(matching_cut(1023))),
             FreshnessVerdict::VerifiedUnchanged
         );
         assert_eq!(
-            bitmap.verify_member_unchanged(&binding, 1024, Some(matching_cut(1024))),
+            bitmap.verify_member_unchanged(&binding, epoch - 1, 0, Some(matching_cut(0))),
+            FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::EpochMismatch)
+        );
+        assert_eq!(
+            bitmap.verify_member_unchanged(&binding, epoch + 1, 0, Some(matching_cut(0))),
+            FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::EpochMismatch)
+        );
+        assert_eq!(
+            bitmap.verify_member_unchanged(&binding, epoch, 1024, Some(matching_cut(1024))),
             FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::ActiveWriter)
         );
         assert_eq!(
-            bitmap.verify_member_unchanged(&binding, 1, Some(matching_cut(1))),
+            bitmap.verify_member_unchanged(&binding, epoch, 1, Some(matching_cut(1))),
             FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::ActiveWriter)
         );
         assert_eq!(
-            bitmap.verify_member_unchanged(&binding, 1025, Some(matching_cut(0))),
+            bitmap.verify_member_unchanged(&binding, epoch, 1025, Some(matching_cut(0))),
             FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::MissingShard)
         );
         assert_eq!(
-            bitmap.verify_member_unchanged(&binding, 0, None),
+            bitmap.verify_member_unchanged(&binding, epoch, 0, None),
             FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::MissingCachedCut)
         );
 
@@ -1304,7 +1346,7 @@ mod tests {
             ..matching_cut(0)
         };
         assert_eq!(
-            bitmap.verify_member_unchanged(&binding, 0, Some(wrong_gen)),
+            bitmap.verify_member_unchanged(&binding, epoch, 0, Some(wrong_gen)),
             FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::GenerationMismatch)
         );
 
@@ -1313,7 +1355,7 @@ mod tests {
             ..matching_cut(0)
         };
         assert_eq!(
-            bitmap.verify_member_unchanged(&binding, 0, Some(wal_behind)),
+            bitmap.verify_member_unchanged(&binding, epoch, 0, Some(wal_behind)),
             FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::WalPositionMismatch)
         );
 
@@ -1322,7 +1364,7 @@ mod tests {
             ..matching_cut(0)
         };
         assert_eq!(
-            bitmap.verify_member_unchanged(&binding, 0, Some(wal_ahead)),
+            bitmap.verify_member_unchanged(&binding, epoch, 0, Some(wal_ahead)),
             FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::WalPositionMismatch)
         );
 
@@ -1331,7 +1373,7 @@ mod tests {
             ..matching_cut(0)
         };
         assert_eq!(
-            bitmap.verify_member_unchanged(&binding, 0, Some(pending_wal)),
+            bitmap.verify_member_unchanged(&binding, epoch, 0, Some(pending_wal)),
             FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::PendingWalOverlay)
         );
 
@@ -1389,7 +1431,7 @@ mod tests {
         ];
         for (name, wrong_binding) in cases {
             assert_eq!(
-                bitmap.verify_member_unchanged(&wrong_binding, 0, Some(matching_cut(0))),
+                bitmap.verify_member_unchanged(&wrong_binding, epoch, 0, Some(matching_cut(0))),
                 FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::BindingMismatch),
                 "case {name}"
             );
@@ -1416,32 +1458,60 @@ mod tests {
             has_newer_wal: false,
         };
         assert_eq!(
-            group.verify_member_unchanged(&binding, 64, Some(ok_cut)),
+            group.verify_member_unchanged(&binding, 11, 1, 64, 64, Some(ok_cut)),
             FreshnessVerdict::VerifiedUnchanged
         );
         assert_eq!(
-            group.verify_member_unchanged(&binding, 127, Some(ok_cut)),
+            group.verify_member_unchanged(&binding, 11, 1, 64, 127, Some(ok_cut)),
             FreshnessVerdict::VerifiedUnchanged
         );
         assert_eq!(
-            group.verify_member_unchanged(&binding, 67, Some(ok_cut)),
+            group.verify_member_unchanged(&binding, 10, 1, 64, 64, Some(ok_cut)),
+            FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::EpochMismatch)
+        );
+        assert_eq!(
+            group.verify_member_unchanged(&binding, 12, 1, 64, 64, Some(ok_cut)),
+            FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::EpochMismatch)
+        );
+        assert_eq!(
+            group.verify_member_unchanged(&binding, 11, 0, 64, 64, Some(ok_cut)),
+            FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::GroupMismatch)
+        );
+        assert_eq!(
+            group.verify_member_unchanged(&binding, 11, 1, 0, 64, Some(ok_cut)),
+            FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::GroupMismatch)
+        );
+        assert_eq!(
+            group.verify_member_unchanged(&binding, 11, 2, 128, 64, Some(ok_cut)),
+            FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::GroupMismatch)
+        );
+        // Epoch mismatch takes precedence over group mismatch.
+        assert_eq!(
+            group.verify_member_unchanged(&binding, 12, 0, 0, 64, Some(ok_cut)),
+            FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::EpochMismatch)
+        );
+        assert_eq!(
+            group.verify_member_unchanged(&binding, 11, 1, 64, 67, Some(ok_cut)),
             FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::ActiveWriter)
         );
         assert_eq!(
-            group.verify_member_unchanged(&binding, 63, Some(ok_cut)),
+            group.verify_member_unchanged(&binding, 11, 1, 64, 63, Some(ok_cut)),
             FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::MissingShard)
         );
         assert_eq!(
-            group.verify_member_unchanged(&binding, 128, Some(ok_cut)),
+            group.verify_member_unchanged(&binding, 11, 1, 64, 128, Some(ok_cut)),
             FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::MissingShard)
         );
         assert_eq!(
-            group.verify_member_unchanged(&binding, 64, None),
+            group.verify_member_unchanged(&binding, 11, 1, 64, 64, None),
             FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::MissingCachedCut)
         );
         assert_eq!(
             group.verify_member_unchanged(
                 &binding,
+                11,
+                1,
+                64,
                 64,
                 Some(MemberCutState {
                     generation: 21,
@@ -1453,6 +1523,9 @@ mod tests {
         assert_eq!(
             group.verify_member_unchanged(
                 &binding,
+                11,
+                1,
+                64,
                 64,
                 Some(MemberCutState {
                     cursor: 899,
@@ -1464,6 +1537,9 @@ mod tests {
         assert_eq!(
             group.verify_member_unchanged(
                 &binding,
+                11,
+                1,
+                64,
                 64,
                 Some(MemberCutState {
                     has_newer_wal: true,
@@ -1471,6 +1547,75 @@ mod tests {
                 })
             ),
             FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::PendingWalOverlay)
+        );
+        let wrong_binding = FreshnessBinding::new(
+            "other-tenant",
+            "docs-idx",
+            128,
+            Some(7),
+            Some("deadbeef01234567".into()),
+        );
+        assert_eq!(
+            group.verify_member_unchanged(&wrong_binding, 11, 1, 64, 64, Some(ok_cut)),
+            FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::BindingMismatch)
+        );
+    }
+
+    #[test]
+    fn stale_epoch_and_mixed_group_epochs_fail_closed() {
+        let binding = sample_binding(192);
+        let old_gens = vec![50u64; 192];
+        let old_wals = vec![1000u64; 192];
+        let old_cut = MemberCutState {
+            generation: 50,
+            cursor: 1000,
+            has_newer_wal: false,
+        };
+        let empty_mask = ShardBitSet::new(192);
+
+        // Stale epoch-10 bitmap is structurally valid and matches old_cut,
+        // but must fail closed when authoritative publication epoch is 11.
+        let stale_bitmap = ChangedShardBitmap::new(
+            binding.clone(),
+            10,
+            empty_mask.clone(),
+            old_gens.clone(),
+            old_wals.clone(),
+        )
+        .expect("valid stale bitmap");
+        let decoded_stale =
+            ChangedShardBitmap::decode(&stale_bitmap.encode().expect("encode")).expect("decode");
+        assert_eq!(
+            decoded_stale.verify_member_unchanged(&binding, 11, 0, Some(old_cut)),
+            FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::EpochMismatch)
+        );
+
+        // Mixed epochs across groups: group 0 at epoch 11, group 1 stale at epoch 10,
+        // group 2 at epoch 11 with writer activation on shard 130.
+        let groups_v10 =
+            build_group_generation_refs(&binding, 10, 64, &empty_mask, &old_gens, &old_wals)
+                .expect("groups v10");
+        let mut active_v11 = ShardBitSet::new(192);
+        active_v11.insert(130);
+        let groups_v11 =
+            build_group_generation_refs(&binding, 11, 64, &active_v11, &old_gens, &old_wals)
+                .expect("groups v11");
+
+        assert_eq!(
+            groups_v11[0].verify_member_unchanged(&binding, 11, 0, 0, 0, Some(old_cut)),
+            FreshnessVerdict::VerifiedUnchanged
+        );
+        assert_eq!(
+            groups_v10[1].verify_member_unchanged(&binding, 11, 1, 64, 64, Some(old_cut)),
+            FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::EpochMismatch)
+        );
+        assert_eq!(
+            groups_v11[2].verify_member_unchanged(&binding, 11, 2, 128, 128, Some(old_cut)),
+            FreshnessVerdict::VerifiedUnchanged
+        );
+        assert_eq!(
+            groups_v11[2].verify_member_unchanged(&binding, 11, 2, 128, 130, Some(old_cut)),
+            FreshnessVerdict::MustFetchAuthoritative(FreshnessFallbackReason::ActiveWriter)
         );
     }
 
