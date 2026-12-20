@@ -549,14 +549,14 @@ async fn execute_localized_l1_churn_pass(
     updated_b
         .metadata
         .insert("churn_round".into(), serde_json::json!(round_tag));
-    apply_mutations(
+    Box::pin(apply_mutations(
         ctx,
         corpus,
         deleted_keys,
         vec![updated_b],
         vec![key_in_l0_a],
         &format!("{round_tag}-d0"),
-    )
+    ))
     .await;
     checkpoint_shard(ctx.engine, ctx.metadata, ctx.principal, shard_id).await;
 
@@ -606,14 +606,14 @@ async fn execute_localized_l1_churn_pass(
     }
     batch_upserts.extend(extra_cross_vectors);
 
-    apply_mutations(
+    Box::pin(apply_mutations(
         ctx,
         corpus,
         deleted_keys,
         batch_upserts,
         batch_deletes,
         &format!("{round_tag}-compact"),
-    )
+    ))
     .await;
     checkpoint_shard(ctx.engine, ctx.metadata, ctx.principal, shard_id).await;
 
@@ -825,7 +825,7 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
     }
 
     let spill_dir = tmp.path().join("bulk_spill");
-    let bulk_report = bulk_load_shards(
+    let bulk_report = Box::pin(bulk_load_shards(
         blobs.as_ref(),
         metadata.as_ref(),
         &record,
@@ -849,7 +849,7 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
         },
         Arc::new(Semaphore::new(4)),
         Arc::new(Metrics::default()),
-    )
+    ))
     .await
     .unwrap();
     assert_eq!(bulk_report.total_records_loaded as usize, corpus.len());
@@ -892,7 +892,7 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
     );
 
     // Build initial GlobalReadTree.
-    let head_initial = build_and_publish_global_read_tree(
+    let head_initial = Box::pin(build_and_publish_global_read_tree(
         blobs.as_ref(),
         metadata.as_ref(),
         TENANT,
@@ -901,7 +901,7 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
         &shard_ids,
         16,
         2,
-    )
+    ))
     .await
     .unwrap();
     let tree_initial = load_global_read_tree(blobs.as_ref(), TENANT, &record.id.index)
@@ -911,7 +911,7 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
 
     // Round 0 (no-op rebuild): 0 PUTs and identical GlobalReadTreeHead.
     counting.reset_counts();
-    let head_r0: GlobalReadTreeHead = build_and_publish_global_read_tree(
+    let head_r0: GlobalReadTreeHead = Box::pin(build_and_publish_global_read_tree(
         blobs.as_ref(),
         metadata.as_ref(),
         TENANT,
@@ -920,7 +920,7 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
         &shard_ids,
         16,
         2,
-    )
+    ))
     .await
     .unwrap();
     assert_eq!(
@@ -995,7 +995,7 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
     // Round 1: targeted churn on shard 0 (base conversion + delta + 2-means overflow split).
     let s0_init_key = find_key_for_shard(0, "r1-init", 0);
     let s0_init_vec = orthogonal_shard_cluster_vector(0, 0, 50, 0.1);
-    apply_mutations(
+    Box::pin(apply_mutations(
         &churn_ctx,
         &mut corpus,
         &mut deleted_keys,
@@ -1007,11 +1007,11 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
         }],
         Vec::new(),
         "r1-s0-init",
-    )
+    ))
     .await;
     checkpoint_shard(&churn_engine, &metadata, &principal, &shard_ids[0]).await;
 
-    let (r1_s0_base, r1_s0_compacted, _) = execute_localized_l1_churn_pass(
+    let (r1_s0_base, r1_s0_compacted, _) = Box::pin(execute_localized_l1_churn_pass(
         &churn_ctx,
         ChurnPass {
             shard_id: &shard_ids[0],
@@ -1022,11 +1022,11 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
         },
         &mut corpus,
         &mut deleted_keys,
-    )
+    ))
     .await;
 
     counting.reset_counts();
-    let head_r1 = build_and_publish_global_read_tree(
+    let head_r1 = Box::pin(build_and_publish_global_read_tree(
         blobs.as_ref(),
         metadata.as_ref(),
         TENANT,
@@ -1035,7 +1035,7 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
         &shard_ids,
         16,
         2,
-    )
+    ))
     .await
     .unwrap();
     assert_ne!(head_r1.tree_uuid, head_r0.tree_uuid);
@@ -1058,7 +1058,7 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
         r2_fresh_s0_vec.clone(),
         "round2-s0".into(),
     ));
-    let (_, r2_s0_compacted, _) = execute_localized_l1_churn_pass(
+    let (_, r2_s0_compacted, _) = Box::pin(execute_localized_l1_churn_pass(
         &churn_ctx,
         ChurnPass {
             shard_id: &shard_ids[0],
@@ -1074,7 +1074,7 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
         },
         &mut corpus,
         &mut deleted_keys,
-    )
+    ))
     .await;
     assert_eq!(r2_s0_compacted.l0_centers, r1_s0_base.l0_centers);
     // Untouched L0s on shard 0 must match Round 1 untouched ObjectRefs and watermarks.
@@ -1095,7 +1095,7 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
 
     // Prepare and compact shard 1 with overflow split.
     let s1_init_key = find_key_for_shard(1, "r2-init", 0);
-    apply_mutations(
+    Box::pin(apply_mutations(
         &churn_ctx,
         &mut corpus,
         &mut deleted_keys,
@@ -1107,11 +1107,11 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
         }],
         Vec::new(),
         "r2-s1-init",
-    )
+    ))
     .await;
     checkpoint_shard(&churn_engine, &metadata, &principal, &shard_ids[1]).await;
 
-    let (_, r2_s1_compacted, _) = execute_localized_l1_churn_pass(
+    let (_, r2_s1_compacted, _) = Box::pin(execute_localized_l1_churn_pass(
         &churn_ctx,
         ChurnPass {
             shard_id: &shard_ids[1],
@@ -1122,10 +1122,10 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
         },
         &mut corpus,
         &mut deleted_keys,
-    )
+    ))
     .await;
 
-    let head_r2 = build_and_publish_global_read_tree(
+    let head_r2 = Box::pin(build_and_publish_global_read_tree(
         blobs.as_ref(),
         metadata.as_ref(),
         TENANT,
@@ -1134,7 +1134,7 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
         &shard_ids,
         16,
         2,
-    )
+    ))
     .await
     .unwrap();
     assert_ne!(head_r2.tree_uuid, head_r1.tree_uuid);
@@ -1156,7 +1156,7 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
         r3_fresh_s0_vec.clone(),
         "round3-s0".into(),
     ));
-    let (_, r3_s0_compacted, _) = execute_localized_l1_churn_pass(
+    let (_, r3_s0_compacted, _) = Box::pin(execute_localized_l1_churn_pass(
         &churn_ctx,
         ChurnPass {
             shard_id: &shard_ids[0],
@@ -1172,7 +1172,7 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
         },
         &mut corpus,
         &mut deleted_keys,
-    )
+    ))
     .await;
     assert_eq!(r3_s0_compacted.l0_centers, r2_s0_compacted.l0_centers);
 
@@ -1183,7 +1183,7 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
         r3_cross_s1_vec.clone(),
         "round3-s1".into(),
     ));
-    let (_, r3_s1_compacted, _) = execute_localized_l1_churn_pass(
+    let (_, r3_s1_compacted, _) = Box::pin(execute_localized_l1_churn_pass(
         &churn_ctx,
         ChurnPass {
             shard_id: &shard_ids[1],
@@ -1199,11 +1199,11 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
         },
         &mut corpus,
         &mut deleted_keys,
-    )
+    ))
     .await;
     assert_eq!(r3_s1_compacted.l0_centers, r2_s1_compacted.l0_centers);
 
-    let head_r3 = build_and_publish_global_read_tree(
+    let head_r3 = Box::pin(build_and_publish_global_read_tree(
         blobs.as_ref(),
         metadata.as_ref(),
         TENANT,
@@ -1212,7 +1212,7 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
         &shard_ids,
         16,
         2,
-    )
+    ))
     .await
     .unwrap();
     assert_ne!(head_r3.tree_uuid, head_r2.tree_uuid);

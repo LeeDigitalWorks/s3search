@@ -5967,7 +5967,7 @@ impl Api {
                     self.metrics().observe_commit_wait(arrived.elapsed());
                     self.metrics().observe_put_group(1);
                 }
-                self.commit_mutations(
+                Box::pin(self.commit_mutations(
                     principal,
                     id,
                     predecessor.as_ref(),
@@ -5975,7 +5975,7 @@ impl Api {
                     request_id,
                     mutations,
                     fresh_server_id,
-                )
+                ))
                 .await
             })
             .await

@@ -1001,17 +1001,18 @@ impl NativeApi {
             &server_id,
         );
         if record.uses_sharded_routing() {
-            let (written_bytes, written_vectors) = super::sharded::write_mutations_sharded(
-                &self.api,
-                principal,
-                &record,
-                &write_id,
-                mutations,
-                fresh_server_id,
-                true,
-            )
-            .await
-            .map_err(super::group_commit::WriteError::into_engine_error)?;
+            let (written_bytes, written_vectors) =
+                Box::pin(super::sharded::write_mutations_sharded(
+                    &self.api,
+                    principal,
+                    &record,
+                    &write_id,
+                    mutations,
+                    fresh_server_id,
+                    true,
+                ))
+                .await
+                .map_err(super::group_commit::WriteError::into_engine_error)?;
             self.api.record_usage(UsageEvent {
                 event_id: deterministic_event_id(
                     &format!("{}:{}:{}", record.id.tenant, record.id.index, write_id),
@@ -1160,7 +1161,7 @@ impl NativeApi {
                 .into_iter()
                 .map(|key| Mutation::Delete { key })
                 .collect();
-            let (_, written_vectors) = super::sharded::write_mutations_sharded(
+            let (_, written_vectors) = Box::pin(super::sharded::write_mutations_sharded(
                 &self.api,
                 principal,
                 &record,
@@ -1168,7 +1169,7 @@ impl NativeApi {
                 delete_mutations,
                 fresh_server_id,
                 false,
-            )
+            ))
             .await
             .map_err(super::group_commit::WriteError::into_engine_error)?;
             self.api.record_usage(UsageEvent {

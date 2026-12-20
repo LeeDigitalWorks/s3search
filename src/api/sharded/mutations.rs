@@ -528,52 +528,58 @@ pub(in crate::api) async fn write_mutations_sharded(
         let freshness_write_guard = Arc::new(freshness_fence.read_owned().await);
 
         if api.freshness_authority_enabled() {
-            let incarnation = Api::freshness_incarnation_for_record(active);
-            if let Err(err) = ensure_shards_marked_active_before_write(
-                api.engine.blob_store(),
-                active,
-                &incarnation,
-                &target_shard_ordinals,
-                api.now_ms(),
-            )
-            .await
-            {
-                if matches!(err, Error::Fenced) {
-                    #[cfg(test)]
-                    maybe_pause_before_freshness_recovery_for_test().await;
-                    let outcome = recover_lagging_freshness_authority(
-                        api.engine.blob_store(),
-                        active,
-                        api.now_ms(),
-                    )
-                    .await
-                    .map_err(WriteError::from_error)?;
-                    if outcome.should_retry_active_mark() {
-                        ensure_shards_marked_active_before_write(
+            Box::pin(async {
+                let incarnation = Api::freshness_incarnation_for_record(active);
+                if let Err(err) = ensure_shards_marked_active_before_write(
+                    api.engine.blob_store(),
+                    active,
+                    &incarnation,
+                    &target_shard_ordinals,
+                    api.now_ms(),
+                )
+                .await
+                {
+                    if matches!(err, Error::Fenced) {
+                        #[cfg(test)]
+                        maybe_pause_before_freshness_recovery_for_test().await;
+                        let outcome = recover_lagging_freshness_authority(
                             api.engine.blob_store(),
                             active,
-                            &incarnation,
-                            &target_shard_ordinals,
                             api.now_ms(),
                         )
                         .await
                         .map_err(WriteError::from_error)?;
+                        if outcome.should_retry_active_mark() {
+                            ensure_shards_marked_active_before_write(
+                                api.engine.blob_store(),
+                                active,
+                                &incarnation,
+                                &target_shard_ordinals,
+                                api.now_ms(),
+                            )
+                            .await
+                            .map_err(WriteError::from_error)?;
+                        } else {
+                            return Err(WriteError::from_error(err));
+                        }
                     } else {
                         return Err(WriteError::from_error(err));
                     }
-                } else {
-                    return Err(WriteError::from_error(err));
                 }
-            }
-            #[cfg(test)]
-            maybe_pause_after_freshness_mark_for_test().await;
+                #[cfg(test)]
+                maybe_pause_after_freshness_mark_for_test().await;
+                Ok::<(), WriteError>(())
+            })
+            .await?;
         } else if !api.is_disabled_freshness_checked(&active.id.tenant, &active.id.index) {
             // Disabled-writer safeguard: never write unprotected under an existing clean head.
-            crate::checkpoint::snapshot_freshness::cas_mark_all_shards_active(
-                api.engine.blob_store(),
-                &active.id.tenant,
-                &active.id.index,
-                api.now_ms(),
+            Box::pin(
+                crate::checkpoint::snapshot_freshness::cas_mark_all_shards_active(
+                    api.engine.blob_store(),
+                    &active.id.tenant,
+                    &active.id.index,
+                    api.now_ms(),
+                ),
             )
             .await
             .map_err(WriteError::from_error)?;
@@ -654,19 +660,18 @@ pub(in crate::api) async fn write_mutations_sharded(
             async move {
                 let mut committed_keys = Vec::new();
                 for (chunk_write_id, chunk, bytes, chunk_keys) in chunks {
-                    if let Err(err) = api
-                        .write_raw_with_freshness_guard(
-                            principal,
-                            &shard_id,
-                            &chunk_write_id,
-                            chunk,
-                            bytes,
-                            fresh_server_id,
-                            min_fence_epoch,
-                            Some(Arc::clone(&guard)),
-                            Some(Arc::clone(&fguard)),
-                        )
-                        .await
+                    if let Err(err) = Box::pin(api.write_raw_with_freshness_guard(
+                        principal,
+                        &shard_id,
+                        &chunk_write_id,
+                        chunk,
+                        bytes,
+                        fresh_server_id,
+                        min_fence_epoch,
+                        Some(Arc::clone(&guard)),
+                        Some(Arc::clone(&fguard)),
+                    ))
+                    .await
                     {
                         return (committed_keys, Some(err));
                     }
