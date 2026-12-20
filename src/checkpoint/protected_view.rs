@@ -1738,6 +1738,7 @@ macro_rules! impl_protected_view {
                     colocated_rerank,
                     colocated_backing_bytes,
                     cpu,
+                    None,
                     || {},
                 )
                 .await?;
@@ -1864,6 +1865,7 @@ async fn decode_candidate_batch_with_cpu_hook(
     colocated_rerank: Option<Bytes>,
     colocated_backing_bytes: usize,
     cpu: Option<s3v_query::snapshot::CandidateDecodeBudget>,
+    metrics: Option<&crate::metrics::Metrics>,
     on_decode: impl FnOnce() + Send + 'static,
 ) -> QueryResult<RootCandidateBatch> {
     if dimension == 0 {
@@ -1888,21 +1890,30 @@ async fn decode_candidate_batch_with_cpu_hook(
         ));
     };
     let query_permit = if let Some(gate) = budget.query_gate {
-        Some(
-            gate.acquire_owned()
-                .await
-                .map_err(|_| QueryError::Capacity("CPU operations".into()))?,
-        )
+        Some(gate.acquire_owned().await.map_err(|_| {
+            if let Some(metrics) = metrics {
+                metrics.observe_cpu_permit_event("candidate_decode", "closed");
+            }
+            QueryError::Capacity("candidate decode CPU operations".into())
+        })?)
     } else {
         None
     };
     let raw_permit = match budget.shared.clone().try_acquire_owned() {
         Ok(permit) => {
             s3v_query::snapshot::record_active_cpu_queue_wait(std::time::Duration::ZERO);
+            if let Some(metrics) = metrics {
+                metrics.observe_cpu_permit_event("candidate_decode", "immediate");
+            }
             permit
         }
         Err(_) if budget.wait.is_zero() => {
-            return Err(QueryError::Capacity("CPU operations".into()));
+            if let Some(metrics) = metrics {
+                metrics.observe_cpu_permit_event("candidate_decode", "zero_wait_rejected");
+            }
+            return Err(QueryError::Capacity(
+                "candidate decode CPU operations".into(),
+            ));
         }
         Err(_) => {
             let wait_started = tokio::time::Instant::now();
@@ -1916,8 +1927,30 @@ async fn decode_candidate_batch_with_cpu_hook(
             )
             .await;
             s3v_query::snapshot::record_active_cpu_queue_wait(wait_started.elapsed());
-            res.map_err(|_| QueryError::Capacity("CPU operations".into()))?
-                .map_err(|_| QueryError::Capacity("CPU operations".into()))?
+            match res {
+                Ok(Ok(permit)) => {
+                    if let Some(metrics) = metrics {
+                        metrics.observe_cpu_permit_event("candidate_decode", "waited");
+                    }
+                    permit
+                }
+                Ok(Err(_)) => {
+                    if let Some(metrics) = metrics {
+                        metrics.observe_cpu_permit_event("candidate_decode", "closed");
+                    }
+                    return Err(QueryError::Capacity(
+                        "candidate decode CPU operations".into(),
+                    ));
+                }
+                Err(_) => {
+                    if let Some(metrics) = metrics {
+                        metrics.observe_cpu_permit_event("candidate_decode", "timeout");
+                    }
+                    return Err(QueryError::Capacity(
+                        "candidate decode CPU operations".into(),
+                    ));
+                }
+            }
         }
     };
     let permit = s3v_query::snapshot::checkpoint_cpu_trace::Permit::track(
@@ -4128,12 +4161,14 @@ mod tests {
         );
 
         let cpu = Arc::new(tokio::sync::Semaphore::new(1));
+        let metrics = crate::metrics::Metrics::default();
         let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
         let blocking_task = tokio::spawn({
             let payload = payload.clone();
             let cpu = Arc::clone(&cpu);
+            let metrics = metrics.clone();
             async move {
                 decode_candidate_batch_with_cpu_hook(
                     payload,
@@ -4147,6 +4182,7 @@ mod tests {
                         wait: std::time::Duration::from_millis(50),
                         query_gate: None,
                     }),
+                    Some(&metrics),
                     move || {
                         entered_tx.send(()).unwrap();
                         release_rx
@@ -4184,6 +4220,7 @@ mod tests {
                 wait: std::time::Duration::ZERO,
                 query_gate: None,
             }),
+            Some(&metrics),
             || {},
         )
         .await
@@ -4192,8 +4229,8 @@ mod tests {
             Err(err) => err,
         };
         assert!(
-            matches!(err, QueryError::Capacity(ref msg) if msg == "CPU operations"),
-            "expected QueryError::Capacity(\"CPU operations\"), got {err:?}"
+            matches!(err, QueryError::Capacity(ref msg) if msg == "candidate decode CPU operations"),
+            "expected QueryError::Capacity(\"candidate decode CPU operations\"), got {err:?}"
         );
 
         release_tx.send(()).unwrap();
@@ -4221,12 +4258,20 @@ mod tests {
                 wait: std::time::Duration::ZERO,
                 query_gate: None,
             }),
+            Some(&metrics),
             || {},
         )
         .await
         .unwrap();
         assert_eq!(recovered.frames(0).unwrap().len(), 1);
         assert_eq!(cpu.available_permits(), 1);
+        let rendered = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+        assert!(rendered.contains(
+            "s3search_cpu_permit_events_total{outcome=\"immediate\",stage=\"candidate_decode\"} 2\n"
+        ));
+        assert!(rendered.contains(
+            "s3search_cpu_permit_events_total{outcome=\"zero_wait_rejected\",stage=\"candidate_decode\"} 1\n"
+        ));
     }
 
     #[test]

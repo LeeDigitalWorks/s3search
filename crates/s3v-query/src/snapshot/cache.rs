@@ -234,9 +234,12 @@ impl ColdByteBudget {
                         for_metadata,
                     });
                 }
-                return Err(Error::Capacity(
-                    "cold hydration encoded byte budget exhausted".into(),
-                ));
+                let reason = if for_metadata {
+                    "cold hydration metadata byte budget exhausted"
+                } else {
+                    "cold hydration encoded byte budget exhausted"
+                };
+                return Err(Error::Capacity(reason.into()));
             }
         }
     }

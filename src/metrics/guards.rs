@@ -249,6 +249,23 @@ pub(crate) fn capacity_resource(reason: &str) -> &'static str {
         "storage pending operation limit" => "storage_pending",
         "WAL fetch admission" => "wal_fetch_admission",
         "CPU operations" => "engine_cpu",
+        "candidate decode CPU operations" => "candidate_decode_cpu",
+        "centroid scoring CPU operations" => "centroid_scoring_cpu",
+        "posting scoring CPU operations" => "posting_scoring_cpu",
+        "overlay scoring CPU operations" => "overlay_scoring_cpu",
+        "rerank CPU operations" => "rerank_cpu",
+        "WAL replay CPU operations" => "wal_replay_cpu",
+        "cold metadata hydration reserve exhausted" => "cold_hydration_metadata",
+        "cold hydration leader limit exceeded" => "cold_hydration_leader",
+        "cold hydration encoded byte budget exhausted" => "cold_hydration_bytes",
+        "cold hydration metadata byte budget exhausted" => "cold_hydration_metadata_bytes",
+        "shared checkpoint load participant limit exceeded" => "shared_load_participants",
+        "shared checkpoint load waiter timeout exceeded" => "shared_load_wait_timeout",
+        "compact ANN workspace" => "compact_ann_workspace",
+        "decoded centroid page" => "decoded_centroid_page",
+        "centroid page scratch" => "centroid_page_scratch",
+        "decoded WAL batch bytes" => "decoded_wal_batch_bytes",
+        "Stage B page budget" => "stage_b_page_budget",
         "concurrent operations" => "engine_operations",
         "object coordination operations" => "conditional_operations",
         "object coordination size" => "conditional_size",
@@ -425,5 +442,102 @@ impl PolicyRpcGuard {
             operation,
             outcome: PolicyRpcOutcome::Cancelled,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capacity_resource_attributes_cold_hydration_workspace_and_cpu_stage_reasons() {
+        let cases = [
+            (
+                "cold metadata hydration reserve exhausted",
+                "cold_hydration_metadata",
+            ),
+            (
+                "cold hydration leader limit exceeded",
+                "cold_hydration_leader",
+            ),
+            (
+                "cold hydration encoded byte budget exhausted",
+                "cold_hydration_bytes",
+            ),
+            (
+                "cold hydration metadata byte budget exhausted",
+                "cold_hydration_metadata_bytes",
+            ),
+            (
+                "shared checkpoint load participant limit exceeded",
+                "shared_load_participants",
+            ),
+            (
+                "shared checkpoint load waiter timeout exceeded",
+                "shared_load_wait_timeout",
+            ),
+            ("candidate decode CPU operations", "candidate_decode_cpu"),
+            ("centroid scoring CPU operations", "centroid_scoring_cpu"),
+            ("posting scoring CPU operations", "posting_scoring_cpu"),
+            ("overlay scoring CPU operations", "overlay_scoring_cpu"),
+            ("rerank CPU operations", "rerank_cpu"),
+            ("WAL replay CPU operations", "wal_replay_cpu"),
+            ("compact ANN workspace", "compact_ann_workspace"),
+            ("decoded centroid page", "decoded_centroid_page"),
+            ("centroid page scratch", "centroid_page_scratch"),
+            ("decoded WAL batch bytes", "decoded_wal_batch_bytes"),
+            ("Stage B page budget", "stage_b_page_budget"),
+            ("WAL fetch admission", "wal_fetch_admission"),
+            ("CPU operations", "engine_cpu"),
+        ];
+
+        let metrics = Metrics::default();
+        for (reason, expected) in cases {
+            let resource = capacity_resource(reason);
+            assert_eq!(resource, expected, "unexpected label for reason {reason:?}");
+            assert_ne!(
+                resource, "other_capacity",
+                "known reason {reason:?} must not fall into other_capacity"
+            );
+
+            // Search capacity metric must record the bounded label (with engine_cpu mapped to search_cpu).
+            let err: Result<()> = Err(Error::Capacity(reason.into()));
+            metrics.start(Operation::Search).finish(&err);
+
+            // HTTP 429 mapping must remain preserved for every capacity reason.
+            let failure = crate::api::Failure::from(Error::Capacity(reason.into()));
+            assert_eq!(
+                failure.status, 429,
+                "reason {reason:?} must remain HTTP 429"
+            );
+        }
+
+        // Unknown reason still maps to other_capacity / search resource "other".
+        assert_eq!(
+            capacity_resource("unmapped synthetic reason"),
+            "other_capacity"
+        );
+        metrics
+            .start(Operation::Search)
+            .finish(&Err::<(), Error>(Error::Capacity(
+                "unmapped synthetic reason".into(),
+            )));
+
+        let text = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+        for (_, expected) in cases {
+            let search_label = if expected == "engine_cpu" {
+                "search_cpu"
+            } else {
+                expected
+            };
+            assert!(
+                text.contains(&format!(
+                    "s3search_search_capacity_rejections_total{{resource=\"{search_label}\"}} 1\n"
+                )),
+                "missing search rejection series for {search_label} in:\n{text}"
+            );
+        }
+        assert!(text.contains("s3search_search_capacity_rejections_total{resource=\"other\"} 1\n"));
+        assert!(!text.contains("unmapped synthetic reason"));
     }
 }

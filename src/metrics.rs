@@ -73,6 +73,25 @@ const DISK_CACHE_BYPASS_REASONS: [&str; 6] = [
     "rejected",
 ];
 
+const CPU_PERMIT_STAGES: [&str; 7] = [
+    "candidate_decode",
+    "rerank",
+    "centroid_scoring",
+    "posting_scoring",
+    "overlay_scoring",
+    "wal_replay",
+    "other",
+];
+
+const CPU_PERMIT_OUTCOMES: [&str; 6] = [
+    "immediate",
+    "waited",
+    "zero_wait_rejected",
+    "timeout",
+    "closed",
+    "other",
+];
+
 #[derive(Clone)]
 pub struct Metrics {
     inner: Arc<MetricsInner>,
@@ -194,6 +213,32 @@ pub struct MetricsInner {
     eventual_bg_refresh_superseded: IntCounter,
     eventual_bg_refresh_gets: IntCounter,
     eventual_bg_refresh_get_errors: IntCounter,
+    cpu_permit_events: IntCounterVec,
+    // Pre-declared for index-freshness authority wiring; keep allow(dead_code) until callers land.
+    #[allow(dead_code)]
+    index_freshness_refresh_attempt: IntCounter,
+    #[allow(dead_code)]
+    index_freshness_refresh_ok: IntCounter,
+    #[allow(dead_code)]
+    index_freshness_refresh_reused_bitmap: IntCounter,
+    #[allow(dead_code)]
+    index_freshness_refresh_fetched_bitmap: IntCounter,
+    #[allow(dead_code)]
+    index_freshness_refresh_fallback: IntCounter,
+    #[allow(dead_code)]
+    index_freshness_refresh_error: IntCounter,
+    #[allow(dead_code)]
+    index_freshness_refresh_singleflight_join: IntCounter,
+    #[allow(dead_code)]
+    index_freshness_gets: IntCounter,
+    #[allow(dead_code)]
+    index_freshness_shards_verified: IntCounter,
+    #[allow(dead_code)]
+    index_freshness_shards_changed: IntCounter,
+    #[allow(dead_code)]
+    index_freshness_shards_active_writer: IntCounter,
+    #[allow(dead_code)]
+    index_freshness_shards_unverified: IntCounter,
 }
 
 impl Default for Metrics {
@@ -1298,6 +1343,71 @@ impl Default for MetricsInner {
         registry
             .register(Box::new(eventual_bg_refresh_get_errors.clone()))
             .expect("unique metric");
+        let cpu_permit_events = IntCounterVec::new(
+            Opts::new(
+                "s3search_cpu_permit_events_total",
+                "CPU permit acquisition outcomes by bounded query stage.",
+            ),
+            &["stage", "outcome"],
+        )
+        .expect("static metric descriptor");
+        for stage in CPU_PERMIT_STAGES {
+            for outcome in CPU_PERMIT_OUTCOMES {
+                cpu_permit_events.with_label_values(&[stage, outcome]);
+            }
+        }
+        registry
+            .register(Box::new(cpu_permit_events.clone()))
+            .expect("unique metric");
+        let index_freshness_refresh = IntCounterVec::new(
+            Opts::new(
+                "s3search_index_freshness_refresh_total",
+                "Index freshness refresh attempts and outcomes.",
+            ),
+            &["outcome"],
+        )
+        .expect("static metric descriptor");
+        let index_freshness_refresh_attempt =
+            index_freshness_refresh.with_label_values(&["attempt"]);
+        let index_freshness_refresh_ok = index_freshness_refresh.with_label_values(&["ok"]);
+        let index_freshness_refresh_reused_bitmap =
+            index_freshness_refresh.with_label_values(&["reused_bitmap"]);
+        let index_freshness_refresh_fetched_bitmap =
+            index_freshness_refresh.with_label_values(&["fetched_bitmap"]);
+        let index_freshness_refresh_fallback =
+            index_freshness_refresh.with_label_values(&["fallback"]);
+        let index_freshness_refresh_error = index_freshness_refresh.with_label_values(&["error"]);
+        let index_freshness_refresh_singleflight_join =
+            index_freshness_refresh.with_label_values(&["singleflight_join"]);
+        let index_freshness_gets = IntCounter::new(
+            "s3search_index_freshness_gets_total",
+            "Backend object-store GET attempts issued by index freshness checks.",
+        )
+        .expect("static metric descriptor");
+        let index_freshness_shards = IntCounterVec::new(
+            Opts::new(
+                "s3search_index_freshness_shards_total",
+                "Per-shard index freshness verification outcomes.",
+            ),
+            &["outcome"],
+        )
+        .expect("static metric descriptor");
+        let index_freshness_shards_verified =
+            index_freshness_shards.with_label_values(&["verified"]);
+        let index_freshness_shards_changed = index_freshness_shards.with_label_values(&["changed"]);
+        let index_freshness_shards_active_writer =
+            index_freshness_shards.with_label_values(&["active_writer"]);
+        let index_freshness_shards_unverified =
+            index_freshness_shards.with_label_values(&["unverified"]);
+        registry
+            .register(Box::new(index_freshness_refresh))
+            .expect("unique metric");
+        registry
+            .register(Box::new(index_freshness_gets.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(index_freshness_shards))
+            .expect("unique metric");
         Self {
             registry,
             filtered_queries,
@@ -1404,6 +1514,19 @@ impl Default for MetricsInner {
             eventual_bg_refresh_superseded,
             eventual_bg_refresh_gets,
             eventual_bg_refresh_get_errors,
+            cpu_permit_events,
+            index_freshness_refresh_attempt,
+            index_freshness_refresh_ok,
+            index_freshness_refresh_reused_bitmap,
+            index_freshness_refresh_fetched_bitmap,
+            index_freshness_refresh_fallback,
+            index_freshness_refresh_error,
+            index_freshness_refresh_singleflight_join,
+            index_freshness_gets,
+            index_freshness_shards_verified,
+            index_freshness_shards_changed,
+            index_freshness_shards_active_writer,
+            index_freshness_shards_unverified,
         }
     }
 }
@@ -2273,6 +2396,95 @@ impl Metrics {
         }
     }
 
+    pub(crate) fn observe_cpu_permit_event(&self, stage: &str, outcome: &str) {
+        let stage = if CPU_PERMIT_STAGES.contains(&stage) {
+            stage
+        } else {
+            "other"
+        };
+        let outcome = if CPU_PERMIT_OUTCOMES.contains(&outcome) {
+            outcome
+        } else {
+            "other"
+        };
+        self.inner
+            .cpu_permit_events
+            .with_label_values(&[stage, outcome])
+            .inc();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn observe_index_freshness_refresh_attempt(&self) {
+        self.inner.index_freshness_refresh_attempt.inc();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn observe_index_freshness_refresh_ok(&self) {
+        self.inner.index_freshness_refresh_ok.inc();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn observe_index_freshness_refresh_reused_bitmap(&self) {
+        self.inner.index_freshness_refresh_reused_bitmap.inc();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn observe_index_freshness_refresh_fetched_bitmap(&self) {
+        self.inner.index_freshness_refresh_fetched_bitmap.inc();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn observe_index_freshness_refresh_fallback(&self) {
+        self.inner.index_freshness_refresh_fallback.inc();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn observe_index_freshness_refresh_error(&self) {
+        self.inner.index_freshness_refresh_error.inc();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn observe_index_freshness_refresh_singleflight_join(&self) {
+        self.inner.index_freshness_refresh_singleflight_join.inc();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn observe_index_freshness_gets(&self, count: u64) {
+        if count > 0 {
+            self.inner.index_freshness_gets.inc_by(count);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn observe_index_freshness_shards_verified(&self, count: u64) {
+        if count > 0 {
+            self.inner.index_freshness_shards_verified.inc_by(count);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn observe_index_freshness_shards_changed(&self, count: u64) {
+        if count > 0 {
+            self.inner.index_freshness_shards_changed.inc_by(count);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn observe_index_freshness_shards_active_writer(&self, count: u64) {
+        if count > 0 {
+            self.inner
+                .index_freshness_shards_active_writer
+                .inc_by(count);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn observe_index_freshness_shards_unverified(&self, count: u64) {
+        if count > 0 {
+            self.inner.index_freshness_shards_unverified.inc_by(count);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn encode_for_test(&self) -> Result<Vec<u8>> {
         self.encode()
@@ -2518,5 +2730,110 @@ mod inner_unit_tests {
         assert!(text.contains("s3search_eventual_bg_refresh_total{outcome=\"superseded\"} 1\n"));
         assert!(text.contains("s3search_eventual_bg_refresh_gets_total 5\n"));
         assert!(text.contains("s3search_eventual_bg_refresh_get_errors_total 1\n"));
+    }
+
+    #[test]
+    fn cpu_permit_and_index_freshness_metrics_are_registered_and_bounded() {
+        let metrics = Metrics::default();
+
+        // Pre-declared zeros exist before any observation.
+        let initial = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+        for stage in CPU_PERMIT_STAGES {
+            for outcome in CPU_PERMIT_OUTCOMES {
+                assert!(initial.contains(&format!(
+                    "s3search_cpu_permit_events_total{{outcome=\"{outcome}\",stage=\"{stage}\"}} 0\n"
+                )));
+            }
+        }
+        for outcome in [
+            "attempt",
+            "ok",
+            "reused_bitmap",
+            "fetched_bitmap",
+            "fallback",
+            "error",
+            "singleflight_join",
+        ] {
+            assert!(initial.contains(&format!(
+                "s3search_index_freshness_refresh_total{{outcome=\"{outcome}\"}} 0\n"
+            )));
+        }
+        assert!(initial.contains("s3search_index_freshness_gets_total 0\n"));
+        for outcome in ["verified", "changed", "active_writer", "unverified"] {
+            assert!(initial.contains(&format!(
+                "s3search_index_freshness_shards_total{{outcome=\"{outcome}\"}} 0\n"
+            )));
+        }
+
+        metrics.observe_cpu_permit_event("candidate_decode", "immediate");
+        metrics.observe_cpu_permit_event("centroid_scoring", "waited");
+        metrics.observe_cpu_permit_event("posting_scoring", "zero_wait_rejected");
+        metrics.observe_cpu_permit_event("rerank", "timeout");
+        metrics.observe_cpu_permit_event("wal_replay", "closed");
+        // Unknown labels collapse to "other" to preserve bounded cardinality.
+        metrics.observe_cpu_permit_event("tenant_secret_stage", "custom_outcome");
+
+        metrics.observe_index_freshness_refresh_attempt();
+        metrics.observe_index_freshness_refresh_attempt();
+        metrics.observe_index_freshness_refresh_ok();
+        metrics.observe_index_freshness_refresh_reused_bitmap();
+        metrics.observe_index_freshness_refresh_fetched_bitmap();
+        metrics.observe_index_freshness_refresh_fallback();
+        metrics.observe_index_freshness_refresh_error();
+        metrics.observe_index_freshness_refresh_singleflight_join();
+        metrics.observe_index_freshness_gets(0);
+        metrics.observe_index_freshness_gets(7);
+        metrics.observe_index_freshness_shards_verified(4);
+        metrics.observe_index_freshness_shards_changed(2);
+        metrics.observe_index_freshness_shards_active_writer(1);
+        metrics.observe_index_freshness_shards_unverified(3);
+        metrics.observe_index_freshness_shards_unverified(0);
+
+        let text = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+        assert!(text.contains(
+            "s3search_cpu_permit_events_total{outcome=\"immediate\",stage=\"candidate_decode\"} 1\n"
+        ));
+        assert!(text.contains(
+            "s3search_cpu_permit_events_total{outcome=\"waited\",stage=\"centroid_scoring\"} 1\n"
+        ));
+        assert!(text.contains(
+            "s3search_cpu_permit_events_total{outcome=\"zero_wait_rejected\",stage=\"posting_scoring\"} 1\n"
+        ));
+        assert!(text.contains(
+            "s3search_cpu_permit_events_total{outcome=\"timeout\",stage=\"rerank\"} 1\n"
+        ));
+        assert!(text.contains(
+            "s3search_cpu_permit_events_total{outcome=\"closed\",stage=\"wal_replay\"} 1\n"
+        ));
+        assert!(
+            text.contains(
+                "s3search_cpu_permit_events_total{outcome=\"other\",stage=\"other\"} 1\n"
+            )
+        );
+        assert!(!text.contains("tenant_secret_stage"));
+        assert!(!text.contains("custom_outcome"));
+
+        assert!(text.contains("s3search_index_freshness_refresh_total{outcome=\"attempt\"} 2\n"));
+        assert!(text.contains("s3search_index_freshness_refresh_total{outcome=\"ok\"} 1\n"));
+        assert!(
+            text.contains("s3search_index_freshness_refresh_total{outcome=\"reused_bitmap\"} 1\n")
+        );
+        assert!(
+            text.contains("s3search_index_freshness_refresh_total{outcome=\"fetched_bitmap\"} 1\n")
+        );
+        assert!(text.contains("s3search_index_freshness_refresh_total{outcome=\"fallback\"} 1\n"));
+        assert!(text.contains("s3search_index_freshness_refresh_total{outcome=\"error\"} 1\n"));
+        assert!(
+            text.contains(
+                "s3search_index_freshness_refresh_total{outcome=\"singleflight_join\"} 1\n"
+            )
+        );
+        assert!(text.contains("s3search_index_freshness_gets_total 7\n"));
+        assert!(text.contains("s3search_index_freshness_shards_total{outcome=\"verified\"} 4\n"));
+        assert!(text.contains("s3search_index_freshness_shards_total{outcome=\"changed\"} 2\n"));
+        assert!(
+            text.contains("s3search_index_freshness_shards_total{outcome=\"active_writer\"} 1\n")
+        );
+        assert!(text.contains("s3search_index_freshness_shards_total{outcome=\"unverified\"} 3\n"));
     }
 }
