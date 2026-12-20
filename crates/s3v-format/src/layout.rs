@@ -397,6 +397,7 @@ pub fn validate_encryption_object_key(id: &IndexId, key: &str) -> Result<(), Lay
     if let Some((tenant, logical_index)) = global_read_tree_key_scope(key)
         .or_else(|| group_directory_key_scope(key))
         .or_else(|| snapshot_freshness_key_scope(key))
+        .or_else(|| rebalance_idempotency_key_scope(key))
     {
         validate_key_path_only(key)?;
         if tenant == id.tenant && logical_index == id.index {
@@ -1356,6 +1357,27 @@ fn snapshot_freshness_key_scope(key: &str) -> Option<(&str, &str)> {
             && epoch_str.bytes().all(|b| b.is_ascii_digit())
             && epoch_str.parse::<u64>().is_ok_and(|epoch| epoch >= 1)
             && canonical_uuid(uuid) =>
+        {
+            Some((tenant, logical_index))
+        }
+        _ => None,
+    }
+}
+
+fn rebalance_idempotency_key_scope(key: &str) -> Option<(&str, &str)> {
+    let (parts, len) = split_fixed::<7>(key)?;
+    match &parts[..len] {
+        [
+            "v1",
+            "tenants",
+            tenant,
+            "indexes",
+            logical_index,
+            "rebalance-idempotency",
+            write_id,
+        ] if validate_resource_id(tenant).is_ok()
+            && validate_resource_id(logical_index).is_ok()
+            && validate_resource_id(write_id).is_ok() =>
         {
             Some((tenant, logical_index))
         }

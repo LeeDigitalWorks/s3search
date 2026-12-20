@@ -13400,7 +13400,12 @@ async fn encrypted_freshness_authority_publish_write_and_post_ttl_read_roundtrip
     assert!(bitmap.active_writer_mask().contains(5));
     assert!(!bitmap.active_writer_mask().contains(0));
 
-    // Reader decrypts FreshnessHead + ChangedShardBitmap post-TTL and observes the new doc.
+    // Reader prewarms all 32 shards, populates GroupDirectory, expires TTL, and
+    // proves the encrypted post-TTL query consumes the decrypted FreshnessHead +
+    // ChangedShardBitmap instead of falling back.
+    for shard_id in &shards {
+        assert!(reader_engine.prewarm_index_from_storage(shard_id).await);
+    }
     let reader_api = Arc::new(
         Api::new(
             reader_engine.clone(),
@@ -13415,7 +13420,7 @@ async fn encrypted_freshness_authority_publish_write_and_post_ttl_read_roundtrip
         .with_group_directory_enabled(true)
         .with_freshness_authority_enabled(true),
     );
-    let reader_native = NativeApi::new(reader_api);
+    let reader_native = NativeApi::new(reader_api.clone());
     let _warm = reader_native
         .query_with_options(
             &principal,
@@ -13443,7 +13448,35 @@ async fn encrypted_freshness_authority_publish_write_and_post_ttl_read_roundtrip
         )
         .await
         .unwrap();
+    let parse_metric_sum = |rendered: &str, prefix: &str| -> u64 {
+        rendered
+            .lines()
+            .filter(|line| line.starts_with(prefix))
+            .filter_map(|line| line.rsplit_once(' ')?.1.parse::<u64>().ok())
+            .sum()
+    };
+    let parse_metric_line = |rendered: &str, exact_prefix: &str| -> u64 {
+        rendered
+            .lines()
+            .filter(|line| line.starts_with(exact_prefix))
+            .filter_map(|line| line.rsplit_once(' ')?.1.parse::<u64>().ok())
+            .sum()
+    };
+    // Ensure a fresh proof TTL expiry forces a real encrypted head+bitmap refresh.
+    reader_api
+        .index_freshness_cache
+        .invalidate_index(&record.id.tenant, &record.id.index);
     reader_engine.backdate_eventual_snapshot_timestamps(Duration::from_secs(10));
+    let before_metrics = reader_engine.metrics().render_prometheus_text().unwrap();
+    let gets_before = parse_metric_sum(&before_metrics, "s3search_index_freshness_gets_total");
+    let verified_before = parse_metric_line(
+        &before_metrics,
+        "s3search_index_freshness_shards_total{outcome=\"verified\"}",
+    );
+    let active_before = parse_metric_line(
+        &before_metrics,
+        "s3search_index_freshness_shards_total{outcome=\"active_writer\"}",
+    );
     let post_ttl = reader_native
         .query_with_options(
             &principal,
@@ -13466,11 +13499,47 @@ async fn encrypted_freshness_authority_publish_write_and_post_ttl_read_roundtrip
                 consistency: ReadConsistency::Eventual {
                     max_staleness_ms: 500,
                 },
+                explain: true,
                 ..crate::api::native::NativeQueryOptions::default()
             },
         )
         .await
         .unwrap();
+    let after_metrics = reader_engine.metrics().render_prometheus_text().unwrap();
+    let gets_delta =
+        parse_metric_sum(&after_metrics, "s3search_index_freshness_gets_total") - gets_before;
+    let verified_delta = parse_metric_line(
+        &after_metrics,
+        "s3search_index_freshness_shards_total{outcome=\"verified\"}",
+    ) - verified_before;
+    let active_delta = parse_metric_line(
+        &after_metrics,
+        "s3search_index_freshness_shards_total{outcome=\"active_writer\"}",
+    ) - active_before;
+    assert_eq!(
+        parse_metric_line(
+            &after_metrics,
+            "s3search_index_freshness_refresh_total{outcome=\"error\"}"
+        ),
+        0,
+        "encrypted freshness refresh must have 0 errors"
+    );
+    assert_eq!(
+        parse_metric_line(
+            &after_metrics,
+            "s3search_index_freshness_refresh_total{outcome=\"fallback\"}"
+        ),
+        0,
+        "encrypted freshness refresh must have 0 fallbacks"
+    );
+    assert!(
+        gets_delta >= 2,
+        "expected encrypted post-TTL query to fetch head + bitmap, got delta={gets_delta}"
+    );
+    assert!(
+        verified_delta >= 1 && active_delta >= 1,
+        "expected encrypted proof to verify clean shards and observe active shard 5, got verified_delta={verified_delta} active_delta={active_delta}\nmetrics:\n{after_metrics}"
+    );
     assert!(
         post_ttl.hits.iter().any(|h| h.key == key5),
         "encrypted post-TTL query must observe newly written key on active shard 5"
@@ -13488,4 +13557,152 @@ async fn encrypted_freshness_authority_publish_write_and_post_ttl_read_roundtrip
     .await
     .expect("encrypted gc_unreferenced_freshness_bitmaps must succeed");
     assert!(gc.skipped_live >= 1);
+}
+
+#[tokio::test]
+async fn encrypted_rebalance_idempotency_receipt_create_replay_and_conflict() {
+    use crate::api::ApiConfig;
+    use crate::crypto::{EnvelopeCodec, LocalKeyManager, SecretKey};
+    use crate::model::{Document, IndexSchema, Metric, Mutation};
+    use crate::storage::BlobStore;
+    use s3v_catalog::Catalog;
+    use s3v_format::{ShardRouting, VirtualPartitionMap};
+
+    let shard_count = 32usize;
+    let tenant = "enc-receipt-tenant";
+    let inner = Arc::new(object_store::memory::InMemory::new());
+    let keys =
+        LocalKeyManager::new(tenant.into(), "kek-v1".into(), SecretKey::new([77u8; 32])).unwrap();
+    let codec = Arc::new(EnvelopeCodec::with_cpu_budget(
+        Arc::new(keys),
+        Arc::new(tokio::sync::Semaphore::new(16)),
+    ));
+    let blobs = Arc::new(
+        crate::storage::ObjectStoreBlob::with_limits(inner, 64, Duration::from_secs(5))
+            .unwrap()
+            .with_encryption(codec)
+            .with_conditional_blobs(),
+    );
+    let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+    let catalog = Arc::new(crate::catalog::MemoryCatalog::new(metadata.clone()));
+    let writer_engine = Arc::new(
+        Engine::with_limits_and_metrics(
+            metadata,
+            blobs.clone(),
+            crate::engine::EngineLimits {
+                cpu_tasks: 8,
+                background_operations: 8,
+                ..crate::engine::EngineLimits::default()
+            },
+            Arc::new(crate::metrics::Metrics::default()),
+        )
+        .unwrap(),
+    );
+    let principal = Principal::local(tenant.into()).unwrap();
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 4,
+        metric: Metric::Cosine,
+    };
+    catalog
+        .create_bucket(principal.tenant(), "bucket")
+        .await
+        .unwrap();
+    let mut record = catalog
+        .create_sharded_index(
+            principal.tenant(),
+            "bucket",
+            "enc-rec-idx",
+            &schema,
+            Vec::new(),
+            shard_count,
+        )
+        .await
+        .unwrap();
+    for shard_id in record.effective_shards() {
+        writer_engine
+            .create_index(&principal, shard_id, &schema)
+            .await
+            .unwrap();
+    }
+    record.virtual_partition_map =
+        Some(VirtualPartitionMap::uniform(shard_count, 64, ShardRouting::HashTag).unwrap());
+    let api = Arc::new(
+        Api::new(
+            writer_engine,
+            catalog,
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "w-enc-rec".into(),
+            },
+        )
+        .unwrap(),
+    );
+
+    let write_id = "enc-receipt-req-1";
+    let muts = vec![Mutation::Upsert {
+        document: Document {
+            key: "enc-rec-doc-1".into(),
+            vector: vec![1.0, 0.0, 0.0, 0.0],
+            metadata: BTreeMap::new(),
+            text: None,
+        },
+    }];
+    super::write_mutations_sharded(
+        &api,
+        &principal,
+        &record,
+        write_id,
+        muts.clone(),
+        false,
+        true,
+    )
+    .await
+    .expect("encrypted receipt creation and completion must succeed");
+
+    let receipt_key = format!(
+        "v1/tenants/{}/indexes/{}/rebalance-idempotency/{write_id}",
+        record.id.tenant, record.id.index
+    );
+    let (raw, _) = blobs
+        .read_cas_bytes(&receipt_key)
+        .await
+        .expect("encrypted receipt read must succeed")
+        .expect("encrypted receipt must exist");
+    let text = String::from_utf8(raw.to_vec()).unwrap();
+    assert!(
+        text.contains("\"completed\":true"),
+        "expected completed encrypted receipt, got: {text}"
+    );
+
+    // Exact replay succeeds idempotently.
+    super::write_mutations_sharded(&api, &principal, &record, write_id, muts, false, true)
+        .await
+        .expect("encrypted receipt replay must succeed");
+
+    // Conflicting payload under the same write_id fails closed with IdempotencyConflict.
+    let conflict_muts = vec![Mutation::Upsert {
+        document: Document {
+            key: "enc-rec-doc-1".into(),
+            vector: vec![0.0, 1.0, 0.0, 0.0],
+            metadata: BTreeMap::new(),
+            text: None,
+        },
+    }];
+    let err = super::write_mutations_sharded(
+        &api,
+        &principal,
+        &record,
+        write_id,
+        conflict_muts,
+        false,
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err.error.as_ref(), Error::IdempotencyConflict),
+        "expected IdempotencyConflict on conflicting replay, got {err:?}"
+    );
 }

@@ -1270,6 +1270,30 @@ fn encryption_keys_allow_freshness_and_group_directory_without_retirement_author
             true,
         ),
         (
+            "rebalance_idempotency_receipt",
+            format!("v1/tenants/tenant/indexes/index/rebalance-idempotency/{UUID}"),
+            Ok(()),
+            true,
+        ),
+        (
+            "rebalance_idempotency_extra_segment",
+            format!("v1/tenants/tenant/indexes/index/rebalance-idempotency/{UUID}/extra"),
+            Err(invalid("invalid scoped retirement object reference")),
+            false,
+        ),
+        (
+            "rebalance_idempotency_invalid_chars",
+            "v1/tenants/tenant/indexes/index/rebalance-idempotency/bad:id".into(),
+            Err(invalid("invalid scoped retirement object reference")),
+            false,
+        ),
+        (
+            "rebalance_idempotency_oversized_write_id",
+            format!("v1/tenants/tenant/indexes/index/rebalance-idempotency/{}", "a".repeat(129)),
+            Err(invalid("invalid scoped retirement object reference")),
+            false,
+        ),
+        (
             "freshness_bitmap_epoch_zero",
             format!("v1/tenants/tenant/indexes/index/snapshot-freshness/bitmaps/00000000000000000000/{UUID}"),
             Err(invalid("invalid scoped retirement object reference")),
