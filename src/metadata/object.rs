@@ -19,6 +19,7 @@ pub struct ObjectMetadata {
     #[cfg(test)]
     compaction_owner: Option<std::sync::Weak<Self>>,
     precheck_reader_reap: bool,
+    freshness_write_fences: super::FreshnessWriteFenceMap,
     inner: s3v_commit::ObjectMetadata,
 }
 
@@ -101,6 +102,7 @@ impl ObjectMetadata {
             #[cfg(test)]
             compaction_owner: None,
             precheck_reader_reap: false,
+            freshness_write_fences: super::FreshnessWriteFenceMap::new(),
             inner: s3v_commit::ObjectMetadata::new(backend, namespace, codec)?,
         })
     }
@@ -577,6 +579,18 @@ impl Metadata for ObjectMetadata {
             .inner
             .publication_writer_schema(id, owner, predecessor)
             .await?)
+    }
+
+    fn freshness_write_fence(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) -> Option<Arc<tokio::sync::RwLock<()>>> {
+        Some(
+            self.freshness_write_fences
+                .get_or_insert(tenant, bucket, name),
+        )
     }
 
     async fn assigned_api_writer(

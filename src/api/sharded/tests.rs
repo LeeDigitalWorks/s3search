@@ -11915,6 +11915,15 @@ struct FreshnessCountingMetadata {
 
 #[async_trait::async_trait]
 impl crate::metadata::Metadata for FreshnessCountingMetadata {
+    fn freshness_write_fence(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) -> Option<Arc<tokio::sync::RwLock<()>>> {
+        self.inner.freshness_write_fence(tenant, bucket, name)
+    }
+
     async fn create_index(&self, id: &IndexId, schema: &crate::model::IndexSchema) -> Result<()> {
         self.inner.create_index(id, schema).await
     }
@@ -13710,6 +13719,179 @@ async fn assigned_predecessor_writer_survives_freshness_publish_under_unchanged_
         .unwrap()
         .expect("assigned writer remains active after publish and write 2");
     assert_eq!(tok_after_write2.epoch, shard2_prior_epoch + 1);
+}
+
+#[tokio::test]
+async fn separate_engines_sharing_object_metadata_serialize_publish_and_pre_apply_write() {
+    use crate::api::native::{NativeApi, NativeQueryMode, NativeQueryOptions, NativeQueryRequest};
+    use crate::checkpoint::snapshot_freshness::{load_freshness_bitmap, load_freshness_head};
+    use crate::engine::ReadConsistency;
+    use crate::model::Document;
+    use crate::query::Filter;
+
+    let cluster = ObjectFreshnessCluster::new("fresh-shared-meta-two-eng", 4).await;
+    let shared_meta = Arc::new(
+        crate::metadata::object::ObjectMetadata::new(
+            cluster.store.clone(),
+            &cluster.bucket_prefix,
+            None,
+        )
+        .unwrap(),
+    );
+    let shared_cat = Arc::new(
+        crate::catalog::ObjectCatalog::new(
+            cluster.store.clone(),
+            &cluster.bucket_prefix,
+            None,
+            shared_meta.clone(),
+        )
+        .unwrap(),
+    );
+    let writer_engine = Arc::new(Engine::new(shared_meta.clone(), cluster.blobs.clone()));
+    let pub_engine = Arc::new(Engine::new(shared_meta.clone(), cluster.blobs.clone()));
+    let make_api = |engine: Arc<Engine>, enabled: bool| {
+        Arc::new(
+            Api::new(
+                engine,
+                shared_cat.clone(),
+                crate::api::ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "w-shared-meta".into(),
+                },
+            )
+            .unwrap()
+            .with_group_directory_enabled(true)
+            .with_freshness_authority_enabled(enabled),
+        )
+    };
+    let pub_api = make_api(pub_engine, true);
+    let disabled_api = make_api(writer_engine.clone(), false);
+
+    // Seed and checkpoint all 4 shards through shared_meta.
+    let seed_node = ObjectFreshnessNode {
+        metadata: shared_meta,
+        engine: writer_engine,
+        api: disabled_api.clone(),
+    };
+    seed_node
+        .seed_and_checkpoint_all_shards(&cluster, "w-shared-meta")
+        .await;
+
+    let pub0 = NativeApi::new(pub_api.clone())
+        .publish_freshness_authority(&cluster.principal, &cluster.ns_ref)
+        .await
+        .unwrap();
+    assert_eq!(pub0.active_shards, 0);
+
+    let key = (0..2000)
+        .map(|i| format!("shared-meta-{i}"))
+        .find(|k| s3v_format::shard_for_key(k, 4) == 2)
+        .expect("key hashing to shard 2");
+    let mut meta = BTreeMap::new();
+    meta.insert("tag".into(), serde_json::json!("shared_meta_tag"));
+    let doc = Document {
+        key: key.clone(),
+        vector: vec![0.5, 0.5, 0.0, 0.0],
+        metadata: meta,
+        text: None,
+    };
+
+    let pause = super::mutations::FreshnessPostMarkPause::new();
+    let pause_writer = pause.clone();
+    let writer_api = disabled_api.clone();
+    let principal_w = cluster.principal.clone();
+    let record_w = cluster.record.clone();
+    let writer_task = tokio::spawn(super::mutations::FRESHNESS_PRE_APPLY_HOOK.scope(
+        pause_writer,
+        async move {
+            super::write_mutations_sharded(
+                &writer_api,
+                &principal_w,
+                &record_w,
+                "shared-meta-mut",
+                vec![Mutation::Upsert { document: doc }],
+                false,
+                true,
+            )
+            .await
+        },
+    ));
+
+    tokio::time::timeout(Duration::from_secs(5), pause.entered.notified())
+        .await
+        .expect("disabled writer paused before apply");
+
+    // Publisher on a DIFFERENT Engine sharing the same ObjectMetadata must block on the
+    // metadata-scoped freshness_write_fence until the pre-apply writer completes.
+    let pub_api_task = pub_api.clone();
+    let principal_p = cluster.principal.clone();
+    let ns_p = cluster.ns_ref.clone();
+    let pub_task = tokio::spawn(async move {
+        NativeApi::new(pub_api_task)
+            .publish_freshness_authority(&principal_p, &ns_p)
+            .await
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !pub_task.is_finished(),
+        "publisher on separate Engine sharing ObjectMetadata must wait for pre-apply writer"
+    );
+
+    pause.release();
+    writer_task.await.unwrap().unwrap();
+    let pub1 = pub_task.await.unwrap().unwrap();
+    assert!(
+        pub1.active_shards >= 1,
+        "publisher must observe uncompacted WAL on shard 2 after writer finishes"
+    );
+
+    let binding = Api::freshness_binding_for_record(&cluster.record);
+    let blobs = cluster.blobs.as_ref();
+    let (head, _) = load_freshness_head(blobs, &binding.tenant, &binding.logical_index)
+        .await
+        .unwrap()
+        .expect("head exists");
+    let bitmap = load_freshness_bitmap(blobs, &binding, head.epoch, &head.bitmap_ref)
+        .await
+        .unwrap();
+    assert!(
+        bitmap.active_writer_mask().contains(2),
+        "shard 2 must remain active in published bitmap"
+    );
+
+    let reader_node = cluster.open_node(true, "r-shared-meta");
+    let resp = NativeApi::new(reader_node.api)
+        .query_with_options(
+            &cluster.principal,
+            NativeQueryRequest {
+                namespace: cluster.ns_ref,
+                mode: NativeQueryMode::Vector,
+                vector: Some(vec![0.5, 0.5, 0.0, 0.0]),
+                text_query: None,
+                top_k: 4,
+                filter: Some(Filter::Eq {
+                    field: "tag".into(),
+                    value: serde_json::json!("shared_meta_tag"),
+                }),
+                fusion: crate::text::FusionStrategy::default(),
+                include_vector: false,
+                include_metadata: true,
+                include_text: false,
+            },
+            NativeQueryOptions {
+                consistency: ReadConsistency::Eventual {
+                    max_staleness_ms: 5_000,
+                },
+                ..NativeQueryOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        resp.hits.iter().any(|h| h.key == key),
+        "cold reader must observe doc written on shared-metadata Engine"
+    );
 }
 
 #[tokio::test]

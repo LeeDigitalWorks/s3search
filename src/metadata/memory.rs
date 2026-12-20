@@ -23,6 +23,7 @@ pub struct MemoryMetadata {
     encryption_required: bool,
     quota_policy: Option<Arc<crate::policy::memory::MemoryPolicy>>,
     quota: Mutex<crate::quota::memory::Ledger>,
+    freshness_write_fences: super::FreshnessWriteFenceMap,
 }
 
 #[derive(Clone)]
@@ -171,6 +172,7 @@ impl MemoryMetadata {
             encryption_required: false,
             quota_policy: None,
             quota: Mutex::new(crate::quota::memory::Ledger::default()),
+            freshness_write_fences: super::FreshnessWriteFenceMap::new(),
         }
     }
     pub fn with_encryption_required(mut self, required: bool) -> Self {
@@ -1114,6 +1116,17 @@ impl Metadata for MemoryMetadata {
             ));
         }
         Ok(state.schema.clone())
+    }
+    fn freshness_write_fence(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) -> Option<Arc<tokio::sync::RwLock<()>>> {
+        Some(
+            self.freshness_write_fences
+                .get_or_insert(tenant, bucket, name),
+        )
     }
     async fn ensure_api_writer(&self, id: &IndexId, owner: &str) -> Result<WriterToken> {
         s3v_commit::index(id)?;

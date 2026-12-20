@@ -1,7 +1,43 @@
 use crate::{Error, Result, model::*};
 use async_trait::async_trait;
 use s3v_proto::SlotClosureObservation;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+type FreshnessFenceInner = HashMap<(String, String, String), Weak<tokio::sync::RwLock<()>>>;
+
+/// Weak-referenced per-logical-index async RwLock map synchronizing writers (read lock)
+/// with `publish_freshness_authority` (write lock) at the metadata runtime boundary.
+#[derive(Default)]
+pub(crate) struct FreshnessWriteFenceMap {
+    fences: StdMutex<FreshnessFenceInner>,
+}
+
+impl FreshnessWriteFenceMap {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn get_or_insert(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) -> Arc<tokio::sync::RwLock<()>> {
+        let mut guard = self.fences.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (tenant.to_owned(), bucket.to_owned(), name.to_owned());
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        if guard.len() > 128 {
+            guard.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        guard.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+}
 
 pub use s3v_commit::{
     CommitRequest, OpenWorkerAction, PublishManifestRequest, RetirementRequest,
@@ -363,6 +399,14 @@ pub trait Metadata: Send + Sync {
     /// not a retirement lease or permission to delete its referenced objects.
     async fn slot_closure(&self, _id: &IndexId) -> Result<SlotClosureObservation> {
         unsupported()
+    }
+    fn freshness_write_fence(
+        &self,
+        _tenant: &str,
+        _bucket: &str,
+        _name: &str,
+    ) -> Option<Arc<tokio::sync::RwLock<()>>> {
+        None
     }
     async fn create_index(&self, id: &IndexId, schema: &IndexSchema) -> Result<()>;
     async fn schema(&self, id: &IndexId) -> Result<IndexSchema>;
