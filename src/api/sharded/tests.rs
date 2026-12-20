@@ -12890,3 +12890,319 @@ async fn queued_write_holds_freshness_guard_across_caller_drop_and_publish_check
     );
     drop(held_permits);
 }
+
+#[tokio::test]
+async fn concurrent_writers_recover_lagging_freshness_authority_without_spurious_fencing() {
+    use super::mutations::{
+        FRESHNESS_BEFORE_RECOVERY_HOOK, FreshnessPostMarkPause, FreshnessRecoveryHook,
+        FreshnessRecoveryOutcome, recover_lagging_freshness_authority,
+    };
+    use crate::api::ApiConfig;
+    use crate::checkpoint::snapshot_freshness::{
+        load_freshness_bitmap, load_freshness_head, publish_initial_freshness_authority,
+    };
+    use crate::model::{Document, Mutation};
+    use s3v_format::{ShardRouting, VirtualPartitionMap};
+
+    let shard_count = 32usize;
+    let map_v1 = VirtualPartitionMap::uniform(shard_count, 64, ShardRouting::HashTag).unwrap();
+    let map_v2 = VirtualPartitionMap::from_parts(
+        2,
+        shard_count,
+        shard_count,
+        ShardRouting::HashTag,
+        map_v1.owners().to_vec(),
+    )
+    .unwrap();
+    let map_v3 = VirtualPartitionMap::from_parts(
+        3,
+        shard_count,
+        shard_count,
+        ShardRouting::HashTag,
+        map_v1.owners().to_vec(),
+    )
+    .unwrap();
+    let key_s3 = (0..2000)
+        .map(|i| format!("concurrent-rec-a-{i}"))
+        .find(|k| map_v2.shard_for_key(k) == 3)
+        .expect("key for shard 3");
+    let key_s9 = (0..2000)
+        .map(|i| format!("concurrent-rec-b-{i}"))
+        .find(|k| map_v2.shard_for_key(k) == 9)
+        .expect("key for shard 9");
+
+    // Helper to build a clean v1 head behind a v2 catalog record.
+    let setup_lagging_case = |tenant: &'static str| {
+        let map_v1 = map_v1.clone();
+        let map_v2 = map_v2.clone();
+        async move {
+            let fx = setup_auto_gd_fixture(tenant, shard_count).await;
+            let mut record_v1 = fx.record.clone();
+            record_v1.virtual_partition_map = Some(map_v1);
+            let mut record_v2 = fx.record.clone();
+            record_v2.virtual_partition_map = Some(map_v2);
+            let binding_v1 = Api::freshness_binding_for_record(&record_v1);
+            let incarnation = Api::freshness_incarnation_for_record(&record_v1);
+            let api = Arc::new(
+                Api::new(
+                    fx.writer_engine.clone(),
+                    fx.catalog.clone(),
+                    ApiConfig {
+                        region: "us-east-1".into(),
+                        account_id: "000000000000".into(),
+                        writer_owner: "w-auto-gd".into(),
+                    },
+                )
+                .unwrap()
+                .with_freshness_authority_enabled(true),
+            );
+            (fx, api, record_v1, record_v2, binding_v1, incarnation)
+        }
+    };
+
+    // 1. Sequential interleaving: Writer B hits Error::Fenced, pauses before recovery,
+    //    Writer A transitions v1 -> v2 and commits, then Writer B resumes, observes
+    //    AlreadyCurrent, retries active marking, and also commits.
+    {
+        let (fx, api, _record_v1, record_v2, binding_v1, incarnation) =
+            setup_lagging_case("fresh-rec-pause").await;
+        let blobs = fx.writer_engine.blob_store();
+        publish_initial_freshness_authority(
+            blobs,
+            &binding_v1,
+            &incarnation,
+            &vec![(0u64, 0u64, false); shard_count],
+            1_000,
+        )
+        .await
+        .unwrap();
+
+        let pause = FreshnessPostMarkPause::new();
+        let pause_b = pause.clone();
+        let api_b = api.clone();
+        let principal_b = fx.principal.clone();
+        let record_b = record_v2.clone();
+        let key_b = key_s9.clone();
+        let writer_b = tokio::spawn(FRESHNESS_BEFORE_RECOVERY_HOOK.scope(
+            FreshnessRecoveryHook::Pause(pause_b),
+            async move {
+                super::write_mutations_sharded(
+                    &api_b,
+                    &principal_b,
+                    &record_b,
+                    "rec-pause-b",
+                    vec![Mutation::Upsert {
+                        document: Document {
+                            key: key_b,
+                            vector: vec![0.0, 0.0, 0.0, 1.0],
+                            metadata: BTreeMap::new(),
+                            text: None,
+                        },
+                    }],
+                    false,
+                    true,
+                )
+                .await
+            },
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), pause.entered.notified())
+            .await
+            .expect("writer B paused after initial Error::Fenced");
+
+        // Writer A transitions v1 -> v2 and commits while Writer B is paused before recovery.
+        super::write_mutations_sharded(
+            &api,
+            &fx.principal,
+            &record_v2,
+            "rec-pause-a",
+            vec![Mutation::Upsert {
+                document: Document {
+                    key: key_s3.clone(),
+                    vector: vec![0.0, 0.0, 1.0, 0.0],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            }],
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let binding_v2 = Api::freshness_binding_for_record(&record_v2);
+        let (head_after_a, _) =
+            load_freshness_head(blobs, &binding_v2.tenant, &binding_v2.logical_index)
+                .await
+                .unwrap()
+                .expect("head exists after writer A");
+        assert_eq!(head_after_a.binding, binding_v2);
+
+        pause.release();
+        writer_b
+            .await
+            .unwrap()
+            .expect("writer B must succeed after AlreadyCurrent recovery");
+
+        let (head_final, _) =
+            load_freshness_head(blobs, &binding_v2.tenant, &binding_v2.logical_index)
+                .await
+                .unwrap()
+                .expect("head exists after both writers");
+        let bm =
+            load_freshness_bitmap(blobs, &binding_v2, head_final.epoch, &head_final.bitmap_ref)
+                .await
+                .unwrap();
+        assert!(bm.active_writer_mask().contains(3));
+        assert!(bm.active_writer_mask().contains(9));
+        let shard3 = &record_v2.effective_shards()[3];
+        let shard9 = &record_v2.effective_shards()[9];
+        assert!(
+            fx.writer_engine
+                .search_documents(&fx.principal, shard3, &[0.0, 0.0, 1.0, 0.0], 4, None)
+                .await
+                .unwrap()
+                .1
+                .contains_key(&key_s3)
+        );
+        assert!(
+            fx.writer_engine
+                .search_documents(&fx.principal, shard9, &[0.0, 0.0, 0.0, 1.0], 4, None)
+                .await
+                .unwrap()
+                .1
+                .contains_key(&key_s9)
+        );
+    }
+
+    // 2. Simultaneous barrier race: both writers hit Error::Fenced on v1, synchronize
+    //    at the barrier before recovery, race into recovery, and both succeed.
+    {
+        let (fx, api, _record_v1, record_v2, binding_v1, incarnation) =
+            setup_lagging_case("fresh-rec-barrier").await;
+        let blobs = fx.writer_engine.blob_store();
+        publish_initial_freshness_authority(
+            blobs,
+            &binding_v1,
+            &incarnation,
+            &vec![(0u64, 0u64, false); shard_count],
+            1_000,
+        )
+        .await
+        .unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let spawn_writer = |write_id: &'static str, key: String, vector: Vec<f32>| {
+            let api = api.clone();
+            let principal = fx.principal.clone();
+            let record = record_v2.clone();
+            let barrier = barrier.clone();
+            tokio::spawn(FRESHNESS_BEFORE_RECOVERY_HOOK.scope(
+                FreshnessRecoveryHook::Barrier(barrier),
+                async move {
+                    super::write_mutations_sharded(
+                        &api,
+                        &principal,
+                        &record,
+                        write_id,
+                        vec![Mutation::Upsert {
+                            document: Document {
+                                key,
+                                vector,
+                                metadata: BTreeMap::new(),
+                                text: None,
+                            },
+                        }],
+                        false,
+                        true,
+                    )
+                    .await
+                },
+            ))
+        };
+
+        let wa = spawn_writer("rec-bar-a", key_s3.clone(), vec![1.0, 0.0, 0.0, 0.0]);
+        let wb = spawn_writer("rec-bar-b", key_s9.clone(), vec![0.0, 1.0, 0.0, 0.0]);
+        let (ra, rb) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(wa, wb) })
+                .await
+                .expect("barrier recovery writers finished");
+        ra.unwrap().expect("barrier writer A must succeed");
+        rb.unwrap().expect("barrier writer B must succeed");
+
+        let binding_v2 = Api::freshness_binding_for_record(&record_v2);
+        let (head_final, _) =
+            load_freshness_head(blobs, &binding_v2.tenant, &binding_v2.logical_index)
+                .await
+                .unwrap()
+                .expect("head exists");
+        assert_eq!(head_final.binding, binding_v2);
+        let bm =
+            load_freshness_bitmap(blobs, &binding_v2, head_final.epoch, &head_final.bitmap_ref)
+                .await
+                .unwrap();
+        assert_eq!(bm.active_writer_mask().count_ones(), shard_count);
+    }
+
+    // 3. Fail-closed contract checks on recover_lagging_freshness_authority.
+    {
+        let (fx, _api, record_v1, record_v2, binding_v1, incarnation) =
+            setup_lagging_case("fresh-rec-fenced").await;
+        let blobs = fx.writer_engine.blob_store();
+        assert_eq!(
+            recover_lagging_freshness_authority(blobs, &record_v2, 1_100)
+                .await
+                .unwrap(),
+            FreshnessRecoveryOutcome::NoHead
+        );
+        assert!(!FreshnessRecoveryOutcome::NoHead.should_retry_active_mark());
+
+        // Head at v3 -> record at v2 is a version regression (must fail closed).
+        let mut record_v3 = fx.record.clone();
+        record_v3.virtual_partition_map = Some(map_v3);
+        let binding_v3 = Api::freshness_binding_for_record(&record_v3);
+        publish_initial_freshness_authority(
+            blobs,
+            &binding_v3,
+            &incarnation,
+            &vec![(0u64, 0u64, false); shard_count],
+            1_000,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            recover_lagging_freshness_authority(blobs, &record_v2, 1_200).await,
+            Err(Error::Fenced)
+        ));
+
+        // Same version v3 with mismatched shard_count/map_hash must fail closed.
+        let mut bad_same_ver = record_v3.clone();
+        bad_same_ver.virtual_partition_map = Some(
+            VirtualPartitionMap::from_parts(3, shard_count, shard_count, ShardRouting::HashTag, {
+                let mut owners = record_v3
+                    .virtual_partition_map
+                    .as_ref()
+                    .unwrap()
+                    .owners()
+                    .to_vec();
+                owners.swap(0, 1);
+                owners
+            })
+            .unwrap(),
+        );
+        assert!(matches!(
+            recover_lagging_freshness_authority(blobs, &bad_same_ver, 1_250).await,
+            Err(Error::Fenced)
+        ));
+
+        // Incarnation mismatch must fail closed.
+        let mut other_inc = fx.record.clone();
+        other_inc.virtual_partition_map = record_v1.virtual_partition_map.clone();
+        other_inc.created_at_ms = other_inc.created_at_ms.saturating_add(1);
+        assert!(matches!(
+            recover_lagging_freshness_authority(blobs, &other_inc, 1_300).await,
+            Err(Error::Fenced)
+        ));
+        let _ = binding_v1;
+    }
+}

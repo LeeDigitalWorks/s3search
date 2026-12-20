@@ -2676,3 +2676,96 @@ async fn gc_unreferenced_freshness_bitmaps_preserves_live_recent_and_young_with_
     assert!(store.has_immutable(&same_epoch_e5));
     assert!(store.has_immutable(&future_e6));
 }
+
+struct RacingTransitionStore {
+    inner: MockCasBlobStore,
+    injected: std::sync::atomic::AtomicBool,
+    replacement: s3search::checkpoint::snapshot_freshness::FreshnessHead,
+}
+
+#[async_trait]
+impl BlobStore for RacingTransitionStore {
+    async fn put(&self, key: &str, bytes: Bytes) -> Result<ObjectRef> {
+        self.inner.put(key, bytes).await
+    }
+
+    async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
+        self.inner.get(reference).await
+    }
+
+    async fn read_cas_bytes(&self, key: &str) -> Result<Option<(Bytes, Option<String>)>> {
+        self.inner.read_cas_bytes(key).await
+    }
+
+    async fn cas_put_bytes(
+        &self,
+        key: &str,
+        bytes: Bytes,
+        expected_etag: Option<&str>,
+    ) -> Result<()> {
+        if !self.injected.swap(true, Ordering::SeqCst) {
+            self.inner
+                .set_raw_head(key, self.replacement.encode_json().expect("encode head"));
+            return Err(Error::GenerationConflict);
+        }
+        self.inner.cas_put_bytes(key, bytes, expected_etag).await
+    }
+}
+
+#[tokio::test]
+async fn topology_transition_retries_cas_conflict_and_fences_incompatible_winner() {
+    let old_b = test_binding("tenant-a", "idx-topo-race", 8, 1);
+    let new_b = test_binding("tenant-a", "idx-topo-race", 8, 2);
+
+    // Case 1: Concurrent writer already installed (new_binding, inc-1) before CAS.
+    let winner_ok = MockCasBlobStore::default();
+    publish_initial_freshness_authority(&winner_ok, &old_b, "inc-1", &clean_cuts(8), 100)
+        .await
+        .expect("init");
+    let expected_head =
+        transition_freshness_authority_for_topology(&winner_ok, &old_b, &new_b, "inc-1", 200)
+            .await
+            .expect("winner transition")
+            .expect("head present");
+
+    let base_ok = MockCasBlobStore::default();
+    publish_initial_freshness_authority(&base_ok, &old_b, "inc-1", &clean_cuts(8), 100)
+        .await
+        .expect("init base");
+    let racing_ok = RacingTransitionStore {
+        inner: base_ok,
+        injected: std::sync::atomic::AtomicBool::new(false),
+        replacement: expected_head.clone(),
+    };
+    let got = transition_freshness_authority_for_topology(&racing_ok, &old_b, &new_b, "inc-1", 300)
+        .await
+        .expect("retry sees already-current head")
+        .expect("head present");
+    assert_eq!(got, expected_head);
+    assert!(racing_ok.injected.load(Ordering::SeqCst));
+
+    // Case 2: Concurrent writer installed an incompatible incarnation before CAS -> Error::Fenced.
+    let winner_bad = MockCasBlobStore::default();
+    publish_initial_freshness_authority(&winner_bad, &old_b, "inc-other", &clean_cuts(8), 100)
+        .await
+        .expect("init bad");
+    let (bad_head, _) = load_freshness_head(&winner_bad, &old_b.tenant, &old_b.logical_index)
+        .await
+        .expect("load bad")
+        .expect("head present");
+
+    let base_bad = MockCasBlobStore::default();
+    publish_initial_freshness_authority(&base_bad, &old_b, "inc-1", &clean_cuts(8), 100)
+        .await
+        .expect("init base bad");
+    let racing_bad = RacingTransitionStore {
+        inner: base_bad,
+        injected: std::sync::atomic::AtomicBool::new(false),
+        replacement: bad_head,
+    };
+    assert!(matches!(
+        transition_freshness_authority_for_topology(&racing_bad, &old_b, &new_b, "inc-1", 300)
+            .await,
+        Err(Error::Fenced)
+    ));
+}

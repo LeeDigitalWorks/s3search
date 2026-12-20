@@ -554,6 +554,7 @@ impl Api {
                                     self.now_ms(),
                                 )
                                 .await?
+                                .should_retry_active_mark()
                             {
                                 super::sharded::ensure_shards_marked_active_before_write(
                                     self.engine.blob_store(),

@@ -1705,40 +1705,47 @@ pub async fn transition_freshness_authority_for_topology(
     }
 
     let head_key = freshness_head_key(&new_binding.tenant, &new_binding.logical_index)?;
-    let Some((head, version)) =
-        load_freshness_head(blobs, &new_binding.tenant, &new_binding.logical_index).await?
-    else {
-        return Ok(None);
-    };
-    if head.binding == *new_binding && head.index_incarnation == incarnation {
-        return Ok(Some(head));
-    }
-    validate_head_authority(&head, expected_old_binding, incarnation)?;
+    for _ in 0..DEFAULT_FRESHNESS_CAS_RETRIES {
+        let Some((head, version)) =
+            load_freshness_head(blobs, &new_binding.tenant, &new_binding.logical_index).await?
+        else {
+            return Ok(None);
+        };
+        if head.binding == *new_binding && head.index_incarnation == incarnation {
+            return Ok(Some(head));
+        }
+        validate_head_authority(&head, expected_old_binding, incarnation)?;
 
-    let etag = require_head_etag(&version)?;
-    let next_epoch = head
-        .epoch
-        .checked_add(1)
-        .ok_or_else(|| corrupt("freshness epoch overflow"))?;
-    let next_bitmap = build_all_active_bitmap(
-        new_binding,
-        next_epoch,
-        vec![0u64; new_binding.shard_count],
-        vec![0u64; new_binding.shard_count],
-    )?;
-    let bitmap_ref = upload_bitmap_object(blobs, new_binding, next_epoch, &next_bitmap).await?;
-    let next_head = FreshnessHead {
-        format_version: FRESHNESS_HEAD_FORMAT_VERSION,
-        binding: new_binding.clone(),
-        index_incarnation: incarnation.to_owned(),
-        epoch: next_epoch,
-        bitmap_ref,
-        updated_at_ms: now_ms,
-    };
-    blobs
-        .cas_put_bytes(&head_key, next_head.encode_json()?, Some(etag))
-        .await?;
-    Ok(Some(next_head))
+        let etag = require_head_etag(&version)?;
+        let next_epoch = head
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| corrupt("freshness epoch overflow"))?;
+        let next_bitmap = build_all_active_bitmap(
+            new_binding,
+            next_epoch,
+            vec![0u64; new_binding.shard_count],
+            vec![0u64; new_binding.shard_count],
+        )?;
+        let bitmap_ref = upload_bitmap_object(blobs, new_binding, next_epoch, &next_bitmap).await?;
+        let next_head = FreshnessHead {
+            format_version: FRESHNESS_HEAD_FORMAT_VERSION,
+            binding: new_binding.clone(),
+            index_incarnation: incarnation.to_owned(),
+            epoch: next_epoch,
+            bitmap_ref,
+            updated_at_ms: now_ms,
+        };
+        match blobs
+            .cas_put_bytes(&head_key, next_head.encode_json()?, Some(etag))
+            .await
+        {
+            Ok(()) => return Ok(Some(next_head)),
+            Err(Error::GenerationConflict) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(Error::GenerationConflict)
 }
 
 /// CAS-replaces an older incarnation's [`FreshnessHead`] with a conservative

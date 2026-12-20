@@ -154,6 +154,14 @@ fn stable_chunk_write_id(
 #[cfg(test)]
 tokio::task_local! {
     pub(in crate::api) static FRESHNESS_POST_MARK_HOOK: std::sync::Arc<FreshnessPostMarkPause>;
+    pub(in crate::api) static FRESHNESS_BEFORE_RECOVERY_HOOK: FreshnessRecoveryHook;
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(in crate::api) enum FreshnessRecoveryHook {
+    Pause(std::sync::Arc<FreshnessPostMarkPause>),
+    Barrier(std::sync::Arc<tokio::sync::Barrier>),
 }
 
 #[cfg(test)]
@@ -195,6 +203,28 @@ async fn maybe_pause_after_freshness_mark_for_test() {
     }
 }
 
+#[cfg(test)]
+async fn maybe_pause_before_freshness_recovery_for_test() {
+    let hook = FRESHNESS_BEFORE_RECOVERY_HOOK.try_with(Clone::clone).ok();
+    if let Some(hook) = hook {
+        match hook {
+            FreshnessRecoveryHook::Pause(pause) => {
+                pause.entered.notify_waiters();
+                while !pause.released.load(std::sync::atomic::Ordering::SeqCst) {
+                    let notified = pause.release.notified();
+                    if pause.released.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    notified.await;
+                }
+            }
+            FreshnessRecoveryHook::Barrier(barrier) => {
+                barrier.wait().await;
+            }
+        }
+    }
+}
+
 fn mutation_key(mutation: &Mutation) -> &str {
     match mutation {
         Mutation::Upsert { document } => &document.key,
@@ -202,18 +232,40 @@ fn mutation_key(mutation: &Mutation) -> &str {
     }
 }
 
+/// Outcome of attempting to reconcile a lagging `FreshnessHead` to the caller's
+/// authoritative partition map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::api) enum FreshnessRecoveryOutcome {
+    /// No freshness head exists for the index.
+    NoHead,
+    /// A concurrent writer or operator already moved the head to the current
+    /// binding and incarnation.
+    AlreadyCurrent,
+    /// This call transitioned a lagging same-incarnation head to the current
+    /// binding.
+    Transitioned,
+}
+
+impl FreshnessRecoveryOutcome {
+    pub(in crate::api) fn should_retry_active_mark(self) -> bool {
+        matches!(self, Self::AlreadyCurrent | Self::Transitioned)
+    }
+}
+
 /// Recovers an older `FreshnessHead` for the same index incarnation whose
 /// `partition_map_version` lags strictly behind `record`'s authoritative partition map
 /// by installing a conservative all-active successor head.
 ///
-/// Returns `Ok(true)` when a lagged head was transitioned, `Ok(false)` when no head
-/// exists or it already matches `record`, and `Err(Error::Fenced)` for any mismatched
-/// incarnation or non-monotonic version.
+/// Returns `Ok(FreshnessRecoveryOutcome::Transitioned)` when a lagged head was
+/// transitioned, `Ok(FreshnessRecoveryOutcome::AlreadyCurrent)` when the head already
+/// matches `record` for the same incarnation (for example after a concurrent writer
+/// completed recovery), `Ok(FreshnessRecoveryOutcome::NoHead)` when no head exists,
+/// and `Err(Error::Fenced)` for any mismatched incarnation or non-monotonic version.
 pub(in crate::api) async fn recover_lagging_freshness_authority(
     blobs: &dyn crate::storage::BlobStore,
     record: &IndexRecord,
     now_ms: u64,
-) -> Result<bool> {
+) -> Result<FreshnessRecoveryOutcome> {
     let incarnation = Api::freshness_incarnation_for_record(record);
     let new_binding = Api::freshness_binding_for_record(record);
     let Some((existing, _)) = crate::checkpoint::snapshot_freshness::load_freshness_head(
@@ -223,13 +275,13 @@ pub(in crate::api) async fn recover_lagging_freshness_authority(
     )
     .await?
     else {
-        return Ok(false);
+        return Ok(FreshnessRecoveryOutcome::NoHead);
     };
     if existing.index_incarnation != incarnation {
         return Err(Error::Fenced);
     }
     if existing.binding == new_binding {
-        return Ok(false);
+        return Ok(FreshnessRecoveryOutcome::AlreadyCurrent);
     }
     match (
         existing.binding.partition_map_version,
@@ -244,7 +296,7 @@ pub(in crate::api) async fn recover_lagging_freshness_authority(
                 now_ms,
             )
             .await?;
-            Ok(true)
+            Ok(FreshnessRecoveryOutcome::Transitioned)
         }
         _ => Err(Error::Fenced),
     }
@@ -486,24 +538,29 @@ pub(in crate::api) async fn write_mutations_sharded(
             )
             .await
             {
-                if matches!(err, Error::Fenced)
-                    && recover_lagging_freshness_authority(
+                if matches!(err, Error::Fenced) {
+                    #[cfg(test)]
+                    maybe_pause_before_freshness_recovery_for_test().await;
+                    let outcome = recover_lagging_freshness_authority(
                         api.engine.blob_store(),
                         active,
-                        api.now_ms(),
-                    )
-                    .await
-                    .map_err(WriteError::from_error)?
-                {
-                    ensure_shards_marked_active_before_write(
-                        api.engine.blob_store(),
-                        active,
-                        &incarnation,
-                        &target_shard_ordinals,
                         api.now_ms(),
                     )
                     .await
                     .map_err(WriteError::from_error)?;
+                    if outcome.should_retry_active_mark() {
+                        ensure_shards_marked_active_before_write(
+                            api.engine.blob_store(),
+                            active,
+                            &incarnation,
+                            &target_shard_ordinals,
+                            api.now_ms(),
+                        )
+                        .await
+                        .map_err(WriteError::from_error)?;
+                    } else {
+                        return Err(WriteError::from_error(err));
+                    }
                 } else {
                     return Err(WriteError::from_error(err));
                 }
