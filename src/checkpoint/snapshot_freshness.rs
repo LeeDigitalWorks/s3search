@@ -1243,6 +1243,8 @@ pub struct FreshnessHead {
     pub epoch: u64,
     pub bitmap_ref: ObjectRef,
     pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub publish_fencing: bool,
 }
 
 impl FreshnessHead {
@@ -1468,14 +1470,15 @@ pub async fn cas_mark_shards_active(
             return Ok(None);
         };
         validate_head_authority(&head, binding, incarnation)?;
-        if dirty_shards.is_empty() {
+        if dirty_shards.is_empty() && !head.publish_fencing {
             return Ok(Some(head.epoch));
         }
 
         let current = load_freshness_bitmap(blobs, binding, head.epoch, &head.bitmap_ref).await?;
-        if dirty_shards
-            .iter()
-            .all(|&shard| current.active_writer_mask().contains(shard))
+        if !head.publish_fencing
+            && dirty_shards
+                .iter()
+                .all(|&shard| current.active_writer_mask().contains(shard))
         {
             return Ok(Some(head.epoch));
         }
@@ -1504,6 +1507,7 @@ pub async fn cas_mark_shards_active(
             epoch: next_epoch,
             bitmap_ref,
             updated_at_ms: now_ms,
+            publish_fencing: false,
         };
         match blobs
             .cas_put_bytes(&head_key, next_head.encode_json()?, Some(etag))
@@ -1583,7 +1587,7 @@ pub async fn cas_publish_clean_shards(
             changed = true;
         }
     }
-    if !changed {
+    if !changed && !head.publish_fencing {
         return Ok(Some(head.epoch));
     }
 
@@ -1607,6 +1611,7 @@ pub async fn cas_publish_clean_shards(
         epoch: next_epoch,
         bitmap_ref,
         updated_at_ms: now_ms,
+        publish_fencing: false,
     };
     blobs
         .cas_put_bytes(&head_key, next_head.encode_json()?, Some(expected_etag))
@@ -1682,6 +1687,7 @@ pub async fn publish_initial_freshness_authority(
         epoch: next_epoch,
         bitmap_ref,
         updated_at_ms: now_ms,
+        publish_fencing: false,
     };
     blobs
         .cas_put_bytes(&head_key, head.encode_json()?, None)
@@ -1746,6 +1752,7 @@ pub async fn transition_freshness_authority_for_topology(
             epoch: next_epoch,
             bitmap_ref,
             updated_at_ms: now_ms,
+            publish_fencing: false,
         };
         match blobs
             .cas_put_bytes(&head_key, next_head.encode_json()?, Some(etag))
@@ -1793,6 +1800,7 @@ pub async fn reset_freshness_authority_for_new_incarnation(
         epoch: next_epoch,
         bitmap_ref,
         updated_at_ms: now_ms,
+        publish_fencing: false,
     };
     blobs
         .cas_put_bytes(&head_key, next_head.encode_json()?, Some(expected_old_etag))
@@ -1819,7 +1827,9 @@ pub async fn cas_mark_all_shards_active(
         };
         let current =
             load_freshness_bitmap(blobs, &head.binding, head.epoch, &head.bitmap_ref).await?;
-        if (0..head.binding.shard_count).all(|s| current.active_writer_mask().contains(s)) {
+        if !head.publish_fencing
+            && (0..head.binding.shard_count).all(|s| current.active_writer_mask().contains(s))
+        {
             return Ok(Some(head.epoch));
         }
 
@@ -1843,6 +1853,7 @@ pub async fn cas_mark_all_shards_active(
             epoch: next_epoch,
             bitmap_ref,
             updated_at_ms: now_ms,
+            publish_fencing: false,
         };
         match blobs
             .cas_put_bytes(&head_key, next_head.encode_json()?, Some(etag))
@@ -2035,11 +2046,75 @@ pub async fn cas_replace_freshness_authority(
         epoch: next_epoch,
         bitmap_ref,
         updated_at_ms: now_ms,
+        publish_fencing: false,
     };
     blobs
         .cas_put_bytes(&head_key, head.encode_json()?, Some(expected_etag))
         .await?;
     Ok(head)
+}
+
+/// Marks the authoritative [`FreshnessHead`] as entering a two-phase publish fence
+/// by advancing `epoch` to `expected_epoch + 1` with `publish_fencing = true`.
+///
+/// While `publish_fencing` is set, writers cannot take the 0-PUT active-mark fast
+/// path and must CAS-advance the head (clearing `publish_fencing`), which causes
+/// any concurrent publisher's final CAS to fail with [`Error::GenerationConflict`].
+pub async fn cas_begin_freshness_publish_fence(
+    blobs: &dyn BlobStore,
+    binding: &FreshnessBinding,
+    incarnation: &str,
+    expected_epoch: u64,
+    expected_etag: &str,
+    current_bitmap: &ChangedShardBitmap,
+    now_ms: u64,
+) -> Result<(FreshnessHead, String)> {
+    binding.validate()?;
+    validate_binding_str(incarnation, "index_incarnation")?;
+    if expected_etag.is_empty() {
+        return Err(corrupt("freshness head missing ETag for publish fence"));
+    }
+    if current_bitmap.binding() != binding || current_bitmap.epoch() != expected_epoch {
+        return Err(corrupt("freshness publish fence bitmap mismatch"));
+    }
+
+    let head_key = freshness_head_key(&binding.tenant, &binding.logical_index)?;
+    let next_epoch = expected_epoch
+        .checked_add(1)
+        .ok_or_else(|| corrupt("freshness epoch overflow"))?;
+    let next_bitmap = ChangedShardBitmap::new(
+        binding.clone(),
+        next_epoch,
+        current_bitmap.active_writer_mask().clone(),
+        current_bitmap.shard_generations().to_vec(),
+        current_bitmap.covered_wal_positions().to_vec(),
+    )?;
+    let bitmap_ref = upload_bitmap_object(blobs, binding, next_epoch, &next_bitmap).await?;
+    let next_head = FreshnessHead {
+        format_version: FRESHNESS_HEAD_FORMAT_VERSION,
+        binding: binding.clone(),
+        index_incarnation: incarnation.to_owned(),
+        epoch: next_epoch,
+        bitmap_ref,
+        updated_at_ms: now_ms,
+        publish_fencing: true,
+    };
+    blobs
+        .cas_put_bytes(&head_key, next_head.encode_json()?, Some(expected_etag))
+        .await?;
+    let (reloaded, reloaded_ver) =
+        load_freshness_head(blobs, &binding.tenant, &binding.logical_index)
+            .await?
+            .ok_or(Error::GenerationConflict)?;
+    if reloaded.epoch != next_epoch
+        || !reloaded.publish_fencing
+        || reloaded.binding != *binding
+        || reloaded.index_incarnation != incarnation
+    {
+        return Err(Error::GenerationConflict);
+    }
+    let fenced_etag = require_head_etag(&reloaded_ver)?.to_owned();
+    Ok((reloaded, fenced_etag))
 }
 
 /// Cache key identifying one logical index in [`IndexFreshnessCache`].
@@ -3510,15 +3585,16 @@ mod tests {
 
         let zero_head = FreshnessHead {
             format_version: FRESHNESS_HEAD_FORMAT_VERSION,
-            binding,
+            binding: binding.clone(),
             index_incarnation: "idx:1".into(),
             epoch: 0,
             bitmap_ref: ObjectRef {
-                key: "v1/tenants/t/indexes/idx/snapshot-freshness/bitmaps/00000000000000000000/00000000-0000-0000-0000-000000000001".into(),
+                key: "v1/tenants/tenant-alpha/indexes/docs-idx/snapshot-freshness/bitmaps/00000000000000000000/00000000-0000-0000-0000-000000000001".into(),
                 bytes: 64,
                 sha256: "a".repeat(64),
             },
             updated_at_ms: 1_000,
+            publish_fencing: false,
         };
         assert!(
             matches!(zero_head.validate(), Err(Error::Corrupt(_))),
@@ -3529,5 +3605,115 @@ mod tests {
             matches!(FreshnessHead::decode_json(&encoded), Err(Error::Corrupt(_))),
             "zero-epoch FreshnessHead JSON decode must fail validation"
         );
+
+        let valid_head = FreshnessHead {
+            format_version: FRESHNESS_HEAD_FORMAT_VERSION,
+            binding,
+            index_incarnation: "idx:1".into(),
+            epoch: 1,
+            bitmap_ref: ObjectRef {
+                key: "v1/tenants/tenant-alpha/indexes/docs-idx/snapshot-freshness/bitmaps/00000000000000000001/00000000-0000-0000-0000-000000000001".into(),
+                bytes: 64,
+                sha256: "a".repeat(64),
+            },
+            updated_at_ms: 1_000,
+            publish_fencing: false,
+        };
+        valid_head
+            .validate()
+            .expect("positive-epoch FreshnessHead with matching binding must validate");
+        let valid_json = valid_head.encode_json().expect("encode valid head");
+        let decoded = FreshnessHead::decode_json(&valid_json).expect("decode valid head");
+        assert_eq!(decoded, valid_head);
+        assert!(
+            !String::from_utf8_lossy(&valid_json).contains("publish_fencing"),
+            "steady-state FreshnessHead JSON must omit publish_fencing when false"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_fencing_blocks_zero_put_skip_and_clears_on_active_mark() {
+        let store = crate::storage::ObjectStoreBlob::new(std::sync::Arc::new(
+            object_store::memory::InMemory::new(),
+        ));
+        let binding = sample_binding(4);
+        let incarnation = "idx:1";
+        let all_active = vec![(0u64, 0u64, true); 4];
+        let head1 =
+            publish_initial_freshness_authority(&store, &binding, incarnation, &all_active, 100)
+                .await
+                .expect("publish initial head");
+        let (_, ver1) = load_freshness_head(&store, &binding.tenant, &binding.logical_index)
+            .await
+            .unwrap()
+            .expect("head1 exists");
+        let etag1 = ver1.expect("head1 etag");
+        let bitmap1 = load_freshness_bitmap(&store, &binding, head1.epoch, &head1.bitmap_ref)
+            .await
+            .unwrap();
+
+        let (fenced1, fenced_etag1) = cas_begin_freshness_publish_fence(
+            &store,
+            &binding,
+            incarnation,
+            head1.epoch,
+            &etag1,
+            &bitmap1,
+            200,
+        )
+        .await
+        .expect("begin publish fence 1");
+        assert_eq!(fenced1.epoch, 2);
+        assert!(fenced1.publish_fencing);
+        assert!(!fenced_etag1.is_empty());
+        let fenced_json = fenced1.encode_json().unwrap();
+        assert!(
+            FreshnessHead::decode_json(&fenced_json)
+                .unwrap()
+                .publish_fencing
+        );
+
+        // Even though all shards are already active, cas_mark_shards_active must NOT skip.
+        let epoch_after_shard = cas_mark_shards_active(&store, &binding, incarnation, &[1], 300)
+            .await
+            .unwrap()
+            .expect("head exists");
+        assert_eq!(epoch_after_shard, 3);
+        let (head3, ver3) = load_freshness_head(&store, &binding.tenant, &binding.logical_index)
+            .await
+            .unwrap()
+            .expect("head3 exists");
+        assert!(!head3.publish_fencing);
+        let etag3 = ver3.expect("head3 etag");
+        let bitmap3 = load_freshness_bitmap(&store, &binding, head3.epoch, &head3.bitmap_ref)
+            .await
+            .unwrap();
+
+        // Re-arm publish fence and verify cas_mark_all_shards_active also clears it and bumps epoch.
+        let (fenced2, _) = cas_begin_freshness_publish_fence(
+            &store,
+            &binding,
+            incarnation,
+            head3.epoch,
+            &etag3,
+            &bitmap3,
+            400,
+        )
+        .await
+        .expect("begin publish fence 2");
+        assert_eq!(fenced2.epoch, 4);
+        assert!(fenced2.publish_fencing);
+
+        let epoch_after_all =
+            cas_mark_all_shards_active(&store, &binding.tenant, &binding.logical_index, 500)
+                .await
+                .unwrap()
+                .expect("head exists");
+        assert_eq!(epoch_after_all, 5);
+        let (head5, _) = load_freshness_head(&store, &binding.tenant, &binding.logical_index)
+            .await
+            .unwrap()
+            .expect("head5 exists");
+        assert!(!head5.publish_fencing);
     }
 }

@@ -498,6 +498,39 @@ impl Engine {
         result
     }
 
+    pub(crate) async fn fence_publication_writer_with_fence_admitted(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        owner: &str,
+        predecessor: Option<&WriterToken>,
+        min_fence_epoch: Option<u64>,
+    ) -> Result<WriterToken> {
+        let resolved = self
+            .resolve_publication_writer_with_fence_admitted(
+                principal,
+                id,
+                owner,
+                predecessor,
+                min_fence_epoch,
+            )
+            .await?;
+        let bumped = tokio::time::timeout(
+            Duration::from_secs(30),
+            self.metadata.fence_same_owner_writer(id, &resolved.writer),
+        )
+        .await
+        .map_err(|_| Error::UnknownOutcome)??;
+        let actual_epochs = s3v_commit::parse_writer_fence_epochs(&bumped.owner);
+        if self
+            .resolve_cell_write_fence(&id.tenant)?
+            .is_some_and(|latest_cell| latest_cell > actual_epochs.cell)
+        {
+            return Err(Error::Fenced);
+        }
+        Ok(bumped)
+    }
+
     pub(crate) async fn claim_rebalance_fence_epoch(
         &self,
         principal: &Principal,

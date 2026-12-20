@@ -75,9 +75,19 @@ fn clone_engine_error(error: &Error) -> Error {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FreshnessWriteFence {
+    pub(super) binding: crate::checkpoint::snapshot_freshness::FreshnessBinding,
+    pub(super) incarnation: String,
+    pub(super) shard_ordinal: usize,
+    pub(super) pre_marked_epoch: Option<u64>,
+    pub(super) freshness_authority_enabled: bool,
+}
+
 pub(super) struct Write {
     pub(super) _rebalance_guard: Option<Arc<super::HeldRebalanceFenceGuard>>,
     pub(super) _freshness_guard: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
+    pub(super) freshness_fence: Option<FreshnessWriteFence>,
     pub(super) min_fence_epoch: Option<u64>,
     pub(super) _route_permit: Option<super::writer_routes::RoutePermit>,
     pub(super) predecessor: Option<WriterToken>,
@@ -94,6 +104,7 @@ pub(super) async fn commit_mutations_fresh(
     owner: &str,
     predecessor: Option<&WriterToken>,
     min_fence_epoch: Option<u64>,
+    freshness_fence: Option<&FreshnessWriteFence>,
     principal: &Principal,
     id: &IndexId,
     request_id: &str,
@@ -105,6 +116,7 @@ pub(super) async fn commit_mutations_fresh(
         owner,
         predecessor,
         min_fence_epoch,
+        freshness_fence,
         principal,
         id,
         request_id,
@@ -121,6 +133,7 @@ pub(super) async fn commit_mutations_grouped_fresh(
     owner: &str,
     predecessor: Option<&WriterToken>,
     min_fence_epoch: Option<u64>,
+    freshness_fence: Option<&FreshnessWriteFence>,
     principal: &Principal,
     id: &IndexId,
     request_id: &str,
@@ -133,6 +146,7 @@ pub(super) async fn commit_mutations_grouped_fresh(
         owner,
         predecessor,
         min_fence_epoch,
+        freshness_fence,
         principal,
         id,
         request_id,
@@ -143,12 +157,84 @@ pub(super) async fn commit_mutations_grouped_fresh(
     .await
 }
 
+async fn ensure_freshness_active_after_writer_resolve(
+    engine: &Engine,
+    fence: &FreshnessWriteFence,
+) -> crate::Result<()> {
+    let blobs = engine.blob_store();
+    let Some((head, _)) = crate::checkpoint::snapshot_freshness::load_freshness_head(
+        blobs,
+        &fence.binding.tenant,
+        &fence.binding.logical_index,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    if !head.publish_fencing
+        && fence.pre_marked_epoch == Some(head.epoch)
+        && (!fence.freshness_authority_enabled
+            || (head.binding == fence.binding && head.index_incarnation == fence.incarnation))
+    {
+        return Ok(());
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    if fence.freshness_authority_enabled {
+        if let Err(err) = crate::checkpoint::snapshot_freshness::cas_mark_shards_active(
+            blobs,
+            &fence.binding,
+            &fence.incarnation,
+            &[fence.shard_ordinal],
+            now_ms,
+        )
+        .await
+        {
+            if matches!(err, Error::Fenced) {
+                let outcome = super::sharded::recover_lagging_freshness_authority_for_binding(
+                    blobs,
+                    &fence.binding,
+                    &fence.incarnation,
+                    now_ms,
+                )
+                .await?;
+                if outcome.should_retry_active_mark() {
+                    crate::checkpoint::snapshot_freshness::cas_mark_shards_active(
+                        blobs,
+                        &fence.binding,
+                        &fence.incarnation,
+                        &[fence.shard_ordinal],
+                        now_ms,
+                    )
+                    .await?;
+                } else {
+                    return Err(err);
+                }
+            } else {
+                return Err(err);
+            }
+        }
+    } else {
+        crate::checkpoint::snapshot_freshness::cas_mark_all_shards_active(
+            blobs,
+            &fence.binding.tenant,
+            &fence.binding.logical_index,
+            now_ms,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn commit_mutations_inner(
     engine: &Engine,
     owner: &str,
     predecessor: Option<&WriterToken>,
     min_fence_epoch: Option<u64>,
+    freshness_fence: Option<&FreshnessWriteFence>,
     principal: &Principal,
     id: &IndexId,
     request_id: &str,
@@ -171,6 +257,13 @@ async fn commit_mutations_inner(
                 )
                 .await
                 .map_err(|error| WriteError::from_engine(engine, "claim_writer", error))?;
+                if let Some(fence) = freshness_fence {
+                    ensure_freshness_active_after_writer_resolve(engine, fence)
+                        .await
+                        .map_err(WriteError::from_error)?;
+                }
+                #[cfg(test)]
+                super::sharded::maybe_pause_before_freshness_apply_for_test().await;
                 match members {
                     Some((members, true)) => {
                         writer

@@ -17,6 +17,10 @@ use self::executor::{
 };
 
 #[cfg(test)]
+pub(super) use self::mutations::{
+    maybe_pause_before_freshness_apply_for_test, maybe_pause_before_freshness_publish_cas_for_test,
+};
+#[cfg(test)]
 use self::planner::{ExpansionBatchPolicy, FlatExpansionPlan, RerankBudgetInput, RerankBudgetPlan};
 use self::planner::{SHARD_FANOUT_CONCURRENCY, shard_target_indices, should_use_global_rerank};
 #[allow(unused_imports)]
@@ -26,7 +30,8 @@ use self::snapshots::select_sharded_query_snapshots_for;
 pub(super) use self::{
     mutations::{
         ensure_shards_marked_active_before_write, list_vectors_sharded,
-        recover_lagging_freshness_authority, write_mutations_sharded,
+        recover_lagging_freshness_authority, recover_lagging_freshness_authority_for_binding,
+        write_mutations_sharded,
     },
     probing::new_request_hedge_budget,
     routing::{ShardFilterEligibility, resolve_global_tree_routes_with_eligibility},

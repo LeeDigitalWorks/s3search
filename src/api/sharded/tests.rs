@@ -11946,6 +11946,14 @@ impl crate::metadata::Metadata for FreshnessCountingMetadata {
             .await
     }
 
+    async fn fence_same_owner_writer(
+        &self,
+        id: &IndexId,
+        expected: &crate::model::WriterToken,
+    ) -> Result<crate::model::WriterToken> {
+        self.inner.fence_same_owner_writer(id, expected).await
+    }
+
     async fn claim_writer_for_fence_epochs(
         &self,
         id: &IndexId,
@@ -12887,6 +12895,459 @@ async fn disabled_freshness_authority_blocks_publish_and_marks_all_active_on_fir
 }
 
 #[tokio::test]
+async fn disabled_writer_concurrent_publish_after_mark_re_marks_active_before_apply() {
+    use crate::api::ApiConfig;
+    use crate::api::native::{
+        NamespaceRef, NativeApi, NativeQueryMode, NativeQueryOptions, NativeQueryRequest,
+    };
+    use crate::checkpoint::snapshot_freshness::{load_freshness_bitmap, load_freshness_head};
+    use crate::engine::ReadConsistency;
+    use crate::model::Document;
+    use crate::query::Filter;
+
+    let fx = setup_auto_gd_fixture("fresh-cross-post-mark", 32).await;
+    let ns_ref = NamespaceRef {
+        namespace: "bucket".into(),
+        index: "auto-gd".into(),
+    };
+    let make_api = |enabled: bool, writer_owner: &str| {
+        Arc::new(
+            Api::new(
+                fx.writer_engine.clone(),
+                fx.catalog.clone(),
+                ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: writer_owner.into(),
+                },
+            )
+            .unwrap()
+            .with_group_directory_enabled(true)
+            .with_freshness_authority_enabled(enabled),
+        )
+    };
+    let enabled_api = make_api(true, "w-auto-gd");
+    let disabled_api = make_api(false, "w-auto-gd");
+    let pub0 = NativeApi::new(enabled_api.clone())
+        .publish_freshness_authority(&fx.principal, &ns_ref)
+        .await
+        .unwrap();
+    assert_eq!(pub0.active_shards, 0);
+
+    let key = (0..2000)
+        .map(|i| format!("cross-post-mark-{i}"))
+        .find(|k| s3v_format::shard_for_key(k, 32) == 7)
+        .expect("key hashing to shard 7");
+    let mut meta = BTreeMap::new();
+    meta.insert("tag".into(), serde_json::json!("cross_post_mark"));
+    let doc = Document {
+        key: key.clone(),
+        vector: vec![0.5, 0.5, 0.0, 0.0],
+        metadata: meta,
+        text: None,
+    };
+
+    let pause = super::mutations::FreshnessPostMarkPause::new();
+    let pause_writer = pause.clone();
+    let writer_api = disabled_api.clone();
+    let principal_w = fx.principal.clone();
+    let record_w = fx.record.clone();
+    let writer_task = tokio::spawn(super::mutations::FRESHNESS_POST_MARK_HOOK.scope(
+        pause_writer,
+        async move {
+            super::write_mutations_sharded(
+                &writer_api,
+                &principal_w,
+                &record_w,
+                "cross-post-mark-mut",
+                vec![Mutation::Upsert { document: doc }],
+                false,
+                true,
+            )
+            .await
+        },
+    ));
+
+    tokio::time::timeout(Duration::from_secs(5), pause.entered.notified())
+        .await
+        .expect("disabled writer paused after active mark");
+
+    // Separate enabled API publishes a clean head while the disabled writer is paused.
+    let pub1 = NativeApi::new(enabled_api.clone())
+        .publish_freshness_authority(&fx.principal, &ns_ref)
+        .await
+        .unwrap();
+    assert_eq!(pub1.active_shards, 0);
+
+    pause.release();
+    writer_task
+        .await
+        .unwrap()
+        .expect("disabled writer must re-mark active after writer resolve and commit");
+
+    let binding = Api::freshness_binding_for_record(&fx.record);
+    let blobs = fx.engine.blob_store();
+    let (head, _) = load_freshness_head(blobs, &binding.tenant, &binding.logical_index)
+        .await
+        .unwrap()
+        .expect("head exists");
+    assert!(
+        head.epoch > pub1.epoch,
+        "disabled writer must advance head past intervening clean publish ({} > {})",
+        head.epoch,
+        pub1.epoch
+    );
+    assert!(!head.publish_fencing);
+    let bitmap = load_freshness_bitmap(blobs, &binding, head.epoch, &head.bitmap_ref)
+        .await
+        .unwrap();
+    assert_eq!(
+        bitmap.active_writer_mask().count_ones(),
+        32,
+        "all shards must be active after resumed disabled write"
+    );
+
+    fx.engine
+        .backdate_eventual_snapshot_timestamps(Duration::from_secs(10));
+    let reader_api = Arc::new(
+        Api::new(
+            fx.engine.clone(),
+            fx.catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "r-cross-post-mark".into(),
+            },
+        )
+        .unwrap()
+        .with_group_directory_enabled(true)
+        .with_freshness_authority_enabled(true),
+    );
+    let resp = NativeApi::new(reader_api)
+        .query_with_options(
+            &fx.principal,
+            NativeQueryRequest {
+                namespace: ns_ref,
+                mode: NativeQueryMode::Vector,
+                vector: Some(vec![0.5, 0.5, 0.0, 0.0]),
+                text_query: None,
+                top_k: 4,
+                filter: Some(Filter::Eq {
+                    field: "tag".into(),
+                    value: serde_json::json!("cross_post_mark"),
+                }),
+                fusion: crate::text::FusionStrategy::default(),
+                include_vector: false,
+                include_metadata: true,
+                include_text: false,
+            },
+            NativeQueryOptions {
+                consistency: ReadConsistency::Eventual {
+                    max_staleness_ms: 5_000,
+                },
+                ..NativeQueryOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        resp.hits.iter().any(|h| h.key == key),
+        "expired reader must observe doc written after concurrent clean publish"
+    );
+}
+
+#[tokio::test]
+async fn disabled_writer_paused_before_apply_is_fenced_by_concurrent_publish() {
+    use crate::api::ApiConfig;
+    use crate::api::native::{NamespaceRef, NativeApi};
+    use crate::checkpoint::snapshot_freshness::{load_freshness_bitmap, load_freshness_head};
+    use crate::model::Document;
+
+    let fx = setup_auto_gd_fixture("fresh-cross-pre-apply", 32).await;
+    let ns_ref = NamespaceRef {
+        namespace: "bucket".into(),
+        index: "auto-gd".into(),
+    };
+    let make_api = |enabled: bool| {
+        Arc::new(
+            Api::new(
+                fx.writer_engine.clone(),
+                fx.catalog.clone(),
+                ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "w-auto-gd".into(),
+                },
+            )
+            .unwrap()
+            .with_group_directory_enabled(true)
+            .with_freshness_authority_enabled(enabled),
+        )
+    };
+    let enabled_api = make_api(true);
+    let disabled_api = make_api(false);
+    let pub0 = NativeApi::new(enabled_api.clone())
+        .publish_freshness_authority(&fx.principal, &ns_ref)
+        .await
+        .unwrap();
+    assert_eq!(pub0.active_shards, 0);
+
+    let key = (0..2000)
+        .map(|i| format!("cross-pre-apply-{i}"))
+        .find(|k| s3v_format::shard_for_key(k, 32) == 7)
+        .expect("key hashing to shard 7");
+    let doc = Document {
+        key,
+        vector: vec![0.5, 0.5, 0.0, 0.0],
+        metadata: BTreeMap::new(),
+        text: None,
+    };
+
+    let pause = super::mutations::FreshnessPostMarkPause::new();
+    let pause_writer = pause.clone();
+    let writer_api = disabled_api.clone();
+    let principal_w = fx.principal.clone();
+    let record_w = fx.record.clone();
+    let writer_task = tokio::spawn(super::mutations::FRESHNESS_PRE_APPLY_HOOK.scope(
+        pause_writer,
+        async move {
+            super::write_mutations_sharded(
+                &writer_api,
+                &principal_w,
+                &record_w,
+                "cross-pre-apply-mut",
+                vec![Mutation::Upsert { document: doc }],
+                false,
+                true,
+            )
+            .await
+        },
+    ));
+
+    tokio::time::timeout(Duration::from_secs(5), pause.entered.notified())
+        .await
+        .expect("disabled writer paused before apply");
+
+    // Concurrent publish fences the disabled writer's token and publishes a clean head.
+    let pub1 = NativeApi::new(enabled_api.clone())
+        .publish_freshness_authority(&fx.principal, &ns_ref)
+        .await
+        .unwrap();
+    assert_eq!(pub1.active_shards, 0);
+
+    pause.release();
+    let write_err = writer_task
+        .await
+        .unwrap()
+        .expect_err("paused disabled writer must be fenced after concurrent publish");
+    assert!(
+        matches!(write_err.error.as_ref(), Error::Fenced),
+        "expected Error::Fenced, got {:?}",
+        write_err.error
+    );
+
+    let binding = Api::freshness_binding_for_record(&fx.record);
+    let blobs = fx.engine.blob_store();
+    let (head, _) = load_freshness_head(blobs, &binding.tenant, &binding.logical_index)
+        .await
+        .unwrap()
+        .expect("head exists");
+    assert_eq!(head.epoch, pub1.epoch);
+    assert!(!head.publish_fencing);
+    let bitmap = load_freshness_bitmap(blobs, &binding, head.epoch, &head.bitmap_ref)
+        .await
+        .unwrap();
+    assert_eq!(
+        bitmap.active_writer_mask().count_ones(),
+        0,
+        "clean head must remain clean when fenced write was rejected"
+    );
+}
+
+#[tokio::test]
+async fn publish_paused_before_cas_conflicts_with_concurrent_cross_instance_writes() {
+    use crate::api::ApiConfig;
+    use crate::api::native::{
+        NamespaceRef, NativeApi, NativeQueryMode, NativeQueryOptions, NativeQueryRequest,
+    };
+    use crate::checkpoint::snapshot_freshness::{
+        cas_mark_all_shards_active, load_freshness_bitmap, load_freshness_head,
+    };
+    use crate::engine::ReadConsistency;
+    use crate::model::Document;
+    use crate::query::Filter;
+
+    for (scenario, writer_enabled) in [
+        ("disabled_writer_all_active", false),
+        ("enabled_writer_all_active", true),
+    ] {
+        let fx = setup_auto_gd_fixture(&format!("fresh-pub-cas-{scenario}"), 32).await;
+        let ns_ref = NamespaceRef {
+            namespace: "bucket".into(),
+            index: "auto-gd".into(),
+        };
+        let make_api = |enabled: bool| {
+            Arc::new(
+                Api::new(
+                    fx.writer_engine.clone(),
+                    fx.catalog.clone(),
+                    ApiConfig {
+                        region: "us-east-1".into(),
+                        account_id: "000000000000".into(),
+                        writer_owner: "w-auto-gd".into(),
+                    },
+                )
+                .unwrap()
+                .with_group_directory_enabled(true)
+                .with_freshness_authority_enabled(enabled),
+            )
+        };
+        let pub_api = make_api(true);
+        let writer_api = make_api(writer_enabled);
+        let pub0 = NativeApi::new(pub_api.clone())
+            .publish_freshness_authority(&fx.principal, &ns_ref)
+            .await
+            .unwrap();
+        assert_eq!(pub0.active_shards, 0, "{scenario}: initial head clean");
+
+        // Mark all shards active so the concurrent writer would take the 0-PUT fast path
+        // without publish_fencing = true.
+        let binding = Api::freshness_binding_for_record(&fx.record);
+        let blobs = fx.engine.blob_store();
+        cas_mark_all_shards_active(blobs, &binding.tenant, &binding.logical_index, 1_500)
+            .await
+            .unwrap();
+
+        let pause = super::mutations::FreshnessPostMarkPause::new();
+        let pause_pub = pause.clone();
+        let pub_api_task = pub_api.clone();
+        let principal_p = fx.principal.clone();
+        let ns_p = ns_ref.clone();
+        let pub_task = tokio::spawn(super::mutations::FRESHNESS_PUBLISH_PRE_CAS_HOOK.scope(
+            pause_pub,
+            async move {
+                NativeApi::new(pub_api_task)
+                    .publish_freshness_authority(&principal_p, &ns_p)
+                    .await
+            },
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), pause.entered.notified())
+            .await
+            .expect("publish paused before final CAS");
+
+        let (fenced_head, _) = load_freshness_head(blobs, &binding.tenant, &binding.logical_index)
+            .await
+            .unwrap()
+            .expect("fenced head exists");
+        assert!(
+            fenced_head.publish_fencing,
+            "{scenario}: publish must set publish_fencing before writer bump and sample"
+        );
+
+        let tag = format!("pub_cas_{scenario}");
+        let key = (0..2000)
+            .map(|i| format!("pub-cas-{scenario}-{i}"))
+            .find(|k| s3v_format::shard_for_key(k, 32) == 7)
+            .expect("key hashing to shard 7");
+        let mut meta = BTreeMap::new();
+        meta.insert("tag".into(), serde_json::json!(tag));
+        let doc = Document {
+            key: key.clone(),
+            vector: vec![0.5, 0.5, 0.0, 0.0],
+            metadata: meta,
+            text: None,
+        };
+        super::write_mutations_sharded(
+            &writer_api,
+            &fx.principal,
+            &fx.record,
+            &format!("pub-cas-mut-{scenario}"),
+            vec![Mutation::Upsert { document: doc }],
+            false,
+            true,
+        )
+        .await
+        .expect("concurrent cross-instance write must advance fenced head and commit");
+
+        pause.release();
+        let pub_err = pub_task
+            .await
+            .unwrap()
+            .expect_err("publish must conflict with concurrent write during publish_fencing");
+        assert!(
+            matches!(pub_err, Error::GenerationConflict),
+            "{scenario}: expected GenerationConflict, got {pub_err:?}"
+        );
+
+        let (final_head, _) = load_freshness_head(blobs, &binding.tenant, &binding.logical_index)
+            .await
+            .unwrap()
+            .expect("final head exists");
+        assert!(
+            !final_head.publish_fencing,
+            "{scenario}: write must clear publish_fencing"
+        );
+        let final_bitmap =
+            load_freshness_bitmap(blobs, &binding, final_head.epoch, &final_head.bitmap_ref)
+                .await
+                .unwrap();
+        assert!(
+            final_bitmap.active_writer_mask().contains(7),
+            "{scenario}: shard 7 must remain active after conflicted publish"
+        );
+
+        fx.engine
+            .backdate_eventual_snapshot_timestamps(Duration::from_secs(10));
+        let reader_api = Arc::new(
+            Api::new(
+                fx.engine.clone(),
+                fx.catalog.clone(),
+                ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "r-pub-cas".into(),
+                },
+            )
+            .unwrap()
+            .with_group_directory_enabled(true)
+            .with_freshness_authority_enabled(true),
+        );
+        let resp = NativeApi::new(reader_api)
+            .query_with_options(
+                &fx.principal,
+                NativeQueryRequest {
+                    namespace: ns_ref,
+                    mode: NativeQueryMode::Vector,
+                    vector: Some(vec![0.5, 0.5, 0.0, 0.0]),
+                    text_query: None,
+                    top_k: 4,
+                    filter: Some(Filter::Eq {
+                        field: "tag".into(),
+                        value: serde_json::json!(tag),
+                    }),
+                    fusion: crate::text::FusionStrategy::default(),
+                    include_vector: false,
+                    include_metadata: true,
+                    include_text: false,
+                },
+                NativeQueryOptions {
+                    consistency: ReadConsistency::Eventual {
+                        max_staleness_ms: 5_000,
+                    },
+                    ..NativeQueryOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            resp.hits.iter().any(|h| h.key == key),
+            "{scenario}: expired reader must observe doc written during fenced publish"
+        );
+    }
+}
+
+#[tokio::test]
 async fn queued_write_holds_freshness_guard_across_caller_drop_and_publish_checks_engine_capacity()
 {
     use crate::api::ApiConfig;
@@ -12914,6 +13375,7 @@ async fn queued_write_holds_freshness_guard_across_caller_drop_and_publish_check
     let queued = crate::api::group_commit::Write {
         _rebalance_guard: None,
         _freshness_guard: Some(Arc::clone(&guard)),
+        freshness_fence: None,
         min_fence_epoch: None,
         _route_permit: None,
         predecessor: None,

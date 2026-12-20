@@ -1115,6 +1115,86 @@ impl Metadata for MemoryMetadata {
         }
         Ok(state.schema.clone())
     }
+    async fn assigned_api_writer(
+        &self,
+        id: &IndexId,
+        expected: &WriterToken,
+        successor: &str,
+    ) -> Result<WriterToken> {
+        s3v_commit::index(id)?;
+        s3v_commit::identifier(&expected.owner)?;
+        s3v_commit::identifier(successor)?;
+        if expected.epoch == 0 || expected.owner == successor {
+            return Err(Error::Invalid("invalid assigned writer transition".into()));
+        }
+        expected.epoch.checked_add(1).ok_or(Error::Fenced)?;
+        let mut states = self.state.lock().await;
+        let mut candidate = states
+            .get(id)
+            .ok_or(Error::NotFound)
+            .and_then(|s| {
+                s.check_encryption(self.encryption_required)?;
+                Ok(s)
+            })?
+            .clone();
+        let state = &mut candidate;
+        state.ensure_open()?;
+        if self.quota_policy.is_some() && !state.quota_enrolled() {
+            return Err(Error::Invalid(
+                "existing tenant requires complete offline quota migration".into(),
+            ));
+        }
+        if state.writer.as_ref() != Some(expected) {
+            return Err(Error::Fenced);
+        }
+        let durable = s3v_commit::parse_writer_fence_epochs(&expected.owner);
+        if s3v_commit::parse_writer_fence_epochs(successor).regresses_below(durable) {
+            return Err(Error::Fenced);
+        }
+        let token = state.claim(successor)?;
+        state.bump()?;
+        self.publish_candidate(id, &mut candidate, HistoryClass::Main)
+            .await?;
+        states.insert(id.clone(), candidate);
+        Ok(token)
+    }
+    async fn fence_same_owner_writer(
+        &self,
+        id: &IndexId,
+        expected: &WriterToken,
+    ) -> Result<WriterToken> {
+        s3v_commit::index(id)?;
+        s3v_commit::identifier(&expected.owner)?;
+        if expected.epoch == 0 {
+            return Err(Error::Invalid("invalid writer fence transition".into()));
+        }
+        expected.epoch.checked_add(1).ok_or(Error::Fenced)?;
+        let mut states = self.state.lock().await;
+        let mut candidate = states
+            .get(id)
+            .ok_or(Error::NotFound)
+            .and_then(|s| {
+                s.check_encryption(self.encryption_required)?;
+                Ok(s)
+            })?
+            .clone();
+        let state = &mut candidate;
+        state.ensure_open()?;
+        if self.quota_policy.is_some() && !state.quota_enrolled() {
+            return Err(Error::Invalid(
+                "existing tenant requires complete offline quota migration".into(),
+            ));
+        }
+        if state.writer.as_ref() != Some(expected) {
+            return Err(Error::Fenced);
+        }
+        let token = state.claim(&expected.owner)?;
+        state.bump()?;
+        self.publish_candidate(id, &mut candidate, HistoryClass::Main)
+            .await?;
+        states.insert(id.clone(), candidate);
+        Ok(token)
+    }
     async fn ensure_api_writer(&self, id: &IndexId, owner: &str) -> Result<WriterToken> {
         s3v_commit::index(id)?;
         s3v_commit::identifier(owner)?;

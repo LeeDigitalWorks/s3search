@@ -1179,6 +1179,29 @@ impl SlotRuntime {
             .await
     }
 
+    pub(in super::super) async fn fence_same_owner_writer(
+        &self,
+        id: &IndexId,
+        expected: &WriterToken,
+    ) -> Result<WriterToken> {
+        expected.epoch.checked_add(1).ok_or(CommitError::Fenced)?;
+        let _guard = self.tenure(id).await;
+        if self.collapsed_direct_wal {
+            self.flush_collapsed_tail_guarded(id, &_guard).await?;
+        }
+        let loaded = self.load(id).await?;
+        loaded.state.ensure_open()?;
+        let SlotAllocation::Allocated { writer } = &loaded.selected.control.allocation else {
+            return Err(CommitError::Fenced);
+        };
+        if writer.owner != expected.owner || writer.epoch != expected.epoch {
+            return Err(CommitError::Fenced);
+        }
+        let attempt_id = uuid::Uuid::new_v4().to_string();
+        self.execute_transfer(loaded, expected, &expected.owner, &attempt_id)
+            .await
+    }
+
     pub(in super::super) async fn transfer_writer(
         &self,
         transfer: &WriterTransfer<'_>,

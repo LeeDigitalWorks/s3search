@@ -5877,6 +5877,7 @@ impl Api {
             min_fence_epoch,
             rebalance_guard,
             None,
+            None,
         )
         .await
     }
@@ -5893,6 +5894,7 @@ impl Api {
         min_fence_epoch: Option<u64>,
         rebalance_guard: Option<Arc<HeldRebalanceFenceGuard>>,
         freshness_guard: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
+        freshness_fence: Option<group_commit::FreshnessWriteFence>,
     ) -> crate::Result<()> {
         self.write_raw_with_freshness_guard(
             principal,
@@ -5904,6 +5906,7 @@ impl Api {
             min_fence_epoch,
             rebalance_guard,
             freshness_guard,
+            freshness_fence,
         )
         .await
         .map_err(group_commit::WriteError::into_engine_error)
@@ -5931,6 +5934,7 @@ impl Api {
             min_fence_epoch,
             rebalance_guard,
             None,
+            None,
         )
         .await
     }
@@ -5947,6 +5951,7 @@ impl Api {
         min_fence_epoch: Option<u64>,
         rebalance_guard: Option<Arc<HeldRebalanceFenceGuard>>,
         freshness_guard: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
+        freshness_fence: Option<group_commit::FreshnessWriteFence>,
     ) -> std::result::Result<(), group_commit::WriteError> {
         let predecessor =
             self.writer_predecessor(id)
@@ -5966,6 +5971,7 @@ impl Api {
                     group_commit::Write {
                         _rebalance_guard: rebalance_guard,
                         _freshness_guard: freshness_guard,
+                        freshness_fence,
                         min_fence_epoch,
                         _route_permit: writer_routes::WRITE_TARGET
                             .try_with(|(_, _, permit)| permit.clone())
@@ -5997,6 +6003,7 @@ impl Api {
                     id,
                     predecessor.as_ref(),
                     min_fence_epoch,
+                    freshness_fence.as_ref(),
                     request_id,
                     mutations,
                     fresh_server_id,
@@ -6013,6 +6020,7 @@ impl Api {
         id: &IndexId,
         predecessor: Option<&WriterToken>,
         min_fence_epoch: Option<u64>,
+        freshness_fence: Option<&group_commit::FreshnessWriteFence>,
         request_id: &str,
         mutations: Vec<Mutation>,
         fresh_server_id: bool,
@@ -6022,6 +6030,7 @@ impl Api {
             &self.config.writer_owner,
             predecessor,
             min_fence_epoch,
+            freshness_fence,
             principal,
             id,
             request_id,

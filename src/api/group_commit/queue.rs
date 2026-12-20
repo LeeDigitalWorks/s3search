@@ -368,6 +368,7 @@ impl IndexQueue {
                     let next_mutations = mutations + entry.write.mutations.len();
                     if entry.write.predecessor != first.write.predecessor
                         || entry.write.min_fence_epoch != first.write.min_fence_epoch
+                        || entry.write.freshness_fence != first.write.freshness_fence
                         || entry.write.put_bytes.is_none()
                         || next_bytes > limits.bytes
                         || next_mutations > MAX_MUTATIONS
@@ -478,6 +479,7 @@ impl Publisher {
                 self.commit_grouped(
                     group[0].write.predecessor.as_ref(),
                     group[0].write.min_fence_epoch,
+                    group[0].write.freshness_fence.as_ref(),
                     &id,
                     mutations,
                     &members,
@@ -488,6 +490,7 @@ impl Publisher {
                 self.commit(
                     group[0].write.predecessor.as_ref(),
                     group[0].write.min_fence_epoch,
+                    group[0].write.freshness_fence.as_ref(),
                     &id,
                     mutations,
                     fresh_members,
@@ -550,6 +553,7 @@ impl Publisher {
                 .commit(
                     write.predecessor.as_ref(),
                     write.min_fence_epoch,
+                    write.freshness_fence.as_ref(),
                     &write.id,
                     write.mutations,
                     write.fresh_server_id,
@@ -576,6 +580,7 @@ impl Publisher {
         &self,
         predecessor: Option<&crate::model::WriterToken>,
         min_fence_epoch: Option<u64>,
+        freshness_fence: Option<&super::FreshnessWriteFence>,
         request_id: &str,
         mutations: Vec<crate::model::Mutation>,
         fresh_request: bool,
@@ -583,6 +588,7 @@ impl Publisher {
         self.commit_inner(
             predecessor,
             min_fence_epoch,
+            freshness_fence,
             request_id,
             mutations,
             fresh_request,
@@ -591,10 +597,12 @@ impl Publisher {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn commit_grouped(
         &self,
         predecessor: Option<&crate::model::WriterToken>,
         min_fence_epoch: Option<u64>,
+        freshness_fence: Option<&super::FreshnessWriteFence>,
         request_id: &str,
         mutations: Vec<crate::model::Mutation>,
         members: &[(&str, usize)],
@@ -603,6 +611,7 @@ impl Publisher {
         self.commit_inner(
             predecessor,
             min_fence_epoch,
+            freshness_fence,
             request_id,
             mutations,
             fresh_members,
@@ -611,10 +620,12 @@ impl Publisher {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn commit_inner(
         &self,
         predecessor: Option<&crate::model::WriterToken>,
         min_fence_epoch: Option<u64>,
+        freshness_fence: Option<&super::FreshnessWriteFence>,
         request_id: &str,
         mutations: Vec<crate::model::Mutation>,
         fresh_solo: bool,
@@ -628,6 +639,7 @@ impl Publisher {
                     &self.owner,
                     predecessor,
                     min_fence_epoch,
+                    freshness_fence,
                     &self.principal,
                     &self.id,
                     request_id,
@@ -643,6 +655,7 @@ impl Publisher {
                     &self.owner,
                     predecessor,
                     min_fence_epoch,
+                    freshness_fence,
                     &self.principal,
                     &self.id,
                     request_id,
@@ -741,6 +754,7 @@ mod tests {
         Write {
             _rebalance_guard: None,
             _freshness_guard: None,
+            freshness_fence: None,
             min_fence_epoch: None,
             _route_permit: None,
             predecessor: None,

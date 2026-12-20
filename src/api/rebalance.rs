@@ -536,9 +536,11 @@ impl Api {
                     let freshness_fence =
                         self.freshness_write_fence(principal.tenant(), bucket, index);
                     let freshness_write_guard = Arc::new(freshness_fence.read_owned().await);
-                    if self.freshness_authority_enabled() {
-                        let incarnation = Api::freshness_incarnation_for_record(&auth);
-                        if let Err(err) = super::sharded::ensure_shards_marked_active_before_write(
+                    let binding = Api::freshness_binding_for_record(&auth);
+                    let incarnation = Api::freshness_incarnation_for_record(&auth);
+                    let freshness_authority_enabled = self.freshness_authority_enabled();
+                    let pre_marked_epoch: Option<u64> = if freshness_authority_enabled {
+                        match super::sharded::ensure_shards_marked_active_before_write(
                             self.engine.blob_store(),
                             &auth,
                             &incarnation,
@@ -547,14 +549,16 @@ impl Api {
                         )
                         .await
                         {
-                            if matches!(err, Error::Fenced)
-                                && super::sharded::recover_lagging_freshness_authority(
-                                    self.engine.blob_store(),
-                                    &auth,
-                                    self.now_ms(),
-                                )
-                                .await?
-                                .should_retry_active_mark()
+                            Ok(epoch) => epoch,
+                            Err(err)
+                                if matches!(err, Error::Fenced)
+                                    && super::sharded::recover_lagging_freshness_authority(
+                                        self.engine.blob_store(),
+                                        &auth,
+                                        self.now_ms(),
+                                    )
+                                    .await?
+                                    .should_retry_active_mark() =>
                             {
                                 super::sharded::ensure_shards_marked_active_before_write(
                                     self.engine.blob_store(),
@@ -563,10 +567,9 @@ impl Api {
                                     &[source_shard],
                                     self.now_ms(),
                                 )
-                                .await?;
-                            } else {
-                                return Err(err);
+                                .await?
                             }
+                            Err(err) => return Err(err),
                         }
                     } else {
                         crate::checkpoint::snapshot_freshness::cas_mark_all_shards_active(
@@ -575,8 +578,15 @@ impl Api {
                             &auth.id.index,
                             self.now_ms(),
                         )
-                        .await?;
-                    }
+                        .await?
+                    };
+                    let shard_freshness_fence = super::group_commit::FreshnessWriteFence {
+                        binding,
+                        incarnation,
+                        shard_ordinal: source_shard,
+                        pre_marked_epoch,
+                        freshness_authority_enabled,
+                    };
                     for chunk in deletes.chunks(MAX_MUTATIONS) {
                         let write_id = rebalance_batch_write_id(
                             rebalance_id,
@@ -596,6 +606,7 @@ impl Api {
                             min_fence_epoch,
                             Some(Arc::clone(&reclaim_guard)),
                             Some(Arc::clone(&freshness_write_guard)),
+                            Some(shard_freshness_fence.clone()),
                         )
                         .await?;
                     }

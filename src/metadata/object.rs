@@ -591,6 +591,14 @@ impl Metadata for ObjectMetadata {
             .await?)
     }
 
+    async fn fence_same_owner_writer(
+        &self,
+        id: &IndexId,
+        expected: &WriterToken,
+    ) -> Result<WriterToken> {
+        Ok(self.inner.fence_same_owner_writer(id, expected).await?)
+    }
+
     async fn ensure_api_writer(&self, id: &IndexId, owner: &str) -> Result<WriterToken> {
         self.inner
             .ensure_api_writer(id, owner)

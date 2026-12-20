@@ -582,7 +582,7 @@ impl NativeApi {
         let binding = super::Api::freshness_binding_for_record(&record);
         let incarnation = super::Api::freshness_incarnation_for_record(&record);
         let blobs = self.engine.blob_store();
-        let (base_head, base_etag) =
+        let (mut base_head, mut base_etag) =
             match crate::checkpoint::snapshot_freshness::load_freshness_head(
                 blobs,
                 &binding.tenant,
@@ -705,6 +705,19 @@ impl NativeApi {
             .filter_map(|idx| shards.get(idx).cloned())
             .collect();
         if !active_targets.is_empty() {
+            let (fenced_head, fenced_etag) =
+                crate::checkpoint::snapshot_freshness::cas_begin_freshness_publish_fence(
+                    blobs,
+                    &binding,
+                    &incarnation,
+                    base_head.epoch,
+                    &base_etag,
+                    &base_bitmap,
+                    self.api.now_ms(),
+                )
+                .await?;
+            base_head = fenced_head;
+            base_etag = fenced_etag;
             let writer_owner = self.api.config.writer_owner.clone();
             let min_fence_epoch =
                 (record.write_fence_epoch > 0).then_some(record.write_fence_epoch);
@@ -719,7 +732,7 @@ impl NativeApi {
                         .writer_predecessor(&shard_id)
                         .map_err(|_| Error::Dependency("writer routing unavailable".into()))?;
                     let _ = engine
-                        .resolve_publication_writer_with_fence_admitted(
+                        .fence_publication_writer_with_fence_admitted(
                             &principal,
                             &shard_id,
                             &writer_owner,
@@ -779,6 +792,8 @@ impl NativeApi {
                 clean_shards += 1;
             }
         }
+        #[cfg(test)]
+        super::sharded::maybe_pause_before_freshness_publish_cas_for_test().await;
         let now_ms = self.api.now_ms();
         let head = crate::checkpoint::snapshot_freshness::cas_replace_freshness_authority(
             blobs,

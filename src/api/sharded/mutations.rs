@@ -154,6 +154,8 @@ fn stable_chunk_write_id(
 #[cfg(test)]
 tokio::task_local! {
     pub(in crate::api) static FRESHNESS_POST_MARK_HOOK: std::sync::Arc<FreshnessPostMarkPause>;
+    pub(in crate::api) static FRESHNESS_PRE_APPLY_HOOK: std::sync::Arc<FreshnessPostMarkPause>;
+    pub(in crate::api) static FRESHNESS_PUBLISH_PRE_CAS_HOOK: std::sync::Arc<FreshnessPostMarkPause>;
     pub(in crate::api) static FRESHNESS_BEFORE_RECOVERY_HOOK: FreshnessRecoveryHook;
 }
 
@@ -191,6 +193,36 @@ impl FreshnessPostMarkPause {
 #[cfg(test)]
 async fn maybe_pause_after_freshness_mark_for_test() {
     let hook = FRESHNESS_POST_MARK_HOOK.try_with(Clone::clone).ok();
+    if let Some(hook) = hook {
+        hook.entered.notify_waiters();
+        while !hook.released.load(std::sync::atomic::Ordering::SeqCst) {
+            let notified = hook.release.notified();
+            if hook.released.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            notified.await;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(in crate::api) async fn maybe_pause_before_freshness_apply_for_test() {
+    let hook = FRESHNESS_PRE_APPLY_HOOK.try_with(Clone::clone).ok();
+    if let Some(hook) = hook {
+        hook.entered.notify_waiters();
+        while !hook.released.load(std::sync::atomic::Ordering::SeqCst) {
+            let notified = hook.release.notified();
+            if hook.released.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            notified.await;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(in crate::api) async fn maybe_pause_before_freshness_publish_cas_for_test() {
+    let hook = FRESHNESS_PUBLISH_PRE_CAS_HOOK.try_with(Clone::clone).ok();
     if let Some(hook) = hook {
         hook.entered.notify_waiters();
         while !hook.released.load(std::sync::atomic::Ordering::SeqCst) {
@@ -268,6 +300,15 @@ pub(in crate::api) async fn recover_lagging_freshness_authority(
 ) -> Result<FreshnessRecoveryOutcome> {
     let incarnation = Api::freshness_incarnation_for_record(record);
     let new_binding = Api::freshness_binding_for_record(record);
+    recover_lagging_freshness_authority_for_binding(blobs, &new_binding, &incarnation, now_ms).await
+}
+
+pub(in crate::api) async fn recover_lagging_freshness_authority_for_binding(
+    blobs: &dyn crate::storage::BlobStore,
+    new_binding: &crate::checkpoint::snapshot_freshness::FreshnessBinding,
+    incarnation: &str,
+    now_ms: u64,
+) -> Result<FreshnessRecoveryOutcome> {
     let Some((existing, _)) = crate::checkpoint::snapshot_freshness::load_freshness_head(
         blobs,
         &new_binding.tenant,
@@ -280,7 +321,7 @@ pub(in crate::api) async fn recover_lagging_freshness_authority(
     if existing.index_incarnation != incarnation {
         return Err(Error::Fenced);
     }
-    if existing.binding == new_binding {
+    if existing.binding == *new_binding {
         return Ok(FreshnessRecoveryOutcome::AlreadyCurrent);
     }
     match (
@@ -291,8 +332,8 @@ pub(in crate::api) async fn recover_lagging_freshness_authority(
             crate::checkpoint::snapshot_freshness::transition_freshness_authority_for_topology(
                 blobs,
                 &existing.binding,
-                &new_binding,
-                &incarnation,
+                new_binding,
+                incarnation,
                 now_ms,
             )
             .await?;
@@ -513,7 +554,7 @@ pub(in crate::api) async fn write_mutations_sharded(
             }
             if !planned_chunks.is_empty() {
                 target_shard_ordinals.push(shard_idx);
-                plans.push((shard_id, planned_chunks));
+                plans.push((shard_idx, shard_id, planned_chunks));
             }
         }
 
@@ -527,19 +568,22 @@ pub(in crate::api) async fn write_mutations_sharded(
             api.freshness_write_fence(&active.id.tenant, &active.bucket, &active.name);
         let freshness_write_guard = Arc::new(freshness_fence.read_owned().await);
 
-        if api.freshness_authority_enabled() {
+        let freshness_binding = Api::freshness_binding_for_record(active);
+        let freshness_incarnation = Api::freshness_incarnation_for_record(active);
+        let freshness_authority_enabled = api.freshness_authority_enabled();
+        let pre_marked_epoch: Option<u64> = if freshness_authority_enabled {
             Box::pin(async {
-                let incarnation = Api::freshness_incarnation_for_record(active);
-                if let Err(err) = ensure_shards_marked_active_before_write(
+                let epoch = match ensure_shards_marked_active_before_write(
                     api.engine.blob_store(),
                     active,
-                    &incarnation,
+                    &freshness_incarnation,
                     &target_shard_ordinals,
                     api.now_ms(),
                 )
                 .await
                 {
-                    if matches!(err, Error::Fenced) {
+                    Ok(epoch) => epoch,
+                    Err(err) if matches!(err, Error::Fenced) => {
                         #[cfg(test)]
                         maybe_pause_before_freshness_recovery_for_test().await;
                         let outcome = recover_lagging_freshness_authority(
@@ -553,24 +597,21 @@ pub(in crate::api) async fn write_mutations_sharded(
                             ensure_shards_marked_active_before_write(
                                 api.engine.blob_store(),
                                 active,
-                                &incarnation,
+                                &freshness_incarnation,
                                 &target_shard_ordinals,
                                 api.now_ms(),
                             )
                             .await
-                            .map_err(WriteError::from_error)?;
+                            .map_err(WriteError::from_error)?
                         } else {
                             return Err(WriteError::from_error(err));
                         }
-                    } else {
-                        return Err(WriteError::from_error(err));
                     }
-                }
-                #[cfg(test)]
-                maybe_pause_after_freshness_mark_for_test().await;
-                Ok::<(), WriteError>(())
+                    Err(err) => return Err(WriteError::from_error(err)),
+                };
+                Ok::<Option<u64>, WriteError>(epoch)
             })
-            .await?;
+            .await?
         } else {
             // Disabled-writer safeguard: always verify before writing so a concurrent
             // enabled publisher cannot leave a clean head guarding mutated shards.
@@ -583,8 +624,10 @@ pub(in crate::api) async fn write_mutations_sharded(
                 ),
             )
             .await
-            .map_err(WriteError::from_error)?;
-        }
+            .map_err(WriteError::from_error)?
+        };
+        #[cfg(test)]
+        maybe_pause_after_freshness_mark_for_test().await;
 
         if let Some((receipt_key, payload_digest, map_version)) = receipt_ctx.as_ref() {
             const RECEIPT_CAS_ATTEMPTS: usize = 8;
@@ -654,33 +697,42 @@ pub(in crate::api) async fn write_mutations_sharded(
             }
         }
 
-        let mut stream = futures::stream::iter(plans.into_iter().map(|(shard_id, chunks)| {
-            let guard = Arc::clone(&rebalance_guard);
-            let fguard = Arc::clone(&freshness_write_guard);
-            async move {
-                let mut committed_keys = Vec::new();
-                for (chunk_write_id, chunk, bytes, chunk_keys) in chunks {
-                    if let Err(err) = Box::pin(api.write_raw_with_freshness_guard(
-                        principal,
-                        &shard_id,
-                        &chunk_write_id,
-                        chunk,
-                        bytes,
-                        fresh_server_id,
-                        min_fence_epoch,
-                        Some(Arc::clone(&guard)),
-                        Some(Arc::clone(&fguard)),
-                    ))
-                    .await
-                    {
-                        return (committed_keys, Some(err));
+        let mut stream =
+            futures::stream::iter(plans.into_iter().map(|(shard_ordinal, shard_id, chunks)| {
+                let guard = Arc::clone(&rebalance_guard);
+                let fguard = Arc::clone(&freshness_write_guard);
+                let shard_freshness_fence = crate::api::group_commit::FreshnessWriteFence {
+                    binding: freshness_binding.clone(),
+                    incarnation: freshness_incarnation.clone(),
+                    shard_ordinal,
+                    pre_marked_epoch,
+                    freshness_authority_enabled,
+                };
+                async move {
+                    let mut committed_keys = Vec::new();
+                    for (chunk_write_id, chunk, bytes, chunk_keys) in chunks {
+                        if let Err(err) = Box::pin(api.write_raw_with_freshness_guard(
+                            principal,
+                            &shard_id,
+                            &chunk_write_id,
+                            chunk,
+                            bytes,
+                            fresh_server_id,
+                            min_fence_epoch,
+                            Some(Arc::clone(&guard)),
+                            Some(Arc::clone(&fguard)),
+                            Some(shard_freshness_fence.clone()),
+                        ))
+                        .await
+                        {
+                            return (committed_keys, Some(err));
+                        }
+                        committed_keys.extend(chunk_keys);
                     }
-                    committed_keys.extend(chunk_keys);
+                    (committed_keys, None)
                 }
-                (committed_keys, None)
-            }
-        }))
-        .buffer_unordered(shard_engine_op_fanout(&api.engine));
+            }))
+            .buffer_unordered(shard_engine_op_fanout(&api.engine));
 
         let mut saw_fenced = false;
         while let Some((committed_keys, shard_err)) = stream.next().await {
