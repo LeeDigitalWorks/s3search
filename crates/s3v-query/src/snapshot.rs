@@ -27,6 +27,7 @@ mod centroid_page_budget;
 pub mod checkpoint_cpu_trace;
 mod compact_search;
 mod compact_workspace;
+mod condition_cache;
 mod decoded_centroid_page;
 mod decoded_value_budget;
 pub mod explain;
@@ -78,6 +79,11 @@ pub use compact_workspace::{
     CompactPageKind, CompactWorkspaceReservation, DEFAULT_COMPACT_WORKSPACE_BYTES,
     MAX_COMPACT_WORKSPACE_BYTES, SharedCompactWorkspaceBudget,
 };
+pub use condition_cache::{
+    ConditionCacheKey, ConditionKeyParts, DEFAULT_CONDITION_CACHE_GLOBAL_BYTES,
+    DEFAULT_CONDITION_CACHE_TENANT_BYTES, MAX_CANONICAL_PREDICATE_BYTES, PartitionConditionCache,
+    PartitionConditionCacheStats, canonicalize_filter, schema_fingerprint,
+};
 pub use decoded_centroid_page::{
     DEFAULT_DECODED_CENTROID_PAGE_BYTES, DecodedCentroidPageReservation,
     MAX_DECODED_CENTROID_PAGE_BYTES, SharedDecodedCentroidPageBudget,
@@ -93,7 +99,7 @@ pub(in crate::snapshot) use flights::{
 };
 pub use hierarchical_search::{
     DEFAULT_HIERARCHICAL_L0_PROBES, search_hierarchical_snapshot,
-    search_hierarchical_snapshot_deferred, with_compact_rerank_override,
+    search_hierarchical_snapshot_deferred, with_compact_rerank_override, with_condition_cache,
     with_hierarchical_l0_probes,
 };
 pub use packed_search::{search_packed_snapshot, search_packed_snapshot_planned};

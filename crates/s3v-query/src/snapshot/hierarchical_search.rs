@@ -2,7 +2,11 @@
 use super::{
     CheckpointKey, DeferredCentroidSearch, HierarchicalL1Partition, ProtectedCheckpointView,
     Records, RerankedHit, SearchOutput, SnapshotCache, SnapshotReadRef, TrackedArc, compact_search,
-    compact_workspace, dedup_and_select_top_reranked_hits, replay_cache::ReplayOverlay, route_plan,
+    compact_workspace,
+    condition_cache::{ConditionKeyParts, PartitionConditionCache, schema_fingerprint},
+    dedup_and_select_top_reranked_hits,
+    replay_cache::ReplayOverlay,
+    route_plan,
 };
 use crate::{CentroidQuery, Result, SearchHit, snapshot::MaterializationTiming};
 use futures::{FutureExt, StreamExt, TryStreamExt};
@@ -21,6 +25,109 @@ tokio::task_local! {
 
 tokio::task_local! {
     static COMPACT_RERANK_OVERRIDE: usize;
+}
+
+tokio::task_local! {
+    static CONDITION_CACHE: Arc<PartitionConditionCache>;
+}
+
+/// Scope a [`PartitionConditionCache`] for hierarchical snapshot searches on the current task.
+pub fn with_condition_cache<F>(
+    cache: Arc<PartitionConditionCache>,
+    future: F,
+) -> impl std::future::Future<Output = F::Output>
+where
+    F: std::future::Future,
+{
+    CONDITION_CACHE.scope(cache, future)
+}
+
+#[inline]
+pub(super) fn wal_overlay_empty_for_snapshot(
+    snapshot: &Snapshot,
+    key: &CheckpointKey,
+    directory: &dyn ProtectedCheckpointView,
+) -> bool {
+    let watermark = key.manifest.indexed_through;
+    snapshot.cursor <= watermark
+        && snapshot
+            .wal
+            .iter()
+            .all(|wal_ref| wal_ref.token.last_sequence <= watermark)
+        && !directory.has_delta_overlay()
+}
+
+struct ActiveConditionCache {
+    cache: Arc<PartitionConditionCache>,
+    eviction_gen: u64,
+    snapshot_gen: u64,
+    schema_fp: u64,
+    canonical_predicate: Arc<[u8]>,
+}
+
+impl ActiveConditionCache {
+    fn from_task_local(
+        snapshot: &Snapshot,
+        key: &CheckpointKey,
+        directory: &dyn ProtectedCheckpointView,
+        filter: &s3v_filter::Filter,
+        snapshot_gen: u64,
+    ) -> Option<Self> {
+        let cache = CONDITION_CACHE.try_with(Arc::clone).ok()?;
+        let wal_overlay_empty = wal_overlay_empty_for_snapshot(snapshot, key, directory);
+        if !wal_overlay_empty {
+            cache.record_wal_dirty_bypass();
+            return None;
+        }
+        let eviction_gen = cache.eviction_generation();
+        let canonical_predicate = cache.canonicalize_predicate(filter)?;
+        Some(Self {
+            cache,
+            eviction_gen,
+            snapshot_gen,
+            schema_fp: schema_fingerprint(&key.schema),
+            canonical_predicate,
+        })
+    }
+
+    fn key_parts<'a>(&'a self, key: &'a CheckpointKey, l0: usize) -> ConditionKeyParts<'a> {
+        ConditionKeyParts {
+            tenant: &key.index.tenant,
+            index: &key.index.index,
+            checkpoint_generation: key.manifest.generation,
+            partition_id: l0 as u64,
+            schema_fingerprint: self.schema_fp,
+            canonical_predicate: &self.canonical_predicate,
+        }
+    }
+
+    fn is_proven_empty(
+        &self,
+        snapshot_cache: &SnapshotCache,
+        key: &CheckpointKey,
+        l0: usize,
+    ) -> bool {
+        if snapshot_cache.eviction_generation_snapshot() != self.snapshot_gen {
+            return false;
+        }
+        self.cache
+            .check_filter(self.key_parts(key, l0), true, self.eviction_gen)
+    }
+
+    fn record_proven_empty(
+        &self,
+        snapshot_cache: &SnapshotCache,
+        key: &CheckpointKey,
+        l0s: &[usize],
+    ) {
+        if l0s.is_empty() || snapshot_cache.eviction_generation_snapshot() != self.snapshot_gen {
+            return;
+        }
+        for &l0 in l0s {
+            self.cache
+                .record_empty_filter(self.key_parts(key, l0), true, self.eviction_gen);
+        }
+    }
 }
 
 /// Scope an explicit hierarchical `L0` probe count for `search_centroid_snapshot*` calls.
@@ -347,12 +454,25 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
     } else {
         Vec::new()
     };
+    let active_condition_cache = request.filter.and_then(|filter| {
+        ActiveConditionCache::from_task_local(snapshot, key, directory, filter, gen_before)
+    });
     if let Some(filter) = request.filter {
         cache
             .seed_l0_filter_summaries_from_sidecar(blobs, key, directory, gen_before)
             .await?;
         let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(filter);
-        l0_order.retain(|&l0| !cache.cached_l0_filter_definitely_empty(key, l0, &compiled, filter));
+        l0_order.retain(|&l0| {
+            if cache.cached_l0_filter_definitely_empty(key, l0, &compiled, filter) {
+                return false;
+            }
+            if let Some(cond) = &active_condition_cache
+                && cond.is_proven_empty(cache, key, l0)
+            {
+                return false;
+            }
+            true
+        });
         if l0_order.is_empty() {
             cache.maybe_upgrade_shard_filter_summary_from_l0(key, directory, gen_before);
             return score_zero_match_overlay(
@@ -428,6 +548,9 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
             prepared_f32,
             request.filter,
         )?;
+        if let Some(cond) = &active_condition_cache {
+            cond.record_proven_empty(cache, key, &initial_selection.proven_empty_l0s);
+        }
         let skip_matched = super::prepared_query::skip_matched_records();
         let max_candidates = compact_workspace::max_selected_candidates_for_budget_with_payload(
             workspace,
@@ -598,6 +721,9 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
                             prepared_f32,
                             request.filter,
                         )?;
+                        if let Some(cond) = &active_condition_cache {
+                            cond.record_proven_empty(cache, key, &extra_selection.proven_empty_l0s);
+                        }
                         if extra_selection.clusters.is_empty() {
                             continue;
                         }
@@ -704,6 +830,14 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
     }
 
     let mut initial_clusters = collect_eligible_clusters(&initial_partitions, request.filter);
+    if let (Some(cond), Some(filter)) = (&active_condition_cache, request.filter) {
+        let empty_l0s: Vec<usize> = initial_partitions
+            .iter()
+            .filter(|p| p.clusters.iter().all(|c| !c.may_match(filter)))
+            .map(|p| p.l0)
+            .collect();
+        cond.record_proven_empty(cache, key, &empty_l0s);
+    }
     route_plan::rank_postings(
         key.schema.metric,
         request.vector,
@@ -759,6 +893,14 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
                     break;
                 }
                 let mut wave_clusters = collect_eligible_clusters(&chunk, request.filter);
+                if let (Some(cond), Some(filter)) = (&active_condition_cache, request.filter) {
+                    let empty_l0s: Vec<usize> = chunk
+                        .iter()
+                        .filter(|p| p.clusters.iter().all(|c| !c.may_match(filter)))
+                        .map(|p| p.l0)
+                        .collect();
+                    cond.record_proven_empty(cache, key, &empty_l0s);
+                }
                 if wave_clusters.is_empty() {
                     continue;
                 }
@@ -1249,6 +1391,7 @@ struct EligibleClusterSelection<'a> {
     distances: Option<Vec<f64>>,
     posting_filters: Vec<Option<compact_search::ClusterPostingFilter>>,
     cardinalities: Vec<Option<s3v_format::FilterCardinality>>,
+    proven_empty_l0s: Vec<usize>,
 }
 
 fn collect_eligible_clusters<'a>(
@@ -1346,7 +1489,7 @@ impl<'a> EligibleClusterCollector<'a> {
         }
     }
 
-    fn finish(self) -> EligibleClusterSelection<'a> {
+    fn finish(self, proven_empty_l0s: Vec<usize>) -> EligibleClusterSelection<'a> {
         let distances = self.all_flat_ok.then_some(self.flat_distances);
         EligibleClusterSelection {
             clusters: self.clusters,
@@ -1355,6 +1498,7 @@ impl<'a> EligibleClusterCollector<'a> {
             distances,
             posting_filters: self.posting_filters,
             cardinalities: self.cardinalities,
+            proven_empty_l0s,
         }
     }
 }
@@ -1405,9 +1549,13 @@ fn collect_eligible_clusters_with_rotations<'a>(
     );
     let mut eligible_indices = Vec::new();
     let mut eligible_cards: Vec<Option<s3v_format::FilterCardinality>> = Vec::new();
+    let mut proven_empty_l0s: Vec<usize> = Vec::new();
     for (p_idx, partition) in partitions.iter().enumerate() {
         let cluster_count = partition.clusters.len();
         if cluster_count == 0 {
+            if filter.is_some() {
+                proven_empty_l0s.push(partition.l0);
+            }
             continue;
         }
         if let Some(active_filter) = filter {
@@ -1440,6 +1588,7 @@ fn collect_eligible_clusters_with_rotations<'a>(
                 }
             }
             if eligible_indices.is_empty() {
+                proven_empty_l0s.push(partition.l0);
                 continue;
             }
             let rots = (rotation_dim > 0)
@@ -1526,7 +1675,7 @@ fn collect_eligible_clusters_with_rotations<'a>(
             collector.push(cluster, idx, rots, shared, dist, None, None);
         }
     }
-    Ok(collector.finish())
+    Ok(collector.finish(proven_empty_l0s))
 }
 
 fn merge_search_output(best: &mut SearchOutput, extra: SearchOutput, top_k: usize) {
@@ -9853,5 +10002,441 @@ mod deferred_hierarchical_tests {
             1,
             "repeated filtered query must not re-fetch sidecar containing zero-row entry"
         );
+    }
+
+    #[tokio::test]
+    async fn condition_cache_skips_proven_empty_l1_refetch_and_bypasses_dirty_wal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CondCacheTestView {
+            l0_centers: Vec<Vec<f64>>,
+            partitions: Vec<Arc<HierarchicalL1Partition>>,
+            posting_filters: Vec<Arc<s3v_format::PostingFilterIndex>>,
+            has_delta_overlay: std::sync::atomic::AtomicBool,
+            l1_loads: AtomicUsize,
+            pf_loads: AtomicUsize,
+        }
+
+        struct CondCacheTestFactory {
+            view: Arc<dyn ProtectedCheckpointView>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::snapshot::ProtectedCheckpointFactory for CondCacheTestFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &s3v_proto::ManifestRef,
+            ) -> Result<(Records, Option<crate::snapshot::TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &s3v_proto::ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &s3v_proto::ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &s3v_proto::ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &s3v_proto::ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                Ok(Arc::clone(&self.view))
+            }
+            async fn open_canonical_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &s3v_proto::ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                Ok(Arc::clone(&self.view))
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for CondCacheTestView {
+            fn packed(&self) -> bool {
+                false
+            }
+            fn page_count(&self) -> usize {
+                0
+            }
+            fn page_identity(&self, _ordinal: usize) -> crate::snapshot::CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn page_may_match(&self, _ordinal: usize, _filter: &Filter) -> bool {
+                false
+            }
+            fn page_key_bounds(&self, _ordinal: usize) -> (&str, &str) {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[Cluster]> {
+                None
+            }
+            fn hierarchical_l0_centers(&self) -> Option<&[Vec<f64>]> {
+                Some(&self.l0_centers)
+            }
+            fn hierarchical_l0_count(&self) -> usize {
+                self.l0_centers.len()
+            }
+            fn has_delta_overlay(&self) -> bool {
+                self.has_delta_overlay.load(Ordering::SeqCst)
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                Some(s3v_index::Encoding::Int8)
+            }
+            async fn load_hierarchical_l1_partition(
+                &self,
+                _store: SnapshotReadRef<'_>,
+                l0: usize,
+            ) -> Result<Arc<HierarchicalL1Partition>> {
+                self.l1_loads.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::clone(&self.partitions[l0]))
+            }
+            async fn load_posting_filters(
+                &self,
+                _store: SnapshotReadRef<'_>,
+                partition: &HierarchicalL1Partition,
+            ) -> Result<Option<Arc<s3v_format::PostingFilterIndex>>> {
+                self.pf_loads.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(Arc::clone(&self.posting_filters[partition.l0])))
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &s3v_proto::ObjectRef,
+            ) -> Result<crate::snapshot::CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &s3v_proto::ObjectRef,
+                _: &crate::snapshot::SharedDecodedCentroidPageBudget,
+            ) -> Result<crate::snapshot::CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &s3v_proto::ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &s3v_proto::ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &s3v_proto::ObjectRef,
+                _: Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+
+        let id = IndexId {
+            tenant: "t-cond".into(),
+            index: "idx-cond".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let manifest = s3v_proto::ManifestRef {
+            format_version: s3v_proto::FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 100,
+            object: s3v_proto::ObjectRef {
+                key: "checkpoints/cond/manifest".into(),
+                sha256: "c".repeat(64),
+                bytes: 64,
+            },
+        };
+        let page_ref = s3v_proto::ObjectRef {
+            key: "page-0".into(),
+            sha256: "d".repeat(64),
+            bytes: 64,
+        };
+        let rows: Vec<VersionedDocument> = (0..4)
+            .map(|i| {
+                let mut doc = make_hier_doc(&format!("doc-{i}"), i as f32 * 0.1, 0, i + 1);
+                doc.document
+                    .metadata
+                    .insert("tag".into(), serde_json::json!("alpha"));
+                doc
+            })
+            .collect();
+        let binding = s3v_format::PostingFilterLayoutBinding {
+            index: &id,
+            schema: &schema,
+            l0: 0,
+            watermark: 100,
+            clusters: &[s3v_format::PostingFilterClusterBinding {
+                row_count: rows.len() as u32,
+                posting_pages: std::slice::from_ref(&page_ref),
+                posting_row_offsets: &[0],
+            }],
+        };
+        let layout_sha = s3v_format::compute_posting_filter_layout_sha256(&binding);
+        let encoded_pf = s3v_format::encode_posting_filter_index(
+            0,
+            100,
+            layout_sha,
+            &[s3v_format::PostingFilterClusterInput {
+                rows: &rows,
+                posting_row_offsets: &[0],
+            }],
+            s3v_format::PostingFilterEncodeOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let pf_ref = s3v_format::PostingFilterRef {
+            object: s3v_proto::ObjectRef {
+                key: "pf-0".into(),
+                sha256: "e".repeat(64),
+                bytes: encoded_pf.len() as u64,
+            },
+            plaintext_bytes: encoded_pf.len() as u32,
+            row_count: rows.len() as u32,
+            layout_sha256: layout_sha,
+        };
+        let pf_index = Arc::new(
+            s3v_format::decode_posting_filter_index(encoded_pf, 0, 100, layout_sha).unwrap(),
+        );
+        let partition = Arc::new(
+            HierarchicalL1Partition::new(
+                0,
+                vec![Cluster {
+                    center: vec![0.0, 0.0],
+                    pages: vec![page_ref],
+                    encoding: Some(s3v_index::Encoding::Int8),
+                    rerank_pages: Vec::new(),
+                    filter_terms: None,
+                    filter_hints: None,
+                    colocated_rerank: false,
+                    columnar_rerank_meta: Vec::new(),
+                    posting_row_offsets: vec![0],
+                    rerank_range_descriptors: Vec::new(),
+                }],
+                Some(s3v_index::Encoding::Int8),
+                false,
+            )
+            .with_posting_filters(Some(pf_ref)),
+        );
+        let view = Arc::new(CondCacheTestView {
+            l0_centers: vec![vec![0.0, 0.0]],
+            partitions: vec![partition],
+            posting_filters: vec![pf_index],
+            has_delta_overlay: std::sync::atomic::AtomicBool::new(false),
+            l1_loads: AtomicUsize::new(0),
+            pf_loads: AtomicUsize::new(0),
+        });
+        let make_cache = || {
+            let mut c = SnapshotCache::new(
+                4 * 1024 * 1024,
+                Arc::new(CondCacheTestFactory {
+                    view: Arc::clone(&view) as Arc<dyn ProtectedCheckpointView>,
+                }),
+                Arc::new(UnitObserver),
+            );
+            c.share_checkpoint_loads(true);
+            c
+        };
+        let cond_cache = Arc::new(PartitionConditionCache::default());
+        let wal_budget = crate::snapshot::SharedWalBatchBudget::new(Arc::new(UnitObserver));
+        let cpu = Arc::new(Semaphore::new(2));
+        let ws =
+            SharedCompactWorkspaceBudget::with_capacity(4 * 1024 * 1024, Arc::new(UnitObserver))
+                .unwrap();
+        let filter = Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("absent"),
+        };
+        let query_vec = [0.0_f32, 0.0];
+        let req = CentroidQuery {
+            vector: &query_vec,
+            top_k: 4,
+            probes: 1,
+            filter: Some(&filter),
+        };
+        let clean_snapshot = Snapshot {
+            cursor: 100,
+            schema: schema.clone(),
+            wal_floor: 100,
+            slot_cut: None,
+            manifest: Some(manifest.clone()),
+            wal: Vec::new(),
+        };
+
+        // Query 1 (cold SnapshotCache, cold PartitionConditionCache): loads L1 + S3PF,
+        // proves partition 0 empty, and caches the proof.
+        let cache1 = make_cache();
+        let (hits1, _) = with_condition_cache(
+            Arc::clone(&cond_cache),
+            search_hierarchical_snapshot(
+                &DeferredHierNoopStore,
+                &id,
+                &clean_snapshot,
+                &cache1,
+                &wal_budget,
+                cpu.clone(),
+                &ws,
+                None,
+                req,
+                1,
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(hits1.is_empty());
+        assert_eq!(view.l1_loads.load(Ordering::SeqCst), 1);
+        assert_eq!(view.pf_loads.load(Ordering::SeqCst), 1);
+        assert_eq!(cond_cache.stats().inserts, 1);
+        assert_eq!(cond_cache.stats().misses, 1);
+
+        // Query 2 (fresh cold SnapshotCache, warm PartitionConditionCache): skips L1 & S3PF
+        // completely (0 GETs on hit).
+        let cache2 = make_cache();
+        let (hits2, _) = with_condition_cache(
+            Arc::clone(&cond_cache),
+            search_hierarchical_snapshot(
+                &DeferredHierNoopStore,
+                &id,
+                &clean_snapshot,
+                &cache2,
+                &wal_budget,
+                cpu.clone(),
+                &ws,
+                None,
+                req,
+                1,
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(hits2.is_empty());
+        assert_eq!(
+            view.l1_loads.load(Ordering::SeqCst),
+            1,
+            "condition cache hit must skip L1 partition fetch"
+        );
+        assert_eq!(
+            view.pf_loads.load(Ordering::SeqCst),
+            1,
+            "condition cache hit must skip S3PF posting filter fetch"
+        );
+        assert_eq!(cond_cache.stats().hits, 1);
+
+        // Query 3 (dirty overlay): bypasses condition cache cleanly.
+        assert!(wal_overlay_empty_for_snapshot(
+            &clean_snapshot,
+            &CheckpointKey::new(id.clone(), schema.clone(), manifest.clone()),
+            view.as_ref()
+        ));
+        let mut wal_dirty_snapshot = clean_snapshot.clone();
+        wal_dirty_snapshot.cursor = 101;
+        assert!(!wal_overlay_empty_for_snapshot(
+            &wal_dirty_snapshot,
+            &CheckpointKey::new(id.clone(), schema.clone(), manifest.clone()),
+            view.as_ref()
+        ));
+        wal_dirty_snapshot.cursor = 100;
+        wal_dirty_snapshot.wal.push(s3v_proto::WalRef {
+            slot: Some(1),
+            token: s3v_proto::CommitToken {
+                first_sequence: 101,
+                last_sequence: 101,
+            },
+            request_id: "req-101".into(),
+            digest: "f".repeat(64),
+            object: s3v_proto::ObjectRef {
+                key: "wal/101".into(),
+                sha256: "f".repeat(64),
+                bytes: 16,
+            },
+        });
+        assert!(!wal_overlay_empty_for_snapshot(
+            &wal_dirty_snapshot,
+            &CheckpointKey::new(id.clone(), schema.clone(), manifest.clone()),
+            view.as_ref()
+        ));
+
+        view.has_delta_overlay.store(true, Ordering::SeqCst);
+        let cache3 = make_cache();
+        let _ = with_condition_cache(
+            Arc::clone(&cond_cache),
+            search_hierarchical_snapshot(
+                &DeferredHierNoopStore,
+                &id,
+                &clean_snapshot,
+                &cache3,
+                &wal_budget,
+                cpu,
+                &ws,
+                None,
+                req,
+                1,
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(view.l1_loads.load(Ordering::SeqCst), 2);
+        assert_eq!(cond_cache.stats().hits, 1);
+        assert_eq!(cond_cache.stats().bypasses_wal_dirty, 1);
     }
 }
