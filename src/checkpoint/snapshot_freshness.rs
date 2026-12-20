@@ -25,17 +25,42 @@
 use super::{
     MAX_BATCH_BYTES, corrupt, group_directory::MemberCutState, virtual_partition_map_digest,
 };
-use crate::{Error, Result};
+use crate::{Error, Result, model::ObjectRef, storage::BlobStore};
 use bytes::Bytes;
+use lru::LruCache;
+use parking_lot::Mutex;
 use s3v_format::{
     ShardBitSet, VirtualPartitionMap,
     sharding::{MAX_LOGICAL_SHARDS, validate_logical_shard_count},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Cursor, Read, Write};
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+use tokio::sync::OnceCell;
 
 /// Current format version shared by [`ChangedShardBitmap`] and [`GroupGenerationRef`].
 pub const SNAPSHOT_FRESHNESS_FORMAT_VERSION: u32 = 1;
+
+/// Current format version for authoritative [`FreshnessHead`] control objects.
+pub const FRESHNESS_HEAD_FORMAT_VERSION: u32 = 1;
+
+/// Maximum JSON payload size accepted when decoding a [`FreshnessHead`] (64 KiB).
+pub const MAX_FRESHNESS_HEAD_BYTES: usize = 64 * 1024;
+
+/// Default bounded CAS retry limit for writer/publisher updates to [`FreshnessHead`].
+pub const DEFAULT_FRESHNESS_CAS_RETRIES: usize = 16;
+
+/// Default maximum number of logical indexes retained by [`IndexFreshnessCache`].
+pub const DEFAULT_FRESHNESS_CACHE_CAPACITY: usize = 256;
+
+const MAX_TRACKED_INVALIDATION_KEYS: usize = 4096;
+
+/// Opaque conditional-write version token (ETag) returned by `BlobStore::read_cas_bytes`.
+pub type ObjectVersion = Option<String>;
 
 /// Framing magic for single-frame zstd-compressed [`ChangedShardBitmap`] objects (`S3SB\x01`).
 pub const CHANGED_SHARD_BITMAP_ZSTD_MAGIC: &[u8; 5] = b"S3SB\x01";
@@ -66,7 +91,7 @@ const MAX_BINDING_STRING_BYTES: usize = 4 * 1024;
 const DECODE_CHUNK_BYTES: usize = 16 * 1024;
 
 /// Immutable topology binding fencing freshness objects to one logical index layout.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FreshnessBinding {
     pub tenant: String,
@@ -1202,6 +1227,960 @@ fn decode_framed_at(
         .and_then(|pos| header_end.checked_add(pos))
         .ok_or_else(|| corrupt(&format!("{label} consumed length overflow")))?;
     Ok((payload, consumed))
+}
+
+/// Authoritative mutable head pointer fencing snapshot freshness reads and writes
+/// for one logical index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FreshnessHead {
+    pub format_version: u32,
+    pub binding: FreshnessBinding,
+    pub index_incarnation: String,
+    pub epoch: u64,
+    pub bitmap_ref: ObjectRef,
+    pub updated_at_ms: u64,
+}
+
+impl FreshnessHead {
+    /// Validates version, binding, incarnation, and immutable bitmap reference scope.
+    pub fn validate(&self) -> Result<()> {
+        if self.format_version != FRESHNESS_HEAD_FORMAT_VERSION {
+            return Err(corrupt("unsupported freshness head format_version"));
+        }
+        self.binding.validate()?;
+        validate_binding_str(&self.index_incarnation, "index_incarnation")?;
+        validate_freshness_bitmap_ref(&self.binding, self.epoch, &self.bitmap_ref)?;
+        Ok(())
+    }
+
+    /// Serializes this validated head to bounded JSON.
+    pub fn encode_json(&self) -> Result<Bytes> {
+        self.validate()?;
+        let encoded =
+            serde_json::to_vec(self).map_err(|_| corrupt("failed to serialize freshness head"))?;
+        if encoded.len() > MAX_FRESHNESS_HEAD_BYTES {
+            return Err(Error::Capacity(
+                "freshness head exceeds maximum JSON size".into(),
+            ));
+        }
+        Ok(Bytes::from(encoded))
+    }
+
+    /// Decodes and validates a bounded JSON [`FreshnessHead`] payload, rejecting
+    /// trailing bytes, unknown fields, and unsupported format versions.
+    pub fn decode_json(bytes: &[u8]) -> Result<Self> {
+        if bytes.is_empty() || bytes.len() > MAX_FRESHNESS_HEAD_BYTES {
+            return Err(corrupt("freshness head payload size invalid"));
+        }
+        let mut de = serde_json::Deserializer::from_slice(bytes);
+        let head = FreshnessHead::deserialize(&mut de)
+            .map_err(|_| corrupt("invalid freshness head JSON encoding"))?;
+        de.end()
+            .map_err(|_| corrupt("trailing bytes in freshness head JSON"))?;
+        head.validate()?;
+        Ok(head)
+    }
+}
+
+/// Returns the authoritative CAS head key for one logical index:
+/// `v1/tenants/{tenant}/indexes/{logical_index}/snapshot-freshness/head`.
+pub fn freshness_head_key(tenant: &str, logical_index: &str) -> Result<String> {
+    s3v_format::layout::validate_resource_id(tenant).map_err(Error::from)?;
+    s3v_format::layout::validate_resource_id(logical_index).map_err(Error::from)?;
+    let key = format!("v1/tenants/{tenant}/indexes/{logical_index}/snapshot-freshness/head");
+    s3v_format::layout::checked_path(&key).map_err(Error::from)?;
+    Ok(key)
+}
+
+/// Returns the immutable bitmap object key for one publication epoch:
+/// `v1/tenants/{tenant}/indexes/{logical_index}/snapshot-freshness/bitmaps/{epoch:020}/{uuid}`.
+pub fn freshness_bitmap_key(
+    tenant: &str,
+    logical_index: &str,
+    epoch: u64,
+    uuid: uuid::Uuid,
+) -> Result<String> {
+    s3v_format::layout::validate_resource_id(tenant).map_err(Error::from)?;
+    s3v_format::layout::validate_resource_id(logical_index).map_err(Error::from)?;
+    let key = format!(
+        "v1/tenants/{tenant}/indexes/{logical_index}/snapshot-freshness/bitmaps/{epoch:020}/{uuid}"
+    );
+    s3v_format::layout::checked_path(&key).map_err(Error::from)?;
+    Ok(key)
+}
+
+fn validate_freshness_bitmap_ref(
+    binding: &FreshnessBinding,
+    epoch: u64,
+    bitmap_ref: &ObjectRef,
+) -> Result<()> {
+    if bitmap_ref.bytes == 0 {
+        return Err(corrupt("freshness bitmap_ref bytes must be non-zero"));
+    }
+    if bitmap_ref.sha256.len() != 64
+        || !bitmap_ref
+            .sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(corrupt(
+            "freshness bitmap_ref sha256 must be 64 lowercase hex characters",
+        ));
+    }
+    let expected_prefix = format!(
+        "v1/tenants/{}/indexes/{}/snapshot-freshness/bitmaps/{epoch:020}/",
+        binding.tenant, binding.logical_index
+    );
+    let Some(suffix) = bitmap_ref.key.strip_prefix(&expected_prefix) else {
+        return Err(corrupt(
+            "freshness bitmap_ref key does not match tenant, index, or epoch",
+        ));
+    };
+    uuid::Uuid::parse_str(suffix)
+        .ok()
+        .filter(|parsed| parsed.to_string() == suffix)
+        .ok_or_else(|| corrupt("freshness bitmap_ref UUID suffix invalid"))?;
+    s3v_format::layout::checked_path(&bitmap_ref.key).map_err(Error::from)?;
+    Ok(())
+}
+
+fn require_head_etag(version: &ObjectVersion) -> Result<&str> {
+    version
+        .as_deref()
+        .filter(|tag| !tag.is_empty())
+        .ok_or_else(|| corrupt("freshness head missing ETag for CAS update"))
+}
+
+fn validate_head_authority(
+    head: &FreshnessHead,
+    binding: &FreshnessBinding,
+    incarnation: &str,
+) -> Result<()> {
+    if head.binding != *binding || head.index_incarnation != incarnation {
+        return Err(Error::Fenced);
+    }
+    Ok(())
+}
+
+/// Loads and validates the authoritative [`FreshnessHead`] for `(tenant, logical_index)`.
+///
+/// Returns `Ok(None)` only when the object does not exist (`NotFound`). Dependency,
+/// transport, corruption, scope mismatch, and unsupported-version errors fail closed.
+pub async fn load_freshness_head(
+    blobs: &dyn BlobStore,
+    tenant: &str,
+    logical_index: &str,
+) -> Result<Option<(FreshnessHead, ObjectVersion)>> {
+    let head_key = freshness_head_key(tenant, logical_index)?;
+    let Some((raw, version)) = blobs.read_cas_bytes(&head_key).await? else {
+        return Ok(None);
+    };
+    let head = FreshnessHead::decode_json(&raw)?;
+    if head.binding.tenant != tenant || head.binding.logical_index != logical_index {
+        return Err(corrupt("freshness head scope mismatch"));
+    }
+    Ok(Some((head, version)))
+}
+
+/// Fetches, integrity-checks, decodes, and validates an immutable [`ChangedShardBitmap`].
+///
+/// Fails closed if the object checksum/length check fails in `BlobStore::get`, if the
+/// key scope does not match `(expected_binding, expected_epoch)`, or if the decoded
+/// bitmap binding or epoch disagrees with the caller's expectations.
+pub async fn load_freshness_bitmap(
+    blobs: &dyn BlobStore,
+    expected_binding: &FreshnessBinding,
+    expected_epoch: u64,
+    bitmap_ref: &ObjectRef,
+) -> Result<ChangedShardBitmap> {
+    expected_binding.validate()?;
+    validate_freshness_bitmap_ref(expected_binding, expected_epoch, bitmap_ref)?;
+    let raw = blobs.get(bitmap_ref).await?;
+    let bitmap = ChangedShardBitmap::decode(&raw)?;
+    if bitmap.binding() != expected_binding {
+        return Err(corrupt("freshness bitmap binding mismatch"));
+    }
+    if bitmap.epoch() != expected_epoch {
+        return Err(corrupt("freshness bitmap epoch mismatch"));
+    }
+    Ok(bitmap)
+}
+
+async fn upload_bitmap_object(
+    blobs: &dyn BlobStore,
+    binding: &FreshnessBinding,
+    epoch: u64,
+    bitmap: &ChangedShardBitmap,
+) -> Result<ObjectRef> {
+    let encoded = bitmap.encode()?;
+    let key = freshness_bitmap_key(
+        &binding.tenant,
+        &binding.logical_index,
+        epoch,
+        uuid::Uuid::new_v4(),
+    )?;
+    blobs.put(&key, encoded).await
+}
+
+/// Marks `dirty_shards` as having active writers in the authoritative [`FreshnessHead`]
+/// using compare-and-swap with bounded retries.
+///
+/// - Returns `Ok(None)` when no [`FreshnessHead`] exists yet (opt-in / zero overhead).
+/// - Fails closed with [`Error::Fenced`] if the head's binding or `index_incarnation`
+///   mismatches.
+/// - Returns `Ok(Some(head.epoch))` with **0 PUTs** when every shard in `dirty_shards`
+///   already has its active-writer bit set.
+/// - Otherwise merges `dirty_shards` into `active_writer_mask` without clearing any
+///   other writer's bit, uploads a new immutable bitmap at `epoch + 1`, and CAS-swaps
+///   the head.
+pub async fn cas_mark_shards_active(
+    blobs: &dyn BlobStore,
+    binding: &FreshnessBinding,
+    incarnation: &str,
+    dirty_shards: &[usize],
+    now_ms: u64,
+) -> Result<Option<u64>> {
+    binding.validate()?;
+    validate_binding_str(incarnation, "index_incarnation")?;
+    for &shard in dirty_shards {
+        if shard >= binding.shard_count {
+            return Err(corrupt("dirty shard ordinal out of bounds"));
+        }
+    }
+    let head_key = freshness_head_key(&binding.tenant, &binding.logical_index)?;
+
+    for _ in 0..DEFAULT_FRESHNESS_CAS_RETRIES {
+        let Some((head, version)) =
+            load_freshness_head(blobs, &binding.tenant, &binding.logical_index).await?
+        else {
+            return Ok(None);
+        };
+        validate_head_authority(&head, binding, incarnation)?;
+        if dirty_shards.is_empty() {
+            return Ok(Some(head.epoch));
+        }
+
+        let current = load_freshness_bitmap(blobs, binding, head.epoch, &head.bitmap_ref).await?;
+        if dirty_shards
+            .iter()
+            .all(|&shard| current.active_writer_mask().contains(shard))
+        {
+            return Ok(Some(head.epoch));
+        }
+
+        let etag = require_head_etag(&version)?;
+        let next_epoch = head
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| corrupt("freshness epoch overflow"))?;
+        let mut next_mask = current.active_writer_mask().clone();
+        for &shard in dirty_shards {
+            next_mask.insert(shard);
+        }
+        let next_bitmap = ChangedShardBitmap::new(
+            binding.clone(),
+            next_epoch,
+            next_mask,
+            current.shard_generations().to_vec(),
+            current.covered_wal_positions().to_vec(),
+        )?;
+        let bitmap_ref = upload_bitmap_object(blobs, binding, next_epoch, &next_bitmap).await?;
+        let next_head = FreshnessHead {
+            format_version: FRESHNESS_HEAD_FORMAT_VERSION,
+            binding: binding.clone(),
+            index_incarnation: incarnation.to_owned(),
+            epoch: next_epoch,
+            bitmap_ref,
+            updated_at_ms: now_ms,
+        };
+        match blobs
+            .cas_put_bytes(&head_key, next_head.encode_json()?, Some(etag))
+            .await
+        {
+            Ok(()) => return Ok(Some(next_epoch)),
+            Err(Error::GenerationConflict) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(Error::GenerationConflict)
+}
+
+/// Publishes settled `(shard, generation, covered_wal_position)` cuts and clears
+/// `active_writer_mask` ONLY for the listed shards, preserving all other shards'
+/// dirty bits and cuts across bounded CAS retries.
+///
+/// Returns `Ok(None)` when no [`FreshnessHead`] exists yet, and `Ok(Some(head.epoch))`
+/// with **0 PUTs** when every update already matches the published bitmap.
+pub async fn cas_publish_clean_shards(
+    blobs: &dyn BlobStore,
+    binding: &FreshnessBinding,
+    incarnation: &str,
+    updates: &[(usize, u64, u64)],
+    now_ms: u64,
+) -> Result<Option<u64>> {
+    binding.validate()?;
+    validate_binding_str(incarnation, "index_incarnation")?;
+    let mut cleared = HashSet::with_capacity(updates.len());
+    for &(shard, _, _) in updates {
+        if shard >= binding.shard_count {
+            return Err(corrupt("clean shard ordinal out of bounds"));
+        }
+        cleared.insert(shard);
+    }
+    let head_key = freshness_head_key(&binding.tenant, &binding.logical_index)?;
+
+    for _ in 0..DEFAULT_FRESHNESS_CAS_RETRIES {
+        let Some((head, version)) =
+            load_freshness_head(blobs, &binding.tenant, &binding.logical_index).await?
+        else {
+            return Ok(None);
+        };
+        validate_head_authority(&head, binding, incarnation)?;
+        if updates.is_empty() {
+            return Ok(Some(head.epoch));
+        }
+
+        let current = load_freshness_bitmap(blobs, binding, head.epoch, &head.bitmap_ref).await?;
+        let mut next_gens = current.shard_generations().to_vec();
+        let mut next_wals = current.covered_wal_positions().to_vec();
+        let mut changed = false;
+
+        for &(shard, generation, covered_wal) in updates {
+            if current.active_writer_mask().contains(shard) {
+                changed = true;
+            }
+            if next_gens[shard] != generation {
+                next_gens[shard] = generation;
+                changed = true;
+            }
+            if next_wals[shard] != covered_wal {
+                next_wals[shard] = covered_wal;
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(Some(head.epoch));
+        }
+
+        let etag = require_head_etag(&version)?;
+        let next_epoch = head
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| corrupt("freshness epoch overflow"))?;
+        let mut next_mask = ShardBitSet::new(binding.shard_count);
+        for active_shard in current.active_writer_mask().iter_ones() {
+            if !cleared.contains(&active_shard) {
+                next_mask.insert(active_shard);
+            }
+        }
+        let next_bitmap =
+            ChangedShardBitmap::new(binding.clone(), next_epoch, next_mask, next_gens, next_wals)?;
+        let bitmap_ref = upload_bitmap_object(blobs, binding, next_epoch, &next_bitmap).await?;
+        let next_head = FreshnessHead {
+            format_version: FRESHNESS_HEAD_FORMAT_VERSION,
+            binding: binding.clone(),
+            index_incarnation: incarnation.to_owned(),
+            epoch: next_epoch,
+            bitmap_ref,
+            updated_at_ms: now_ms,
+        };
+        match blobs
+            .cas_put_bytes(&head_key, next_head.encode_json()?, Some(etag))
+            .await
+        {
+            Ok(()) => return Ok(Some(next_epoch)),
+            Err(Error::GenerationConflict) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(Error::GenerationConflict)
+}
+
+/// Publishes an initial or reconciled authoritative [`FreshnessHead`] and
+/// [`ChangedShardBitmap`] using conditional create (when absent) or ETag CAS update
+/// (when replacing an existing head, e.g. reconciliation or index recreation).
+///
+/// Each entry in `shard_cuts` is `(generation, covered_wal_position, active_or_dirty)`.
+pub async fn publish_initial_freshness_authority(
+    blobs: &dyn BlobStore,
+    binding: &FreshnessBinding,
+    incarnation: &str,
+    shard_cuts: &[(u64, u64, bool)],
+    now_ms: u64,
+) -> Result<FreshnessHead> {
+    binding.validate()?;
+    validate_binding_str(incarnation, "index_incarnation")?;
+    if shard_cuts.len() != binding.shard_count {
+        return Err(corrupt(
+            "freshness shard_cuts length must equal binding shard_count",
+        ));
+    }
+
+    let head_key = freshness_head_key(&binding.tenant, &binding.logical_index)?;
+    let (next_epoch, expected_etag) =
+        match load_freshness_head(blobs, &binding.tenant, &binding.logical_index).await? {
+            None => (1u64, None),
+            Some((existing, version)) => {
+                let etag = require_head_etag(&version)?.to_owned();
+                let next = existing
+                    .epoch
+                    .checked_add(1)
+                    .ok_or_else(|| corrupt("freshness epoch overflow"))?;
+                (next, Some(etag))
+            }
+        };
+
+    let mut mask = ShardBitSet::new(binding.shard_count);
+    let mut gens = Vec::with_capacity(binding.shard_count);
+    let mut wals = Vec::with_capacity(binding.shard_count);
+    for (shard, &(generation, covered_wal, active_or_dirty)) in shard_cuts.iter().enumerate() {
+        if active_or_dirty {
+            mask.insert(shard);
+        }
+        gens.push(generation);
+        wals.push(covered_wal);
+    }
+
+    let bitmap = ChangedShardBitmap::new(binding.clone(), next_epoch, mask, gens, wals)?;
+    let bitmap_ref = upload_bitmap_object(blobs, binding, next_epoch, &bitmap).await?;
+    let head = FreshnessHead {
+        format_version: FRESHNESS_HEAD_FORMAT_VERSION,
+        binding: binding.clone(),
+        index_incarnation: incarnation.to_owned(),
+        epoch: next_epoch,
+        bitmap_ref,
+        updated_at_ms: now_ms,
+    };
+    blobs
+        .cas_put_bytes(&head_key, head.encode_json()?, expected_etag.as_deref())
+        .await?;
+    Ok(head)
+}
+
+/// Cache key identifying one logical index in [`IndexFreshnessCache`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct IndexFreshnessCacheKey {
+    pub tenant: String,
+    pub logical_index: String,
+}
+
+impl IndexFreshnessCacheKey {
+    pub fn new(tenant: impl Into<String>, logical_index: impl Into<String>) -> Self {
+        Self {
+            tenant: tenant.into(),
+            logical_index: logical_index.into(),
+        }
+    }
+}
+
+/// Verified snapshot freshness proof anchored to the monotonic timestamp captured
+/// **before** issuing the authoritative `FreshnessHead` GET.
+#[derive(Clone, Debug)]
+pub struct VerifiedIndexFreshnessProof {
+    pub verified_at: Instant,
+    pub binding: FreshnessBinding,
+    pub incarnation: String,
+    pub epoch: u64,
+    pub bitmap_ref: ObjectRef,
+    pub bitmap: Arc<ChangedShardBitmap>,
+}
+
+/// Observable fetch statistics for one [`IndexFreshnessCache::get_or_refresh`] call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndexFreshnessFetchStats {
+    pub head_gets: u64,
+    pub bitmap_gets: u64,
+    pub reused_bitmap: bool,
+    pub singleflight_join: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FlightKey {
+    cache_key: IndexFreshnessCacheKey,
+    binding: FreshnessBinding,
+    incarnation: String,
+}
+
+#[derive(Clone)]
+struct FlightOutcome {
+    proof: Arc<VerifiedIndexFreshnessProof>,
+    reused_bitmap: bool,
+}
+
+struct RefreshFlight {
+    key: FlightKey,
+    inv_epoch: u64,
+    prior: Option<Arc<VerifiedIndexFreshnessProof>>,
+    waiters: AtomicUsize,
+    cell: OnceCell<Option<FlightOutcome>>,
+    state: Weak<Mutex<FreshnessCacheState>>,
+}
+
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Drop for RefreshFlight {
+    fn drop(&mut self) {
+        if let Some(state_arc) = self.state.upgrade() {
+            let mut state = state_arc.lock();
+            if let Some(existing) = state.flights.get(&self.key)
+                && existing.strong_count() == 0
+            {
+                state.flights.remove(&self.key);
+            }
+        }
+    }
+}
+
+struct FreshnessCacheState {
+    max_entries: NonZeroUsize,
+    next_inv_epoch: u64,
+    floor_inv_epoch: u64,
+    inv_epochs: LruCache<IndexFreshnessCacheKey, u64>,
+    entries: LruCache<IndexFreshnessCacheKey, Arc<VerifiedIndexFreshnessProof>>,
+    flights: HashMap<FlightKey, Weak<RefreshFlight>>,
+}
+
+impl FreshnessCacheState {
+    fn new(max_entries: NonZeroUsize) -> Self {
+        Self {
+            max_entries,
+            next_inv_epoch: 1,
+            floor_inv_epoch: 0,
+            inv_epochs: LruCache::new(
+                NonZeroUsize::new(MAX_TRACKED_INVALIDATION_KEYS)
+                    .expect("MAX_TRACKED_INVALIDATION_KEYS > 0"),
+            ),
+            entries: LruCache::unbounded(),
+            flights: HashMap::new(),
+        }
+    }
+
+    fn current_inv_epoch(&self, key: &IndexFreshnessCacheKey) -> u64 {
+        if let Some(&epoch) = self.inv_epochs.peek(key) {
+            return epoch;
+        }
+        self.floor_inv_epoch
+    }
+
+    fn bump_inv_epoch(&mut self, key: IndexFreshnessCacheKey) -> u64 {
+        let epoch = self.next_inv_epoch;
+        self.next_inv_epoch = self.next_inv_epoch.saturating_add(1);
+        if let Some((dropped_key, dropped_epoch)) = self.inv_epochs.push(key, epoch)
+            && !self.inv_epochs.contains(&dropped_key)
+        {
+            self.floor_inv_epoch = self.floor_inv_epoch.max(dropped_epoch.saturating_add(1));
+        }
+        epoch
+    }
+
+    fn insert_proof_if_fresh(
+        &mut self,
+        key: IndexFreshnessCacheKey,
+        captured_inv_epoch: u64,
+        proof: Arc<VerifiedIndexFreshnessProof>,
+    ) {
+        if self.current_inv_epoch(&key) != captured_inv_epoch {
+            return;
+        }
+        if let Some(existing) = self.entries.peek(&key)
+            && (existing.epoch > proof.epoch
+                || (existing.epoch == proof.epoch && existing.verified_at > proof.verified_at))
+        {
+            return;
+        }
+        if !self.entries.contains(&key) {
+            while self.entries.len() >= self.max_entries.get() {
+                let Some((evicted_key, _)) = self.entries.pop_lru() else {
+                    break;
+                };
+                self.bump_inv_epoch(evicted_key);
+            }
+        }
+        self.entries.put(key, proof);
+    }
+
+    fn remove_entry_if_epoch_matches(
+        &mut self,
+        key: &IndexFreshnessCacheKey,
+        captured_inv_epoch: u64,
+    ) {
+        if self.current_inv_epoch(key) == captured_inv_epoch {
+            self.entries.pop(key);
+        }
+    }
+
+    fn remove_flight_if_same(&mut self, flight: &Arc<RefreshFlight>) {
+        if let Some(existing) = self.flights.get(&flight.key)
+            && std::ptr::eq(existing.as_ptr(), Arc::as_ptr(flight))
+        {
+            self.flights.remove(&flight.key);
+        }
+    }
+}
+
+/// Bounded LRU cache of verified [`VerifiedIndexFreshnessProof`] entries with
+/// per-key `OnceCell` singleflight coalescing and invalidation-epoch fencing.
+///
+/// - When `max_staleness > Duration::ZERO` and a cached proof is still within
+///   `max_staleness`, returns it with 0 GETs.
+/// - On TTL expiry, concurrent callers for the same `(tenant, logical_index,
+///   binding, incarnation)` coalesce onto a single authoritative `FreshnessHead`
+///   GET (and reuse `Arc<ChangedShardBitmap>` when `bitmap_ref` and `epoch` are
+///   unchanged).
+/// - When `max_staleness == Duration::ZERO`, strong reads bypass both cached
+///   proofs and any pre-existing in-flight refresh.
+/// - Any error, corruption, incarnation/binding mismatch, or future version fails
+///   closed without extending any cached proof.
+pub struct IndexFreshnessCache {
+    state: Arc<Mutex<FreshnessCacheState>>,
+}
+
+impl Default for IndexFreshnessCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_FRESHNESS_CACHE_CAPACITY)
+    }
+}
+
+impl IndexFreshnessCache {
+    /// Creates an empty cache bounded to `max_entries` indexes (clamped to `>= 1`).
+    pub fn new(max_entries: usize) -> Self {
+        let cap = NonZeroUsize::new(max_entries.max(1)).expect("cap >= 1");
+        Self {
+            state: Arc::new(Mutex::new(FreshnessCacheState::new(cap))),
+        }
+    }
+
+    /// Returns the configured maximum number of cached indexes.
+    pub fn max_entries(&self) -> usize {
+        self.state.lock().max_entries.get()
+    }
+
+    /// Returns the number of currently cached index proofs.
+    pub fn len(&self) -> usize {
+        self.state.lock().entries.len()
+    }
+
+    /// Returns `true` when no index proofs are currently cached.
+    pub fn is_empty(&self) -> bool {
+        self.state.lock().entries.is_empty()
+    }
+
+    /// Returns the number of currently registered singleflight refreshes.
+    pub fn active_flights(&self) -> usize {
+        self.state.lock().flights.len()
+    }
+
+    /// Returns the total number of live callers attached to active singleflight
+    /// refreshes for `(tenant, logical_index)`.
+    pub fn flight_waiters(&self, tenant: &str, logical_index: &str) -> usize {
+        let state = self.state.lock();
+        state
+            .flights
+            .iter()
+            .filter(|(fk, _)| {
+                fk.cache_key.tenant == tenant && fk.cache_key.logical_index == logical_index
+            })
+            .filter_map(|(_, weak)| weak.upgrade())
+            .map(|flight| flight.waiters.load(Ordering::Acquire))
+            .sum()
+    }
+
+    /// Peeks at the cached proof for `(tenant, logical_index)` without updating LRU order.
+    pub fn peek(
+        &self,
+        tenant: &str,
+        logical_index: &str,
+    ) -> Option<Arc<VerifiedIndexFreshnessProof>> {
+        let key = IndexFreshnessCacheKey::new(tenant, logical_index);
+        self.state.lock().entries.peek(&key).cloned()
+    }
+
+    /// Evicts `(tenant, logical_index)`, cancels coalescing on prior flights, and
+    /// advances the invalidation epoch so older in-flight refreshes cannot republish.
+    pub fn invalidate_index(&self, tenant: &str, logical_index: &str) {
+        let key = IndexFreshnessCacheKey::new(tenant, logical_index);
+        let mut state = self.state.lock();
+        state.entries.pop(&key);
+        state.flights.retain(|fk, _| fk.cache_key != key);
+        state.bump_inv_epoch(key);
+    }
+
+    /// Evicts all entries belonging to `tenant`, detaches prior flights for `tenant`,
+    /// and advances the floor invalidation epoch so in-flight refreshes captured
+    /// earlier cannot republish any entry for that tenant.
+    pub fn invalidate_tenant(&self, tenant: &str) {
+        let mut state = self.state.lock();
+        let doomed_entries: Vec<IndexFreshnessCacheKey> = state
+            .entries
+            .iter()
+            .filter(|(k, _)| k.tenant == tenant)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in doomed_entries {
+            state.entries.pop(&key);
+            state.bump_inv_epoch(key);
+        }
+        let doomed_epochs: Vec<IndexFreshnessCacheKey> = state
+            .inv_epochs
+            .iter()
+            .filter(|(k, _)| k.tenant == tenant)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in doomed_epochs {
+            state.bump_inv_epoch(key);
+        }
+        state.flights.retain(|fk, _| fk.cache_key.tenant != tenant);
+        let floor = state.next_inv_epoch;
+        state.next_inv_epoch = state.next_inv_epoch.saturating_add(1);
+        state.floor_inv_epoch = state.floor_inv_epoch.max(floor);
+    }
+
+    /// Returns a verified freshness proof for `(expected_binding, expected_incarnation)`,
+    /// reusing a cached proof within `max_staleness` or performing a singleflight
+    /// authoritative verification.
+    ///
+    /// Pass `max_staleness == Duration::ZERO` for strong reads that must bypass both
+    /// cached proofs and any pre-existing in-flight refresh.
+    pub async fn get_or_refresh(
+        &self,
+        blobs: &dyn BlobStore,
+        expected_binding: &FreshnessBinding,
+        expected_incarnation: &str,
+        max_staleness: Duration,
+    ) -> Result<Option<(Arc<VerifiedIndexFreshnessProof>, IndexFreshnessFetchStats)>> {
+        expected_binding.validate()?;
+        validate_binding_str(expected_incarnation, "index_incarnation")?;
+        let cache_key = IndexFreshnessCacheKey::new(
+            expected_binding.tenant.clone(),
+            expected_binding.logical_index.clone(),
+        );
+
+        // Strong consistency bypass: never serve a cached proof or join an older flight.
+        if max_staleness.is_zero() {
+            let (inv_epoch, prior) = {
+                let state = self.state.lock();
+                let inv_epoch = state.current_inv_epoch(&cache_key);
+                let prior = state
+                    .entries
+                    .peek(&cache_key)
+                    .filter(|p| {
+                        p.binding == *expected_binding && p.incarnation == expected_incarnation
+                    })
+                    .cloned();
+                (inv_epoch, prior)
+            };
+            let fetched = fetch_and_verify_proof(
+                blobs,
+                expected_binding,
+                expected_incarnation,
+                prior.as_deref(),
+            )
+            .await;
+            return self.finalize_fetch(&cache_key, inv_epoch, None, fetched, false);
+        }
+
+        let flight = {
+            let mut state = self.state.lock();
+            if let Some(cached) = state.entries.get(&cache_key).cloned()
+                && cached.binding == *expected_binding
+                && cached.incarnation == expected_incarnation
+                && cached.verified_at.elapsed() <= max_staleness
+            {
+                return Ok(Some((cached, IndexFreshnessFetchStats::default())));
+            }
+
+            let flight_key = FlightKey {
+                cache_key: cache_key.clone(),
+                binding: expected_binding.clone(),
+                incarnation: expected_incarnation.to_owned(),
+            };
+            let flight =
+                if let Some(existing) = state.flights.get(&flight_key).and_then(Weak::upgrade) {
+                    existing
+                } else {
+                    let inv_epoch = state.current_inv_epoch(&cache_key);
+                    let prior = state
+                        .entries
+                        .peek(&cache_key)
+                        .filter(|p| {
+                            p.binding == *expected_binding && p.incarnation == expected_incarnation
+                        })
+                        .cloned();
+                    let created = Arc::new(RefreshFlight {
+                        key: flight_key.clone(),
+                        inv_epoch,
+                        prior,
+                        waiters: AtomicUsize::new(0),
+                        cell: OnceCell::new(),
+                        state: Arc::downgrade(&self.state),
+                    });
+                    state.flights.insert(flight_key, Arc::downgrade(&created));
+                    created
+                };
+            flight.waiters.fetch_add(1, Ordering::AcqRel);
+            flight
+        };
+
+        let _waiter_guard = WaiterGuard(&flight.waiters);
+
+        let mut is_leader = false;
+        let mut leader_bitmap_gets = 0u64;
+        let flight_ref = Arc::clone(&flight);
+        let init_result = flight
+            .cell
+            .get_or_try_init(|| {
+                let is_leader_ref = &mut is_leader;
+                let leader_bitmap_gets_ref = &mut leader_bitmap_gets;
+                async move {
+                    *is_leader_ref = true;
+                    let fetched = fetch_and_verify_proof(
+                        blobs,
+                        expected_binding,
+                        expected_incarnation,
+                        flight_ref.prior.as_deref(),
+                    )
+                    .await;
+                    let res = self.finalize_fetch(
+                        &cache_key,
+                        flight_ref.inv_epoch,
+                        Some(&flight_ref),
+                        fetched,
+                        false,
+                    )?;
+                    match res {
+                        Some((proof, stats)) => {
+                            *leader_bitmap_gets_ref = stats.bitmap_gets;
+                            Ok(Some(FlightOutcome {
+                                proof,
+                                reused_bitmap: stats.reused_bitmap,
+                            }))
+                        }
+                        None => Ok(None),
+                    }
+                }
+            })
+            .await;
+
+        match init_result {
+            Ok(Some(outcome)) => {
+                let stats = if is_leader {
+                    IndexFreshnessFetchStats {
+                        head_gets: 1,
+                        bitmap_gets: leader_bitmap_gets,
+                        reused_bitmap: outcome.reused_bitmap,
+                        singleflight_join: false,
+                    }
+                } else {
+                    IndexFreshnessFetchStats {
+                        head_gets: 0,
+                        bitmap_gets: 0,
+                        reused_bitmap: outcome.reused_bitmap,
+                        singleflight_join: true,
+                    }
+                };
+                Ok(Some((Arc::clone(&outcome.proof), stats)))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn finalize_fetch(
+        &self,
+        cache_key: &IndexFreshnessCacheKey,
+        inv_epoch: u64,
+        flight: Option<&Arc<RefreshFlight>>,
+        fetched: Result<Option<(Arc<VerifiedIndexFreshnessProof>, bool)>>,
+        singleflight_join: bool,
+    ) -> Result<Option<(Arc<VerifiedIndexFreshnessProof>, IndexFreshnessFetchStats)>> {
+        match fetched {
+            Ok(Some((proof, reused_bitmap))) => {
+                let mut state = self.state.lock();
+                state.insert_proof_if_fresh(cache_key.clone(), inv_epoch, Arc::clone(&proof));
+                if let Some(f) = flight {
+                    state.remove_flight_if_same(f);
+                }
+                Ok(Some((
+                    proof,
+                    IndexFreshnessFetchStats {
+                        head_gets: 1,
+                        bitmap_gets: u64::from(!reused_bitmap),
+                        reused_bitmap,
+                        singleflight_join,
+                    },
+                )))
+            }
+            Ok(None) => {
+                let mut state = self.state.lock();
+                state.remove_entry_if_epoch_matches(cache_key, inv_epoch);
+                if let Some(f) = flight {
+                    state.remove_flight_if_same(f);
+                }
+                Ok(None)
+            }
+            Err(err) => {
+                let mut state = self.state.lock();
+                if matches!(err, Error::Fenced | Error::Corrupt(_)) {
+                    state.remove_entry_if_epoch_matches(cache_key, inv_epoch);
+                }
+                if let Some(f) = flight {
+                    state.remove_flight_if_same(f);
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+async fn fetch_and_verify_proof(
+    blobs: &dyn BlobStore,
+    expected_binding: &FreshnessBinding,
+    expected_incarnation: &str,
+    prior: Option<&VerifiedIndexFreshnessProof>,
+) -> Result<Option<(Arc<VerifiedIndexFreshnessProof>, bool)>> {
+    // Anchor verified_at BEFORE issuing the GET on FreshnessHead so slow network
+    // verification never extends the staleness window.
+    let verified_at = Instant::now();
+    let Some((head, _version)) = load_freshness_head(
+        blobs,
+        &expected_binding.tenant,
+        &expected_binding.logical_index,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    validate_head_authority(&head, expected_binding, expected_incarnation)?;
+
+    let (bitmap, reused_bitmap) = if let Some(cached) = prior
+        && head.bitmap_ref == cached.bitmap_ref
+        && head.epoch == cached.epoch
+    {
+        (Arc::clone(&cached.bitmap), true)
+    } else {
+        let loaded =
+            load_freshness_bitmap(blobs, expected_binding, head.epoch, &head.bitmap_ref).await?;
+        (Arc::new(loaded), false)
+    };
+
+    Ok(Some((
+        Arc::new(VerifiedIndexFreshnessProof {
+            verified_at,
+            binding: head.binding,
+            incarnation: head.index_incarnation,
+            epoch: head.epoch,
+            bitmap_ref: head.bitmap_ref,
+            bitmap,
+        }),
+        reused_bitmap,
+    )))
 }
 
 #[cfg(test)]

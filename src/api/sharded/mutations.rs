@@ -158,6 +158,45 @@ fn mutation_key(mutation: &Mutation) -> &str {
     }
 }
 
+/// Derives the [`crate::checkpoint::snapshot_freshness::FreshnessBinding`] for `record`
+/// and fences `target_shards` as active in the authoritative freshness head before
+/// mutating shard WAL state.
+///
+/// Returns `Ok(None)` when the index has not initialized a freshness head (opt-in /
+/// zero overhead). Fails closed on binding/incarnation mismatches, corrupt authority,
+/// or storage errors whenever a head exists.
+#[allow(dead_code)]
+pub(in crate::api) async fn ensure_shards_marked_active_before_write(
+    blobs: &dyn crate::storage::BlobStore,
+    record: &IndexRecord,
+    incarnation: &str,
+    target_shards: &[usize],
+    now_ms: u64,
+) -> Result<Option<u64>> {
+    let binding = match &record.virtual_partition_map {
+        Some(map) => crate::checkpoint::snapshot_freshness::FreshnessBinding::from_partition_map(
+            &record.id.tenant,
+            &record.id.index,
+            map,
+        ),
+        None => crate::checkpoint::snapshot_freshness::FreshnessBinding::new(
+            &record.id.tenant,
+            &record.id.index,
+            record.shard_count(),
+            None,
+            None,
+        ),
+    };
+    crate::checkpoint::snapshot_freshness::cas_mark_shards_active(
+        blobs,
+        &binding,
+        incarnation,
+        target_shards,
+        now_ms,
+    )
+    .await
+}
+
 /// Partition validated `mutations` by `IndexRecord::shard_for_key`, plan chunk boundaries upfront
 /// before committing any shard, and submit non-empty shards with bounded concurrency.
 pub(in crate::api) async fn write_mutations_sharded(
