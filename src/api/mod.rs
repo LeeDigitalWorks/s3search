@@ -1758,6 +1758,12 @@ pub struct Api {
         Arc<parking_lot::Mutex<LruCache<crate::checkpoint::GroupDirectoryCacheKey, u64>>>,
     group_directory_refresh_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     group_directory_enabled: bool,
+    index_freshness_cache: Arc<crate::checkpoint::snapshot_freshness::IndexFreshnessCache>,
+    // Leaf lock: never acquire other cache/engine locks while holding `freshness_absent_until`.
+    freshness_absent_until: Arc<
+        parking_lot::Mutex<LruCache<crate::checkpoint::GroupDirectoryCacheKey, std::time::Instant>>,
+    >,
+    freshness_authority_enabled: bool,
     warm_hint_tracker: WarmHintLifecycle,
     warm_hint_sem: Arc<Semaphore>,
     warm_hint_cooldown: Duration,
@@ -2624,6 +2630,18 @@ impl Api {
             }
         }
         self.filter_eligibility_cache.invalidate_tenant(tenant);
+        self.index_freshness_cache.invalidate_tenant(tenant);
+        {
+            let mut absent = self.freshness_absent_until.lock();
+            let doomed: Vec<_> = absent
+                .iter()
+                .filter(|(k, _)| k.tenant == tenant)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in doomed {
+                absent.pop(&key);
+            }
+        }
         {
             let mut last = self.warm_snapshot_refresh_last_ms.lock();
             let doomed: Vec<_> = last
@@ -2733,6 +2751,14 @@ impl Api {
             ))),
             group_directory_refresh_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             group_directory_enabled: true,
+            index_freshness_cache: Arc::new(
+                crate::checkpoint::snapshot_freshness::IndexFreshnessCache::default(),
+            ),
+            freshness_absent_until: Arc::new(parking_lot::Mutex::new(LruCache::new(
+                NonZeroUsize::new(GROUP_DIRECTORY_REFRESH_CACHE_CAP)
+                    .expect("non-zero freshness absent cache cap"),
+            ))),
+            freshness_authority_enabled: false,
             warm_hint_tracker: WarmHintLifecycle::default(),
             warm_hint_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_WARM_HINTS)),
             warm_hint_cooldown: WARM_HINT_COOLDOWN,
@@ -2848,6 +2874,9 @@ impl Api {
         self.verified_group_directory_views.write().pop(&key);
         self.filter_eligibility_cache
             .invalidate_index(tenant, logical_index);
+        self.index_freshness_cache
+            .invalidate_index(tenant, logical_index);
+        self.freshness_absent_until.lock().pop(&key);
         self.warm_snapshot_refresh_last_ms.lock().pop(&key);
         self.group_directory_refresh_last_ms.lock().pop(&key);
     }
@@ -2970,6 +2999,244 @@ impl Api {
         }
     }
 
+    /// Enable or disable authoritative writer-fenced `FreshnessHead` verification
+    /// on eventual filtered queries and sharded mutations.
+    pub fn with_freshness_authority_enabled(mut self, enabled: bool) -> Self {
+        self.freshness_authority_enabled = enabled;
+        self
+    }
+
+    pub fn freshness_authority_enabled(&self) -> bool {
+        self.freshness_authority_enabled
+    }
+
+    pub(in crate::api) fn freshness_binding_for_record(
+        record: &IndexRecord,
+    ) -> crate::checkpoint::snapshot_freshness::FreshnessBinding {
+        match record.virtual_partition_map.as_ref() {
+            Some(map) => {
+                crate::checkpoint::snapshot_freshness::FreshnessBinding::from_partition_map(
+                    &record.id.tenant,
+                    &record.id.index,
+                    map,
+                )
+            }
+            None => crate::checkpoint::snapshot_freshness::FreshnessBinding::new(
+                &record.id.tenant,
+                &record.id.index,
+                record.effective_shards().len(),
+                None,
+                None,
+            ),
+        }
+    }
+
+    pub(in crate::api) fn freshness_incarnation_for_record(record: &IndexRecord) -> String {
+        format!("{}:{}", record.id.index, record.created_at_ms)
+    }
+
+    pub(in crate::api) fn clear_freshness_absent(&self, tenant: &str, logical_index: &str) {
+        let key = crate::checkpoint::GroupDirectoryCacheKey::new(tenant, logical_index);
+        self.freshness_absent_until.lock().pop(&key);
+    }
+
+    pub(in crate::api) fn peek_fresh_index_freshness_proof(
+        &self,
+        record: &IndexRecord,
+        max_staleness_ms: u64,
+    ) -> Option<Arc<crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof>> {
+        if !self.freshness_authority_enabled || max_staleness_ms == 0 {
+            return None;
+        }
+        let proof = self
+            .index_freshness_cache
+            .peek(&record.id.tenant, &record.id.index)?;
+        let max_age = Duration::from_millis(max_staleness_ms);
+        if proof.verified_at.elapsed() > max_age {
+            return None;
+        }
+        let expected_binding = Self::freshness_binding_for_record(record);
+        let expected_incarnation = Self::freshness_incarnation_for_record(record);
+        if proof.binding != expected_binding || proof.incarnation != expected_incarnation {
+            return None;
+        }
+        Some(proof)
+    }
+
+    pub(in crate::api) async fn refresh_index_freshness_proof(
+        &self,
+        record: &IndexRecord,
+        max_staleness_ms: u64,
+    ) -> Option<Arc<crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof>> {
+        if !self.freshness_authority_enabled {
+            return None;
+        }
+        let absent_key = crate::checkpoint::GroupDirectoryCacheKey::new(
+            record.id.tenant.as_str(),
+            record.id.index.as_str(),
+        );
+        if max_staleness_ms > 0 {
+            let now = std::time::Instant::now();
+            let is_absent = {
+                let mut absent = self.freshness_absent_until.lock();
+                match absent.peek(&absent_key).copied() {
+                    Some(until) if now < until => true,
+                    Some(_) => {
+                        absent.pop(&absent_key);
+                        false
+                    }
+                    None => false,
+                }
+            };
+            if is_absent {
+                return None;
+            }
+        }
+        let metrics = self.engine.metrics();
+        metrics.observe_index_freshness_refresh_attempt();
+        let binding = Self::freshness_binding_for_record(record);
+        let incarnation = Self::freshness_incarnation_for_record(record);
+        let max_age = Duration::from_millis(max_staleness_ms);
+        match self
+            .index_freshness_cache
+            .get_or_refresh(self.engine.blob_store(), &binding, &incarnation, max_age)
+            .await
+        {
+            Ok(Some((proof, stats))) => {
+                self.freshness_absent_until.lock().pop(&absent_key);
+                let total_gets = stats.head_gets.saturating_add(stats.bitmap_gets);
+                if total_gets > 0 {
+                    metrics.observe_index_freshness_gets(total_gets);
+                }
+                if stats.singleflight_join {
+                    metrics.observe_index_freshness_refresh_singleflight_join();
+                } else if stats.reused_bitmap {
+                    metrics.observe_index_freshness_refresh_reused_bitmap();
+                } else if stats.bitmap_gets > 0 {
+                    metrics.observe_index_freshness_refresh_fetched_bitmap();
+                }
+                metrics.observe_index_freshness_refresh_ok();
+                Some(proof)
+            }
+            Ok(None) => {
+                if max_staleness_ms > 0 {
+                    const FRESHNESS_ABSENT_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(2);
+                    self.freshness_absent_until.lock().put(
+                        absent_key,
+                        std::time::Instant::now() + FRESHNESS_ABSENT_NEGATIVE_CACHE_TTL,
+                    );
+                }
+                metrics.observe_index_freshness_gets(1);
+                metrics.observe_index_freshness_refresh_fallback();
+                None
+            }
+            Err(_) => {
+                metrics.observe_index_freshness_refresh_error();
+                None
+            }
+        }
+    }
+
+    pub(in crate::api) fn resolve_warm_filter_eligibility_with_proof(
+        &self,
+        record: &IndexRecord,
+        max_staleness_ms: u64,
+        filter: &crate::query::Filter,
+        proof: &crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof,
+    ) -> Option<(sharded::ShardFilterEligibility, bool)> {
+        if !self.group_directory_enabled {
+            return None;
+        }
+        let expected_freshness_binding = Self::freshness_binding_for_record(record);
+        let expected_incarnation = Self::freshness_incarnation_for_record(record);
+        if proof.binding != expected_freshness_binding || proof.incarnation != expected_incarnation
+        {
+            return None;
+        }
+        let shards = record.effective_shards();
+        let key = crate::checkpoint::GroupDirectoryCacheKey::new(
+            record.id.tenant.as_str(),
+            record.id.index.as_str(),
+        );
+        let expected_binding = Self::group_directory_binding_for_record(record);
+        if expected_binding.shard_count != shards.len() {
+            return None;
+        }
+        let (dir, eviction_epoch, publish_seq) = {
+            let gd = self
+                .group_directory_cache
+                .read()
+                .expect("group directory cache lock");
+            let (dir, epoch) = gd.peek_current(&key)?;
+            let seq = self
+                .group_directory_publish_order
+                .lock()
+                .published_seq_of(&key)?;
+            (dir, epoch, seq)
+        };
+        if !dir.matches_binding(&expected_binding) {
+            return None;
+        }
+        let (verified_content_epoch, certs, oldest_verified_at) = self
+            .engine
+            .verify_group_directory_member_cuts_with_freshness_proof(
+                shards,
+                &dir,
+                max_staleness_ms,
+                proof,
+            );
+        oldest_verified_at?;
+        let view = Arc::new(
+            crate::checkpoint::group_directory::VerifiedGroupDirectoryView {
+                binding: expected_binding,
+                publish_seq,
+                content_epoch: verified_content_epoch,
+                eviction_epoch,
+                directory: dir,
+                group_certs: Arc::from(certs.into_boxed_slice()),
+                oldest_verified_at,
+            },
+        );
+        {
+            let gd = self
+                .group_directory_cache
+                .read()
+                .expect("group directory cache lock");
+            let cur_seq = self
+                .group_directory_publish_order
+                .lock()
+                .published_seq_of(&key);
+            if gd.current_epoch(&key) == eviction_epoch && cur_seq == Some(publish_seq) {
+                self.verified_group_directory_views
+                    .write()
+                    .put(key, Arc::clone(&view));
+            } else {
+                return None;
+            }
+        }
+        let (elig, oldest_excluded) =
+            sharded::ShardFilterEligibility::from_verified_view_and_cache_with_freshness_proof(
+                &self.engine,
+                shards,
+                max_staleness_ms,
+                filter,
+                &view,
+                &self.filter_eligibility_cache,
+                Some(proof),
+            )?;
+        let verified_count = elig.skipped_count() as u64;
+        if verified_count > 0 {
+            self.engine
+                .metrics()
+                .observe_index_freshness_shards_verified(verified_count);
+        }
+        let max_age = Duration::from_millis(max_staleness_ms);
+        let now = std::time::Instant::now();
+        let needs_refresh = oldest_excluded
+            .is_some_and(|oldest| crosses_warm_bg_refresh_threshold(oldest, max_age, now));
+        Some((elig, needs_refresh))
+    }
+
     pub(in crate::api) fn resolve_warm_filter_eligibility(
         &self,
         record: &IndexRecord,
@@ -2977,14 +3244,16 @@ impl Api {
         filter: &crate::query::Filter,
     ) -> Option<(sharded::ShardFilterEligibility, bool)> {
         let view = self.get_or_build_verified_group_directory_view(record, max_staleness_ms)?;
+        let proof = self.peek_fresh_index_freshness_proof(record, max_staleness_ms);
         let (elig, oldest_excluded) =
-            sharded::ShardFilterEligibility::from_verified_view_and_cache(
+            sharded::ShardFilterEligibility::from_verified_view_and_cache_with_freshness_proof(
                 &self.engine,
                 record.effective_shards(),
                 max_staleness_ms,
                 filter,
                 &view,
                 &self.filter_eligibility_cache,
+                proof.as_deref(),
             )?;
         let max_age = Duration::from_millis(max_staleness_ms);
         let now = std::time::Instant::now();

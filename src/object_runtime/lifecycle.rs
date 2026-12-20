@@ -964,6 +964,8 @@ pub(super) async fn run_with_role_and_protocol_args(
         gc.max_bytes,
     )?;
     let queue_wait = Duration::from_millis(queue_wait as u64);
+    let freshness_authority_enabled =
+        resolver.flag("S3SEARCH_FRESHNESS_AUTHORITY_ENABLED", false)?;
     let api = Api::new(
         engine.clone(),
         catalog.clone(),
@@ -975,6 +977,7 @@ pub(super) async fn run_with_role_and_protocol_args(
     )?
     .with_default_index_shards(resolve_default_index_shards(&resolver)?)?
     .with_global_tree_shard_probes(resolve_global_tree_shard_probes(&resolver)?)
+    .with_freshness_authority_enabled(freshness_authority_enabled)
     .with_operation_limit(http_limits.requests)
     .with_index_write_wait(Duration::from_millis(index_write_wait_ms as u64));
     let api = match &usage_meter {

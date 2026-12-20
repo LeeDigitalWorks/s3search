@@ -348,6 +348,52 @@ paths:
           $ref: "#/components/responses/InternalServerError"
         "503":
           $ref: "#/components/responses/ServiceUnavailableError"
+  /v1/namespaces/{namespace}/freshness:publish:
+    parameters:
+      - $ref: "#/components/parameters/NamespacePath"
+    post:
+      tags: [Namespaces]
+      operationId: publishFreshnessAuthority
+      summary: Publish or reconcile the authoritative freshness head and bitmap for a namespace
+      description: >-
+        Strong-samples every shard's current committed cut and CAS-publishes a versioned
+        FreshnessHead and ChangedShardBitmap. Intended for quiet or post-compaction
+        publication; shards with uncompacted WAL entries are marked active. Returns 409
+        Conflict if a concurrent write or publisher updates the head during publication.
+      responses:
+        "200":
+          description: Published freshness authority metadata
+          headers:
+            x-amzn-requestid:
+              $ref: "#/components/headers/RequestId"
+            x-s3search-shard-hint:
+              $ref: "#/components/headers/ShardHint"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FreshnessPublishResponse"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "403":
+          $ref: "#/components/responses/AccessDeniedError"
+        "404":
+          $ref: "#/components/responses/NotFoundError"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowedError"
+        "408":
+          $ref: "#/components/responses/TimeoutError"
+        "409":
+          $ref: "#/components/responses/ConflictError"
+        "413":
+          $ref: "#/components/responses/PayloadTooLargeError"
+        "429":
+          $ref: "#/components/responses/TooManyRequestsError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailableError"
   /v1/namespaces/{namespace}/documents:
     parameters:
       - $ref: "#/components/parameters/NamespacePath"
@@ -1118,6 +1164,31 @@ components:
           type: integer
           minimum: 0
           maximum: 32
+    FreshnessPublishResponse:
+      type: object
+      additionalProperties: false
+      required: [namespace, epoch, shard_count, active_shards, clean_shards, updated_at_ms]
+      properties:
+        namespace:
+          type: string
+        epoch:
+          type: integer
+          minimum: 1
+        shard_count:
+          type: integer
+          minimum: 1
+          maximum: 4096
+        active_shards:
+          type: integer
+          minimum: 0
+          maximum: 4096
+        clean_shards:
+          type: integer
+          minimum: 0
+          maximum: 4096
+        updated_at_ms:
+          type: integer
+          minimum: 0
     ListNamespacesResponse:
       type: object
       additionalProperties: false

@@ -165,7 +165,6 @@ fn mutation_key(mutation: &Mutation) -> &str {
 /// Returns `Ok(None)` when the index has not initialized a freshness head (opt-in /
 /// zero overhead). Fails closed on binding/incarnation mismatches, corrupt authority,
 /// or storage errors whenever a head exists.
-#[allow(dead_code)]
 pub(in crate::api) async fn ensure_shards_marked_active_before_write(
     blobs: &dyn crate::storage::BlobStore,
     record: &IndexRecord,
@@ -292,6 +291,7 @@ pub(in crate::api) async fn write_mutations_sharded(
         }
 
         let mut plans = Vec::with_capacity(per_shard.len());
+        let mut target_shard_ordinals = Vec::with_capacity(per_shard.len());
         let mut attempt_chunks = Vec::new();
         for (shard_idx, shard_mutations) in per_shard {
             let shard_write_id = s3v_format::shard_idempotency_token(write_id, shard_idx);
@@ -368,6 +368,7 @@ pub(in crate::api) async fn write_mutations_sharded(
                 planned_chunks.push((chunk_write_id, remaining, effective_bytes, chunk_keys));
             }
             if !planned_chunks.is_empty() {
+                target_shard_ordinals.push(shard_idx);
                 plans.push((shard_id, planned_chunks));
             }
         }
@@ -375,6 +376,19 @@ pub(in crate::api) async fn write_mutations_sharded(
         if plans.is_empty() {
             final_receipt_ctx = receipt_ctx.map(|(key, digest, _)| (key, digest));
             break;
+        }
+
+        if api.freshness_authority_enabled() {
+            let incarnation = Api::freshness_incarnation_for_record(active);
+            ensure_shards_marked_active_before_write(
+                api.engine.blob_store(),
+                active,
+                &incarnation,
+                &target_shard_ordinals,
+                api.now_ms(),
+            )
+            .await
+            .map_err(WriteError::from_error)?;
         }
 
         if let Some((receipt_key, payload_digest, map_version)) = receipt_ctx.as_ref() {

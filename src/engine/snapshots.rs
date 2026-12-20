@@ -1526,6 +1526,64 @@ impl Engine {
             .await
     }
 
+    pub(crate) async fn select_query_snapshot_admitted_with_freshness_proof(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        shard_ordinal: usize,
+        consistency: ReadConsistency,
+        freshness_proof: Option<
+            &crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof,
+        >,
+    ) -> Result<(Snapshot, u64)> {
+        principal.authorize(id)?;
+        validate_read_consistency(consistency)?;
+        if let (ReadConsistency::Eventual { max_staleness_ms }, Some(proof)) =
+            (consistency, freshness_proof)
+            && self.ram_cache_enabled
+            && proof.binding.tenant == id.tenant
+            && shard_ordinal < proof.binding.shard_count
+        {
+            let max_age = Duration::from_millis(max_staleness_ms);
+            let proof_elapsed = proof.verified_at.elapsed();
+            if proof_elapsed <= max_age {
+                let mut observed_verdict: Option<
+                    crate::checkpoint::snapshot_freshness::FreshnessVerdict,
+                > = None;
+                let verified_snapshot = {
+                    let cache = self.eventual_snapshot_cache.read();
+                    cache.peek(id).and_then(|(fetched_at, snapshot)| {
+                        let is_expired = fetched_at.elapsed() > max_age;
+                        let cut = snapshot_member_cut(&snapshot.0)?;
+                        let verdict = proof.bitmap.verify_member_unchanged(
+                            &proof.binding,
+                            proof.epoch,
+                            shard_ordinal,
+                            Some(cut),
+                        );
+                        if is_expired
+                            || verdict
+                                == crate::checkpoint::snapshot_freshness::FreshnessVerdict::VerifiedUnchanged
+                        {
+                            observed_verdict = Some(verdict);
+                        }
+                        (verdict
+                            == crate::checkpoint::snapshot_freshness::FreshnessVerdict::VerifiedUnchanged)
+                            .then(|| snapshot.clone())
+                    })
+                };
+                if let Some(verdict) = observed_verdict {
+                    observe_freshness_verdict(&self.metrics, verdict);
+                }
+                if let Some(snapshot) = verified_snapshot {
+                    return Ok((snapshot.into_snapshot(), proof_elapsed.as_millis() as u64));
+                }
+            }
+        }
+        self.select_query_snapshot_admitted(principal, id, consistency)
+            .await
+    }
+
     pub(crate) async fn select_query_snapshot_admitted(
         &self,
         principal: &Principal,
@@ -1858,12 +1916,16 @@ impl Engine {
     /// Checks whether a single shard's cached eventual snapshot proves `filter`
     /// empty within `max_staleness_ms`, returning its `fetched_at` instant
     /// without scheduling per-shard background refreshes.
-    pub(crate) fn shard_filter_definitely_empty_cached_eventual_compiled_no_bg(
+    pub(crate) fn shard_filter_definitely_empty_cached_eventual_compiled_with_proof(
         &self,
         id: &IndexId,
+        shard_ordinal: usize,
         max_staleness_ms: u64,
         compiled: &s3v_format::checkpoint::CompiledPageFilter,
         filter: &crate::query::Filter,
+        freshness_proof: Option<
+            &crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof,
+        >,
     ) -> Option<std::time::Instant> {
         if !self.ram_cache_enabled {
             return None;
@@ -1873,11 +1935,34 @@ impl Engine {
             let cache = self.eventual_snapshot_cache.read();
             let now = std::time::Instant::now();
             cache.peek(id).and_then(|(fetched_at, snapshot)| {
-                (now.saturating_duration_since(*fetched_at) <= max_age)
-                    .then(|| (*fetched_at, Arc::clone(&snapshot.0)))
+                let effective_verified_at = if now.saturating_duration_since(*fetched_at) <= max_age
+                {
+                    *fetched_at
+                } else if let Some(proof) = freshness_proof
+                    && now.saturating_duration_since(proof.verified_at) <= max_age
+                    && proof.binding.tenant == id.tenant
+                    && shard_ordinal < proof.binding.shard_count
+                {
+                    let cut = snapshot_member_cut(&snapshot.0)?;
+                    let verdict = proof.bitmap.verify_member_unchanged(
+                        &proof.binding,
+                        proof.epoch,
+                        shard_ordinal,
+                        Some(cut),
+                    );
+                    if verdict
+                        != crate::checkpoint::snapshot_freshness::FreshnessVerdict::VerifiedUnchanged
+                    {
+                        return None;
+                    }
+                    proof.verified_at
+                } else {
+                    return None;
+                };
+                Some((effective_verified_at, Arc::clone(&snapshot.0)))
             })
         };
-        if let Some((fetched_at, snapshot)) = hit
+        if let Some((effective_verified_at, snapshot)) = hit
             && self.shard_filter_definitely_empty_on_snapshot_compiled(
                 id,
                 snapshot.as_ref(),
@@ -1885,7 +1970,7 @@ impl Engine {
                 filter,
             )
         {
-            return Some(fetched_at);
+            return Some(effective_verified_at);
         }
         None
     }
@@ -1920,6 +2005,38 @@ impl Engine {
         Vec<crate::checkpoint::group_directory::GroupFreshnessCert>,
         Option<std::time::Instant>,
     ) {
+        self.verify_group_directory_member_cuts_inner(shards, dir, max_staleness_ms, None)
+    }
+
+    /// Verifies per-group member cuts using an authoritative [`VerifiedIndexFreshnessProof`]
+    /// to revalidate expired resident cuts without issuing per-shard metadata GETs.
+    pub(crate) fn verify_group_directory_member_cuts_with_freshness_proof(
+        &self,
+        shards: &[IndexId],
+        dir: &crate::checkpoint::GroupDirectory,
+        max_staleness_ms: u64,
+        proof: &crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof,
+    ) -> (
+        u64,
+        Vec<crate::checkpoint::group_directory::GroupFreshnessCert>,
+        Option<std::time::Instant>,
+    ) {
+        self.verify_group_directory_member_cuts_inner(shards, dir, max_staleness_ms, Some(proof))
+    }
+
+    fn verify_group_directory_member_cuts_inner(
+        &self,
+        shards: &[IndexId],
+        dir: &crate::checkpoint::GroupDirectory,
+        max_staleness_ms: u64,
+        freshness_proof: Option<
+            &crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof,
+        >,
+    ) -> (
+        u64,
+        Vec<crate::checkpoint::group_directory::GroupFreshnessCert>,
+        Option<std::time::Instant>,
+    ) {
         use crate::checkpoint::group_directory::GroupFreshnessCert;
         let groups = dir.groups();
         let mut certs = Vec::with_capacity(groups.len());
@@ -1931,6 +2048,12 @@ impl Engine {
         let cache = self.eventual_snapshot_cache.read();
         let content_epoch = cache.content_epoch();
         let now = std::time::Instant::now();
+        let proof_fresh = freshness_proof.filter(|p| {
+            now.saturating_duration_since(p.verified_at) <= max_age
+                && p.binding.tenant == dir.binding().tenant
+                && p.binding.logical_index == dir.binding().logical_index
+                && p.binding.shard_count == shards.len()
+        });
         let mut overall_oldest: Option<std::time::Instant> = None;
 
         for group in groups {
@@ -1946,7 +2069,8 @@ impl Engine {
             let mut verified = true;
             let mut group_oldest: Option<std::time::Instant> = None;
             for (pos, &shard_ord) in group.shards.iter().enumerate() {
-                let Some(id) = shards.get(usize::from(shard_ord)) else {
+                let ord = usize::from(shard_ord);
+                let Some(id) = shards.get(ord) else {
                     verified = false;
                     break;
                 };
@@ -1954,24 +2078,32 @@ impl Engine {
                     verified = false;
                     break;
                 };
-                if now.saturating_duration_since(*fetched_at) > max_age {
-                    verified = false;
-                    break;
-                }
-                let Some(manifest) = snapshot.manifest.as_ref() else {
+                let Some(cut) = snapshot_member_cut(&snapshot.0) else {
                     verified = false;
                     break;
                 };
-                let watermark = manifest.indexed_through;
-                let has_newer_wal = snapshot.cursor > watermark
-                    || snapshot
-                        .wal
-                        .iter()
-                        .any(|entry| entry.token.last_sequence > watermark);
-                let cut = crate::checkpoint::MemberCutState {
-                    generation: manifest.generation,
-                    cursor: snapshot.cursor,
-                    has_newer_wal,
+                let effective_verified_at = if now.saturating_duration_since(*fetched_at) <= max_age
+                {
+                    *fetched_at
+                } else if let Some(proof) = proof_fresh {
+                    let verdict = proof.bitmap.verify_member_unchanged(
+                        &proof.binding,
+                        proof.epoch,
+                        ord,
+                        Some(cut),
+                    );
+                    if verdict
+                        == crate::checkpoint::snapshot_freshness::FreshnessVerdict::VerifiedUnchanged
+                    {
+                        proof.verified_at
+                    } else {
+                        observe_freshness_verdict(&self.metrics, verdict);
+                        verified = false;
+                        break;
+                    }
+                } else {
+                    verified = false;
+                    break;
                 };
                 if !crate::checkpoint::check_member_cut(
                     Some(cut),
@@ -1982,8 +2114,8 @@ impl Engine {
                     break;
                 }
                 group_oldest = Some(match group_oldest {
-                    Some(existing) => existing.min(*fetched_at),
-                    None => *fetched_at,
+                    Some(existing) => existing.min(effective_verified_at),
+                    None => effective_verified_at,
                 });
             }
             if verified && let Some(oldest) = group_oldest {
@@ -2247,6 +2379,52 @@ pub(super) async fn run_prewarm_for_manifest(
     PrewarmOutcome {
         warmed: centroid_warmed || lexical_warmed,
         ok: centroid_ok && lexical_ok,
+    }
+}
+
+fn snapshot_member_cut(snapshot: &Snapshot) -> Option<crate::checkpoint::MemberCutState> {
+    let manifest = snapshot.manifest.as_ref()?;
+    let watermark = manifest.indexed_through;
+    let has_newer_wal = snapshot.cursor > watermark
+        || snapshot
+            .wal
+            .iter()
+            .any(|entry| entry.token.last_sequence > watermark);
+    Some(crate::checkpoint::MemberCutState {
+        generation: manifest.generation,
+        cursor: snapshot.cursor,
+        has_newer_wal,
+    })
+}
+
+fn observe_freshness_verdict(
+    metrics: &crate::metrics::Metrics,
+    verdict: crate::checkpoint::snapshot_freshness::FreshnessVerdict,
+) {
+    use crate::checkpoint::snapshot_freshness::{FreshnessFallbackReason, FreshnessVerdict};
+    match verdict {
+        FreshnessVerdict::VerifiedUnchanged => {
+            metrics.observe_index_freshness_shards_verified(1);
+        }
+        FreshnessVerdict::MustFetchAuthoritative(reason) => match reason {
+            FreshnessFallbackReason::ActiveWriter => {
+                metrics.observe_index_freshness_shards_active_writer(1);
+            }
+            FreshnessFallbackReason::GenerationMismatch
+            | FreshnessFallbackReason::WalPositionMismatch
+            | FreshnessFallbackReason::PendingWalOverlay => {
+                metrics.observe_index_freshness_shards_changed(1);
+            }
+            FreshnessFallbackReason::BindingMismatch
+            | FreshnessFallbackReason::UnsupportedVersion
+            | FreshnessFallbackReason::EpochMismatch
+            | FreshnessFallbackReason::GroupMismatch
+            | FreshnessFallbackReason::Corrupt
+            | FreshnessFallbackReason::MissingShard
+            | FreshnessFallbackReason::MissingCachedCut => {
+                metrics.observe_index_freshness_shards_unverified(1);
+            }
+        },
     }
 }
 

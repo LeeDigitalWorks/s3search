@@ -290,6 +290,16 @@ pub struct CacheWarmHintResult {
     pub shards_scheduled: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreshnessPublishResult {
+    pub namespace: String,
+    pub epoch: u64,
+    pub shard_count: usize,
+    pub active_shards: usize,
+    pub clean_shards: usize,
+    pub updated_at_ms: u64,
+}
+
 #[derive(Default)]
 pub(super) struct QueryMeterStats {
     pub(super) scanned_vectors: u64,
@@ -517,6 +527,146 @@ impl NativeApi {
             .get_index(principal.tenant(), &namespace.namespace, &namespace.index)
             .await
             .map_err(catalog_error)
+    }
+
+    /// Authoritatively samples every shard's current committed cut and publishes
+    /// (or reconciles) a versioned [`FreshnessHead`] and `ChangedShardBitmap` for
+    /// `namespace`. Shards with uncompacted WAL entries are marked active so
+    /// readers always fall back to authoritative snapshot selection for them.
+    pub async fn publish_freshness_authority(
+        &self,
+        principal: &Principal,
+        namespace: &NamespaceRef,
+    ) -> Result<FreshnessPublishResult> {
+        use futures::{StreamExt, TryStreamExt};
+        validate_namespace(namespace)?;
+        let record = self
+            .catalog
+            .get_index(principal.tenant(), &namespace.namespace, &namespace.index)
+            .await
+            .map_err(catalog_error)?;
+        let shards = record.effective_shards();
+        if shards.is_empty() {
+            return Err(Error::Invalid("index has no shards".into()));
+        }
+        let binding = super::Api::freshness_binding_for_record(&record);
+        let incarnation = super::Api::freshness_incarnation_for_record(&record);
+        let blobs = self.engine.blob_store();
+        let (base_head, base_etag) =
+            match crate::checkpoint::snapshot_freshness::load_freshness_head(
+                blobs,
+                &binding.tenant,
+                &binding.logical_index,
+            )
+            .await?
+            {
+                Some((existing, version))
+                    if existing.binding == binding && existing.index_incarnation == incarnation =>
+                {
+                    let etag = version.filter(|tag| !tag.is_empty()).ok_or_else(|| {
+                        Error::Corrupt("freshness head missing ETag for CAS publish".into())
+                    })?;
+                    (existing, etag)
+                }
+                _ => {
+                    let all_active = vec![(0u64, 0u64, true); shards.len()];
+                    let barrier_ms = self.api.now_ms();
+                    crate::checkpoint::snapshot_freshness::publish_initial_freshness_authority(
+                        blobs,
+                        &binding,
+                        &incarnation,
+                        &all_active,
+                        barrier_ms,
+                    )
+                    .await?;
+                    let (existing, version) =
+                        crate::checkpoint::snapshot_freshness::load_freshness_head(
+                            blobs,
+                            &binding.tenant,
+                            &binding.logical_index,
+                        )
+                        .await?
+                        .ok_or_else(|| Error::GenerationConflict)?;
+                    if existing.binding != binding || existing.index_incarnation != incarnation {
+                        return Err(Error::GenerationConflict);
+                    }
+                    let etag = version.filter(|tag| !tag.is_empty()).ok_or_else(|| {
+                        Error::Corrupt("freshness head missing ETag for CAS publish".into())
+                    })?;
+                    (existing, etag)
+                }
+            };
+
+        let fanout = self.engine.max_operations().clamp(1, 32);
+        let _engine_permit = self.engine.admit_operation()?;
+        let targets: Vec<(usize, crate::model::IndexId)> =
+            shards.iter().cloned().enumerate().collect();
+        let cuts_by_idx: Vec<(usize, u64, u64, bool)> =
+            futures::stream::iter(targets.into_iter().map(|(idx, shard_id)| {
+                let engine = Arc::clone(&self.engine);
+                let principal = principal.clone();
+                async move {
+                    let (snapshot, _) = engine
+                        .select_query_snapshot_admitted(
+                            &principal,
+                            &shard_id,
+                            ReadConsistency::Strong,
+                        )
+                        .await?;
+                    let (generation, cursor, is_active) = match snapshot.manifest.as_ref() {
+                        Some(manifest) => {
+                            let watermark = manifest.indexed_through;
+                            let has_newer_wal = snapshot.cursor > watermark
+                                || snapshot
+                                    .wal
+                                    .iter()
+                                    .any(|entry| entry.token.last_sequence > watermark);
+                            (manifest.generation, snapshot.cursor, has_newer_wal)
+                        }
+                        None => (0, snapshot.cursor, true),
+                    };
+                    Ok::<_, Error>((idx, generation, cursor, is_active))
+                }
+            }))
+            .buffer_unordered(fanout)
+            .try_collect()
+            .await?;
+
+        let mut shard_cuts = vec![(0u64, 0u64, true); shards.len()];
+        let mut active_shards = 0usize;
+        let mut clean_shards = 0usize;
+        for (idx, generation, cursor, is_active) in cuts_by_idx {
+            shard_cuts[idx] = (generation, cursor, is_active);
+            if is_active {
+                active_shards += 1;
+            } else {
+                clean_shards += 1;
+            }
+        }
+        let now_ms = self.api.now_ms();
+        let head = crate::checkpoint::snapshot_freshness::cas_replace_freshness_authority(
+            blobs,
+            &binding,
+            &incarnation,
+            base_head.epoch,
+            &base_etag,
+            &shard_cuts,
+            now_ms,
+        )
+        .await?;
+        self.api
+            .index_freshness_cache
+            .invalidate_index(&record.id.tenant, &record.id.index);
+        self.api
+            .clear_freshness_absent(&record.id.tenant, &record.id.index);
+        Ok(FreshnessPublishResult {
+            namespace: namespace.namespace.clone(),
+            epoch: head.epoch,
+            shard_count: shards.len(),
+            active_shards,
+            clean_shards,
+            updated_at_ms: head.updated_at_ms,
+        })
     }
 
     pub async fn hint_cache_warm(
@@ -1860,9 +2010,15 @@ impl NativeApi {
                         .vector
                         .as_deref()
                         .expect("validated vector query input");
+                    let mut freshness_proof: Option<
+                        Arc<crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof>,
+                    > = None;
                     let eligibility = match options.consistency {
                         ReadConsistency::Eventual { max_staleness_ms } => {
                             if let Some(active_filter) = request.filter.as_ref() {
+                                freshness_proof = self
+                                    .api
+                                    .peek_fresh_index_freshness_proof(record, max_staleness_ms);
                                 if let Some((warm_elig, needs_refresh)) =
                                     self.api.resolve_warm_filter_eligibility(
                                         record,
@@ -1870,7 +2026,7 @@ impl NativeApi {
                                         active_filter,
                                     )
                                 {
-                                    if needs_refresh {
+                                    if needs_refresh && !self.api.freshness_authority_enabled() {
                                         self.api.maybe_schedule_warm_snapshot_refresh(
                                             record,
                                             max_staleness_ms,
@@ -1887,34 +2043,83 @@ impl NativeApi {
                                     }
                                     Some(warm_elig)
                                 } else {
-                                    let cached_group_dir = self.api.cached_group_directory(
-                                        &record.id.tenant,
-                                        &record.id.index,
-                                    );
-                                    let group_binding = cached_group_dir.as_ref().map(|_| {
-                                        super::Api::group_directory_binding_for_record(record)
-                                    });
-                                    let elig = super::sharded::ShardFilterEligibility::from_eventual_cache_with_group_directory(
-                                        &self.engine,
-                                        record.effective_shards(),
-                                        max_staleness_ms,
-                                        Some(active_filter),
-                                        cached_group_dir
-                                            .as_deref()
-                                            .zip(group_binding.as_ref()),
-                                    );
-                                    if self.api.group_directory_enabled()
+                                    let proof_elig = if self.api.freshness_authority_enabled()
                                         && record.effective_shards().len()
                                             >= super::GROUP_DIRECTORY_MIN_SHARDS
                                     {
-                                        self.api.maybe_refresh_group_directory_from_resident_cache(
-                                            record,
-                                            max_staleness_ms,
+                                        if let Some(proof) = self
+                                            .api
+                                            .refresh_index_freshness_proof(record, max_staleness_ms)
+                                            .await
+                                        {
+                                            let res = self
+                                                .api
+                                                .resolve_warm_filter_eligibility_with_proof(
+                                                    record,
+                                                    max_staleness_ms,
+                                                    active_filter,
+                                                    &proof,
+                                                );
+                                            freshness_proof = Some(proof);
+                                            res.map(|(e, _)| e)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(elig) = proof_elig {
+                                        Some(elig)
+                                    } else {
+                                        let cached_group_dir = self.api.cached_group_directory(
+                                            &record.id.tenant,
+                                            &record.id.index,
                                         );
+                                        let group_binding = cached_group_dir.as_ref().map(|_| {
+                                            super::Api::group_directory_binding_for_record(record)
+                                        });
+                                        let elig = super::sharded::ShardFilterEligibility::from_eventual_cache_with_group_directory(
+                                            &self.engine,
+                                            record.effective_shards(),
+                                            max_staleness_ms,
+                                            Some(active_filter),
+                                            cached_group_dir
+                                                .as_deref()
+                                                .zip(group_binding.as_ref()),
+                                        );
+                                        if self.api.group_directory_enabled()
+                                            && record.effective_shards().len()
+                                                >= super::GROUP_DIRECTORY_MIN_SHARDS
+                                        {
+                                            self.api
+                                                .maybe_refresh_group_directory_from_resident_cache(
+                                                    record,
+                                                    max_staleness_ms,
+                                                );
+                                        }
+                                        elig
                                     }
-                                    elig
                                 }
                             } else {
+                                if self.api.freshness_authority_enabled()
+                                    && record.effective_shards().len()
+                                        >= super::GROUP_DIRECTORY_MIN_SHARDS
+                                {
+                                    freshness_proof = match self
+                                        .api
+                                        .peek_fresh_index_freshness_proof(record, max_staleness_ms)
+                                    {
+                                        Some(proof) => Some(proof),
+                                        None => {
+                                            self.api
+                                                .refresh_index_freshness_proof(
+                                                    record,
+                                                    max_staleness_ms,
+                                                )
+                                                .await
+                                        }
+                                    };
+                                }
                                 None
                             }
                         }
@@ -1990,13 +2195,15 @@ impl NativeApi {
                         s3v_query::snapshot::explain::record_global_tree_used();
                     }
                     let select_started = s3v_query::snapshot::explain::start_timer();
-                    let select_fut = super::sharded::select_sharded_query_snapshots_for(
-                        &self.engine,
-                        principal,
-                        record,
-                        options.consistency,
-                        routed_indices.as_deref(),
-                    );
+                    let select_fut =
+                        super::sharded::select_sharded_query_snapshots_for_with_freshness_proof(
+                            &self.engine,
+                            principal,
+                            record,
+                            options.consistency,
+                            routed_indices.as_deref(),
+                            freshness_proof.as_deref(),
+                        );
                     let (selected_snapshots, snapshot_age_ms) = if options.consistency
                         == ReadConsistency::Strong
                         && record.virtual_partition_map.is_some()

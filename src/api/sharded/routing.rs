@@ -274,13 +274,16 @@ impl ShardFilterEligibility {
     ///
     /// Returns `None` (fail closed) on binding mismatch, uncanonicalizable filter,
     /// all-unverified view, or concurrent `content_epoch` change during miss eval.
-    pub(in crate::api) fn from_verified_view_and_cache(
+    pub(in crate::api) fn from_verified_view_and_cache_with_freshness_proof(
         engine: &Engine,
         shards: &[IndexId],
         max_staleness_ms: u64,
         filter: &Filter,
         view: &crate::checkpoint::group_directory::VerifiedGroupDirectoryView,
         cache: &crate::api::FilterEligibilityCache,
+        freshness_proof: Option<
+            &crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof,
+        >,
     ) -> Option<(Self, Option<std::time::Instant>)> {
         let dir = view.directory.as_ref();
         if view.binding.shard_count != shards.len() || !dir.matches_binding(&view.binding) {
@@ -349,11 +352,13 @@ impl ShardFilterEligibility {
                     let idx = usize::from(shard_ord);
                     member_peeks = member_peeks.saturating_add(1);
                     if let Some(fetched_at) = engine
-                        .shard_filter_definitely_empty_cached_eventual_compiled_no_bg(
+                        .shard_filter_definitely_empty_cached_eventual_compiled_with_proof(
                             &shards[idx],
+                            idx,
                             max_staleness_ms,
                             &compiled,
                             filter,
+                            freshness_proof,
                         )
                     {
                         oldest_excluded = Some(match oldest_excluded {

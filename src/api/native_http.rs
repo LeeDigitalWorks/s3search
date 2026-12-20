@@ -583,6 +583,7 @@ enum NativeRoute {
     GetNamespace(String),
     DeleteNamespace(String),
     HintCacheWarm(String),
+    PublishFreshness(String),
     UpsertDocuments(String),
     DeleteDocuments(String),
     FetchDocuments(String),
@@ -623,7 +624,8 @@ impl NativeRoute {
             | Self::CreateNamespace(_)
             | Self::GetNamespace(_)
             | Self::DeleteNamespace(_)
-            | Self::HintCacheWarm(_) => NativeWorkKind::Admin,
+            | Self::HintCacheWarm(_)
+            | Self::PublishFreshness(_) => NativeWorkKind::Admin,
         }
     }
 
@@ -652,9 +654,10 @@ impl NativeRoute {
             | Self::RecallMemories(_)
             | Self::HintCacheWarm(_) => BearerAction::Query,
             Self::FetchDocuments(_) | Self::FetchMemories(_) => BearerAction::Fetch,
-            Self::UpsertDocuments(_) | Self::UpsertMemories(_) | Self::SupersedeMemory(_) => {
-                BearerAction::Upsert
-            }
+            Self::UpsertDocuments(_)
+            | Self::UpsertMemories(_)
+            | Self::SupersedeMemory(_)
+            | Self::PublishFreshness(_) => BearerAction::Upsert,
             Self::DeleteDocuments(_) | Self::DeleteMemories(_) => BearerAction::Delete,
         }
     }
@@ -675,7 +678,9 @@ impl NativeRoute {
             | Self::UpsertMemories(_)
             | Self::SupersedeMemory(_)
             | Self::DeleteMemories(_) => B::Write,
-            Self::CreateNamespace(_) | Self::DeleteNamespace(_) => B::Admin,
+            Self::CreateNamespace(_) | Self::DeleteNamespace(_) | Self::PublishFreshness(_) => {
+                B::Admin
+            }
         }
     }
 
@@ -683,6 +688,7 @@ impl NativeRoute {
         match self {
             Self::ListNamespaces { .. } => None,
             Self::HintCacheWarm(ns)
+            | Self::PublishFreshness(ns)
             | Self::CreateNamespace(ns)
             | Self::GetNamespace(ns)
             | Self::DeleteNamespace(ns)
@@ -785,6 +791,16 @@ fn parse_native_route(
                     });
                 }
                 Ok(NativeRoute::HintCacheWarm(namespace.clone()))
+            }
+            "freshness:publish" => {
+                if method != Method::POST {
+                    return Err(RouteFailure {
+                        status: 405,
+                        code: "MethodNotAllowedException",
+                        message: Cow::Borrowed("POST required for freshness:publish"),
+                    });
+                }
+                Ok(NativeRoute::PublishFreshness(namespace.clone()))
             }
             "documents" | "documents:delete" | "documents:fetch" | "query" | "queries"
             | "memories" | "memories:recall" | "memories:supersede" | "memories:fetch"
@@ -2329,6 +2345,7 @@ fn classify_native_workload(
         NativeRoute::ListNamespaces { .. }
         | NativeRoute::GetNamespace(_)
         | NativeRoute::HintCacheWarm(_)
+        | NativeRoute::PublishFreshness(_)
         | NativeRoute::FetchDocuments(_)
         | NativeRoute::FetchMemories(_) => AdmissionWorkloadClass::PointRead,
         NativeRoute::QueryNamespace(_) => {
@@ -3306,6 +3323,25 @@ async fn execute_route(
             match native.hint_cache_warm(&principal, &ns_ref).await {
                 Ok(result) => {
                     let capacity_hint = 96usize.saturating_add(result.namespace.len());
+                    ok_response(200, &result, capacity_hint, request_id)
+                }
+                Err(error) => native_error_response(error, request_id, false),
+            }
+        }
+        NativeRoute::PublishFreshness(namespace) => {
+            if !body.is_empty() {
+                return route_error_response(
+                    route_invalid("POST request body must be empty"),
+                    request_id,
+                );
+            }
+            let ns_ref = namespace_ref(namespace);
+            match native
+                .publish_freshness_authority(&principal, &ns_ref)
+                .await
+            {
+                Ok(result) => {
+                    let capacity_hint = 160usize.saturating_add(result.namespace.len());
                     ok_response(200, &result, capacity_hint, request_id)
                 }
                 Err(error) => native_error_response(error, request_id, false),
@@ -5750,6 +5786,14 @@ mod tests {
             Case {
                 name: "hint_cache_warm_point_read",
                 route: NativeRoute::HintCacheWarm(ns.clone()),
+                content_type: None,
+                body: b"",
+                expected_class: AdmissionWorkloadClass::PointRead,
+                expected_units: 1,
+            },
+            Case {
+                name: "publish_freshness_point_read",
+                route: NativeRoute::PublishFreshness(ns.clone()),
                 content_type: None,
                 body: b"",
                 expected_class: AdmissionWorkloadClass::PointRead,

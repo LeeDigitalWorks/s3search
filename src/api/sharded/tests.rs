@@ -11789,3 +11789,615 @@ async fn group_directory_eviction_invalidates_and_fences_concurrent_refresh() {
         0
     );
 }
+
+#[derive(Debug, Default)]
+struct FreshnessTestCounters {
+    snapshot_calls: std::sync::atomic::AtomicUsize,
+    freshness_gets: std::sync::atomic::AtomicUsize,
+    pause_snapshot: std::sync::atomic::AtomicBool,
+    snapshot_entered: tokio::sync::Notify,
+    snapshot_release: tokio::sync::Notify,
+}
+
+impl FreshnessTestCounters {
+    fn reset(&self) {
+        self.snapshot_calls
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.freshness_gets
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn snapshot_calls(&self) -> usize {
+        self.snapshot_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn freshness_gets(&self) -> usize {
+        self.freshness_gets
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[derive(Debug)]
+struct FreshnessCountingStore {
+    inner: Arc<object_store::memory::InMemory>,
+    counters: Arc<FreshnessTestCounters>,
+}
+
+impl std::fmt::Display for FreshnessCountingStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FreshnessCountingStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for FreshnessCountingStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        let is_head = opts.head;
+        let res = self.inner.get_opts(location, opts).await?;
+        if !is_head && location.as_ref().contains("/snapshot-freshness/") {
+            self.counters
+                .freshness_gets
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(res)
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &object_store::path::Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> object_store::Result<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        opts: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}
+
+struct FreshnessCountingMetadata {
+    inner: Arc<crate::metadata::memory::MemoryMetadata>,
+    counters: Arc<FreshnessTestCounters>,
+}
+
+#[async_trait::async_trait]
+impl crate::metadata::Metadata for FreshnessCountingMetadata {
+    async fn create_index(&self, id: &IndexId, schema: &crate::model::IndexSchema) -> Result<()> {
+        self.inner.create_index(id, schema).await
+    }
+
+    async fn schema(&self, id: &IndexId) -> Result<crate::model::IndexSchema> {
+        self.inner.schema(id).await
+    }
+
+    async fn claim_writer(&self, id: &IndexId, owner: &str) -> Result<crate::model::WriterToken> {
+        self.inner.claim_writer(id, owner).await
+    }
+
+    async fn lookup_request(
+        &self,
+        id: &IndexId,
+        request_id: &str,
+        digest: &str,
+    ) -> Result<Option<crate::model::CommitToken>> {
+        self.inner.lookup_request(id, request_id, digest).await
+    }
+
+    async fn commit(
+        &self,
+        request: crate::metadata::CommitRequest<'_>,
+    ) -> Result<crate::model::CommitToken> {
+        self.inner.commit(request).await
+    }
+
+    async fn snapshot(&self, id: &IndexId) -> Result<Snapshot> {
+        use std::sync::atomic::Ordering;
+        self.counters.snapshot_calls.fetch_add(1, Ordering::SeqCst);
+        if self.counters.pause_snapshot.load(Ordering::SeqCst) {
+            self.counters.snapshot_entered.notify_waiters();
+            while self.counters.pause_snapshot.load(Ordering::SeqCst) {
+                let notified = self.counters.snapshot_release.notified();
+                if !self.counters.pause_snapshot.load(Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
+        }
+        self.inner.snapshot(id).await
+    }
+}
+
+#[tokio::test]
+async fn freshness_authority_end_to_end_post_ttl_and_write_fencing() {
+    use crate::api::ApiConfig;
+    use crate::api::native::{
+        NamespaceRef, NativeApi, NativeQueryMode, NativeQueryOptions, NativeQueryRequest,
+    };
+    use crate::metadata::Metadata;
+    use crate::model::{Document, IndexSchema, Metric};
+    use crate::query::Filter;
+    use s3v_catalog::Catalog;
+    use std::sync::atomic::Ordering;
+
+    const SHARD_COUNT: usize = 32;
+    let counters = Arc::new(FreshnessTestCounters::default());
+    let inner_store = Arc::new(object_store::memory::InMemory::new());
+    let counting_store = Arc::new(FreshnessCountingStore {
+        inner: inner_store,
+        counters: counters.clone(),
+    });
+    let blobs = Arc::new(
+        crate::storage::ObjectStoreBlob::with_limits(
+            counting_store.clone(),
+            64,
+            Duration::from_secs(5),
+        )
+        .unwrap(),
+    );
+    let inner_meta = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+    let counting_meta = Arc::new(FreshnessCountingMetadata {
+        inner: inner_meta.clone(),
+        counters: counters.clone(),
+    });
+    let catalog = Arc::new(crate::catalog::MemoryCatalog::new(inner_meta.clone()));
+    let writer_engine = Arc::new(
+        Engine::with_limits_and_metrics(
+            inner_meta.clone(),
+            blobs.clone(),
+            crate::engine::EngineLimits {
+                cpu_tasks: 8,
+                background_operations: 8,
+                ..crate::engine::EngineLimits::default()
+            },
+            Arc::new(crate::metrics::Metrics::default()),
+        )
+        .unwrap()
+        .with_vector_only_checkpoints(true)
+        .with_centroid_blocks(true),
+    );
+    let reader_engine = Arc::new(
+        Engine::with_limits_and_metrics(
+            counting_meta.clone(),
+            blobs.clone(),
+            crate::engine::EngineLimits {
+                cpu_tasks: 8,
+                background_operations: 8,
+                ..crate::engine::EngineLimits::default()
+            },
+            Arc::new(crate::metrics::Metrics::default()),
+        )
+        .unwrap()
+        .with_checkpoint_cache(64 * 1024 * 1024)
+        .with_vector_only_checkpoints(true)
+        .with_centroid_blocks(true)
+        .with_centroid_probes(4),
+    );
+    let principal = Principal::local("fresh-e2e-tenant".into()).unwrap();
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 4,
+        metric: Metric::Cosine,
+    };
+    catalog
+        .create_bucket(principal.tenant(), "bucket")
+        .await
+        .unwrap();
+    let record = catalog
+        .create_sharded_index(
+            principal.tenant(),
+            "bucket",
+            "fresh-idx",
+            &schema,
+            Vec::new(),
+            SHARD_COUNT,
+        )
+        .await
+        .unwrap();
+    let shards = record.effective_shards().to_vec();
+    let results: Vec<(usize, Snapshot)> = futures::stream::iter(shards.iter().cloned().enumerate())
+        .map(|(i, shard_id)| {
+            let writer_engine = writer_engine.clone();
+            let inner_meta = inner_meta.clone();
+            let principal = principal.clone();
+            let schema = schema.clone();
+            async move {
+                writer_engine
+                    .create_index(&principal, &shard_id, &schema)
+                    .await
+                    .unwrap();
+                let writer = writer_engine
+                    .claim_writer(&principal, &shard_id, "w-fresh")
+                    .await
+                    .unwrap();
+                let mut mutations = Vec::with_capacity(s3v_index::MIN_RECORDS);
+                for d in 0..s3v_index::MIN_RECORDS {
+                    let mut meta = BTreeMap::new();
+                    meta.insert("shard_id".into(), serde_json::json!(i as i64));
+                    mutations.push(Mutation::Upsert {
+                        document: Document {
+                            key: format!("s{i}-doc-{d:04}"),
+                            vector: vec![1.0, (d % 13) as f32 * 0.01, 0.0, 0.0],
+                            metadata: meta,
+                            text: None,
+                        },
+                    });
+                }
+                for (chunk_idx, chunk) in mutations.chunks(256).enumerate() {
+                    writer_engine
+                        .apply(
+                            &principal,
+                            &shard_id,
+                            &writer,
+                            &format!("fresh-req-{i}-{chunk_idx}"),
+                            chunk.to_vec(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                writer_engine
+                    .checkpoint(&principal, &shard_id, &writer, 0)
+                    .await
+                    .unwrap();
+                (i, inner_meta.snapshot(&shard_id).await.unwrap())
+            }
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await;
+
+    let api = Arc::new(
+        Api::new(
+            reader_engine.clone(),
+            catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "fresh-api".into(),
+            },
+        )
+        .unwrap()
+        .with_group_directory_enabled(true)
+        .with_freshness_authority_enabled(true),
+    );
+    let native = NativeApi::new(api.clone());
+    let ns_ref = NamespaceRef {
+        namespace: "bucket".into(),
+        index: "fresh-idx".into(),
+    };
+
+    // (a) Prewarm all 32 shards (populates snapshot + checkpoint summary caches),
+    // build GroupDirectory, then backdate resident snapshots as expired (10s old).
+    for (i, snap) in &results {
+        reader_engine.seed_cached_eventual_snapshot_for_test(&shards[*i], snap.clone());
+        assert!(reader_engine.prewarm_index_from_storage(&shards[*i]).await);
+    }
+    let members = reader_engine.collect_resident_group_directory_members(&shards, 3_600_000);
+    assert_eq!(members.len(), SHARD_COUNT);
+    let gd_binding = Api::group_directory_binding_for_record(&record);
+    api.refresh_group_directory_from_member_summaries(gd_binding, 16, &members, 1_000)
+        .unwrap();
+    reader_engine.backdate_eventual_snapshot_timestamps(Duration::from_secs(10));
+
+    // Publish authoritative FreshnessHead (all 32 shards clean).
+    let pub_res = native
+        .publish_freshness_authority(&principal, &ns_ref)
+        .await
+        .unwrap();
+    assert_eq!(pub_res.shard_count, SHARD_COUNT);
+    assert_eq!(pub_res.active_shards, 0);
+    assert_eq!(pub_res.clean_shards, SHARD_COUNT);
+
+    let filter_s0 = Filter::Eq {
+        field: "shard_id".into(),
+        value: serde_json::json!(0),
+    };
+    let make_req = |filter: Option<Filter>| NativeQueryRequest {
+        namespace: ns_ref.clone(),
+        mode: NativeQueryMode::Vector,
+        vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+        text_query: None,
+        top_k: 4,
+        filter,
+        fusion: crate::text::FusionStrategy::default(),
+        include_vector: false,
+        include_metadata: true,
+        include_text: false,
+    };
+
+    // (b1) First post-TTL selective_shard0 loads head + bitmap (2 GETs), 0 snapshot GETs.
+    counters.reset();
+    let resp1 = native
+        .query_with_options(
+            &principal,
+            make_req(Some(filter_s0.clone())),
+            NativeQueryOptions {
+                consistency: ReadConsistency::Eventual {
+                    max_staleness_ms: 500,
+                },
+                explain: true,
+                ..NativeQueryOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        counters.snapshot_calls(),
+        0,
+        "must issue 0 per-shard snapshot GETs"
+    );
+    assert_eq!(
+        counters.freshness_gets(),
+        2,
+        "first refresh fetches head + bitmap"
+    );
+    assert!(!resp1.hits.is_empty());
+    assert!(resp1.hits.iter().all(|h| h.key.starts_with("s0-")));
+    if let Some(ex) = resp1.explain.as_ref() {
+        assert_eq!(ex.observed.eligible_shards, 1);
+        assert_eq!(ex.observed.pruned_empty_shards, 31);
+    }
+
+    // (c) Within TTL: brand-new filter (shard_id == 1) AND unfiltered query use 0 GETs.
+    let filter_s1 = Filter::Eq {
+        field: "shard_id".into(),
+        value: serde_json::json!(1),
+    };
+    counters.reset();
+    let resp_s1 = native
+        .query_with_options(
+            &principal,
+            make_req(Some(filter_s1)),
+            NativeQueryOptions {
+                consistency: ReadConsistency::Eventual {
+                    max_staleness_ms: 500,
+                },
+                explain: true,
+                ..NativeQueryOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(counters.snapshot_calls(), 0);
+    assert_eq!(counters.freshness_gets(), 0);
+    assert!(resp_s1.hits.iter().all(|h| h.key.starts_with("s1-")));
+    if let Some(ex) = resp_s1.explain.as_ref() {
+        assert_eq!(ex.observed.eligible_shards, 1);
+        assert_eq!(ex.observed.pruned_empty_shards, 31);
+    }
+    counters.reset();
+    let resp_unfiltered = native
+        .query_with_options(
+            &principal,
+            make_req(None),
+            NativeQueryOptions {
+                consistency: ReadConsistency::Eventual {
+                    max_staleness_ms: 500,
+                },
+                ..NativeQueryOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(counters.snapshot_calls(), 0);
+    assert_eq!(counters.freshness_gets(), 0);
+    assert_eq!(resp_unfiltered.hits.len(), 4);
+
+    // (b2) Second post-TTL refresh reuses cached bitmap (1 head GET), 0 snapshot GETs.
+    tokio::time::sleep(Duration::from_millis(130)).await;
+    counters.reset();
+    let resp2 = native
+        .query_with_options(
+            &principal,
+            make_req(Some(filter_s0)),
+            NativeQueryOptions {
+                consistency: ReadConsistency::Eventual {
+                    max_staleness_ms: 100,
+                },
+                explain: true,
+                ..NativeQueryOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(counters.snapshot_calls(), 0);
+    assert_eq!(
+        counters.freshness_gets(),
+        1,
+        "unchanged head must reuse bitmap"
+    );
+    assert!(resp2.hits.iter().all(|h| h.key.starts_with("s0-")));
+    if let Some(ex) = resp2.explain.as_ref() {
+        assert_eq!(ex.observed.eligible_shards, 1);
+        assert_eq!(ex.observed.pruned_empty_shards, 31);
+    }
+
+    // (d) Mutate shard 17 via write_mutations_sharded -> marks shard 17 active before write.
+    let mut late_meta = BTreeMap::new();
+    late_meta.insert("shard_id".into(), serde_json::json!(17_i64));
+    let late_doc = Document {
+        key: "s17-late-fresh-doc".into(),
+        vector: vec![1.0, 0.0, 0.0, 0.0],
+        metadata: late_meta,
+        text: None,
+    };
+    let mut write_res = None;
+    for candidate_idx in 0..1000 {
+        let candidate_key = format!("late-key-{candidate_idx}");
+        if s3v_format::shard_for_key(&candidate_key, SHARD_COUNT) == 17 {
+            let mut doc = late_doc.clone();
+            doc.key = candidate_key.clone();
+            let writer_api = Api::new(
+                writer_engine.clone(),
+                catalog.clone(),
+                ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "w-fresh".into(),
+                },
+            )
+            .unwrap()
+            .with_group_directory_enabled(true)
+            .with_freshness_authority_enabled(true);
+            super::write_mutations_sharded(
+                &writer_api,
+                &principal,
+                &record,
+                "late-mut-17",
+                vec![Mutation::Upsert { document: doc }],
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+            write_res = Some(candidate_key);
+            break;
+        }
+    }
+    let late_key = write_res.expect("found key hashing to shard 17");
+    let binding = Api::freshness_binding_for_record(&record);
+    let incarnation = Api::freshness_incarnation_for_record(&record);
+    let (head_after_write, _) = crate::checkpoint::snapshot_freshness::load_freshness_head(
+        blobs.as_ref(),
+        &binding.tenant,
+        &binding.logical_index,
+    )
+    .await
+    .unwrap()
+    .expect("head exists");
+    let bitmap_after_write = crate::checkpoint::snapshot_freshness::load_freshness_bitmap(
+        blobs.as_ref(),
+        &binding,
+        head_after_write.epoch,
+        &head_after_write.bitmap_ref,
+    )
+    .await
+    .unwrap();
+    assert!(
+        bitmap_after_write.active_writer_mask().contains(17),
+        "shard 17 must be marked active before write"
+    );
+    assert!(
+        !bitmap_after_write.active_writer_mask().contains(0),
+        "unrelated shard 0 must stay clean"
+    );
+
+    // Post-TTL eventual query sees the new doc on shard 17 while keeping group 0 pruned.
+    let filter_s17 = Filter::Eq {
+        field: "shard_id".into(),
+        value: serde_json::json!(17),
+    };
+    tokio::time::sleep(Duration::from_millis(130)).await;
+    counters.reset();
+    let resp_s17 = native
+        .query_with_options(
+            &principal,
+            make_req(Some(filter_s17.clone())),
+            NativeQueryOptions {
+                consistency: ReadConsistency::Eventual {
+                    max_staleness_ms: 100,
+                },
+                ..NativeQueryOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        resp_s17.hits.iter().any(|h| h.key == late_key),
+        "post-TTL eventual query must observe mutated shard 17 doc"
+    );
+
+    // (e) Strong read immediately sees mutated doc bypassing IndexFreshnessCache.
+    let resp_strong = native
+        .query_with_options(
+            &principal,
+            make_req(Some(filter_s17)),
+            NativeQueryOptions {
+                consistency: ReadConsistency::Strong,
+                ..NativeQueryOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(resp_strong.hits.iter().any(|h| h.key == late_key));
+
+    // (f) Concurrent cas_mark_shards_active during publish_freshness_authority fails with GenerationConflict.
+    counters.pause_snapshot.store(true, Ordering::SeqCst);
+    let native_pub = NativeApi::new(api.clone());
+    let principal_pub = principal.clone();
+    let ns_pub = ns_ref.clone();
+    let pub_task = tokio::spawn(async move {
+        native_pub
+            .publish_freshness_authority(&principal_pub, &ns_pub)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), counters.snapshot_entered.notified())
+        .await
+        .expect("publish entered snapshot scan");
+    crate::checkpoint::snapshot_freshness::cas_mark_shards_active(
+        blobs.as_ref(),
+        &binding,
+        &incarnation,
+        &[5],
+        2_000,
+    )
+    .await
+    .unwrap();
+    counters.pause_snapshot.store(false, Ordering::SeqCst);
+    counters.snapshot_release.notify_waiters();
+    let conflict = pub_task.await.unwrap().unwrap_err();
+    assert!(
+        matches!(conflict, Error::GenerationConflict),
+        "expected GenerationConflict, got {conflict:?}"
+    );
+}

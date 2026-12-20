@@ -15,7 +15,30 @@ pub(in crate::api) async fn select_sharded_query_snapshots_for(
     consistency: ReadConsistency,
     allowed_shards: Option<&[usize]>,
 ) -> Result<(BTreeMap<usize, Snapshot>, u64)> {
+    select_sharded_query_snapshots_for_with_freshness_proof(
+        engine,
+        principal,
+        record,
+        consistency,
+        allowed_shards,
+        None,
+    )
+    .await
+}
+
+pub(in crate::api) async fn select_sharded_query_snapshots_for_with_freshness_proof(
+    engine: &Engine,
+    principal: &Principal,
+    record: &IndexRecord,
+    consistency: ReadConsistency,
+    allowed_shards: Option<&[usize]>,
+    freshness_proof: Option<&crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof>,
+) -> Result<(BTreeMap<usize, Snapshot>, u64)> {
     let shards = record.effective_shards();
+    let verified_proof = freshness_proof.filter(|p| {
+        p.binding == crate::api::Api::freshness_binding_for_record(record)
+            && p.incarnation == crate::api::Api::freshness_incarnation_for_record(record)
+    });
     let targets: Vec<(usize, IndexId)> = shard_target_indices(shards.len(), allowed_shards)
         .into_iter()
         .map(|idx| (idx, shards[idx].clone()))
@@ -30,7 +53,13 @@ pub(in crate::api) async fn select_sharded_query_snapshots_for(
         .observe_sharded_admission_wait(admit_started.elapsed());
     let mut stream = futures::stream::iter(targets.into_iter().map(|(idx, shard_id)| async move {
         let (snapshot, age_ms) = engine
-            .select_query_snapshot_admitted(principal, &shard_id, consistency)
+            .select_query_snapshot_admitted_with_freshness_proof(
+                principal,
+                &shard_id,
+                idx,
+                consistency,
+                verified_proof,
+            )
             .await?;
         Ok::<_, Error>((idx, snapshot, age_ms))
     }))

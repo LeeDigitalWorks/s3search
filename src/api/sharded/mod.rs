@@ -25,7 +25,10 @@ pub(super) use self::{
     mutations::{list_vectors_sharded, write_mutations_sharded},
     probing::new_request_hedge_budget,
     routing::{ShardFilterEligibility, resolve_global_tree_routes_with_eligibility},
-    snapshots::{select_sharded_query_snapshots, select_sharded_query_snapshots_for},
+    snapshots::{
+        select_sharded_query_snapshots, select_sharded_query_snapshots_for,
+        select_sharded_query_snapshots_for_with_freshness_proof,
+    },
 };
 
 #[cfg(any(test, feature = "lexical-search"))]

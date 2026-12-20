@@ -1658,6 +1658,63 @@ pub async fn publish_initial_freshness_authority(
     Ok(head)
 }
 
+/// Replaces an existing [`FreshnessHead`] and [`ChangedShardBitmap`] using strict
+/// ETag compare-and-swap against a pre-scan `(expected_epoch, expected_etag)`.
+///
+/// Fails closed with [`Error::GenerationConflict`] if any concurrent writer or
+/// publisher updated the head after the caller captured `(expected_epoch, expected_etag)`.
+pub async fn cas_replace_freshness_authority(
+    blobs: &dyn BlobStore,
+    binding: &FreshnessBinding,
+    incarnation: &str,
+    expected_epoch: u64,
+    expected_etag: &str,
+    shard_cuts: &[(u64, u64, bool)],
+    now_ms: u64,
+) -> Result<FreshnessHead> {
+    binding.validate()?;
+    validate_binding_str(incarnation, "index_incarnation")?;
+    if expected_etag.is_empty() {
+        return Err(corrupt("freshness head missing ETag for CAS replace"));
+    }
+    if shard_cuts.len() != binding.shard_count {
+        return Err(corrupt(
+            "freshness shard_cuts length must equal binding shard_count",
+        ));
+    }
+
+    let head_key = freshness_head_key(&binding.tenant, &binding.logical_index)?;
+    let next_epoch = expected_epoch
+        .checked_add(1)
+        .ok_or_else(|| corrupt("freshness epoch overflow"))?;
+
+    let mut mask = ShardBitSet::new(binding.shard_count);
+    let mut gens = Vec::with_capacity(binding.shard_count);
+    let mut wals = Vec::with_capacity(binding.shard_count);
+    for (shard, &(generation, covered_wal, active_or_dirty)) in shard_cuts.iter().enumerate() {
+        if active_or_dirty {
+            mask.insert(shard);
+        }
+        gens.push(generation);
+        wals.push(covered_wal);
+    }
+
+    let bitmap = ChangedShardBitmap::new(binding.clone(), next_epoch, mask, gens, wals)?;
+    let bitmap_ref = upload_bitmap_object(blobs, binding, next_epoch, &bitmap).await?;
+    let head = FreshnessHead {
+        format_version: FRESHNESS_HEAD_FORMAT_VERSION,
+        binding: binding.clone(),
+        index_incarnation: incarnation.to_owned(),
+        epoch: next_epoch,
+        bitmap_ref,
+        updated_at_ms: now_ms,
+    };
+    blobs
+        .cas_put_bytes(&head_key, head.encode_json()?, Some(expected_etag))
+        .await?;
+    Ok(head)
+}
+
 /// Cache key identifying one logical index in [`IndexFreshnessCache`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct IndexFreshnessCacheKey {
@@ -2042,8 +2099,8 @@ impl IndexFreshnessCache {
                     *is_leader_ref = true;
                     let fetched = fetch_and_verify_proof(
                         blobs,
-                        expected_binding,
-                        expected_incarnation,
+                        &flight_ref.key.binding,
+                        &flight_ref.key.incarnation,
                         flight_ref.prior.as_deref(),
                     )
                     .await;
