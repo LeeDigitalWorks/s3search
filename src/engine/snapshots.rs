@@ -90,7 +90,6 @@ impl EventualSnapshotCache {
         );
     }
 
-    #[cfg(test)]
     pub(crate) fn cap(&self) -> usize {
         self.entries.cap().get()
     }
@@ -132,7 +131,6 @@ impl EventualSnapshotCache {
         self.entries.clear();
     }
 
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -1435,19 +1433,27 @@ impl Engine {
                 if self.ram_cache_enabled {
                     let max_age = Duration::from_millis(max_staleness_ms);
                     let hit = {
-                        let mut cache = self.eventual_snapshot_cache.write();
-                        cache.get(id).and_then(|(fetched_at, snapshot)| {
+                        let cache = self.eventual_snapshot_cache.read();
+                        cache.peek(id).and_then(|(fetched_at, snapshot)| {
                             let elapsed = fetched_at.elapsed();
                             (elapsed <= max_age).then(|| {
+                                let needs_promote =
+                                    cache.len().saturating_mul(4) > cache.cap().saturating_mul(3);
                                 (
                                     elapsed,
                                     snapshot.clone(),
                                     self.eviction_epochs.epoch_of_index(id),
+                                    needs_promote,
                                 )
                             })
                         })
                     };
-                    if let Some((elapsed, snapshot, hit_epoch)) = hit {
+                    if let Some((elapsed, snapshot, hit_epoch, needs_promote)) = hit {
+                        if needs_promote
+                            && let Some(mut cache) = self.eventual_snapshot_cache.try_write()
+                        {
+                            let _ = cache.get(id);
+                        }
                         self.maybe_schedule_eventual_bg_refresh(id, elapsed, max_age, hit_epoch);
                         return Ok((snapshot.into_snapshot(), elapsed.as_millis() as u64));
                     }
@@ -2709,5 +2715,129 @@ mod tests {
         assert!(!engine.has_cached_eventual_snapshot_for_test(&id0));
         assert!(engine.has_cached_eventual_snapshot_for_test(&id1));
         assert!(engine.has_cached_eventual_snapshot_for_test(&id2));
+    }
+
+    async fn hit_while_read_locked(
+        engine: &Arc<Engine>,
+        principal: &Principal,
+        id: &IndexId,
+        consistency: ReadConsistency,
+        message: &str,
+    ) -> Snapshot {
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let cache = engine.eventual_snapshot_cache.clone();
+        let holder = std::thread::spawn(move || {
+            let _read_guard = cache.read();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        let engine_c = Arc::clone(engine);
+        let principal_c = principal.clone();
+        let id_c = id.clone();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::spawn(async move {
+                engine_c
+                    .select_query_snapshot_admitted(&principal_c, &id_c, consistency)
+                    .await
+            }),
+        )
+        .await;
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        result.expect(message).unwrap().unwrap().0
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn eventual_snapshot_hit_skips_write_lock_up_to_75_percent_and_promotes_above() {
+        let metadata = Arc::new(MemoryMetadata::default());
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let engine = Arc::new(
+            Engine::new(metadata, blobs)
+                .with_checkpoint_cache(1024 * 1024)
+                .with_eventual_snapshot_cache_entries(4),
+        );
+        let principal = Principal::local("t".into()).unwrap();
+        let id0 = shard_id(0);
+        let id1 = shard_id(1);
+        let id2 = shard_id(2);
+        let id3 = shard_id(3);
+        let id4 = shard_id(4);
+        let eventual = ReadConsistency::Eventual {
+            max_staleness_ms: 30_000,
+        };
+
+        // At 75% capacity (3 of 4), a hot hit must succeed while another guard
+        // holds a read lock on eventual_snapshot_cache and must not promote id0.
+        for (i, id) in [&id0, &id1, &id2].into_iter().enumerate() {
+            engine.seed_cached_eventual_snapshot_for_test(
+                id,
+                test_snapshot(i as u64).into_snapshot(),
+            );
+        }
+        assert_eq!(engine.eventual_snapshot_cache.read().len(), 3);
+        assert_eq!(engine.eventual_snapshot_cache.read().cap(), 4);
+        let snap = hit_while_read_locked(
+            &engine,
+            &principal,
+            &id0,
+            eventual,
+            "eventual hit at 75% capacity must not block on a write lock",
+        )
+        .await;
+        assert_eq!(snap.cursor, 0);
+        // Adding id3 fills to 4; adding id4 evicts unpromoted LRU id0.
+        engine.seed_cached_eventual_snapshot_for_test(&id3, test_snapshot(3).into_snapshot());
+        engine.seed_cached_eventual_snapshot_for_test(&id4, test_snapshot(4).into_snapshot());
+        assert!(!engine.has_cached_eventual_snapshot_for_test(&id0));
+        assert!(engine.has_cached_eventual_snapshot_for_test(&id1));
+        assert!(engine.has_cached_eventual_snapshot_for_test(&id2));
+        assert!(engine.has_cached_eventual_snapshot_for_test(&id3));
+        assert!(engine.has_cached_eventual_snapshot_for_test(&id4));
+
+        // Above 75% capacity (4 of 4), a contended hit still returns without
+        // blocking via try_write(), and an uncontended hit promotes id0 above id1.
+        let metadata = Arc::new(MemoryMetadata::default());
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let engine = Arc::new(
+            Engine::new(metadata, blobs)
+                .with_checkpoint_cache(1024 * 1024)
+                .with_eventual_snapshot_cache_entries(4),
+        );
+        for (i, id) in [&id0, &id1, &id2, &id3].into_iter().enumerate() {
+            engine.seed_cached_eventual_snapshot_for_test(
+                id,
+                test_snapshot(i as u64).into_snapshot(),
+            );
+        }
+        assert_eq!(engine.eventual_snapshot_cache.read().len(), 4);
+        let snap = hit_while_read_locked(
+            &engine,
+            &principal,
+            &id0,
+            eventual,
+            "eventual hit above 75% capacity must use try_write and never block",
+        )
+        .await;
+        assert_eq!(snap.cursor, 0);
+        let (snap, _age_ms) = engine
+            .select_query_snapshot_admitted(&principal, &id0, eventual)
+            .await
+            .unwrap();
+        assert_eq!(snap.cursor, 0);
+        engine.seed_cached_eventual_snapshot_for_test(&id4, test_snapshot(4).into_snapshot());
+        assert!(
+            engine.has_cached_eventual_snapshot_for_test(&id0),
+            "hot id0 must be promoted and retained above 75% capacity"
+        );
+        assert!(
+            !engine.has_cached_eventual_snapshot_for_test(&id1),
+            "cold LRU id1 must be evicted after id0 is promoted"
+        );
+        assert!(engine.has_cached_eventual_snapshot_for_test(&id2));
+        assert!(engine.has_cached_eventual_snapshot_for_test(&id3));
+        assert!(engine.has_cached_eventual_snapshot_for_test(&id4));
     }
 }

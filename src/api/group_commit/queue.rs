@@ -1379,6 +1379,201 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct PermitSnapshot {
+        slots: usize,
+        pod_bytes: usize,
+        index_bytes: usize,
+        pending_unlocked: bool,
+    }
+
+    struct RecordingWaker {
+        slots: Arc<Semaphore>,
+        pod_bytes: Arc<Semaphore>,
+        lane: Arc<WriteLane>,
+        snapshots: Arc<Mutex<Vec<(usize, PermitSnapshot)>>>,
+        member: usize,
+    }
+
+    impl std::task::Wake for RecordingWaker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            let pending_unlocked = self.lane.queue.pending.try_lock().is_ok();
+            let snapshot = PermitSnapshot {
+                slots: self.slots.available_permits(),
+                pod_bytes: self.pod_bytes.available_permits(),
+                index_bytes: self.lane.queue.bytes.available_permits(),
+                pending_unlocked,
+            };
+            self.snapshots.lock().unwrap().push((self.member, snapshot));
+        }
+    }
+
+    fn register_recording_waker(
+        ticket: &mut Ticket,
+        queue: &GroupQueue,
+        lane: &Arc<WriteLane>,
+        snapshots: &Arc<Mutex<Vec<(usize, PermitSnapshot)>>>,
+        member: usize,
+    ) -> std::task::Waker {
+        let waker = std::task::Waker::from(Arc::new(RecordingWaker {
+            slots: queue.slots.clone(),
+            pod_bytes: queue.bytes.clone(),
+            lane: lane.clone(),
+            snapshots: snapshots.clone(),
+            member,
+        }));
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(
+            std::pin::Pin::new(&mut ticket.receipt)
+                .poll(&mut cx)
+                .is_pending(),
+            "member {member} receipt must be pending before completion"
+        );
+        waker
+    }
+
+    async fn create_test_index(engine: &Engine, tenant: &str, index: &str) -> (Principal, IndexId) {
+        let id = IndexId {
+            tenant: tenant.into(),
+            index: index.into(),
+        };
+        let principal = Principal::local(id.tenant.clone()).unwrap();
+        engine
+            .create_index(
+                &principal,
+                &id,
+                &crate::model::IndexSchema {
+                    version: 1,
+                    dimension: 2,
+                    metric: crate::model::Metric::Euclidean,
+                },
+            )
+            .await
+            .unwrap();
+        (principal, id)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn singleton_publish_releases_permits_before_waking_receipt() {
+        let engine = Arc::new(test_engine());
+        let (principal, id) = create_test_index(&engine, "tenant-singleton-waker", "idx").await;
+        let mut queue = GroupQueue::new(
+            Duration::from_millis(10),
+            DEFAULT_QUEUE_GROUP_BYTES,
+            Duration::ZERO,
+        );
+        queue.set_capacity(1, 1);
+        let lane = lane(&WriteAdmission::default(), 0);
+        let mut w = write(1, 1);
+        w.id = uuid::Uuid::new_v4().to_string();
+        let mut ticket = queue.enqueue(&lane, w, 64).unwrap();
+        assert_eq!(queue.slots.available_permits(), 0);
+        assert_eq!(queue.bytes.available_permits(), MAX_POD_BYTES - 64);
+        assert_eq!(lane.queue.bytes.available_permits(), MAX_INDEX_BYTES - 64);
+
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let waker = register_recording_waker(&mut ticket, &queue, &lane, &snapshots, 0);
+        let Next::Publish(group) = lane.queue.ready(queue.limits, &engine) else {
+            panic!("expected singleton publish");
+        };
+        assert_eq!(group.len(), 1);
+        let publisher = Publisher {
+            finish_groups: None,
+            engine: engine.clone(),
+            owner: "writer".into(),
+            principal,
+            id,
+        };
+        publisher.publish(group).await;
+
+        let recorded = snapshots.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![(
+                0,
+                PermitSnapshot {
+                    slots: 1,
+                    pod_bytes: MAX_POD_BYTES,
+                    index_bytes: MAX_INDEX_BYTES,
+                    pending_unlocked: true,
+                }
+            )],
+            "singleton publish must release all permits before waking the receipt"
+        );
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(matches!(
+            std::pin::Pin::new(&mut ticket.receipt).poll(&mut cx),
+            std::task::Poll::Ready(Ok(Ok(())))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn grouped_publish_releases_all_member_permits_before_first_waker() {
+        let engine = Arc::new(test_engine());
+        let (principal, id) = create_test_index(&engine, "tenant-group-waker", "idx").await;
+        let mut queue = GroupQueue::new(
+            Duration::from_millis(10),
+            DEFAULT_QUEUE_GROUP_BYTES,
+            Duration::ZERO,
+        );
+        queue.set_capacity(2, 2);
+        let lane = lane(&WriteAdmission::default(), 0);
+        let mut w0 = write(1, 1);
+        w0.id = uuid::Uuid::new_v4().to_string();
+        let mut w1 = write(2, 1);
+        w1.id = uuid::Uuid::new_v4().to_string();
+        let mut ticket0 = queue.enqueue(&lane, w0, 64).unwrap();
+        let mut ticket1 = queue.enqueue(&lane, w1, 80).unwrap();
+        assert_eq!(queue.slots.available_permits(), 0);
+        assert_eq!(queue.bytes.available_permits(), MAX_POD_BYTES - 144);
+        assert_eq!(lane.queue.bytes.available_permits(), MAX_INDEX_BYTES - 144);
+
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let waker0 = register_recording_waker(&mut ticket0, &queue, &lane, &snapshots, 0);
+        let waker1 = register_recording_waker(&mut ticket1, &queue, &lane, &snapshots, 1);
+        let Next::Publish(group) = lane.queue.ready(queue.limits, &engine) else {
+            panic!("expected grouped publish");
+        };
+        assert_eq!(group.len(), 2);
+        let publisher = Publisher {
+            finish_groups: None,
+            engine: engine.clone(),
+            owner: "writer".into(),
+            principal,
+            id,
+        };
+        assert_eq!(publisher.publish(group).await, 2);
+
+        let recorded = snapshots.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        let expected = PermitSnapshot {
+            slots: 2,
+            pod_bytes: MAX_POD_BYTES,
+            index_bytes: MAX_INDEX_BYTES,
+            pending_unlocked: true,
+        };
+        assert_eq!(
+            recorded[0].1, expected,
+            "first woken group member must observe all group permits already released"
+        );
+        assert_eq!(recorded[1].1, expected);
+
+        let mut cx0 = std::task::Context::from_waker(&waker0);
+        let mut cx1 = std::task::Context::from_waker(&waker1);
+        assert!(matches!(
+            std::pin::Pin::new(&mut ticket0.receipt).poll(&mut cx0),
+            std::task::Poll::Ready(Ok(Ok(())))
+        ));
+        assert!(matches!(
+            std::pin::Pin::new(&mut ticket1.receipt).poll(&mut cx1),
+            std::task::Poll::Ready(Ok(Ok(())))
+        ));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn expired_entry_releases_permits_before_signaling_wait_timeout() {
         let engine = Arc::new(test_engine());
@@ -1388,23 +1583,90 @@ mod tests {
             Duration::ZERO,
         );
         queue.set_capacity(1, 1);
-        let lane = lane(&WriteAdmission::default(), 0);
+        let lane_idle = lane(&WriteAdmission::default(), 0);
         let mut first_write = write(1, 1);
         first_write.id = uuid::Uuid::new_v4().to_string();
-        let first_ticket = queue.enqueue(&lane, first_write, 64).unwrap();
-        tokio::time::advance(lane.wait + queue.limits.delay + Duration::from_millis(1)).await;
+        let mut first_ticket = queue.enqueue(&lane_idle, first_write, 64).unwrap();
+        let idle_snapshots = Arc::new(Mutex::new(Vec::new()));
+        let idle_waker =
+            register_recording_waker(&mut first_ticket, &queue, &lane_idle, &idle_snapshots, 0);
+        tokio::time::advance(lane_idle.wait + queue.limits.delay + Duration::from_millis(1)).await;
         assert!(matches!(
-            lane.queue.ready(queue.limits, &engine),
+            lane_idle.queue.ready(queue.limits, &engine),
             Next::Idle
         ));
-        let err = first_ticket.wait(&engine).await.unwrap_err();
+        assert_eq!(
+            *idle_snapshots.lock().unwrap(),
+            vec![(
+                0,
+                PermitSnapshot {
+                    slots: 1,
+                    pod_bytes: MAX_POD_BYTES,
+                    index_bytes: MAX_INDEX_BYTES,
+                    pending_unlocked: true,
+                }
+            )],
+            "idle expiry must release permits and unlock pending before waking wait_timeout"
+        );
+        let mut cx = std::task::Context::from_waker(&idle_waker);
+        let std::task::Poll::Ready(Ok(Err(err))) =
+            std::pin::Pin::new(&mut first_ticket.receipt).poll(&mut cx)
+        else {
+            panic!("expected wait_timeout error on expired ticket");
+        };
         assert_eq!(err.failure.status, 429);
         assert_eq!(queue.slots.available_permits(), 1);
         let mut second_write = write(2, 1);
         second_write.id = uuid::Uuid::new_v4().to_string();
         let second_ticket = queue
-            .enqueue(&lane, second_write, 64)
+            .enqueue(&lane_idle, second_write, 64)
             .expect("slot must already be released when wait_timeout is signaled");
-        drop((second_ticket, lane));
+        drop((second_ticket, lane_idle));
+
+        // Also cover the non-empty ready() expiration path where a newer entry remains queued.
+        queue.set_capacity(2, 2);
+        let lane_nonempty = lane(&WriteAdmission::default(), 1);
+        let mut expiring = write(3, 1);
+        expiring.id = uuid::Uuid::new_v4().to_string();
+        let mut expiring_ticket = queue.enqueue(&lane_nonempty, expiring, 64).unwrap();
+        tokio::time::advance(Duration::from_millis(5)).await;
+        let mut fresh = write(4, 1);
+        fresh.id = uuid::Uuid::new_v4().to_string();
+        let fresh_ticket = queue.enqueue(&lane_nonempty, fresh, 80).unwrap();
+        let nonempty_snapshots = Arc::new(Mutex::new(Vec::new()));
+        let nonempty_waker = register_recording_waker(
+            &mut expiring_ticket,
+            &queue,
+            &lane_nonempty,
+            &nonempty_snapshots,
+            0,
+        );
+        tokio::time::advance(lane_nonempty.wait + queue.limits.delay - Duration::from_millis(4))
+            .await;
+        let Next::Publish(group) = lane_nonempty.queue.ready(queue.limits, &engine) else {
+            panic!("expected remaining non-expired entry to publish");
+        };
+        assert_eq!(group.len(), 1);
+        assert_eq!(
+            *nonempty_snapshots.lock().unwrap(),
+            vec![(
+                0,
+                PermitSnapshot {
+                    slots: 1,
+                    pod_bytes: MAX_POD_BYTES - 80,
+                    index_bytes: MAX_INDEX_BYTES - 80,
+                    pending_unlocked: true,
+                }
+            )],
+            "non-empty expiry must release permits and unlock pending before waking wait_timeout"
+        );
+        let mut cx = std::task::Context::from_waker(&nonempty_waker);
+        let std::task::Poll::Ready(Ok(Err(err))) =
+            std::pin::Pin::new(&mut expiring_ticket.receipt).poll(&mut cx)
+        else {
+            panic!("expected wait_timeout error on expiring head");
+        };
+        assert_eq!(err.failure.status, 429);
+        drop((group, fresh_ticket, lane_nonempty));
     }
 }
