@@ -3030,14 +3030,22 @@ mod tests {
 
         // At threshold with valid epoch, refresh runs and records attempt + ok.
         engine.maybe_schedule_eventual_bg_refresh(&id, threshold, max_age, epoch);
-        for _ in 0..256 {
-            if engine.has_cached_eventual_snapshot_for_test(&id)
-                && engine.eventual_snapshot_bg_inflight.lock().is_empty()
-            {
-                break;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if engine.has_cached_eventual_snapshot_for_test(&id)
+                    && engine.eventual_snapshot_bg_inflight.lock().is_empty()
+                {
+                    let encoded =
+                        String::from_utf8(engine.metrics.encode_for_test().unwrap()).unwrap();
+                    if encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"ok\"} 1\n") {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            tokio::task::yield_now().await;
-        }
+        })
+        .await
+        .expect("background refresh should complete and record ok");
         assert!(engine.has_cached_eventual_snapshot_for_test(&id));
         let encoded = String::from_utf8(engine.metrics.encode_for_test().unwrap()).unwrap();
         assert!(encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"attempt\"} 1\n"));
@@ -3072,15 +3080,22 @@ mod tests {
             .expect("background refresh should enter snapshot()");
         engine.evict_retired_physical_index_cache(&id);
         metadata.snapshot_release.notify_one();
-        for _ in 0..256 {
-            if engine.eventual_snapshot_bg_inflight.lock().is_empty() {
-                let encoded = String::from_utf8(engine.metrics.encode_for_test().unwrap()).unwrap();
-                if encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"fenced\"} 1\n") {
-                    break;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if engine.eventual_snapshot_bg_inflight.lock().is_empty() {
+                    let encoded =
+                        String::from_utf8(engine.metrics.encode_for_test().unwrap()).unwrap();
+                    if encoded
+                        .contains("s3search_eventual_bg_refresh_total{outcome=\"fenced\"} 1\n")
+                    {
+                        break;
+                    }
                 }
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            tokio::task::yield_now().await;
-        }
+        })
+        .await
+        .expect("post-I/O evicted background refresh should finish and record fenced");
         assert!(
             !engine.has_cached_eventual_snapshot_for_test(&id),
             "post-eviction background refresh must not populate eventual_snapshot_cache"
@@ -3115,17 +3130,22 @@ mod tests {
             .write()
             .put(id.clone(), (std::time::Instant::now(), test_snapshot(5)));
         engine.maybe_schedule_eventual_bg_refresh(&id, threshold, max_age, post_evict_epoch);
-        for _ in 0..256 {
-            if engine.eventual_snapshot_bg_inflight.lock().is_empty() {
-                let encoded = String::from_utf8(engine.metrics.encode_for_test().unwrap()).unwrap();
-                if encoded
-                    .contains("s3search_eventual_bg_refresh_total{outcome=\"superseded\"} 1\n")
-                {
-                    break;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if engine.eventual_snapshot_bg_inflight.lock().is_empty() {
+                    let encoded =
+                        String::from_utf8(engine.metrics.encode_for_test().unwrap()).unwrap();
+                    if encoded
+                        .contains("s3search_eventual_bg_refresh_total{outcome=\"superseded\"} 1\n")
+                    {
+                        break;
+                    }
                 }
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            tokio::task::yield_now().await;
-        }
+        })
+        .await
+        .expect("older-cursor background refresh should finish and record superseded");
         assert_eq!(
             engine
                 .eventual_snapshot_cache

@@ -1558,6 +1558,7 @@ struct StragglerObjectStore {
     slow_triggers: AtomicUsize,
     in_flight: AtomicUsize,
     peak_in_flight: AtomicUsize,
+    primary_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 
 impl StragglerObjectStore {
@@ -1580,6 +1581,7 @@ impl StragglerObjectStore {
             slow_triggers: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
             peak_in_flight: AtomicUsize::new(0),
+            primary_gate: Mutex::new(None),
         }
     }
 
@@ -1757,6 +1759,16 @@ impl ObjectStore for StragglerObjectStore {
         };
         if delay_us > 0 {
             tokio::time::sleep(Duration::from_micros(delay_us)).await;
+        }
+        if is_first {
+            let gate = self.primary_gate.lock().expect("primary gate lock").take();
+            if let Some((entered, release)) = gate {
+                let wait = release.notified();
+                tokio::pin!(wait);
+                wait.as_mut().enable();
+                entered.notify_one();
+                wait.await;
+            }
         }
 
         let res = self.inner.get_opts(location, options).await?;
@@ -2285,7 +2297,11 @@ fn straggler_object_store_counts_range_bytes_and_separates_repeats_from_hedges()
             )
             .await
             .expect("put object");
-        store.configure_straggler("shard-0", Duration::ZERO, Duration::from_millis(40));
+        store.configure_straggler("shard-0", Duration::ZERO, Duration::ZERO);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *store.primary_gate.lock().expect("primary gate lock") =
+            Some((Arc::clone(&entered), Arc::clone(&release)));
         store.begin_query(true);
 
         let opts = GetOptions {
@@ -2293,7 +2309,7 @@ fn straggler_object_store_counts_range_bytes_and_separates_repeats_from_hedges()
             ..GetOptions::default()
         };
 
-        // Launch primary and wait briefly inside the slow GET, then launch an overlapping read.
+        // Hold primary GET at an explicit barrier until the overlapping GET enters.
         let s1 = Arc::clone(&store);
         let p1 = path.clone();
         let o1 = opts.clone();
@@ -2301,17 +2317,14 @@ fn straggler_object_store_counts_range_bytes_and_separates_repeats_from_hedges()
             let res = s1.get_opts(&p1, o1).await.expect("primary get");
             res.bytes().await.expect("primary bytes")
         });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while store.in_flight.load(Ordering::SeqCst) == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("primary get should enter in_flight");
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("primary get should reach barrier");
         let overlap = store
             .get_opts(&path, opts.clone())
             .await
             .expect("overlap get");
+        release.notify_one();
         let overlap_bytes = overlap.bytes().await.expect("overlap bytes");
         let primary_bytes = primary.await.expect("primary join");
         assert_eq!(primary_bytes.len(), 64);
