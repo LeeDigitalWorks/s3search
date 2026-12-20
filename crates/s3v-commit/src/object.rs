@@ -487,28 +487,6 @@ impl ObjectMetadata {
         .map_err(|_| CommitError::UnknownOutcome)?
     }
 
-    /// Advance the durable writer epoch while preserving the current writer owner so
-    /// stale tokens held by concurrent instances sharing the same owner are fenced.
-    pub async fn fence_same_owner_writer(
-        &self,
-        id: &IndexId,
-        expected: &WriterToken,
-    ) -> Result<WriterToken> {
-        crate::index(id)?;
-        crate::identifier(&expected.owner)?;
-        if expected.epoch == 0 {
-            return Err(CommitError::Invalid(
-                "invalid writer fence transition".into(),
-            ));
-        }
-        tokio::time::timeout(
-            Duration::from_secs(30),
-            self.slots.fence_same_owner_writer(id, expected),
-        )
-        .await
-        .map_err(|_| CommitError::UnknownOutcome)?
-    }
-
     pub async fn claim_writer(&self, id: &IndexId, owner: &str) -> Result<WriterToken> {
         self.slots.claim_writer(id, owner).await
     }

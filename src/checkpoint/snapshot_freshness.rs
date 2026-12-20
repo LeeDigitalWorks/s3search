@@ -1565,7 +1565,7 @@ pub async fn cas_publish_clean_shards(
     if head.epoch != expected_epoch || current_etag != expected_etag {
         return Err(Error::GenerationConflict);
     }
-    if updates.is_empty() {
+    if updates.is_empty() && !head.publish_fencing {
         return Ok(Some(head.epoch));
     }
 
@@ -3710,10 +3710,104 @@ mod tests {
                 .unwrap()
                 .expect("head exists");
         assert_eq!(epoch_after_all, 5);
-        let (head5, _) = load_freshness_head(&store, &binding.tenant, &binding.logical_index)
+        let (head5, ver5) = load_freshness_head(&store, &binding.tenant, &binding.logical_index)
             .await
             .unwrap()
             .expect("head5 exists");
         assert!(!head5.publish_fencing);
+
+        // Verify cas_publish_clean_shards with empty updates does NOT skip when publish_fencing is set.
+        let etag5 = ver5.expect("head5 etag");
+        let bitmap5 = load_freshness_bitmap(&store, &binding, head5.epoch, &head5.bitmap_ref)
+            .await
+            .unwrap();
+        let (fenced3, fenced_etag3) = cas_begin_freshness_publish_fence(
+            &store,
+            &binding,
+            incarnation,
+            head5.epoch,
+            &etag5,
+            &bitmap5,
+            600,
+        )
+        .await
+        .expect("begin publish fence 3");
+        assert_eq!(fenced3.epoch, 6);
+        assert!(fenced3.publish_fencing);
+        let epoch_after_empty = cas_publish_clean_shards(
+            &store,
+            &binding,
+            incarnation,
+            fenced3.epoch,
+            &fenced_etag3,
+            &[],
+            700,
+        )
+        .await
+        .unwrap()
+        .expect("head exists");
+        assert_eq!(epoch_after_empty, 7);
+        let (head7, ver7) = load_freshness_head(&store, &binding.tenant, &binding.logical_index)
+            .await
+            .unwrap()
+            .expect("head7 exists");
+        assert!(!head7.publish_fencing);
+
+        // Verify cas_publish_clean_shards with an unchanged clean cut does NOT skip when publish_fencing is set.
+        let etag7 = ver7.expect("head7 etag");
+        let clean_cut = [(0usize, 1u64, 2u64)];
+        let epoch_clean = cas_publish_clean_shards(
+            &store,
+            &binding,
+            incarnation,
+            head7.epoch,
+            &etag7,
+            &clean_cut,
+            800,
+        )
+        .await
+        .unwrap()
+        .expect("head exists");
+        assert_eq!(epoch_clean, 8);
+        let (head8, ver8) = load_freshness_head(&store, &binding.tenant, &binding.logical_index)
+            .await
+            .unwrap()
+            .expect("head8 exists");
+        assert!(!head8.publish_fencing);
+        let etag8 = ver8.expect("head8 etag");
+        let bitmap8 = load_freshness_bitmap(&store, &binding, head8.epoch, &head8.bitmap_ref)
+            .await
+            .unwrap();
+        let (fenced4, fenced_etag4) = cas_begin_freshness_publish_fence(
+            &store,
+            &binding,
+            incarnation,
+            head8.epoch,
+            &etag8,
+            &bitmap8,
+            900,
+        )
+        .await
+        .expect("begin publish fence 4");
+        assert_eq!(fenced4.epoch, 9);
+        assert!(fenced4.publish_fencing);
+        let epoch_after_unchanged = cas_publish_clean_shards(
+            &store,
+            &binding,
+            incarnation,
+            fenced4.epoch,
+            &fenced_etag4,
+            &clean_cut,
+            1_000,
+        )
+        .await
+        .unwrap()
+        .expect("head exists");
+        assert_eq!(epoch_after_unchanged, 10);
+        let (head10, _) = load_freshness_head(&store, &binding.tenant, &binding.logical_index)
+            .await
+            .unwrap()
+            .expect("head10 exists");
+        assert!(!head10.publish_fencing);
     }
 }

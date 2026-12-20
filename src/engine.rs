@@ -46,6 +46,9 @@ const MAX_EVENTUAL_SNAPSHOT_CACHE_ENTRIES: usize = 32_768;
 // half-TTL refreshes can progress without over-subscribing foreground metadata I/O.
 const EVENTUAL_SNAPSHOT_BG_CONCURRENCY: usize = 64;
 
+type FreshnessWriteFenceMap =
+    std::sync::Mutex<HashMap<(String, String, String), std::sync::Weak<tokio::sync::RwLock<()>>>>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReadConsistency {
     #[default]
@@ -275,6 +278,7 @@ pub struct Engine {
     straggler_hedge_policy: Option<Arc<crate::api::wave_policy::StragglerHedgePolicy>>,
     queue_delay_ewma: Arc<s3v_query::snapshot::QueueDelayEwma>,
     pub(crate) cell_placement: Option<Arc<crate::cell_placement::CellPlacementFence>>,
+    freshness_write_fences: FreshnessWriteFenceMap,
 }
 impl Engine {
     pub fn new(metadata: Arc<dyn Metadata>, blobs: Arc<dyn BlobStore>) -> Self {
@@ -412,6 +416,7 @@ impl Engine {
             straggler_hedge_policy: None,
             queue_delay_ewma: Arc::new(s3v_query::snapshot::QueueDelayEwma::new()),
             cell_placement: None,
+            freshness_write_fences: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -444,6 +449,28 @@ impl Engine {
             fence.verify_write_token(tenant, writer)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn freshness_write_fence(
+        &self,
+        tenant: &str,
+        bucket: &str,
+        name: &str,
+    ) -> Arc<tokio::sync::RwLock<()>> {
+        let mut guard = self
+            .freshness_write_fences
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let key = (tenant.to_owned(), bucket.to_owned(), name.to_owned());
+        if let Some(existing) = guard.get(&key).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        if guard.len() > 128 {
+            guard.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        guard.insert(key, Arc::downgrade(&lock));
+        lock
     }
 
     pub(crate) fn resolve_cell_write_fence(&self, tenant: &str) -> Result<Option<u64>> {

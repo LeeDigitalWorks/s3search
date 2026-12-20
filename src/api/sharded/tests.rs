@@ -11946,14 +11946,6 @@ impl crate::metadata::Metadata for FreshnessCountingMetadata {
             .await
     }
 
-    async fn fence_same_owner_writer(
-        &self,
-        id: &IndexId,
-        expected: &crate::model::WriterToken,
-    ) -> Result<crate::model::WriterToken> {
-        self.inner.fence_same_owner_writer(id, expected).await
-    }
-
     async fn claim_writer_for_fence_epochs(
         &self,
         id: &IndexId,
@@ -12894,28 +12886,109 @@ async fn disabled_freshness_authority_blocks_publish_and_marks_all_active_on_fir
     );
 }
 
-#[tokio::test]
-async fn disabled_writer_concurrent_publish_after_mark_re_marks_active_before_apply() {
-    use crate::api::ApiConfig;
-    use crate::api::native::{
-        NamespaceRef, NativeApi, NativeQueryMode, NativeQueryOptions, NativeQueryRequest,
-    };
-    use crate::checkpoint::snapshot_freshness::{load_freshness_bitmap, load_freshness_head};
-    use crate::engine::ReadConsistency;
-    use crate::model::Document;
-    use crate::query::Filter;
+struct ObjectFreshnessNode {
+    metadata: Arc<crate::metadata::object::ObjectMetadata>,
+    engine: Arc<Engine>,
+    api: Arc<Api>,
+}
 
-    let fx = setup_auto_gd_fixture("fresh-cross-post-mark", 32).await;
-    let ns_ref = NamespaceRef {
-        namespace: "bucket".into(),
-        index: "auto-gd".into(),
-    };
-    let make_api = |enabled: bool, writer_owner: &str| {
-        Arc::new(
+struct ObjectFreshnessCluster {
+    store: Arc<dyn object_store::ObjectStore>,
+    blobs: Arc<crate::storage::ObjectStoreBlob>,
+    bucket_prefix: String,
+    principal: Principal,
+    ns_ref: crate::api::native::NamespaceRef,
+    record: IndexRecord,
+}
+
+impl ObjectFreshnessCluster {
+    async fn new(tenant: &str, shard_count: usize) -> Self {
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let blobs =
+            Arc::new(crate::storage::ObjectStoreBlob::new(store.clone()).with_conditional_blobs());
+        let bucket_prefix = format!("obj-fresh-{tenant}");
+        let principal = Principal::local(tenant.into()).unwrap();
+        let ns_ref = crate::api::native::NamespaceRef {
+            namespace: "bucket".into(),
+            index: "docs".into(),
+        };
+        let bootstrap_meta = Arc::new(
+            crate::metadata::object::ObjectMetadata::new(store.clone(), &bucket_prefix, None)
+                .unwrap(),
+        );
+        let bootstrap_cat = Arc::new(
+            crate::catalog::ObjectCatalog::new(
+                store.clone(),
+                &bucket_prefix,
+                None,
+                bootstrap_meta.clone(),
+            )
+            .unwrap(),
+        );
+        let bootstrap_eng = Arc::new(Engine::new(bootstrap_meta, blobs.clone()));
+        let bootstrap_api = Arc::new(
             Api::new(
-                fx.writer_engine.clone(),
-                fx.catalog.clone(),
-                ApiConfig {
+                bootstrap_eng,
+                bootstrap_cat,
+                crate::api::ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "bootstrap-owner".into(),
+                },
+            )
+            .unwrap()
+            .with_group_directory_enabled(true)
+            .with_freshness_authority_enabled(true),
+        );
+        let record = crate::api::native::NativeApi::new(bootstrap_api)
+            .create_namespace_with_shards(
+                &principal,
+                &ns_ref,
+                &crate::model::IndexSchema {
+                    version: crate::model::FORMAT_VERSION,
+                    dimension: 4,
+                    metric: crate::model::Metric::Cosine,
+                },
+                Vec::new(),
+                Some(shard_count),
+            )
+            .await
+            .unwrap();
+        Self {
+            store,
+            blobs,
+            bucket_prefix,
+            principal,
+            ns_ref,
+            record,
+        }
+    }
+
+    fn open_node(&self, enabled: bool, writer_owner: &str) -> ObjectFreshnessNode {
+        let metadata = Arc::new(
+            crate::metadata::object::ObjectMetadata::new(
+                self.store.clone(),
+                &self.bucket_prefix,
+                None,
+            )
+            .unwrap(),
+        );
+        let catalog = Arc::new(
+            crate::catalog::ObjectCatalog::new(
+                self.store.clone(),
+                &self.bucket_prefix,
+                None,
+                metadata.clone(),
+            )
+            .unwrap(),
+        );
+        let engine = Arc::new(Engine::new(metadata.clone(), self.blobs.clone()));
+        let api = Arc::new(
+            Api::new(
+                engine.clone(),
+                catalog,
+                crate::api::ApiConfig {
                     region: "us-east-1".into(),
                     account_id: "000000000000".into(),
                     writer_owner: writer_owner.into(),
@@ -12924,20 +12997,85 @@ async fn disabled_writer_concurrent_publish_after_mark_re_marks_active_before_ap
             .unwrap()
             .with_group_directory_enabled(true)
             .with_freshness_authority_enabled(enabled),
-        )
-    };
-    let enabled_api = make_api(true, "w-auto-gd");
-    let disabled_api = make_api(false, "w-auto-gd");
-    let pub0 = NativeApi::new(enabled_api.clone())
-        .publish_freshness_authority(&fx.principal, &ns_ref)
+        );
+        ObjectFreshnessNode {
+            metadata,
+            engine,
+            api,
+        }
+    }
+}
+
+impl ObjectFreshnessNode {
+    async fn seed_and_checkpoint_all_shards(
+        &self,
+        cluster: &ObjectFreshnessCluster,
+        writer_owner: &str,
+    ) {
+        use crate::metadata::Metadata;
+        use crate::model::Document;
+        let shards = cluster.record.effective_shards();
+        for (idx, shard_id) in shards.iter().enumerate() {
+            let key = (0..2000)
+                .map(|i| format!("seed-s{idx}-{i}"))
+                .find(|k| s3v_format::shard_for_key(k, shards.len()) == idx)
+                .expect("seed key for shard");
+            let tok = self
+                .metadata
+                .ensure_api_writer(shard_id, writer_owner)
+                .await
+                .unwrap();
+            let snap = self.metadata.snapshot(shard_id).await.unwrap();
+            let expected_gen = snap.manifest.as_ref().map_or(0, |m| m.generation);
+            self.engine
+                .apply(
+                    &cluster.principal,
+                    shard_id,
+                    &tok,
+                    &format!("seed-{idx}"),
+                    vec![Mutation::Upsert {
+                        document: Document {
+                            key,
+                            vector: vec![1.0, 0.0, 0.0, 0.0],
+                            metadata: BTreeMap::new(),
+                            text: None,
+                        },
+                    }],
+                )
+                .await
+                .unwrap();
+            self.engine
+                .checkpoint(&cluster.principal, shard_id, &tok, expected_gen)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn disabled_writer_concurrent_publish_after_mark_re_marks_active_before_apply() {
+    use crate::api::native::{NativeApi, NativeQueryMode, NativeQueryOptions, NativeQueryRequest};
+    use crate::checkpoint::snapshot_freshness::{load_freshness_bitmap, load_freshness_head};
+    use crate::engine::ReadConsistency;
+    use crate::model::Document;
+    use crate::query::Filter;
+
+    let cluster = ObjectFreshnessCluster::new("fresh-cross-post-mark", 4).await;
+    let pub_node = cluster.open_node(true, "w-fresh");
+    pub_node
+        .seed_and_checkpoint_all_shards(&cluster, "w-fresh")
+        .await;
+    let disabled_node = cluster.open_node(false, "w-fresh");
+    let pub0 = NativeApi::new(pub_node.api.clone())
+        .publish_freshness_authority(&cluster.principal, &cluster.ns_ref)
         .await
         .unwrap();
     assert_eq!(pub0.active_shards, 0);
 
     let key = (0..2000)
         .map(|i| format!("cross-post-mark-{i}"))
-        .find(|k| s3v_format::shard_for_key(k, 32) == 7)
-        .expect("key hashing to shard 7");
+        .find(|k| s3v_format::shard_for_key(k, 4) == 2)
+        .expect("key hashing to shard 2");
     let mut meta = BTreeMap::new();
     meta.insert("tag".into(), serde_json::json!("cross_post_mark"));
     let doc = Document {
@@ -12949,9 +13087,9 @@ async fn disabled_writer_concurrent_publish_after_mark_re_marks_active_before_ap
 
     let pause = super::mutations::FreshnessPostMarkPause::new();
     let pause_writer = pause.clone();
-    let writer_api = disabled_api.clone();
-    let principal_w = fx.principal.clone();
-    let record_w = fx.record.clone();
+    let writer_api = disabled_node.api.clone();
+    let principal_w = cluster.principal.clone();
+    let record_w = cluster.record.clone();
     let writer_task = tokio::spawn(super::mutations::FRESHNESS_POST_MARK_HOOK.scope(
         pause_writer,
         async move {
@@ -12972,9 +13110,9 @@ async fn disabled_writer_concurrent_publish_after_mark_re_marks_active_before_ap
         .await
         .expect("disabled writer paused after active mark");
 
-    // Separate enabled API publishes a clean head while the disabled writer is paused.
-    let pub1 = NativeApi::new(enabled_api.clone())
-        .publish_freshness_authority(&fx.principal, &ns_ref)
+    // Separate ObjectMetadata/Engine/Api process publishes a clean head while writer is paused.
+    let pub1 = NativeApi::new(pub_node.api.clone())
+        .publish_freshness_authority(&cluster.principal, &cluster.ns_ref)
         .await
         .unwrap();
     assert_eq!(pub1.active_shards, 0);
@@ -12985,8 +13123,8 @@ async fn disabled_writer_concurrent_publish_after_mark_re_marks_active_before_ap
         .unwrap()
         .expect("disabled writer must re-mark active after writer resolve and commit");
 
-    let binding = Api::freshness_binding_for_record(&fx.record);
-    let blobs = fx.engine.blob_store();
+    let binding = Api::freshness_binding_for_record(&cluster.record);
+    let blobs = cluster.blobs.as_ref();
     let (head, _) = load_freshness_head(blobs, &binding.tenant, &binding.logical_index)
         .await
         .unwrap()
@@ -13003,31 +13141,16 @@ async fn disabled_writer_concurrent_publish_after_mark_re_marks_active_before_ap
         .unwrap();
     assert_eq!(
         bitmap.active_writer_mask().count_ones(),
-        32,
+        4,
         "all shards must be active after resumed disabled write"
     );
 
-    fx.engine
-        .backdate_eventual_snapshot_timestamps(Duration::from_secs(10));
-    let reader_api = Arc::new(
-        Api::new(
-            fx.engine.clone(),
-            fx.catalog.clone(),
-            ApiConfig {
-                region: "us-east-1".into(),
-                account_id: "000000000000".into(),
-                writer_owner: "r-cross-post-mark".into(),
-            },
-        )
-        .unwrap()
-        .with_group_directory_enabled(true)
-        .with_freshness_authority_enabled(true),
-    );
-    let resp = NativeApi::new(reader_api)
+    let reader_node = cluster.open_node(true, "r-cross-post-mark");
+    let resp = NativeApi::new(reader_node.api)
         .query_with_options(
-            &fx.principal,
+            &cluster.principal,
             NativeQueryRequest {
-                namespace: ns_ref,
+                namespace: cluster.ns_ref,
                 mode: NativeQueryMode::Vector,
                 vector: Some(vec![0.5, 0.5, 0.0, 0.0]),
                 text_query: None,
@@ -13052,50 +13175,32 @@ async fn disabled_writer_concurrent_publish_after_mark_re_marks_active_before_ap
         .unwrap();
     assert!(
         resp.hits.iter().any(|h| h.key == key),
-        "expired reader must observe doc written after concurrent clean publish"
+        "cold reader must observe doc written after concurrent clean publish"
     );
 }
 
 #[tokio::test]
 async fn disabled_writer_paused_before_apply_is_fenced_by_concurrent_publish() {
-    use crate::api::ApiConfig;
-    use crate::api::native::{NamespaceRef, NativeApi};
+    use crate::api::native::NativeApi;
     use crate::checkpoint::snapshot_freshness::{load_freshness_bitmap, load_freshness_head};
     use crate::model::Document;
 
-    let fx = setup_auto_gd_fixture("fresh-cross-pre-apply", 32).await;
-    let ns_ref = NamespaceRef {
-        namespace: "bucket".into(),
-        index: "auto-gd".into(),
-    };
-    let make_api = |enabled: bool| {
-        Arc::new(
-            Api::new(
-                fx.writer_engine.clone(),
-                fx.catalog.clone(),
-                ApiConfig {
-                    region: "us-east-1".into(),
-                    account_id: "000000000000".into(),
-                    writer_owner: "w-auto-gd".into(),
-                },
-            )
-            .unwrap()
-            .with_group_directory_enabled(true)
-            .with_freshness_authority_enabled(enabled),
-        )
-    };
-    let enabled_api = make_api(true);
-    let disabled_api = make_api(false);
-    let pub0 = NativeApi::new(enabled_api.clone())
-        .publish_freshness_authority(&fx.principal, &ns_ref)
+    let cluster = ObjectFreshnessCluster::new("fresh-cross-pre-apply", 4).await;
+    let pub_node = cluster.open_node(true, "w-fresh");
+    pub_node
+        .seed_and_checkpoint_all_shards(&cluster, "w-fresh")
+        .await;
+    let disabled_node = cluster.open_node(false, "w-fresh");
+    let pub0 = NativeApi::new(pub_node.api.clone())
+        .publish_freshness_authority(&cluster.principal, &cluster.ns_ref)
         .await
         .unwrap();
     assert_eq!(pub0.active_shards, 0);
 
     let key = (0..2000)
         .map(|i| format!("cross-pre-apply-{i}"))
-        .find(|k| s3v_format::shard_for_key(k, 32) == 7)
-        .expect("key hashing to shard 7");
+        .find(|k| s3v_format::shard_for_key(k, 4) == 2)
+        .expect("key hashing to shard 2");
     let doc = Document {
         key,
         vector: vec![0.5, 0.5, 0.0, 0.0],
@@ -13105,9 +13210,9 @@ async fn disabled_writer_paused_before_apply_is_fenced_by_concurrent_publish() {
 
     let pause = super::mutations::FreshnessPostMarkPause::new();
     let pause_writer = pause.clone();
-    let writer_api = disabled_api.clone();
-    let principal_w = fx.principal.clone();
-    let record_w = fx.record.clone();
+    let writer_api = disabled_node.api.clone();
+    let principal_w = cluster.principal.clone();
+    let record_w = cluster.record.clone();
     let writer_task = tokio::spawn(super::mutations::FRESHNESS_PRE_APPLY_HOOK.scope(
         pause_writer,
         async move {
@@ -13128,9 +13233,22 @@ async fn disabled_writer_paused_before_apply_is_fenced_by_concurrent_publish() {
         .await
         .expect("disabled writer paused before apply");
 
-    // Concurrent publish fences the disabled writer's token and publishes a clean head.
-    let pub1 = NativeApi::new(enabled_api.clone())
-        .publish_freshness_authority(&fx.principal, &ns_ref)
+    // Superseded publisher whose local writer attempt was displaced by disabled_node
+    // must fail closed with Error::Fenced rather than publishing over the newer writer.
+    let stale_pub_err = NativeApi::new(pub_node.api.clone())
+        .publish_freshness_authority(&cluster.principal, &cluster.ns_ref)
+        .await
+        .expect_err("superseded publisher must fail closed with Error::Fenced");
+    assert!(
+        matches!(stale_pub_err, Error::Fenced),
+        "expected Error::Fenced from superseded publisher, got {stale_pub_err:?}"
+    );
+
+    // Fresh publisher process taking over writer_owner claims epoch + 1, fencing
+    // the paused disabled writer's token before publishing a clean head.
+    let pub_node2 = cluster.open_node(true, "w-fresh");
+    let pub1 = NativeApi::new(pub_node2.api.clone())
+        .publish_freshness_authority(&cluster.principal, &cluster.ns_ref)
         .await
         .unwrap();
     assert_eq!(pub1.active_shards, 0);
@@ -13146,8 +13264,8 @@ async fn disabled_writer_paused_before_apply_is_fenced_by_concurrent_publish() {
         write_err.error
     );
 
-    let binding = Api::freshness_binding_for_record(&fx.record);
-    let blobs = fx.engine.blob_store();
+    let binding = Api::freshness_binding_for_record(&cluster.record);
+    let blobs = cluster.blobs.as_ref();
     let (head, _) = load_freshness_head(blobs, &binding.tenant, &binding.logical_index)
         .await
         .unwrap()
@@ -13166,10 +13284,7 @@ async fn disabled_writer_paused_before_apply_is_fenced_by_concurrent_publish() {
 
 #[tokio::test]
 async fn publish_paused_before_cas_conflicts_with_concurrent_cross_instance_writes() {
-    use crate::api::ApiConfig;
-    use crate::api::native::{
-        NamespaceRef, NativeApi, NativeQueryMode, NativeQueryOptions, NativeQueryRequest,
-    };
+    use crate::api::native::{NativeApi, NativeQueryMode, NativeQueryOptions, NativeQueryRequest};
     use crate::checkpoint::snapshot_freshness::{
         cas_mark_all_shards_active, load_freshness_bitmap, load_freshness_head,
     };
@@ -13181,48 +13296,31 @@ async fn publish_paused_before_cas_conflicts_with_concurrent_cross_instance_writ
         ("disabled_writer_all_active", false),
         ("enabled_writer_all_active", true),
     ] {
-        let fx = setup_auto_gd_fixture(&format!("fresh-pub-cas-{scenario}"), 32).await;
-        let ns_ref = NamespaceRef {
-            namespace: "bucket".into(),
-            index: "auto-gd".into(),
-        };
-        let make_api = |enabled: bool| {
-            Arc::new(
-                Api::new(
-                    fx.writer_engine.clone(),
-                    fx.catalog.clone(),
-                    ApiConfig {
-                        region: "us-east-1".into(),
-                        account_id: "000000000000".into(),
-                        writer_owner: "w-auto-gd".into(),
-                    },
-                )
-                .unwrap()
-                .with_group_directory_enabled(true)
-                .with_freshness_authority_enabled(enabled),
-            )
-        };
-        let pub_api = make_api(true);
-        let writer_api = make_api(writer_enabled);
-        let pub0 = NativeApi::new(pub_api.clone())
-            .publish_freshness_authority(&fx.principal, &ns_ref)
+        let cluster = ObjectFreshnessCluster::new(&format!("fresh-pub-cas-{scenario}"), 4).await;
+        let pub_node = cluster.open_node(true, "w-fresh");
+        pub_node
+            .seed_and_checkpoint_all_shards(&cluster, "w-fresh")
+            .await;
+        let writer_node = cluster.open_node(writer_enabled, "w-fresh");
+        let pub0 = NativeApi::new(pub_node.api.clone())
+            .publish_freshness_authority(&cluster.principal, &cluster.ns_ref)
             .await
             .unwrap();
         assert_eq!(pub0.active_shards, 0, "{scenario}: initial head clean");
 
         // Mark all shards active so the concurrent writer would take the 0-PUT fast path
         // without publish_fencing = true.
-        let binding = Api::freshness_binding_for_record(&fx.record);
-        let blobs = fx.engine.blob_store();
+        let binding = Api::freshness_binding_for_record(&cluster.record);
+        let blobs = cluster.blobs.as_ref();
         cas_mark_all_shards_active(blobs, &binding.tenant, &binding.logical_index, 1_500)
             .await
             .unwrap();
 
         let pause = super::mutations::FreshnessPostMarkPause::new();
         let pause_pub = pause.clone();
-        let pub_api_task = pub_api.clone();
-        let principal_p = fx.principal.clone();
-        let ns_p = ns_ref.clone();
+        let pub_api_task = pub_node.api.clone();
+        let principal_p = cluster.principal.clone();
+        let ns_p = cluster.ns_ref.clone();
         let pub_task = tokio::spawn(super::mutations::FRESHNESS_PUBLISH_PRE_CAS_HOOK.scope(
             pause_pub,
             async move {
@@ -13242,14 +13340,14 @@ async fn publish_paused_before_cas_conflicts_with_concurrent_cross_instance_writ
             .expect("fenced head exists");
         assert!(
             fenced_head.publish_fencing,
-            "{scenario}: publish must set publish_fencing before writer bump and sample"
+            "{scenario}: publish must set publish_fencing before writer resolve and sample"
         );
 
         let tag = format!("pub_cas_{scenario}");
         let key = (0..2000)
             .map(|i| format!("pub-cas-{scenario}-{i}"))
-            .find(|k| s3v_format::shard_for_key(k, 32) == 7)
-            .expect("key hashing to shard 7");
+            .find(|k| s3v_format::shard_for_key(k, 4) == 2)
+            .expect("key hashing to shard 2");
         let mut meta = BTreeMap::new();
         meta.insert("tag".into(), serde_json::json!(tag));
         let doc = Document {
@@ -13259,16 +13357,16 @@ async fn publish_paused_before_cas_conflicts_with_concurrent_cross_instance_writ
             text: None,
         };
         super::write_mutations_sharded(
-            &writer_api,
-            &fx.principal,
-            &fx.record,
+            &writer_node.api,
+            &cluster.principal,
+            &cluster.record,
             &format!("pub-cas-mut-{scenario}"),
             vec![Mutation::Upsert { document: doc }],
             false,
             true,
         )
         .await
-        .expect("concurrent cross-instance write must advance fenced head and commit");
+        .expect("concurrent cross-process write must advance fenced head and commit");
 
         pause.release();
         let pub_err = pub_task
@@ -13293,31 +13391,16 @@ async fn publish_paused_before_cas_conflicts_with_concurrent_cross_instance_writ
                 .await
                 .unwrap();
         assert!(
-            final_bitmap.active_writer_mask().contains(7),
-            "{scenario}: shard 7 must remain active after conflicted publish"
+            final_bitmap.active_writer_mask().contains(2),
+            "{scenario}: shard 2 must remain active after conflicted publish"
         );
 
-        fx.engine
-            .backdate_eventual_snapshot_timestamps(Duration::from_secs(10));
-        let reader_api = Arc::new(
-            Api::new(
-                fx.engine.clone(),
-                fx.catalog.clone(),
-                ApiConfig {
-                    region: "us-east-1".into(),
-                    account_id: "000000000000".into(),
-                    writer_owner: "r-pub-cas".into(),
-                },
-            )
-            .unwrap()
-            .with_group_directory_enabled(true)
-            .with_freshness_authority_enabled(true),
-        );
-        let resp = NativeApi::new(reader_api)
+        let reader_node = cluster.open_node(true, "r-pub-cas");
+        let resp = NativeApi::new(reader_node.api)
             .query_with_options(
-                &fx.principal,
+                &cluster.principal,
                 NativeQueryRequest {
-                    namespace: ns_ref,
+                    namespace: cluster.ns_ref,
                     mode: NativeQueryMode::Vector,
                     vector: Some(vec![0.5, 0.5, 0.0, 0.0]),
                     text_query: None,
@@ -13342,9 +13425,291 @@ async fn publish_paused_before_cas_conflicts_with_concurrent_cross_instance_writ
             .unwrap();
         assert!(
             resp.hits.iter().any(|h| h.key == key),
-            "{scenario}: expired reader must observe doc written during fenced publish"
+            "{scenario}: cold reader must observe doc written during fenced publish"
         );
     }
+}
+
+#[tokio::test]
+async fn repeated_freshness_publish_does_not_consume_writer_claims() {
+    use crate::api::native::NativeApi;
+    use crate::checkpoint::snapshot_freshness::cas_mark_shards_active;
+    use crate::metadata::Metadata;
+    use crate::model::Document;
+
+    let cluster = ObjectFreshnessCluster::new("fresh-no-claim-burn", 4).await;
+    let node = cluster.open_node(true, "w-steady");
+    node.seed_and_checkpoint_all_shards(&cluster, "w-steady")
+        .await;
+    let shard_ids = cluster.record.effective_shards();
+    let shard2_id = shard_ids[2].clone();
+    let binding = Api::freshness_binding_for_record(&cluster.record);
+    let incarnation = Api::freshness_incarnation_for_record(&cluster.record);
+    let blobs = cluster.blobs.as_ref();
+
+    let key = (0..2000)
+        .map(|i| format!("claim-check-{i}"))
+        .find(|k| s3v_format::shard_for_key(k, 4) == 2)
+        .expect("key hashing to shard 2");
+    super::write_mutations_sharded(
+        &node.api,
+        &cluster.principal,
+        &cluster.record,
+        "claim-init-mut",
+        vec![Mutation::Upsert {
+            document: Document {
+                key,
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        }],
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    let initial_tok = node
+        .metadata
+        .ensure_api_writer(&shard2_id, "w-steady")
+        .await
+        .unwrap();
+    let snap2 = node.metadata.snapshot(&shard2_id).await.unwrap();
+    let gen2 = snap2.manifest.as_ref().map_or(0, |m| m.generation);
+    node.engine
+        .checkpoint(&cluster.principal, &shard2_id, &initial_tok, gen2)
+        .await
+        .unwrap();
+
+    for cycle in 0..20u64 {
+        let _ = cas_mark_shards_active(blobs, &binding, &incarnation, &[2], 2_000 + cycle * 10)
+            .await
+            .unwrap();
+        let pub_res = NativeApi::new(node.api.clone())
+            .publish_freshness_authority(&cluster.principal, &cluster.ns_ref)
+            .await
+            .unwrap();
+        assert_eq!(
+            pub_res.active_shards, 0,
+            "cycle {cycle}: shard 2 must publish clean"
+        );
+        let (current_tok, _) = node
+            .metadata
+            .publication_writer_schema(&shard2_id, "w-steady", None)
+            .await
+            .unwrap()
+            .expect("writer remains reusable without claiming");
+        assert_eq!(
+            current_tok.epoch, initial_tok.epoch,
+            "cycle {cycle}: freshness publish must not consume writer claim epochs"
+        );
+    }
+
+    let key2 = (0..2000)
+        .map(|i| format!("claim-after-{i}"))
+        .find(|k| s3v_format::shard_for_key(k, 4) == 2)
+        .expect("second key hashing to shard 2");
+    super::write_mutations_sharded(
+        &node.api,
+        &cluster.principal,
+        &cluster.record,
+        "claim-after-mut",
+        vec![Mutation::Upsert {
+            document: Document {
+                key: key2,
+                vector: vec![0.0, 1.0, 0.0, 0.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        }],
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn assigned_predecessor_writer_survives_freshness_publish_under_unchanged_route() {
+    use crate::api::native::NativeApi;
+    use crate::api::writer_routes::{
+        PlacementAssignment, PlacementSnapshot, PlacementSource, PlacementUpdate, RouteAuthority,
+        WriterRoutes,
+    };
+    use crate::checkpoint::snapshot_freshness::cas_mark_shards_active;
+    use crate::metadata::Metadata;
+    use crate::model::Document;
+
+    struct StaticPlacementSource {
+        snapshot: PlacementSnapshot,
+    }
+
+    #[async_trait::async_trait]
+    impl PlacementSource for StaticPlacementSource {
+        async fn snapshot(&self) -> crate::Result<PlacementUpdate> {
+            Ok(PlacementUpdate::Snapshot(self.snapshot.clone()))
+        }
+
+        async fn next_update(&self) -> crate::Result<Option<PlacementUpdate>> {
+            std::future::pending::<()>().await;
+            Ok(None)
+        }
+    }
+
+    let cluster = ObjectFreshnessCluster::new("fresh-predecessor-route", 4).await;
+    let shard_ids = cluster.record.effective_shards();
+    let shard2_id = shard_ids[2].clone();
+    let seed_node = cluster.open_node(true, "prior-owner");
+    seed_node
+        .seed_and_checkpoint_all_shards(&cluster, "prior-owner")
+        .await;
+    let mut assignments = Vec::with_capacity(shard_ids.len());
+    let mut shard2_prior_epoch = 0u64;
+    for (idx, shard_id) in shard_ids.iter().enumerate() {
+        let prior = seed_node
+            .metadata
+            .ensure_api_writer(shard_id, "prior-owner")
+            .await
+            .unwrap();
+        if idx == 2 {
+            shard2_prior_epoch = prior.epoch;
+        }
+        assignments.push(PlacementAssignment {
+            id: shard_id.clone(),
+            owner: "w-assigned".into(),
+            endpoint: "http://127.0.0.1:8411".into(),
+            paused: false,
+            authority: RouteAuthority::Predecessor(prior),
+        });
+    }
+    let source = StaticPlacementSource {
+        snapshot: PlacementSnapshot {
+            revision: 1,
+            assignments,
+            finish_groups: None,
+        },
+    };
+    let routes = Arc::new(WriterRoutes::empty_with_mtls(4, None).unwrap());
+    routes.sync_from(&source).await.unwrap();
+
+    let node_meta = Arc::new(
+        crate::metadata::object::ObjectMetadata::new(
+            cluster.store.clone(),
+            &cluster.bucket_prefix,
+            None,
+        )
+        .unwrap(),
+    );
+    let node_cat = Arc::new(
+        crate::catalog::ObjectCatalog::new(
+            cluster.store.clone(),
+            &cluster.bucket_prefix,
+            None,
+            node_meta.clone(),
+        )
+        .unwrap(),
+    );
+    let node_eng = Arc::new(Engine::new(node_meta.clone(), cluster.blobs.clone()));
+    let node_api = Arc::new(
+        Api::new(
+            node_eng.clone(),
+            node_cat,
+            crate::api::ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "w-assigned".into(),
+            },
+        )
+        .unwrap()
+        .with_group_directory_enabled(true)
+        .with_freshness_authority_enabled(true)
+        .with_writer_routes(routes),
+    );
+
+    let key1 = (0..2000)
+        .map(|i| format!("pred-route-1-{i}"))
+        .find(|k| s3v_format::shard_for_key(k, 4) == 2)
+        .expect("key1 hashing to shard 2");
+    super::write_mutations_sharded(
+        &node_api,
+        &cluster.principal,
+        &cluster.record,
+        "pred-route-mut-1",
+        vec![Mutation::Upsert {
+            document: Document {
+                key: key1,
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        }],
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let (tok_after_write1, _) = node_meta
+        .publication_writer_schema(&shard2_id, "w-assigned", None)
+        .await
+        .unwrap()
+        .expect("assigned writer active after write 1");
+    assert_eq!(tok_after_write1.epoch, shard2_prior_epoch + 1);
+
+    let snap2 = node_meta.snapshot(&shard2_id).await.unwrap();
+    let gen2 = snap2.manifest.as_ref().map_or(0, |m| m.generation);
+    node_eng
+        .checkpoint(&cluster.principal, &shard2_id, &tok_after_write1, gen2)
+        .await
+        .unwrap();
+
+    let binding = Api::freshness_binding_for_record(&cluster.record);
+    let incarnation = Api::freshness_incarnation_for_record(&cluster.record);
+    let pub0 = NativeApi::new(node_api.clone())
+        .publish_freshness_authority(&cluster.principal, &cluster.ns_ref)
+        .await
+        .unwrap();
+    assert_eq!(pub0.active_shards, 0);
+
+    cas_mark_shards_active(cluster.blobs.as_ref(), &binding, &incarnation, &[2], 3_000)
+        .await
+        .unwrap();
+    let pub1 = NativeApi::new(node_api.clone())
+        .publish_freshness_authority(&cluster.principal, &cluster.ns_ref)
+        .await
+        .unwrap();
+    assert_eq!(pub1.active_shards, 0);
+
+    // Second assigned write under the exact same unchanged route must succeed.
+    let key2 = (0..2000)
+        .map(|i| format!("pred-route-2-{i}"))
+        .find(|k| s3v_format::shard_for_key(k, 4) == 2)
+        .expect("key2 hashing to shard 2");
+    super::write_mutations_sharded(
+        &node_api,
+        &cluster.principal,
+        &cluster.record,
+        "pred-route-mut-2",
+        vec![Mutation::Upsert {
+            document: Document {
+                key: key2,
+                vector: vec![0.0, 1.0, 0.0, 0.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        }],
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let (tok_after_write2, _) = node_meta
+        .publication_writer_schema(&shard2_id, "w-assigned", None)
+        .await
+        .unwrap()
+        .expect("assigned writer remains active after publish and write 2");
+    assert_eq!(tok_after_write2.epoch, shard2_prior_epoch + 1);
 }
 
 #[tokio::test]

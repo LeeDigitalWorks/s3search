@@ -575,6 +575,11 @@ impl NativeApi {
                 .freshness_write_fence(&record.id.tenant, &record.bucket, &record.name);
         let _pub_write_guard = freshness_fence.write_owned().await;
 
+        if !record.is_sharded() {
+            return Err(Error::Invalid(
+                "freshness authority requires a sharded index".into(),
+            ));
+        }
         let shards = record.effective_shards();
         if shards.is_empty() {
             return Err(Error::Invalid("index has no shards".into()));
@@ -732,7 +737,7 @@ impl NativeApi {
                         .writer_predecessor(&shard_id)
                         .map_err(|_| Error::Dependency("writer routing unavailable".into()))?;
                     let _ = engine
-                        .fence_publication_writer_with_fence_admitted(
+                        .resolve_publication_writer_with_fence_admitted(
                             &principal,
                             &shard_id,
                             &writer_owner,

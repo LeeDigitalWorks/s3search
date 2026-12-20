@@ -1815,11 +1815,6 @@ pub struct Api {
     index_freshness_cache: Arc<crate::checkpoint::snapshot_freshness::IndexFreshnessCache>,
     // Leaf lock: never acquire other cache/engine locks while holding `freshness_absent_until`.
     freshness_absent_until: Arc<parking_lot::Mutex<FreshnessAbsentCache>>,
-    // Per-index async RwLock synchronizing writers (read lock) with `publish_freshness_authority`
-    // (write lock). Weak refs pruned lazily like `rebalance_fences`.
-    // Lock ordering: acquire `rebalance_fences` before `freshness_write_fences` when holding both.
-    freshness_write_fences:
-        std::sync::Mutex<HashMap<IndexCacheKey, std::sync::Weak<tokio::sync::RwLock<()>>>>,
     freshness_authority_enabled: bool,
     warm_hint_tracker: WarmHintLifecycle,
     warm_hint_sem: Arc<Semaphore>,
@@ -2805,7 +2800,6 @@ impl Api {
                 NonZeroUsize::new(GROUP_DIRECTORY_REFRESH_CACHE_CAP)
                     .expect("non-zero freshness absent cache cap"),
             ))),
-            freshness_write_fences: std::sync::Mutex::new(HashMap::new()),
             freshness_authority_enabled: false,
             warm_hint_tracker: WarmHintLifecycle::default(),
             warm_hint_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_WARM_HINTS)),
@@ -3122,22 +3116,7 @@ impl Api {
         bucket: &str,
         name: &str,
     ) -> Arc<tokio::sync::RwLock<()>> {
-        let mut guard = self
-            .freshness_write_fences
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let lookup = (tenant, bucket, name);
-        let key_ref: &dyn IndexKeyRef = &lookup;
-        if let Some(existing) = guard.get(key_ref).and_then(std::sync::Weak::upgrade) {
-            return existing;
-        }
-        if guard.len() > 128 {
-            guard.retain(|_, weak| weak.strong_count() > 0);
-        }
-        let key = IndexCacheKey(tenant.to_owned(), bucket.to_owned(), name.to_owned());
-        let lock = Arc::new(tokio::sync::RwLock::new(()));
-        guard.insert(key, Arc::downgrade(&lock));
-        lock
+        self.engine.freshness_write_fence(tenant, bucket, name)
     }
 
     pub(in crate::api) async fn refresh_index_freshness_proof(

@@ -5934,5 +5934,33 @@ async fn native_http_publish_freshness_endpoint_contract() {
     assert_eq!(status, 403);
     assert_eq!(err.as_deref(), Some("AccessDeniedException"));
 
+    // Unsharded (single-shard) namespace: POST freshness:publish -> 400 ValidationException.
+    let single_body = serde_json::to_vec(&json!({
+        "vector": { "dimension": 2, "metric": "cosine" },
+        "shard_count": 1
+    }))
+    .unwrap();
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        admin_tok,
+        "PUT",
+        "/v1/namespaces/freshness-unsharded",
+        Some(&single_body),
+    )
+    .await;
+    assert_eq!(status, 201, "create unsharded namespace: {err:?}");
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        admin_tok,
+        "POST",
+        "/v1/namespaces/freshness-unsharded/freshness:publish",
+        None,
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(err.as_deref(), Some("ValidationException"));
+
     server.shutdown().await.unwrap();
 }

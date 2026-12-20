@@ -382,13 +382,6 @@ pub trait Metadata: Send + Sync {
     ) -> Result<WriterToken> {
         unsupported()
     }
-    async fn fence_same_owner_writer(
-        &self,
-        _id: &IndexId,
-        _expected: &WriterToken,
-    ) -> Result<WriterToken> {
-        unsupported()
-    }
 
     async fn ensure_api_writer(&self, _id: &IndexId, _owner: &str) -> Result<WriterToken> {
         unsupported()
