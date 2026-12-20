@@ -5467,6 +5467,145 @@ fn openapi_disallows_batch_explain_and_documents_disk_cache_hits() {
         io_block.contains("- disk_cache_hits") && io_block.contains("disk_cache_hits:"),
         "ExplainIoCounters must require and define disk_cache_hits"
     );
+
+    let timings_start = spec
+        .find("    ExplainTimingsUs:")
+        .expect("ExplainTimingsUs schema present");
+    let timings_end = spec[timings_start..]
+        .find("    ExplainObserved:")
+        .expect("ExplainObserved follows ExplainTimingsUs");
+    let timings_block = &spec[timings_start..timings_start + timings_end];
+    assert!(
+        timings_block.contains("additionalProperties: false"),
+        "ExplainTimingsUs must disallow additional properties"
+    );
+
+    let mut required = Vec::new();
+    let mut properties: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    let mut section = "";
+    let mut current_prop: Option<String> = None;
+    let mut current_type: Option<String> = None;
+    let mut current_min: Option<u64> = None;
+    let flush_prop = |props: &mut BTreeMap<String, (String, u64)>,
+                      prop: &mut Option<String>,
+                      ty: &mut Option<String>,
+                      min: &mut Option<u64>| {
+        if let Some(name) = prop.take() {
+            props.insert(
+                name,
+                (
+                    ty.take().expect("property type present"),
+                    min.take().expect("property minimum present"),
+                ),
+            );
+        }
+    };
+    for line in timings_block.lines() {
+        if line == "      required:" {
+            section = "required";
+            continue;
+        }
+        if line == "      properties:" {
+            section = "properties";
+            continue;
+        }
+        match section {
+            "required" => {
+                if let Some(field) = line.strip_prefix("        - ") {
+                    required.push(field.trim().to_owned());
+                }
+            }
+            "properties" => {
+                if let Some(name) = line
+                    .strip_prefix("        ")
+                    .filter(|rest| !rest.starts_with(' '))
+                    .and_then(|rest| rest.strip_suffix(':'))
+                {
+                    flush_prop(
+                        &mut properties,
+                        &mut current_prop,
+                        &mut current_type,
+                        &mut current_min,
+                    );
+                    current_prop = Some(name.to_owned());
+                } else if let Some(ty) = line.strip_prefix("          type: ") {
+                    current_type = Some(ty.trim().to_owned());
+                } else if let Some(min) = line.strip_prefix("          minimum: ") {
+                    current_min = Some(min.trim().parse::<u64>().expect("integer minimum"));
+                }
+            }
+            _ => {}
+        }
+    }
+    flush_prop(
+        &mut properties,
+        &mut current_prop,
+        &mut current_type,
+        &mut current_min,
+    );
+
+    for optional_field in ["request_decode", "response_encode"] {
+        assert!(
+            !required.iter().any(|field| field == optional_field),
+            "{optional_field} must remain optional in ExplainTimingsUs.required"
+        );
+        assert_eq!(
+            properties
+                .get(optional_field)
+                .map(|(t, m)| (t.as_str(), *m)),
+            Some(("integer", 0)),
+            "{optional_field} must be a nonnegative integer in ExplainTimingsUs.properties"
+        );
+    }
+
+    let validate_timings = |label: &str, value: &Value| {
+        let obj = value
+            .as_object()
+            .unwrap_or_else(|| panic!("{label}: timings_us must be an object"));
+        for req in &required {
+            assert!(
+                obj.contains_key(req),
+                "{label}: missing required ExplainTimingsUs field {req}"
+            );
+        }
+        for (key, val) in obj {
+            let (ty, min) = properties
+                .get(key)
+                .unwrap_or_else(|| panic!("{label}: unexpected ExplainTimingsUs field {key}"));
+            assert_eq!(ty, "integer", "{label}: field {key} must be integer");
+            let n = val
+                .as_u64()
+                .unwrap_or_else(|| panic!("{label}: field {key} must be nonnegative integer"));
+            assert!(n >= *min, "{label}: field {key} ({n}) < minimum ({min})");
+        }
+    };
+
+    // Validate an actual serialized QueryExplain containing both new fields.
+    let mut explain = s3v_query::snapshot::QueryExplainCollector::new().finish();
+    explain.observed.timings_us.request_decode = 19;
+    explain.observed.timings_us.response_encode = 37;
+    let explain_json = serde_json::to_value(&explain).expect("serialize QueryExplain");
+    let timings_json = &explain_json["observed"]["timings_us"];
+    assert_eq!(timings_json["request_decode"].as_u64(), Some(19));
+    assert_eq!(timings_json["response_encode"].as_u64(), Some(37));
+    validate_timings("serialized QueryExplain", timings_json);
+
+    // Validate a legacy fixture omitting both additive fields.
+    let legacy_json = json!({
+        "total": 100,
+        "admit_wait": 5,
+        "routing_plan": 10,
+        "snapshot_select": 15,
+        "shard_probe": 50,
+        "wave_quorum_gap_max": 3,
+        "stage_b_merge": 12,
+        "facet_compute": 5
+    });
+    validate_timings("legacy ExplainTimingsUs", &legacy_json);
+    let legacy: s3v_query::snapshot::ExplainTimingsUs =
+        serde_json::from_value(legacy_json).expect("deserialize legacy ExplainTimingsUs");
+    assert_eq!(legacy.request_decode, 0);
+    assert_eq!(legacy.response_encode, 0);
 }
 
 #[tokio::test]

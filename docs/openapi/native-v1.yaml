@@ -1663,6 +1663,9 @@ components:
         total:
           type: integer
           minimum: 0
+        request_decode:
+          type: integer
+          minimum: 0
         admit_wait:
           type: integer
           minimum: 0
@@ -1682,6 +1685,9 @@ components:
           type: integer
           minimum: 0
         facet_compute:
+          type: integer
+          minimum: 0
+        response_encode:
           type: integer
           minimum: 0
     ExplainObserved:

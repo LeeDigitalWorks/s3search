@@ -3064,44 +3064,132 @@ fn ok_response<T: Serialize>(
     }
 }
 
+const RESPONSE_ENCODE_SENTINEL: u64 = u64::MAX;
+const RESPONSE_ENCODE_SLOT_WIDTH: usize = 20; // Decimal digits in u64::MAX.
+const RESPONSE_ENCODE_SUFFIX: &[u8] = br#","response_encode":18446744073709551615}}}}"#;
+const RESPONSE_ENCODE_TRAILING_BRACES: usize = 4;
+
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    max_len: usize,
+    overflowed: bool,
+}
+
+impl BoundedVecWriter {
+    fn new(capacity_hint: usize, max_len: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(capacity_hint.min(max_len)),
+            max_len,
+            overflowed: false,
+        }
+    }
+}
+
+impl std::io::Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let remaining = self.max_len.saturating_sub(self.buf.len());
+        if data.len() > remaining {
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "serialized response exceeds maximum allowed size",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn patch_explain_response_encode_slot(buf: &mut [u8], encode_us: u64) -> bool {
+    if !buf.ends_with(RESPONSE_ENCODE_SUFFIX) {
+        return false;
+    }
+    let slot_end = buf.len() - RESPONSE_ENCODE_TRAILING_BRACES;
+    let slot_start = slot_end - RESPONSE_ENCODE_SLOT_WIDTH;
+    // Right-align digits with leading ASCII spaces so byte length stays constant
+    // and RFC 8259 whitespace-after-colon validity is preserved.
+    let mut tmp = [b' '; RESPONSE_ENCODE_SLOT_WIDTH];
+    let mut value = encode_us;
+    let mut pos = RESPONSE_ENCODE_SLOT_WIDTH;
+    if value == 0 {
+        pos -= 1;
+        tmp[pos] = b'0';
+    } else {
+        while value > 0 {
+            pos -= 1;
+            tmp[pos] = b'0' + (value % 10) as u8;
+            value /= 10;
+        }
+    }
+    buf[slot_start..slot_end].copy_from_slice(&tmp);
+    true
+}
+
 fn ok_response_with_explain_encode_timing(
     status: u16,
     body: &mut WireQueryBody,
     capacity_hint: usize,
     request_id: String,
 ) -> WireResponse {
+    let Some(explain) = body.explain.as_deref_mut() else {
+        return ok_response(
+            status,
+            &*body,
+            capacity_hint.min(MAX_BATCH_BYTES),
+            request_id,
+        );
+    };
+    explain.observed.timings_us.response_encode = RESPONSE_ENCODE_SENTINEL;
     let encode_started = Instant::now();
-    let first = serialize_json_with_capacity(&*body, capacity_hint);
+    let mut writer = BoundedVecWriter::new(capacity_hint, MAX_BATCH_BYTES);
+    let serialized = serde_json::to_writer(&mut writer, &*body);
     let encode_us =
         s3v_query::snapshot::explain::saturating_u64_us(encode_started.elapsed().as_micros());
-    match first {
-        Ok(bytes) if bytes.len() <= MAX_BATCH_BYTES => {
-            if encode_us == 0 {
-                return WireResponse {
-                    status,
-                    body: Bytes::from(bytes),
-                    error_code: None,
-                    request_id,
-                    resource_id: None,
-                    retry_after_ms: None,
-                };
-            }
-            if let Some(explain) = body.explain.as_deref_mut() {
-                explain.observed.timings_us.response_encode = encode_us;
-            }
-            ok_response(
-                status,
-                &*body,
-                capacity_hint.max(bytes.len().saturating_add(24)),
+    if serialized.is_err() {
+        if let Some(explain) = body.explain.as_deref_mut() {
+            explain.observed.timings_us.response_encode = 0;
+        }
+        return if writer.overflowed {
+            native_wire_error(
+                400,
+                "ValidationException",
+                "Response exceeds 1 MiB; request fewer vectors or fields",
                 request_id,
             )
+        } else {
+            native_wire_error(
+                500,
+                "InternalServerException",
+                "Failed to serialize explain response",
+                request_id,
+            )
+        };
+    }
+    if !patch_explain_response_encode_slot(&mut writer.buf, encode_us) {
+        if let Some(explain) = body.explain.as_deref_mut() {
+            explain.observed.timings_us.response_encode = 0;
         }
-        _ => native_wire_error(
-            400,
-            "ValidationException",
-            "Response exceeds 1 MiB; request fewer vectors or fields",
+        return native_wire_error(
+            500,
+            "InternalServerException",
+            "Failed to encode explain response timing",
             request_id,
-        ),
+        );
+    }
+    if let Some(explain) = body.explain.as_deref_mut() {
+        explain.observed.timings_us.response_encode = encode_us;
+    }
+    WireResponse {
+        status,
+        body: Bytes::from(writer.buf),
+        error_code: None,
+        request_id,
+        resource_id: None,
+        retry_after_ms: None,
     }
 }
 
@@ -4156,6 +4244,199 @@ mod tests {
             }))
             .unwrap()
             .as_slice()
+        );
+    }
+
+    #[test]
+    fn single_pass_explain_encode_timing_patches_slot_and_enforces_limit() {
+        use s3v_query::snapshot::{ExplainTimingsUs, QueryExplain, QueryExplainCollector};
+
+        let make_explain = |request_decode: u64| {
+            let mut explain = QueryExplainCollector::new().finish();
+            explain.observed.timings_us.request_decode = request_decode;
+            explain.observed.timings_us.total = 1234;
+            explain.observed.timings_us.shard_probe = 900;
+            explain
+        };
+
+        // Include a decoy `"response_encode":` inside hit text and metadata to confirm
+        // patching targets only the trailing explain timings slot.
+        let mut metadata = BTreeMap::new();
+        metadata.insert(
+            "payload".into(),
+            Value::String(r#"{"response_encode":18446744073709551615}}}}"#.into()),
+        );
+        let mut body = WireQueryBody {
+            mode: WireQueryMode::Vector,
+            metric: Metric::Cosine,
+            consistency: WireConsistency::Strong,
+            snapshot_age_ms: 5,
+            hits: vec![WireQueryHit {
+                key: "hit-0".into(),
+                score: 0.9,
+                distance: Some(0.1),
+                lexical_rank: None,
+                vector_rank: Some(1),
+                vector_score: None,
+                lexical_score: None,
+                vector: None,
+                metadata: Some(metadata),
+                text: Some(r#","response_encode":18446744073709551615}}}}"#.into()),
+            }],
+            facets: BTreeMap::new(),
+            explain: Some(Box::new(make_explain(77))),
+        };
+
+        let hint = estimate_query_body_bytes(&body);
+        let resp = ok_response_with_explain_encode_timing(200, &mut body, hint, "req-exp".into());
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.error_code, None);
+        assert!(resp.body.len() <= MAX_BATCH_BYTES);
+
+        let parsed: Value = serde_json::from_slice(&resp.body).expect("valid RFC 8259 JSON");
+        let parsed_explain: QueryExplain =
+            serde_json::from_value(parsed["explain"].clone()).expect("deserialize QueryExplain");
+        let expected_encode_us = body
+            .explain
+            .as_deref()
+            .unwrap()
+            .observed
+            .timings_us
+            .response_encode;
+        assert_eq!(
+            parsed_explain.observed.timings_us.response_encode,
+            expected_encode_us
+        );
+        assert_eq!(parsed_explain.observed.timings_us.request_decode, 77);
+        assert_eq!(
+            parsed_explain,
+            *body.explain.as_deref().unwrap(),
+            "patched JSON explain must match updated body.explain verbatim"
+        );
+        assert_eq!(
+            parsed["hits"][0]["text"],
+            r#","response_encode":18446744073709551615}}}}"#
+        );
+        assert_eq!(
+            parsed["hits"][0]["metadata"]["payload"],
+            r#"{"response_encode":18446744073709551615}}}}"#
+        );
+
+        // Verify slot patching preserves exact byte length and parses identically for boundary values.
+        for &value in &[0u64, 1, 42, 999_999, u64::MAX] {
+            let mut slot_body = WireQueryBody {
+                mode: WireQueryMode::Vector,
+                metric: Metric::Cosine,
+                consistency: WireConsistency::Strong,
+                snapshot_age_ms: 0,
+                hits: vec![],
+                facets: BTreeMap::new(),
+                explain: Some(Box::new({
+                    let mut e = make_explain(13);
+                    e.observed.timings_us.response_encode = RESPONSE_ENCODE_SENTINEL;
+                    e
+                })),
+            };
+            let mut raw = serde_json::to_vec(&slot_body).unwrap();
+            let orig_len = raw.len();
+            assert!(patch_explain_response_encode_slot(&mut raw, value));
+            assert_eq!(
+                raw.len(),
+                orig_len,
+                "slot width must remain fixed for {value}"
+            );
+            slot_body
+                .explain
+                .as_deref_mut()
+                .unwrap()
+                .observed
+                .timings_us
+                .response_encode = value;
+            let got: Value = serde_json::from_slice(&raw).unwrap();
+            let got_timings: ExplainTimingsUs =
+                serde_json::from_value(got["explain"]["observed"]["timings_us"].clone()).unwrap();
+            assert_eq!(
+                got_timings,
+                slot_body.explain.as_deref().unwrap().observed.timings_us
+            );
+        }
+
+        // Reject responses that do not end with the sentinel suffix without mutating bytes.
+        let mut bad_buf =
+            br#"{"explain":{"observed":{"timings_us":{"response_encode":0}}}}"#.to_vec();
+        let bad_orig = bad_buf.clone();
+        assert!(!patch_explain_response_encode_slot(&mut bad_buf, 9));
+        assert_eq!(bad_buf, bad_orig);
+
+        // Enforce MAX_BATCH_BYTES exactly at and 1 byte above the limit.
+        let mut base_body = WireQueryBody {
+            mode: WireQueryMode::Vector,
+            metric: Metric::Cosine,
+            consistency: WireConsistency::Strong,
+            snapshot_age_ms: 0,
+            hits: vec![WireQueryHit {
+                key: "pad".into(),
+                score: 1.0,
+                distance: Some(0.0),
+                lexical_rank: None,
+                vector_rank: None,
+                vector_score: None,
+                lexical_score: None,
+                vector: None,
+                metadata: None,
+                text: Some(String::new()),
+            }],
+            facets: BTreeMap::new(),
+            explain: Some(Box::new({
+                let mut e = make_explain(5);
+                e.observed.timings_us.response_encode = RESPONSE_ENCODE_SENTINEL;
+                e
+            })),
+        };
+        let empty_text_len = serde_json::to_vec(&base_body).unwrap().len();
+        let exact_pad = MAX_BATCH_BYTES - empty_text_len;
+        base_body.hits[0].text = Some("a".repeat(exact_pad));
+        let at_limit = ok_response_with_explain_encode_timing(
+            200,
+            &mut base_body,
+            MAX_BATCH_BYTES,
+            "req-exact".into(),
+        );
+        assert_eq!(at_limit.status, 200);
+        assert_eq!(at_limit.body.len(), MAX_BATCH_BYTES);
+        let at_limit_json: Value = serde_json::from_slice(&at_limit.body).unwrap();
+        assert_eq!(
+            at_limit_json["explain"]["observed"]["timings_us"]["response_encode"].as_u64(),
+            Some(
+                base_body
+                    .explain
+                    .as_deref()
+                    .unwrap()
+                    .observed
+                    .timings_us
+                    .response_encode
+            )
+        );
+
+        base_body.hits[0].text = Some("a".repeat(exact_pad + 1));
+        let over_limit = ok_response_with_explain_encode_timing(
+            200,
+            &mut base_body,
+            MAX_BATCH_BYTES,
+            "req-over".into(),
+        );
+        assert_eq!(over_limit.status, 400);
+        assert_eq!(over_limit.error_code, Some("ValidationException"));
+        assert_eq!(
+            base_body
+                .explain
+                .as_deref()
+                .unwrap()
+                .observed
+                .timings_us
+                .response_encode,
+            0,
+            "sentinel must be cleared when serialization exceeds MAX_BATCH_BYTES"
         );
     }
 

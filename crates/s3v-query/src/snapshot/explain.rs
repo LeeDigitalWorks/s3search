@@ -177,6 +177,12 @@ pub struct ExplainIoFamilyBreakdown {
     pub other: IoFamilyCounters,
 }
 
+/// Per-stage request timings in microseconds.
+///
+/// `total` covers engine query execution measured by [`QueryExplainCollector`]
+/// and excludes HTTP boundary codec work. `request_decode` and
+/// `response_encode` are optional additive fields populated at the HTTP layer
+/// to measure request deserialization and response serialization separately.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExplainTimingsUs {
     pub total: u64,
