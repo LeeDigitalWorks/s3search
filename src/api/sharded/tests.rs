@@ -13206,3 +13206,286 @@ async fn concurrent_writers_recover_lagging_freshness_authority_without_spurious
         let _ = binding_v1;
     }
 }
+
+#[tokio::test]
+async fn encrypted_freshness_authority_publish_write_and_post_ttl_read_roundtrip() {
+    use crate::api::ApiConfig;
+    use crate::api::native::{NamespaceRef, NativeApi, NativeQueryMode, NativeQueryRequest};
+    use crate::checkpoint::snapshot_freshness::{
+        gc_unreferenced_freshness_bitmaps, load_freshness_bitmap, load_freshness_head,
+    };
+    use crate::crypto::{EnvelopeCodec, LocalKeyManager, SecretKey};
+    use crate::engine::ReadConsistency;
+    use crate::model::{Document, IndexSchema, Metric, Mutation};
+    use crate::query::Filter;
+    use s3v_catalog::Catalog;
+
+    let shard_count = 32usize;
+    let tenant = "fresh-encrypted-e2e";
+    let inner = Arc::new(object_store::memory::InMemory::new());
+    let counter = Arc::new(GdGetCountStore::new(inner));
+    let keys =
+        LocalKeyManager::new(tenant.into(), "kek-v1".into(), SecretKey::new([42u8; 32])).unwrap();
+    let codec = Arc::new(EnvelopeCodec::with_cpu_budget(
+        Arc::new(keys),
+        Arc::new(tokio::sync::Semaphore::new(16)),
+    ));
+    let blobs = Arc::new(
+        crate::storage::ObjectStoreBlob::with_limits(counter.clone(), 64, Duration::from_secs(5))
+            .unwrap()
+            .with_encryption(codec.clone())
+            .with_conditional_blobs(),
+    );
+    let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+    let catalog = Arc::new(crate::catalog::MemoryCatalog::new(metadata.clone()));
+    let writer_engine = Arc::new(
+        Engine::with_limits_and_metrics(
+            metadata.clone(),
+            blobs.clone(),
+            crate::engine::EngineLimits {
+                cpu_tasks: 8,
+                background_operations: 8,
+                ..crate::engine::EngineLimits::default()
+            },
+            Arc::new(crate::metrics::Metrics::default()),
+        )
+        .unwrap()
+        .with_vector_only_checkpoints(true)
+        .with_centroid_blocks(true),
+    );
+    let reader_engine = Arc::new(
+        Engine::with_limits_and_metrics(
+            metadata.clone(),
+            blobs.clone(),
+            crate::engine::EngineLimits {
+                cpu_tasks: 8,
+                background_operations: 8,
+                ..crate::engine::EngineLimits::default()
+            },
+            Arc::new(crate::metrics::Metrics::default()),
+        )
+        .unwrap()
+        .with_checkpoint_cache(64 * 1024 * 1024)
+        .with_vector_only_checkpoints(true)
+        .with_centroid_blocks(true)
+        .with_centroid_probes(4),
+    );
+
+    let principal = Principal::local(tenant.into()).unwrap();
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 4,
+        metric: Metric::Cosine,
+    };
+    catalog
+        .create_bucket(principal.tenant(), "bucket")
+        .await
+        .unwrap();
+    let record = catalog
+        .create_sharded_index(
+            principal.tenant(),
+            "bucket",
+            "enc-idx",
+            &schema,
+            Vec::new(),
+            shard_count,
+        )
+        .await
+        .unwrap();
+    let shards = record.effective_shards().to_vec();
+    for (i, shard_id) in shards.iter().enumerate() {
+        writer_engine
+            .create_index(&principal, shard_id, &schema)
+            .await
+            .unwrap();
+        let writer = writer_engine
+            .claim_writer(&principal, shard_id, "w-enc")
+            .await
+            .unwrap();
+        let mut docs = Vec::with_capacity(s3v_index::MIN_RECORDS);
+        for d in 0..s3v_index::MIN_RECORDS {
+            let mut meta = BTreeMap::new();
+            meta.insert(
+                "tag".into(),
+                serde_json::json!(if i == 0 { "s0" } else { "other" }),
+            );
+            docs.push(Mutation::Upsert {
+                document: Document {
+                    key: format!("enc-s{i}-d{d}"),
+                    vector: vec![1.0, (d % 11) as f32 * 0.01, 0.0, 0.0],
+                    metadata: meta,
+                    text: None,
+                },
+            });
+        }
+        for (chunk_idx, chunk) in docs.chunks(256).enumerate() {
+            writer_engine
+                .apply(
+                    &principal,
+                    shard_id,
+                    &writer,
+                    &format!("seed-{i}-{chunk_idx}"),
+                    chunk.to_vec(),
+                )
+                .await
+                .unwrap();
+        }
+        writer_engine
+            .checkpoint(&principal, shard_id, &writer, 0)
+            .await
+            .unwrap();
+    }
+
+    let writer_api = Arc::new(
+        Api::new(
+            writer_engine.clone(),
+            catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "w-enc".into(),
+            },
+        )
+        .unwrap()
+        .with_group_directory_enabled(true)
+        .with_freshness_authority_enabled(true),
+    );
+    let ns_ref = NamespaceRef {
+        namespace: "bucket".into(),
+        index: "enc-idx".into(),
+    };
+    let pub0 = NativeApi::new(writer_api.clone())
+        .publish_freshness_authority(&principal, &ns_ref)
+        .await
+        .expect("encrypted publish_freshness_authority must succeed");
+    assert_eq!(pub0.shard_count, shard_count);
+    assert_eq!(pub0.active_shards, 0);
+    assert_eq!(pub0.clean_shards, shard_count);
+    assert!(pub0.epoch >= 2);
+
+    // Write under encryption to shard 5 and confirm encrypted head marks shard 5 active.
+    let key5 = (0..2000)
+        .map(|i| format!("enc-live-{i}"))
+        .find(|k| s3v_format::shard_for_key(k, shard_count) == 5)
+        .expect("key hashing to shard 5");
+    let mut new_meta = BTreeMap::new();
+    new_meta.insert("tag".into(), serde_json::json!("enc_fresh_tag"));
+    super::write_mutations_sharded(
+        &writer_api,
+        &principal,
+        &record,
+        "enc-write-5",
+        vec![Mutation::Upsert {
+            document: Document {
+                key: key5.clone(),
+                vector: vec![0.0, 0.0, 1.0, 0.0],
+                metadata: new_meta,
+                text: None,
+            },
+        }],
+        false,
+        true,
+    )
+    .await
+    .expect("encrypted write_mutations_sharded must succeed");
+
+    let binding = Api::freshness_binding_for_record(&record);
+    let (head, _) = load_freshness_head(blobs.as_ref(), &binding.tenant, &binding.logical_index)
+        .await
+        .unwrap()
+        .expect("encrypted head exists");
+    let bitmap = load_freshness_bitmap(blobs.as_ref(), &binding, head.epoch, &head.bitmap_ref)
+        .await
+        .unwrap();
+    assert!(bitmap.active_writer_mask().contains(5));
+    assert!(!bitmap.active_writer_mask().contains(0));
+
+    // Reader decrypts FreshnessHead + ChangedShardBitmap post-TTL and observes the new doc.
+    let reader_api = Arc::new(
+        Api::new(
+            reader_engine.clone(),
+            catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "r-enc".into(),
+            },
+        )
+        .unwrap()
+        .with_group_directory_enabled(true)
+        .with_freshness_authority_enabled(true),
+    );
+    let reader_native = NativeApi::new(reader_api);
+    let _warm = reader_native
+        .query_with_options(
+            &principal,
+            NativeQueryRequest {
+                namespace: ns_ref.clone(),
+                mode: NativeQueryMode::Vector,
+                vector: Some(vec![0.0, 0.0, 1.0, 0.0]),
+                text_query: None,
+                top_k: 4,
+                filter: Some(Filter::Eq {
+                    field: "tag".into(),
+                    value: serde_json::json!("enc_fresh_tag"),
+                }),
+                fusion: crate::text::FusionStrategy::default(),
+                include_metadata: true,
+                include_vector: false,
+                include_text: false,
+            },
+            crate::api::native::NativeQueryOptions {
+                consistency: ReadConsistency::Eventual {
+                    max_staleness_ms: 500,
+                },
+                ..crate::api::native::NativeQueryOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    reader_engine.backdate_eventual_snapshot_timestamps(Duration::from_secs(10));
+    let post_ttl = reader_native
+        .query_with_options(
+            &principal,
+            NativeQueryRequest {
+                namespace: ns_ref,
+                mode: NativeQueryMode::Vector,
+                vector: Some(vec![0.0, 0.0, 1.0, 0.0]),
+                text_query: None,
+                top_k: 4,
+                filter: Some(Filter::Eq {
+                    field: "tag".into(),
+                    value: serde_json::json!("enc_fresh_tag"),
+                }),
+                fusion: crate::text::FusionStrategy::default(),
+                include_metadata: true,
+                include_vector: false,
+                include_text: false,
+            },
+            crate::api::native::NativeQueryOptions {
+                consistency: ReadConsistency::Eventual {
+                    max_staleness_ms: 500,
+                },
+                ..crate::api::native::NativeQueryOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        post_ttl.hits.iter().any(|h| h.key == key5),
+        "encrypted post-TTL query must observe newly written key on active shard 5"
+    );
+
+    // Encrypted orphan bitmap GC pass succeeds cleanly.
+    let gc = gc_unreferenced_freshness_bitmaps(
+        blobs.as_ref(),
+        &binding.tenant,
+        &binding.logical_index,
+        writer_api.now_ms(),
+        crate::storage::ORPHAN_GRACE_MS,
+        64,
+    )
+    .await
+    .expect("encrypted gc_unreferenced_freshness_bitmaps must succeed");
+    assert!(gc.skipped_live >= 1);
+}

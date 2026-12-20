@@ -360,7 +360,7 @@ paths:
         FreshnessHead and ChangedShardBitmap. Intended for quiet or post-compaction
         publication; shards with uncompacted WAL entries are marked active. Requires
         single-writer / authoritative freshness mode enabled via
-        S3SEARCH_FRESHNESS_AUTHORITY_ENABLED=true. Returns 409 Conflict if a concurrent
+        S3SEARCH_FRESHNESS_AUTHORITY_ENABLED=1. Returns 409 Conflict if a concurrent
         write or publisher updates the head during publication.
       responses:
         "200":

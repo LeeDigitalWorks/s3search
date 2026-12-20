@@ -1231,3 +1231,122 @@ fn global_read_tree_keys_validate_strictly() {
         );
     }
 }
+
+#[test]
+fn encryption_keys_allow_freshness_and_group_directory_without_retirement_authority() {
+    let target = id();
+    let other_tenant = IndexId {
+        tenant: "other-tenant".into(),
+        index: "index".into(),
+    };
+    let other_index = IndexId {
+        tenant: "tenant".into(),
+        index: "other-index".into(),
+    };
+
+    let cases: Vec<(&str, String, Result<(), LayoutError>, bool)> = vec![
+        (
+            "freshness_head",
+            "v1/tenants/tenant/indexes/index/snapshot-freshness/head".into(),
+            Ok(()),
+            true,
+        ),
+        (
+            "freshness_bitmap_epoch_1",
+            format!("v1/tenants/tenant/indexes/index/snapshot-freshness/bitmaps/00000000000000000001/{UUID}"),
+            Ok(()),
+            true,
+        ),
+        (
+            "group_directory_head",
+            "v1/tenants/tenant/group-directories/index/head".into(),
+            Ok(()),
+            true,
+        ),
+        (
+            "group_directory_manifest",
+            format!("v1/tenants/tenant/group-directories/index/{UUID}/manifest"),
+            Ok(()),
+            true,
+        ),
+        (
+            "freshness_bitmap_epoch_zero",
+            format!("v1/tenants/tenant/indexes/index/snapshot-freshness/bitmaps/00000000000000000000/{UUID}"),
+            Err(invalid("invalid scoped retirement object reference")),
+            false,
+        ),
+        (
+            "freshness_bitmap_unpadded_epoch",
+            format!("v1/tenants/tenant/indexes/index/snapshot-freshness/bitmaps/1/{UUID}"),
+            Err(invalid("invalid scoped retirement object reference")),
+            false,
+        ),
+        (
+            "freshness_bitmap_non_digit_epoch",
+            format!("v1/tenants/tenant/indexes/index/snapshot-freshness/bitmaps/0000000000000000000a/{UUID}"),
+            Err(invalid("invalid scoped retirement object reference")),
+            false,
+        ),
+        (
+            "freshness_bitmap_uppercase_uuid",
+            "v1/tenants/tenant/indexes/index/snapshot-freshness/bitmaps/00000000000000000001/550E8400-E29B-41D4-A716-446655440000".into(),
+            Err(invalid("invalid scoped retirement object reference")),
+            false,
+        ),
+        (
+            "freshness_head_extra_segment",
+            "v1/tenants/tenant/indexes/index/snapshot-freshness/head/extra".into(),
+            Err(invalid("invalid scoped retirement object reference")),
+            false,
+        ),
+        (
+            "freshness_bitmap_extra_segment",
+            format!("v1/tenants/tenant/indexes/index/snapshot-freshness/bitmaps/00000000000000000001/{UUID}/extra"),
+            Err(invalid("invalid scoped retirement object reference")),
+            false,
+        ),
+        (
+            "group_directory_manifest_extra_segment",
+            format!("v1/tenants/tenant/group-directories/index/{UUID}/manifest/extra"),
+            Err(LayoutError::Unauthorized),
+            false,
+        ),
+    ];
+
+    for (name, key, expected_enc, check_scope_and_retirement) in cases {
+        assert_eq!(
+            s3v_format::layout::validate_encryption_object_key(&target, &key),
+            expected_enc,
+            "case {name}: validate_encryption_object_key mismatch for {key}"
+        );
+        if check_scope_and_retirement {
+            assert_eq!(
+                encryption_context(&key).unwrap(),
+                ScopedContext {
+                    index: target.clone(),
+                    object_key: key.clone(),
+                },
+                "case {name}: encryption_context mismatch"
+            );
+            assert_eq!(
+                s3v_format::layout::validate_encryption_object_key(&other_tenant, &key),
+                Err(LayoutError::Unauthorized),
+                "case {name}: cross-tenant must fail Unauthorized"
+            );
+            assert_eq!(
+                s3v_format::layout::validate_encryption_object_key(&other_index, &key),
+                Err(LayoutError::Unauthorized),
+                "case {name}: cross-index must fail Unauthorized"
+            );
+            let obj = ObjectRef {
+                key: key.clone(),
+                sha256: "a".repeat(64),
+                bytes: 64,
+            };
+            assert!(
+                scoped_retirement_path(&target, &obj).is_err(),
+                "case {name}: scoped_retirement_path must forbid {key}"
+            );
+        }
+    }
+}

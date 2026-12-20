@@ -394,7 +394,10 @@ pub fn validate_encryption_object_key(id: &IndexId, key: &str) -> Result<(), Lay
     if valid_coordination_context(id, key) {
         return Ok(());
     }
-    if let Some((tenant, logical_index)) = global_read_tree_key_scope(key) {
+    if let Some((tenant, logical_index)) = global_read_tree_key_scope(key)
+        .or_else(|| group_directory_key_scope(key))
+        .or_else(|| snapshot_freshness_key_scope(key))
+    {
         validate_key_path_only(key)?;
         if tenant == id.tenant && logical_index == id.index {
             return Ok(());
@@ -1319,6 +1322,45 @@ pub fn validate_group_directory_key(key: &str) -> Result<(), LayoutError> {
 /// Boolean helper matching [`validate_group_directory_key`].
 pub fn valid_group_directory_key(key: &str) -> bool {
     validate_group_directory_key(key).is_ok()
+}
+
+fn snapshot_freshness_key_scope(key: &str) -> Option<(&str, &str)> {
+    let (parts, len) = split_fixed::<9>(key)?;
+    match &parts[..len] {
+        [
+            "v1",
+            "tenants",
+            tenant,
+            "indexes",
+            logical_index,
+            "snapshot-freshness",
+            "head",
+        ] if validate_resource_id(tenant).is_ok()
+            && validate_resource_id(logical_index).is_ok() =>
+        {
+            Some((tenant, logical_index))
+        }
+        [
+            "v1",
+            "tenants",
+            tenant,
+            "indexes",
+            logical_index,
+            "snapshot-freshness",
+            "bitmaps",
+            epoch_str,
+            uuid,
+        ] if validate_resource_id(tenant).is_ok()
+            && validate_resource_id(logical_index).is_ok()
+            && epoch_str.len() == 20
+            && epoch_str.bytes().all(|b| b.is_ascii_digit())
+            && epoch_str.parse::<u64>().is_ok_and(|epoch| epoch >= 1)
+            && canonical_uuid(uuid) =>
+        {
+            Some((tenant, logical_index))
+        }
+        _ => None,
+    }
 }
 
 /// Lowercase SHA-256 hex for encoded physical objects and plaintext digests.
