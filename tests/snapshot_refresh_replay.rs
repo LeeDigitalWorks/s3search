@@ -12,13 +12,15 @@ use s3search::{
         MemberCutState, build_group_generation_refs,
         snapshot_freshness::{
             FRESHNESS_HEAD_FORMAT_VERSION, IndexFreshnessCache, MAX_FRESHNESS_HEAD_BYTES,
-            cas_mark_shards_active, cas_publish_clean_shards, freshness_bitmap_key,
-            freshness_head_key, load_freshness_bitmap, load_freshness_head,
-            publish_initial_freshness_authority,
+            cas_mark_all_shards_active, cas_mark_shards_active, cas_publish_clean_shards,
+            cas_replace_freshness_authority, freshness_bitmap_key, freshness_head_key,
+            gc_unreferenced_freshness_bitmaps, load_freshness_bitmap, load_freshness_head,
+            publish_initial_freshness_authority, reset_freshness_authority_for_new_incarnation,
+            transition_freshness_authority_for_topology,
         },
     },
     model::ObjectRef,
-    storage::{BlobStore, checksum},
+    storage::{BlobStore, PrefixListingPage, checksum},
 };
 use s3v_format::ShardBitSet;
 use std::cmp::Reverse;
@@ -824,6 +826,8 @@ struct HeadGetHook {
 
 struct MockCasBlobStore {
     immutable: Mutex<HashMap<String, Bytes>>,
+    immutable_modified_ms: Mutex<HashMap<String, i64>>,
+    deleted_keys: Mutex<Vec<String>>,
     cas_objects: Mutex<HashMap<String, StoredCasEntry>>,
     next_etag: AtomicU64,
     head_gets: AtomicU64,
@@ -832,6 +836,7 @@ struct MockCasBlobStore {
     bitmap_puts: AtomicU64,
     cas_conflicts: AtomicU64,
     head_get_errors: Mutex<VecDeque<Error>>,
+    bitmap_get_errors: Mutex<VecDeque<Error>>,
     head_put_errors: Mutex<VecDeque<Error>>,
     head_get_hook: Mutex<Option<HeadGetHook>>,
 }
@@ -840,6 +845,8 @@ impl Default for MockCasBlobStore {
     fn default() -> Self {
         Self {
             immutable: Mutex::new(HashMap::new()),
+            immutable_modified_ms: Mutex::new(HashMap::new()),
+            deleted_keys: Mutex::new(Vec::new()),
             cas_objects: Mutex::new(HashMap::new()),
             next_etag: AtomicU64::new(1),
             head_gets: AtomicU64::new(0),
@@ -848,6 +855,7 @@ impl Default for MockCasBlobStore {
             bitmap_puts: AtomicU64::new(0),
             cas_conflicts: AtomicU64::new(0),
             head_get_errors: Mutex::new(VecDeque::new()),
+            bitmap_get_errors: Mutex::new(VecDeque::new()),
             head_put_errors: Mutex::new(VecDeque::new()),
             head_get_hook: Mutex::new(None),
         }
@@ -879,8 +887,22 @@ impl MockCasBlobStore {
         self.head_get_errors.lock().push_back(err);
     }
 
+    fn push_bitmap_get_error(&self, err: Error) {
+        self.bitmap_get_errors.lock().push_back(err);
+    }
+
     fn push_head_put_error(&self, err: Error) {
         self.head_put_errors.lock().push_back(err);
+    }
+
+    fn set_immutable_modified_ms(&self, key: &str, ts_ms: i64) {
+        self.immutable_modified_ms
+            .lock()
+            .insert(key.to_owned(), ts_ms);
+    }
+
+    fn has_immutable(&self, key: &str) -> bool {
+        self.immutable.lock().contains_key(key)
     }
 
     fn install_head_get_gate(&self, count: usize) -> (Arc<Notify>, Arc<Notify>) {
@@ -915,6 +937,9 @@ impl BlobStore for MockCasBlobStore {
 
     async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
         self.bitmap_gets.fetch_add(1, Ordering::SeqCst);
+        if let Some(err) = self.bitmap_get_errors.lock().pop_front() {
+            return Err(err);
+        }
         let bytes = self
             .immutable
             .lock()
@@ -985,6 +1010,70 @@ impl BlobStore for MockCasBlobStore {
             }
         }
     }
+
+    async fn list_freshness_bitmaps(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        max_entries: usize,
+    ) -> Result<PrefixListingPage> {
+        let exact_prefix = if prefix.ends_with('/') {
+            prefix.to_owned()
+        } else {
+            format!("{prefix}/")
+        };
+        let mut keys: Vec<String> = self
+            .immutable
+            .lock()
+            .keys()
+            .filter(|k| k.starts_with(&exact_prefix))
+            .filter(|k| after.is_none_or(|a| k.as_str() > a))
+            .cloned()
+            .collect();
+        keys.sort();
+        let has_more = keys.len() > max_entries;
+        keys.truncate(max_entries);
+        let modified = self.immutable_modified_ms.lock();
+        let immutable = self.immutable.lock();
+        let entries = keys
+            .into_iter()
+            .map(|k| {
+                let ts_ms = modified.get(&k).copied().unwrap_or(0);
+                let size = immutable.get(&k).map_or(0, |b| b.len() as u64);
+                object_store::ObjectMeta {
+                    location: object_store::path::Path::parse(&k).expect("valid mock path"),
+                    last_modified: (std::time::UNIX_EPOCH
+                        + Duration::from_millis(u64::try_from(ts_ms).expect("non-negative ts")))
+                    .into(),
+                    size,
+                    e_tag: None,
+                    version: None,
+                }
+            })
+            .collect();
+        Ok(PrefixListingPage { entries, has_more })
+    }
+
+    async fn delete_freshness_bitmap_orphan(
+        &self,
+        tenant: &str,
+        logical_index: &str,
+        key: &str,
+        now_ms: u64,
+        last_modified_ms: u64,
+    ) -> Result<()> {
+        let expected_prefix =
+            format!("v1/tenants/{tenant}/indexes/{logical_index}/snapshot-freshness/bitmaps/");
+        if !key.starts_with(&expected_prefix) || key.ends_with("/head") {
+            return Err(Error::Invalid("invalid freshness bitmap orphan key".into()));
+        }
+        if now_ms < last_modified_ms {
+            return Err(Error::Invalid("negative object age".into()));
+        }
+        self.immutable.lock().remove(key);
+        self.deleted_keys.lock().push(key.to_owned());
+        Ok(())
+    }
 }
 
 fn test_binding(tenant: &str, index: &str, shard_count: usize, pm_ver: u64) -> FreshnessBinding {
@@ -1029,9 +1118,17 @@ async fn uninitialized_index_returns_none_with_zero_puts_and_preserves_dep_error
         None
     );
     assert_eq!(
-        cas_publish_clean_shards(&store, &binding, "inc-1", &[(0, 11, 102)], 1_000)
-            .await
-            .expect("opt-in clean returns Ok(None)"),
+        cas_publish_clean_shards(
+            &store,
+            &binding,
+            "inc-1",
+            1,
+            "etag-0",
+            &[(0, 11, 102)],
+            1_000
+        )
+        .await
+        .expect("opt-in clean returns Ok(None)"),
         None
     );
     assert_eq!(store.head_puts.load(Ordering::SeqCst), 0);
@@ -1119,11 +1216,23 @@ async fn changed_shard_becomes_match_with_zero_false_exclusion() {
         FreshnessVerdict::VerifiedUnchanged
     );
 
-    // Advance shard 7's WAL cut.
-    let e2 = cas_publish_clean_shards(&store, &binding, "inc-1", &[(7, 17, 118)], 2_000)
+    // Advance shard 7's WAL cut using explicit pre-scan (epoch, etag).
+    let (h1, v1) = load_freshness_head(&store, &binding.tenant, &binding.logical_index)
         .await
-        .expect("publish clean")
+        .expect("load head")
         .expect("head existed");
+    let e2 = cas_publish_clean_shards(
+        &store,
+        &binding,
+        "inc-1",
+        h1.epoch,
+        v1.as_deref().expect("etag"),
+        &[(7, 17, 118)],
+        2_000,
+    )
+    .await
+    .expect("publish clean")
+    .expect("head existed");
     assert_eq!(e2, 2);
 
     store.reset_counts();
@@ -1208,12 +1317,24 @@ async fn active_writer_without_wal_and_crash_stay_conservative_until_reconciled(
         );
     }
 
-    // Reconcile shard 5 (crash recovery).
+    // Reconcile shard 5 (crash recovery) via explicit CAS replace.
+    let (h2, v2) = load_freshness_head(&store, &binding.tenant, &binding.logical_index)
+        .await
+        .expect("load h2")
+        .expect("head existed");
     let mut reconciled = clean_cuts(16);
     reconciled[5] = (16, 114, false);
-    let head3 = publish_initial_freshness_authority(&store, &binding, "inc-1", &reconciled, 3_000)
-        .await
-        .expect("reconcile");
+    let head3 = cas_replace_freshness_authority(
+        &store,
+        &binding,
+        "inc-1",
+        h2.epoch,
+        v2.as_deref().expect("etag"),
+        &reconciled,
+        3_000,
+    )
+    .await
+    .expect("reconcile");
     assert_eq!(head3.epoch, 3);
     let (proof3, _) = cache
         .get_or_refresh(&store, &binding, "inc-1", Duration::ZERO)
@@ -1354,7 +1475,14 @@ async fn concurrent_writers_on_different_shards_cas_merge_without_lost_bits() {
         assert!(!bm.active_writer_mask().contains(shard));
     }
 
-    // Concurrent clean publication on even shards must preserve odd shards' active bits.
+    // Concurrent clean publication sharing one stale (expected_epoch, expected_etag)
+    // must allow at most one winner and reject rivals with GenerationConflict (no silent reapply).
+    let (snap_head, snap_ver) =
+        load_freshness_head(store.as_ref(), &binding.tenant, &binding.logical_index)
+            .await
+            .expect("load snapshot head")
+            .expect("head exists");
+    let snap_etag = snap_ver.expect("etag");
     let clean_barrier = Arc::new(Barrier::new(8));
     let mut clean_handles = Vec::new();
     for k in 0..8 {
@@ -1362,20 +1490,53 @@ async fn concurrent_writers_on_different_shards_cas_merge_without_lost_bits() {
         let store = Arc::clone(&store);
         let binding = binding.clone();
         let barrier = Arc::clone(&clean_barrier);
+        let etag = snap_etag.clone();
         clean_handles.push(tokio::spawn(async move {
             barrier.wait().await;
             cas_publish_clean_shards(
                 store.as_ref(),
                 &binding,
                 "inc-1",
+                snap_head.epoch,
+                &etag,
                 &[(shard, 50 + shard as u64, 900 + shard as u64)],
                 3_000,
             )
             .await
         }));
     }
+    let mut winners = 0usize;
+    let mut conflicts = 0usize;
     for handle in clean_handles {
-        handle.await.expect("join").expect("cas clean ok");
+        match handle.await.expect("join") {
+            Ok(Some(_)) => winners += 1,
+            Err(Error::GenerationConflict) => conflicts += 1,
+            other => panic!("unexpected concurrent clean result: {other:?}"),
+        }
+    }
+    assert_eq!(winners, 1);
+    assert_eq!(conflicts, 7);
+
+    // Sequential clean publication with fresh (epoch, etag) clears all even shards
+    // while preserving every odd shard's active bit.
+    for k in 0..8 {
+        let shard = k * 2;
+        let (cur_h, cur_v) =
+            load_freshness_head(store.as_ref(), &binding.tenant, &binding.logical_index)
+                .await
+                .expect("load cur")
+                .expect("head");
+        cas_publish_clean_shards(
+            store.as_ref(),
+            &binding,
+            "inc-1",
+            cur_h.epoch,
+            cur_v.as_deref().expect("etag"),
+            &[(shard, 50 + shard as u64, 900 + shard as u64)],
+            3_100 + k as u64,
+        )
+        .await
+        .expect("fresh cas clean ok");
     }
 
     let (head2, _) = load_freshness_head(store.as_ref(), &binding.tenant, &binding.logical_index)
@@ -1433,13 +1594,28 @@ async fn recreated_index_and_partition_map_change_fenced_by_incarnation_and_bind
         .expect("cache old")
         .expect("head");
 
-    // Recreate index with new incarnation and new partition map version.
-    let binding_v2 = test_binding("tenant-a", "idx-recreate", 16, 2);
-    let new_head =
-        publish_initial_freshness_authority(&store, &binding_v2, "inc-new", &clean_cuts(16), 2_000)
+    // Recreate index with new incarnation and new partition map version via explicit reset.
+    let (old_head, old_ver) =
+        load_freshness_head(&store, &binding_v1.tenant, &binding_v1.logical_index)
             .await
-            .expect("publish new");
+            .expect("load old head")
+            .expect("head");
+    let binding_v2 = test_binding("tenant-a", "idx-recreate", 16, 2);
+    let new_head = reset_freshness_authority_for_new_incarnation(
+        &store,
+        old_head.epoch,
+        old_ver.as_deref().expect("etag"),
+        &binding_v2,
+        "inc-new",
+        2_000,
+    )
+    .await
+    .expect("reset new incarnation");
     assert_eq!(new_head.epoch, 2);
+    let (_, new_ver) = load_freshness_head(&store, &binding_v2.tenant, &binding_v2.logical_index)
+        .await
+        .expect("load new head")
+        .expect("head");
 
     // Old writer with old incarnation or old binding is fenced.
     assert!(matches!(
@@ -1451,7 +1627,16 @@ async fn recreated_index_and_partition_map_change_fenced_by_incarnation_and_bind
         Err(Error::Fenced)
     ));
     assert!(matches!(
-        cas_publish_clean_shards(&store, &binding_v2, "inc-old", &[(0, 99, 999)], 2_500).await,
+        cas_publish_clean_shards(
+            &store,
+            &binding_v2,
+            "inc-old",
+            new_head.epoch,
+            new_ver.as_deref().expect("etag"),
+            &[(0, 99, 999)],
+            2_500,
+        )
+        .await,
         Err(Error::Fenced)
     ));
 
@@ -1509,7 +1694,11 @@ async fn eviction_during_refresh_prevents_older_refresh_from_republishing() {
     cache.invalidate_index(&binding.tenant, &binding.logical_index);
     release.notify_waiters();
 
-    let _ = inflight.await.expect("join").expect("refresh returns ok");
+    let inflight_res = inflight.await.expect("join").expect("refresh returns ok");
+    assert!(
+        inflight_res.is_none(),
+        "invalidated in-flight refresh must return Ok(None) to caller"
+    );
     assert!(
         cache
             .peek(&binding.tenant, &binding.logical_index)
@@ -1535,7 +1724,11 @@ async fn eviction_during_refresh_prevents_older_refresh_from_republishing() {
     entered2.notified().await;
     cache.invalidate_tenant(&binding.tenant);
     release2.notify_waiters();
-    let _ = inflight2.await.expect("join").expect("refresh returns ok");
+    let inflight2_res = inflight2.await.expect("join").expect("refresh returns ok");
+    assert!(
+        inflight2_res.is_none(),
+        "tenant-invalidated in-flight refresh must return Ok(None) to caller"
+    );
     assert!(
         cache
             .peek(&binding.tenant, &binding.logical_index)
@@ -1543,7 +1736,7 @@ async fn eviction_during_refresh_prevents_older_refresh_from_republishing() {
         "older refresh must not republish invalidated tenant"
     );
 
-    // Repeat test for LRU capacity eviction while refresh is in flight.
+    // Repeat test for LRU capacity eviction while refresh is in flight (with a joined waiter).
     let b_other1 = test_binding("tenant-b", "idx-1", 8, 1);
     let b_other2 = test_binding("tenant-b", "idx-2", 8, 1);
     publish_initial_freshness_authority(store.as_ref(), &b_other1, "inc-b", &clean_cuts(8), 1_000)
@@ -1560,6 +1753,7 @@ async fn eviction_during_refresh_prevents_older_refresh_from_republishing() {
         .get_or_refresh(store.as_ref(), &b_other1, "inc-b", Duration::from_secs(60))
         .await
         .expect("seed b1");
+    tokio::time::sleep(Duration::from_millis(5)).await;
     let (entered3, release3) = store.install_head_get_gate(1);
     let store_task3 = Arc::clone(&store);
     let cache_task3 = Arc::clone(&cache);
@@ -1570,12 +1764,38 @@ async fn eviction_during_refresh_prevents_older_refresh_from_republishing() {
                 store_task3.as_ref(),
                 &binding_task3,
                 "inc-1",
-                Duration::ZERO,
+                Duration::from_millis(1),
             )
             .await
     });
     entered3.notified().await;
-    // Inserting b_other2 into cap=2 cache evicts `binding` (LRU).
+    let store_waiter = Arc::clone(&store);
+    let cache_waiter = Arc::clone(&cache);
+    let binding_waiter = binding.clone();
+    let waiter = tokio::spawn(async move {
+        cache_waiter
+            .get_or_refresh(
+                store_waiter.as_ref(),
+                &binding_waiter,
+                "inc-1",
+                Duration::from_millis(1),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while cache.flight_waiters(&binding.tenant, &binding.logical_index) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("waiter joined before eviction");
+
+    // Touch b_other1 so `binding` is strictly the LRU entry before inserting b_other2.
+    cache
+        .get_or_refresh(store.as_ref(), &b_other1, "inc-b", Duration::from_secs(60))
+        .await
+        .expect("touch b1 as MRU");
+    // Inserting b_other2 into cap=2 cache evicts `binding` (LRU) and detaches its flight.
     cache
         .get_or_refresh(store.as_ref(), &b_other2, "inc-b", Duration::from_secs(60))
         .await
@@ -1585,8 +1805,24 @@ async fn eviction_during_refresh_prevents_older_refresh_from_republishing() {
             .peek(&binding.tenant, &binding.logical_index)
             .is_none()
     );
+    assert_eq!(cache.active_flights(), 0);
     release3.notify_waiters();
-    let _ = inflight3.await.expect("join").expect("refresh returns ok");
+    assert!(
+        inflight3
+            .await
+            .expect("join")
+            .expect("refresh returns ok")
+            .is_none(),
+        "LRU-evicted in-flight leader must return Ok(None)"
+    );
+    assert!(
+        waiter
+            .await
+            .expect("join waiter")
+            .expect("waiter returns ok")
+            .is_none(),
+        "LRU-evicted in-flight waiter must return Ok(None)"
+    );
     assert!(
         cache
             .peek(&binding.tenant, &binding.logical_index)
@@ -1594,6 +1830,33 @@ async fn eviction_during_refresh_prevents_older_refresh_from_republishing() {
         "LRU-evicted index must not be resurrected by older in-flight refresh"
     );
     assert_eq!(cache.len(), 2);
+
+    // Repeat test for strong bypass (max_staleness == Duration::ZERO) invalidated in flight.
+    let (entered4, release4) = store.install_head_get_gate(1);
+    let store_task4 = Arc::clone(&store);
+    let cache_task4 = Arc::clone(&cache);
+    let binding_task4 = b_other2.clone();
+    let inflight4 = tokio::spawn(async move {
+        cache_task4
+            .get_or_refresh(
+                store_task4.as_ref(),
+                &binding_task4,
+                "inc-b",
+                Duration::ZERO,
+            )
+            .await
+    });
+    entered4.notified().await;
+    cache.invalidate_index(&b_other2.tenant, &b_other2.logical_index);
+    release4.notify_waiters();
+    assert!(
+        inflight4
+            .await
+            .expect("join strong")
+            .expect("strong ok")
+            .is_none(),
+        "invalidated strong bypass must return Ok(None)"
+    );
 }
 
 #[tokio::test]
@@ -1904,4 +2167,512 @@ async fn cancellation_safety_never_wedges_singleflight_map() {
         .expect("head");
     assert_eq!(recovered.epoch, 1);
     assert_eq!(cache.active_flights(), 0);
+}
+
+#[tokio::test]
+async fn create_only_initial_authority_and_fenced_clean_publish() {
+    let store = MockCasBlobStore::default();
+    let binding = test_binding("tenant-a", "idx-create-only", 8, 1);
+    let head1 = publish_initial_freshness_authority(&store, &binding, "inc-1", &clean_cuts(8), 100)
+        .await
+        .expect("initial create succeeds");
+    assert_eq!(head1.epoch, 1);
+
+    // Repeat create must fail closed with GenerationConflict without mutating epoch.
+    store.reset_counts();
+    let err = publish_initial_freshness_authority(&store, &binding, "inc-1", &clean_cuts(8), 200)
+        .await
+        .expect_err("second create must conflict");
+    assert!(matches!(err, Error::GenerationConflict));
+    assert_eq!(store.head_puts.load(Ordering::SeqCst), 0);
+    assert_eq!(store.bitmap_puts.load(Ordering::SeqCst), 0);
+
+    // Mismatched expected_epoch or expected_etag fails closed on cas_publish_clean_shards.
+    let (cur, ver) = load_freshness_head(&store, &binding.tenant, &binding.logical_index)
+        .await
+        .expect("load head")
+        .expect("head");
+    let etag = ver.expect("etag");
+    assert!(matches!(
+        cas_publish_clean_shards(
+            &store,
+            &binding,
+            "inc-1",
+            cur.epoch + 1,
+            &etag,
+            &[(0, 99, 999)],
+            300,
+        )
+        .await,
+        Err(Error::GenerationConflict)
+    ));
+    assert!(matches!(
+        cas_publish_clean_shards(
+            &store,
+            &binding,
+            "inc-1",
+            cur.epoch,
+            "stale-etag",
+            &[(0, 99, 999)],
+            300,
+        )
+        .await,
+        Err(Error::GenerationConflict)
+    ));
+    assert_eq!(store.head_puts.load(Ordering::SeqCst), 0);
+
+    // Matching epoch+etag succeeds; conflict during PUT propagates without retrying.
+    store.push_head_put_error(Error::GenerationConflict);
+    assert!(matches!(
+        cas_publish_clean_shards(
+            &store,
+            &binding,
+            "inc-1",
+            cur.epoch,
+            &etag,
+            &[(0, 99, 999)],
+            300,
+        )
+        .await,
+        Err(Error::GenerationConflict)
+    ));
+    let e2 = cas_publish_clean_shards(
+        &store,
+        &binding,
+        "inc-1",
+        cur.epoch,
+        &etag,
+        &[(0, 99, 999)],
+        350,
+    )
+    .await
+    .expect("fresh clean succeeds")
+    .expect("head");
+    assert_eq!(e2, 2);
+}
+
+#[tokio::test]
+async fn topology_transition_reset_and_mark_all_active_contracts() {
+    let store = MockCasBlobStore::default();
+    let old_b = test_binding("tenant-a", "idx-topo", 8, 1);
+    let new_b = test_binding("tenant-a", "idx-topo", 16, 2);
+    let wrong_b = test_binding("tenant-a", "idx-topo", 12, 9);
+
+    // Absent head returns Ok(None) with 0 PUTs.
+    assert!(
+        transition_freshness_authority_for_topology(&store, &old_b, &new_b, "inc-1", 100)
+            .await
+            .expect("absent ok")
+            .is_none()
+    );
+    assert!(
+        cas_mark_all_shards_active(&store, &old_b.tenant, &old_b.logical_index, 100)
+            .await
+            .expect("absent mark all ok")
+            .is_none()
+    );
+    assert_eq!(store.head_puts.load(Ordering::SeqCst), 0);
+
+    // Initialize and test mismatch -> Error::Fenced.
+    publish_initial_freshness_authority(&store, &old_b, "inc-1", &clean_cuts(8), 100)
+        .await
+        .expect("init");
+    assert!(matches!(
+        transition_freshness_authority_for_topology(&store, &wrong_b, &new_b, "inc-1", 200).await,
+        Err(Error::Fenced)
+    ));
+    assert!(matches!(
+        transition_freshness_authority_for_topology(&store, &old_b, &new_b, "inc-wrong", 200).await,
+        Err(Error::Fenced)
+    ));
+
+    // Valid transition installs conservative all-active barrier head at epoch + 1.
+    let transitioned =
+        transition_freshness_authority_for_topology(&store, &old_b, &new_b, "inc-1", 300)
+            .await
+            .expect("transition ok")
+            .expect("head present");
+    assert_eq!(transitioned.epoch, 2);
+    assert_eq!(transitioned.binding, new_b);
+    let bm = load_freshness_bitmap(&store, &new_b, transitioned.epoch, &transitioned.bitmap_ref)
+        .await
+        .expect("load barrier bitmap");
+    assert!((0..16).all(|s| bm.active_writer_mask().contains(s)));
+
+    // Repeat transition is idempotent with 0 PUTs.
+    store.reset_counts();
+    let again = transition_freshness_authority_for_topology(&store, &old_b, &new_b, "inc-1", 400)
+        .await
+        .expect("idempotent ok")
+        .expect("head present");
+    assert_eq!(again, transitioned);
+    assert_eq!(store.head_puts.load(Ordering::SeqCst), 0);
+    assert_eq!(store.bitmap_puts.load(Ordering::SeqCst), 0);
+
+    // cas_mark_all_shards_active on already-all-active head performs 0 PUTs.
+    store.reset_counts();
+    let still_e2 = cas_mark_all_shards_active(&store, &new_b.tenant, &new_b.logical_index, 450)
+        .await
+        .expect("already all active")
+        .expect("epoch");
+    assert_eq!(still_e2, 2);
+    assert_eq!(store.head_puts.load(Ordering::SeqCst), 0);
+
+    // Clear one shard then verify cas_mark_all_shards_active restores all active bits.
+    let (_, v2) = load_freshness_head(&store, &new_b.tenant, &new_b.logical_index)
+        .await
+        .expect("load v2")
+        .expect("head");
+    let e3 = cas_publish_clean_shards(
+        &store,
+        &new_b,
+        "inc-1",
+        2,
+        v2.as_deref().expect("etag"),
+        &[(3, 44, 555)],
+        500,
+    )
+    .await
+    .expect("clean shard 3")
+    .expect("epoch");
+    assert_eq!(e3, 3);
+    let e4 = cas_mark_all_shards_active(&store, &new_b.tenant, &new_b.logical_index, 600)
+        .await
+        .expect("mark all active")
+        .expect("epoch");
+    assert_eq!(e4, 4);
+    let (h4, v4) = load_freshness_head(&store, &new_b.tenant, &new_b.logical_index)
+        .await
+        .expect("load h4")
+        .expect("head");
+    let bm4 = load_freshness_bitmap(&store, &new_b, h4.epoch, &h4.bitmap_ref)
+        .await
+        .expect("bm4");
+    assert!((0..16).all(|s| bm4.active_writer_mask().contains(s)));
+
+    // reset_freshness_authority_for_new_incarnation replaces head with all-active barrier.
+    let b_v3 = test_binding("tenant-a", "idx-topo", 4, 3);
+    let h5 = reset_freshness_authority_for_new_incarnation(
+        &store,
+        h4.epoch,
+        v4.as_deref().expect("etag"),
+        &b_v3,
+        "inc-2",
+        700,
+    )
+    .await
+    .expect("reset incarnation");
+    assert_eq!(h5.epoch, 5);
+    assert_eq!(h5.index_incarnation, "inc-2");
+    let bm5 = load_freshness_bitmap(&store, &b_v3, h5.epoch, &h5.bitmap_ref)
+        .await
+        .expect("bm5");
+    assert!((0..4).all(|s| bm5.active_writer_mask().contains(s)));
+}
+
+#[tokio::test]
+async fn failed_and_absent_singleflight_coalesces_across_waiters_with_exact_stats() {
+    const WAITERS: usize = 8;
+    let store = Arc::new(MockCasBlobStore::default());
+    let binding = test_binding("tenant-a", "idx-fail-coalesce", 16, 1);
+    let cache = Arc::new(IndexFreshnessCache::new(16));
+
+    // 1. Head GET error coalesces across all 8 callers with exactly 1 backend GET.
+    store.push_head_get_error(Error::Dependency("injected head timeout".into()));
+    let (entered, release) = store.install_head_get_gate(1);
+    let barrier = Arc::new(Barrier::new(WAITERS));
+    let mut handles = Vec::with_capacity(WAITERS);
+    for _ in 0..WAITERS {
+        let store = Arc::clone(&store);
+        let cache = Arc::clone(&cache);
+        let binding = binding.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            cache
+                .get_or_refresh_with_stats(
+                    store.as_ref(),
+                    &binding,
+                    "inc-1",
+                    Duration::from_secs(60),
+                )
+                .await
+        }));
+    }
+    entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while cache.flight_waiters(&binding.tenant, &binding.logical_index) < WAITERS {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("all waiters joined failing flight");
+    release.notify_waiters();
+
+    let mut leaders = 0usize;
+    let mut joins = 0usize;
+    for h in handles {
+        let (res, stats) = h.await.expect("join");
+        assert!(matches!(res, Err(Error::Dependency(_))));
+        if stats.singleflight_join {
+            joins += 1;
+            assert_eq!(stats.head_gets, 0);
+            assert_eq!(stats.bitmap_gets, 0);
+        } else {
+            leaders += 1;
+            assert_eq!(stats.head_gets, 1);
+            assert_eq!(stats.bitmap_gets, 0);
+        }
+    }
+    assert_eq!(leaders, 1);
+    assert_eq!(joins, WAITERS - 1);
+    assert_eq!(store.head_gets.load(Ordering::SeqCst), 1);
+    assert_eq!(cache.active_flights(), 0);
+
+    // 2. Absent head coalesces across all 8 callers with exact stats.
+    store.reset_counts();
+    let (entered_abs, release_abs) = store.install_head_get_gate(1);
+    let barrier_abs = Arc::new(Barrier::new(WAITERS));
+    let mut abs_handles = Vec::with_capacity(WAITERS);
+    for _ in 0..WAITERS {
+        let store = Arc::clone(&store);
+        let cache = Arc::clone(&cache);
+        let binding = binding.clone();
+        let barrier = Arc::clone(&barrier_abs);
+        abs_handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            cache
+                .get_or_refresh_with_stats(
+                    store.as_ref(),
+                    &binding,
+                    "inc-1",
+                    Duration::from_secs(60),
+                )
+                .await
+        }));
+    }
+    entered_abs.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while cache.flight_waiters(&binding.tenant, &binding.logical_index) < WAITERS {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("all waiters joined absent flight");
+    release_abs.notify_waiters();
+
+    let mut abs_leaders = 0usize;
+    let mut abs_joins = 0usize;
+    for h in abs_handles {
+        let (res, stats) = h.await.expect("join");
+        assert!(res.expect("absent is ok").is_none());
+        if stats.singleflight_join {
+            abs_joins += 1;
+            assert_eq!(stats.head_gets, 0);
+            assert_eq!(stats.bitmap_gets, 0);
+        } else {
+            abs_leaders += 1;
+            assert_eq!(stats.head_gets, 1);
+            assert_eq!(stats.bitmap_gets, 0);
+        }
+    }
+    assert_eq!(abs_leaders, 1);
+    assert_eq!(abs_joins, WAITERS - 1);
+    assert_eq!(store.head_gets.load(Ordering::SeqCst), 1);
+
+    // 3. Bitmap GET failure reports head_gets=1, bitmap_gets=1 for leader and retries cleanly.
+    publish_initial_freshness_authority(store.as_ref(), &binding, "inc-1", &clean_cuts(16), 1_000)
+        .await
+        .expect("publish");
+    store.reset_counts();
+    store.push_bitmap_get_error(Error::Dependency("bitmap fetch failed".into()));
+    let (res, bm_err_stats) = cache
+        .get_or_refresh_with_stats(store.as_ref(), &binding, "inc-1", Duration::from_secs(60))
+        .await;
+    assert!(matches!(res, Err(Error::Dependency(_))));
+    assert_eq!(bm_err_stats.head_gets, 1);
+    assert_eq!(bm_err_stats.bitmap_gets, 1);
+    assert!(!bm_err_stats.singleflight_join);
+
+    // Next call retries and succeeds cleanly.
+    let (ok_res, ok_stats) = cache
+        .get_or_refresh_with_stats(store.as_ref(), &binding, "inc-1", Duration::from_secs(60))
+        .await;
+    assert!(ok_res.expect("retry succeeds").is_some());
+    assert_eq!(ok_stats.head_gets, 1);
+    assert_eq!(ok_stats.bitmap_gets, 1);
+}
+
+#[tokio::test]
+async fn gc_unreferenced_freshness_bitmaps_preserves_live_recent_and_young_with_bound() {
+    let store = MockCasBlobStore::default();
+    let binding = test_binding("tenant-a", "idx-gc", 8, 1);
+    let grace_ms = 10_000u64;
+    let now_ms = 50_000u64;
+    let aged_ts = 10_000i64;
+    let young_ts = 45_000i64;
+
+    // Absent head must delete nothing.
+    let k_orphan_no_head = freshness_bitmap_key(
+        &binding.tenant,
+        &binding.logical_index,
+        1,
+        uuid::Uuid::new_v4(),
+    )
+    .expect("key");
+    store.put_raw_immutable(&k_orphan_no_head, Bytes::from_static(b"bm"));
+    store.set_immutable_modified_ms(&k_orphan_no_head, aged_ts);
+    let no_head_report = gc_unreferenced_freshness_bitmaps(
+        &store,
+        &binding.tenant,
+        &binding.logical_index,
+        now_ms,
+        grace_ms,
+        10,
+    )
+    .await
+    .expect("no head gc ok");
+    assert_eq!(no_head_report.deleted, 0);
+    assert!(store.has_immutable(&k_orphan_no_head));
+
+    // Create head at epoch 5 with a known live bitmap ref.
+    let h1 = publish_initial_freshness_authority(&store, &binding, "inc-1", &clean_cuts(8), 100)
+        .await
+        .expect("init");
+    let mut cur_epoch = h1.epoch;
+    let mut live_key = h1.bitmap_ref.key.clone();
+    while cur_epoch < 5 {
+        let (_, v) = load_freshness_head(&store, &binding.tenant, &binding.logical_index)
+            .await
+            .expect("load")
+            .expect("head");
+        let next = cas_publish_clean_shards(
+            &store,
+            &binding,
+            "inc-1",
+            cur_epoch,
+            v.as_deref().expect("etag"),
+            &[(0, 10 + cur_epoch, 200 + cur_epoch)],
+            200 + cur_epoch,
+        )
+        .await
+        .expect("advance")
+        .expect("epoch");
+        let (h, _) = load_freshness_head(&store, &binding.tenant, &binding.logical_index)
+            .await
+            .expect("load")
+            .expect("head");
+        live_key = h.bitmap_ref.key;
+        cur_epoch = next;
+    }
+    assert_eq!(cur_epoch, 5);
+
+    // Clear auto-generated bitmaps < epoch 5 so we control the exact candidate set.
+    let to_clear: Vec<String> = store
+        .immutable
+        .lock()
+        .keys()
+        .filter(|k| k.as_str() != live_key)
+        .cloned()
+        .collect();
+    for k in to_clear {
+        store.immutable.lock().remove(&k);
+    }
+    store.set_immutable_modified_ms(&live_key, aged_ts);
+
+    let aged_e1 = freshness_bitmap_key(
+        &binding.tenant,
+        &binding.logical_index,
+        1,
+        uuid::Uuid::new_v4(),
+    )
+    .expect("k");
+    let aged_e2 = freshness_bitmap_key(
+        &binding.tenant,
+        &binding.logical_index,
+        2,
+        uuid::Uuid::new_v4(),
+    )
+    .expect("k");
+    let young_e2 = freshness_bitmap_key(
+        &binding.tenant,
+        &binding.logical_index,
+        2,
+        uuid::Uuid::new_v4(),
+    )
+    .expect("k");
+    let aged_e3 = freshness_bitmap_key(
+        &binding.tenant,
+        &binding.logical_index,
+        3,
+        uuid::Uuid::new_v4(),
+    )
+    .expect("k");
+    let same_epoch_e5 = freshness_bitmap_key(
+        &binding.tenant,
+        &binding.logical_index,
+        5,
+        uuid::Uuid::new_v4(),
+    )
+    .expect("k");
+    let future_e6 = freshness_bitmap_key(
+        &binding.tenant,
+        &binding.logical_index,
+        6,
+        uuid::Uuid::new_v4(),
+    )
+    .expect("k");
+
+    for (k, ts) in [
+        (&aged_e1, aged_ts),
+        (&aged_e2, aged_ts),
+        (&young_e2, young_ts),
+        (&aged_e3, aged_ts),
+        (&same_epoch_e5, aged_ts),
+        (&future_e6, aged_ts),
+    ] {
+        store.put_raw_immutable(k, Bytes::from_static(b"bm"));
+        store.set_immutable_modified_ms(k, ts);
+    }
+
+    // First pass bounded to max_deletes = 2 deletes aged_e1 and aged_e2 only.
+    let r1 = gc_unreferenced_freshness_bitmaps(
+        &store,
+        &binding.tenant,
+        &binding.logical_index,
+        now_ms,
+        grace_ms,
+        2,
+    )
+    .await
+    .expect("gc pass 1");
+    assert_eq!(r1.deleted, 2);
+    assert_eq!(r1.skipped_grace, 1);
+    assert!(!store.has_immutable(&aged_e1));
+    assert!(!store.has_immutable(&aged_e2));
+    assert!(store.has_immutable(&live_key));
+    assert!(store.has_immutable(&young_e2));
+    assert!(store.has_immutable(&same_epoch_e5));
+    assert!(store.has_immutable(&future_e6));
+
+    // Second pass deletes the remaining aged_e3 and preserves live, recent, and young.
+    let r2 = gc_unreferenced_freshness_bitmaps(
+        &store,
+        &binding.tenant,
+        &binding.logical_index,
+        now_ms,
+        grace_ms,
+        10,
+    )
+    .await
+    .expect("gc pass 2");
+    assert_eq!(r2.deleted, 1);
+    assert_eq!(r2.skipped_live, 1);
+    assert_eq!(r2.skipped_recent_epoch, 2);
+    assert_eq!(r2.skipped_grace, 1);
+    assert!(!store.has_immutable(&aged_e3));
+    assert!(store.has_immutable(&live_key));
+    assert!(store.has_immutable(&young_e2));
+    assert!(store.has_immutable(&same_epoch_e5));
+    assert!(store.has_immutable(&future_e6));
 }

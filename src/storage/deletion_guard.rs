@@ -1,5 +1,5 @@
 //! Composition-owned recovery fencing at the actual engine deletion boundary.
-use super::{BlobStore, PlaintextRangeTarget, PreparedBlob, UploadedObject};
+use super::{BlobStore, PlaintextRangeTarget, PrefixListingPage, PreparedBlob, UploadedObject};
 use crate::{
     Result,
     metadata::Metadata,
@@ -101,6 +101,30 @@ impl BlobStore for DeleteGuard {
         expected_etag: Option<&str>,
     ) -> Result<()> {
         self.inner.cas_put_bytes(key, bytes, expected_etag).await
+    }
+
+    async fn list_freshness_bitmaps(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        max_entries: usize,
+    ) -> Result<PrefixListingPage> {
+        self.inner
+            .list_freshness_bitmaps(prefix, after, max_entries)
+            .await
+    }
+
+    async fn delete_freshness_bitmap_orphan(
+        &self,
+        tenant: &str,
+        logical_index: &str,
+        key: &str,
+        now_ms: u64,
+        last_modified_ms: u64,
+    ) -> Result<()> {
+        self.inner
+            .delete_freshness_bitmap_orphan(tenant, logical_index, key, now_ms, last_modified_ms)
+            .await
     }
 }
 

@@ -171,6 +171,34 @@ pub trait BlobStore: Send + Sync {
             "conditional CAS write is unsupported by this BlobStore",
         ))
     }
+
+    /// List one bounded page of snapshot freshness bitmap objects under `prefix`.
+    async fn list_freshness_bitmaps(
+        &self,
+        _prefix: &str,
+        _after: Option<&str>,
+        _max_entries: usize,
+    ) -> Result<PrefixListingPage> {
+        Ok(PrefixListingPage {
+            entries: Vec::new(),
+            has_more: false,
+        })
+    }
+
+    /// Reclaim one aged, unreferenced snapshot freshness bitmap after verifying
+    /// canonical key layout, logical-index scope, non-`/head` target, and `ORPHAN_GRACE`.
+    async fn delete_freshness_bitmap_orphan(
+        &self,
+        _tenant: &str,
+        _logical_index: &str,
+        _key: &str,
+        _now_ms: u64,
+        _last_modified_ms: u64,
+    ) -> Result<()> {
+        Err(Error::Unsupported(
+            "freshness bitmap orphan deletion is unsupported by this BlobStore",
+        ))
+    }
 }
 
 /// Root-error adapter for the actual object-core implementation. It performs no raw object I/O.
@@ -389,6 +417,20 @@ impl ObjectStoreBlob {
             .await?)
     }
 
+    pub async fn delete_freshness_bitmap_orphan(
+        &self,
+        tenant: &str,
+        logical_index: &str,
+        key: &str,
+        now_ms: u64,
+        last_modified_ms: u64,
+    ) -> Result<()> {
+        Ok(self
+            .inner
+            .delete_freshness_bitmap_orphan(tenant, logical_index, key, now_ms, last_modified_ms)
+            .await?)
+    }
+
     pub async fn read_coordination_bytes(
         &self,
         id: &IndexId,
@@ -513,6 +555,52 @@ impl BlobStore for ObjectStoreBlob {
         self.cas_put_object_inner(key, bytes, expected_etag)
             .await
             .map(|_| ())
+    }
+
+    async fn list_freshness_bitmaps(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        max_entries: usize,
+    ) -> Result<PrefixListingPage> {
+        let trimmed = prefix.strip_suffix('/').unwrap_or(prefix);
+        let parts: Vec<&str> = trimmed.split('/').collect();
+        if parts.len() != 7
+            || parts[0] != "v1"
+            || parts[1] != "tenants"
+            || parts[3] != "indexes"
+            || parts[5] != "snapshot-freshness"
+            || parts[6] != "bitmaps"
+        {
+            return Err(Error::Invalid(
+                "freshness bitmap listing prefix outside snapshot-freshness/bitmaps scope".into(),
+            ));
+        }
+        s3v_format::layout::validate_resource_id(parts[2])?;
+        s3v_format::layout::validate_resource_id(parts[4])?;
+        let prefix_path = checked_path(trimmed)?;
+        let after_path = after.map(checked_path).transpose()?;
+        self.list_prefix_page(&prefix_path, after_path.as_ref(), max_entries)
+            .await
+    }
+
+    async fn delete_freshness_bitmap_orphan(
+        &self,
+        tenant: &str,
+        logical_index: &str,
+        key: &str,
+        now_ms: u64,
+        last_modified_ms: u64,
+    ) -> Result<()> {
+        ObjectStoreBlob::delete_freshness_bitmap_orphan(
+            self,
+            tenant,
+            logical_index,
+            key,
+            now_ms,
+            last_modified_ms,
+        )
+        .await
     }
 }
 

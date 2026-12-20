@@ -465,6 +465,62 @@ impl ObjectStoreBlob {
         self.delete_aged_path(&path, now_ms).await
     }
 
+    /// Reclaim one unreferenced snapshot freshness bitmap after verifying canonical layout,
+    /// strict logical-index prefix scope, non-`/head` target, and `ORPHAN_GRACE`.
+    pub async fn delete_freshness_bitmap_orphan(
+        &self,
+        tenant: &str,
+        logical_index: &str,
+        key: &str,
+        now_ms: u64,
+        last_modified_ms: u64,
+    ) -> Result<()> {
+        s3v_format::layout::validate_resource_id(tenant)?;
+        s3v_format::layout::validate_resource_id(logical_index)?;
+        let head_key =
+            format!("v1/tenants/{tenant}/indexes/{logical_index}/snapshot-freshness/head");
+        if key == head_key || key.ends_with("/head") {
+            return Err(Error::Invalid(
+                "freshness head cannot be deleted as orphan".into(),
+            ));
+        }
+        let scope_prefix =
+            format!("v1/tenants/{tenant}/indexes/{logical_index}/snapshot-freshness/bitmaps/");
+        let Some(rest) = key.strip_prefix(&scope_prefix) else {
+            return Err(Error::Invalid(
+                "freshness bitmap orphan key outside scope".into(),
+            ));
+        };
+        let Some((epoch_str, uuid_str)) = rest.split_once('/') else {
+            return Err(Error::Invalid(
+                "freshness bitmap orphan key missing epoch or uuid".into(),
+            ));
+        };
+        if uuid_str.contains('/')
+            || epoch_str.len() != 20
+            || !epoch_str.bytes().all(|b| b.is_ascii_digit())
+            || epoch_str
+                .parse::<u64>()
+                .ok()
+                .is_none_or(|epoch| format!("{epoch:020}") != epoch_str)
+        {
+            return Err(Error::Invalid(
+                "freshness bitmap orphan key epoch segment invalid".into(),
+            ));
+        }
+        uuid::Uuid::parse_str(uuid_str)
+            .ok()
+            .filter(|parsed| parsed.to_string() == uuid_str)
+            .ok_or_else(|| Error::Invalid("freshness bitmap orphan key uuid invalid".into()))?;
+        if now_ms < last_modified_ms || now_ms - last_modified_ms < ORPHAN_GRACE_MS {
+            return Err(Error::Invalid(
+                "freshness bitmap orphan age is below ORPHAN_GRACE".into(),
+            ));
+        }
+        let path = checked_path(key)?;
+        self.delete_aged_path(&path, now_ms).await
+    }
+
     async fn delete_aged_path(&self, path: &Path, now_ms: u64) -> Result<()> {
         let deadline = tokio::time::Instant::now() + self.timeout;
         let _admission = self.delete_admission(deadline).await?;
@@ -2216,6 +2272,100 @@ mod tests {
         assert!(backend.head(&Path::from(valid_key.clone())).await.is_err());
         store
             .delete_global_tree_orphan(tenant, logical_index, &valid_key, aged_now_ms, last_ms)
+            .await
+            .unwrap();
+        assert!(backend.head(&Path::from(head_key)).await.is_ok());
+        assert!(backend.head(&Path::from(other_idx_key)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn delete_freshness_bitmap_orphan_validates_scope_head_key_and_grace() {
+        let backend = Arc::new(InMemory::new());
+        let store = ObjectStoreBlob::new(backend.clone());
+        let tenant = "tenant-a";
+        let logical_index = "idx-a";
+        let uuid = uuid::Uuid::new_v4();
+        let head_key =
+            format!("v1/tenants/{tenant}/indexes/{logical_index}/snapshot-freshness/head");
+        let valid_key = format!(
+            "v1/tenants/{tenant}/indexes/{logical_index}/snapshot-freshness/bitmaps/{:020}/{uuid}",
+            7u64
+        );
+        let other_idx_key = format!(
+            "v1/tenants/{tenant}/indexes/idx-other/snapshot-freshness/bitmaps/{:020}/{uuid}",
+            7u64
+        );
+        let short_epoch_key = format!(
+            "v1/tenants/{tenant}/indexes/{logical_index}/snapshot-freshness/bitmaps/7/{uuid}"
+        );
+        let bad_uuid_key = format!(
+            "v1/tenants/{tenant}/indexes/{logical_index}/snapshot-freshness/bitmaps/{:020}/not-a-uuid",
+            7u64
+        );
+        let nested_key = format!("{valid_key}/extra");
+
+        for key in [
+            &head_key,
+            &valid_key,
+            &other_idx_key,
+            &short_epoch_key,
+            &bad_uuid_key,
+            &nested_key,
+        ] {
+            backend
+                .put(&Path::from(key.as_str()), Bytes::from_static(b"obj").into())
+                .await
+                .unwrap();
+        }
+        let meta = backend.head(&Path::from(valid_key.clone())).await.unwrap();
+        let last_ms = u64::try_from(meta.last_modified.timestamp_millis()).unwrap();
+        let aged_now_ms = last_ms + ORPHAN_GRACE_MS + 1_000;
+
+        for (label, bad_key) in [
+            ("head", head_key.as_str()),
+            ("other_idx", other_idx_key.as_str()),
+            ("short_epoch", short_epoch_key.as_str()),
+            ("bad_uuid", bad_uuid_key.as_str()),
+            ("nested", nested_key.as_str()),
+        ] {
+            assert!(
+                store
+                    .delete_freshness_bitmap_orphan(
+                        tenant,
+                        logical_index,
+                        bad_key,
+                        aged_now_ms,
+                        last_ms,
+                    )
+                    .await
+                    .is_err(),
+                "expected rejection for {label}"
+            );
+        }
+
+        // Below grace period must fail closed.
+        assert!(
+            store
+                .delete_freshness_bitmap_orphan(
+                    tenant,
+                    logical_index,
+                    &valid_key,
+                    last_ms + ORPHAN_GRACE_MS - 1,
+                    last_ms,
+                )
+                .await
+                .is_err()
+        );
+        assert!(backend.head(&Path::from(valid_key.clone())).await.is_ok());
+
+        // Aged valid bitmap deletes cleanly and is idempotent if already absent.
+        store
+            .delete_freshness_bitmap_orphan(tenant, logical_index, &valid_key, aged_now_ms, last_ms)
+            .await
+            .unwrap();
+        assert!(backend.head(&Path::from(valid_key.clone())).await.is_err());
+        store
+            .delete_freshness_bitmap_orphan(tenant, logical_index, &valid_key, aged_now_ms, last_ms)
             .await
             .unwrap();
         assert!(backend.head(&Path::from(head_key)).await.is_ok());
