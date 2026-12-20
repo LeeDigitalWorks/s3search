@@ -638,6 +638,19 @@ impl SnapshotCache {
             .cached_shard_filter_definitely_empty(index, snapshot, filter)
     }
 
+    pub(crate) fn peek_resident_shard_filter_summary(
+        &self,
+        index: &IndexId,
+        snapshot: &Snapshot,
+    ) -> Option<(
+        Option<s3v_format::checkpoint::PageFilter>,
+        Option<s3v_index::centroid_blocks::ClusterFilterHints>,
+        bool,
+    )> {
+        self.inner
+            .peek_resident_shard_filter_summary(index, snapshot)
+    }
+
     #[cfg(test)]
     pub(crate) fn evict_centroid_directories_for_test(&self, id: &IndexId) -> usize {
         self.inner.evict_centroid_directories_for_test(id)

@@ -79,7 +79,191 @@ const MAX_CONCURRENT_WARM_HINTS: usize = 4;
 const MAX_WARM_HINT_SHARDS: usize = 32;
 const WARM_HINT_SHARD_CONCURRENCY: usize = 4;
 const WARM_HINT_TASK_DEADLINE: Duration = Duration::from_secs(30);
+const GROUP_DIRECTORY_REFRESH_COOLDOWN_MS: u64 = 2_000;
+const GROUP_DIRECTORY_REFRESH_CACHE_CAP: usize = 256;
+const GROUP_DIRECTORY_REFRESH_MAX_IN_FLIGHT: usize = 4;
+const GROUP_DIRECTORY_AUTO_GROUP_SIZE: usize = 16;
+pub(super) const GROUP_DIRECTORY_MIN_SHARDS: usize = 32;
+// Matches INDEX_RECORD_CACHE_TTL (30s).
+const GROUP_DIRECTORY_WARM_MAX_STALENESS_MS: u64 = 30_000;
 type HmacSha256 = Hmac<Sha256>;
+
+struct GroupDirectoryRefreshGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for GroupDirectoryRefreshGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_group_directory_refresh_slot(
+    counter: &std::sync::atomic::AtomicUsize,
+    limit: usize,
+) -> bool {
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        if current >= limit {
+            return false;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+fn reserve_group_directory_refresh(
+    last_ms: &parking_lot::Mutex<LruCache<crate::checkpoint::GroupDirectoryCacheKey, u64>>,
+    in_flight: &Arc<std::sync::atomic::AtomicUsize>,
+    key: &crate::checkpoint::GroupDirectoryCacheKey,
+    now_ms: u64,
+) -> Option<GroupDirectoryRefreshGuard> {
+    let mut guard = last_ms.lock();
+    if let Some(&prev_ms) = guard.peek(key)
+        && now_ms.saturating_sub(prev_ms) < GROUP_DIRECTORY_REFRESH_COOLDOWN_MS
+    {
+        return None;
+    }
+    if !try_acquire_group_directory_refresh_slot(in_flight, GROUP_DIRECTORY_REFRESH_MAX_IN_FLIGHT) {
+        return None;
+    }
+    guard.put(key.clone(), now_ms);
+    Some(GroupDirectoryRefreshGuard(Arc::clone(in_flight)))
+}
+
+fn needs_group_directory_completeness_rebuild(
+    current: &crate::checkpoint::GroupDirectory,
+    members: &[crate::checkpoint::MemberShardSummaryInput],
+) -> bool {
+    current.groups().iter().any(|group| {
+        if group.has_delta_overlay {
+            return false;
+        }
+        let all_complete_input = group.shards.iter().all(|&shard| {
+            let Some(m) = members.get(usize::from(shard)) else {
+                return false;
+            };
+            !m.has_delta_overlay && m.page_filter.is_some() && m.filter_hints.is_some()
+        });
+        group.complete != all_complete_input
+    })
+}
+
+fn refresh_group_directory_with_epoch(
+    cache_lock: &RwLock<crate::checkpoint::GroupDirectoryCache>,
+    binding: crate::checkpoint::GroupDirectoryBinding,
+    group_size: usize,
+    members: &[crate::checkpoint::MemberShardSummaryInput],
+    updated_at_ms: u64,
+    expected_epoch: Option<u64>,
+) -> crate::Result<(Arc<crate::checkpoint::GroupDirectory>, usize)> {
+    let key = crate::checkpoint::GroupDirectoryCacheKey::new(
+        binding.tenant.clone(),
+        binding.logical_index.clone(),
+    );
+    let (epoch, existing) = {
+        let mut cache = cache_lock.write().expect("group directory cache lock");
+        let current_epoch = cache.current_epoch(&key);
+        if let Some(expected) = expected_epoch
+            && current_epoch != expected
+        {
+            return Err(Error::Fenced);
+        }
+        let existing = cache.get(&key, current_epoch);
+        (current_epoch, existing)
+    };
+    let (directory, rebuilt_groups) = match existing {
+        Some(current)
+            if current.shard_count() == binding.shard_count
+                && current.group_size() == group_size
+                && current.manifest().tenant == binding.tenant
+                && current.manifest().logical_index == binding.logical_index
+                && !needs_group_directory_completeness_rebuild(&current, members) =>
+        {
+            let refreshed = crate::checkpoint::refresh_group_directory_incremental(
+                &current,
+                &binding,
+                members,
+                updated_at_ms,
+            )?;
+            (refreshed.directory, refreshed.rebuilt_groups)
+        }
+        _ => {
+            let dir = crate::checkpoint::build_group_directory(
+                binding,
+                group_size,
+                members,
+                updated_at_ms,
+            )?;
+            let group_count = dir.groups().len();
+            (dir, group_count)
+        }
+    };
+    let inserted = cache_lock
+        .write()
+        .expect("group directory cache lock")
+        .insert(key, Arc::clone(&directory), epoch);
+    if !inserted {
+        return Err(Error::Fenced);
+    }
+    Ok((directory, rebuilt_groups))
+}
+
+fn expand_resident_group_directory_members(
+    shard_count: usize,
+    present: Vec<crate::checkpoint::MemberShardSummaryInput>,
+) -> Vec<crate::checkpoint::MemberShardSummaryInput> {
+    let mut full: Vec<crate::checkpoint::MemberShardSummaryInput> = (0..shard_count)
+        .map(|idx| crate::checkpoint::MemberShardSummaryInput {
+            shard: u16::try_from(idx).expect("logical shard count fits in u16"),
+            generation: 0,
+            covered_wal_position: 0,
+            has_delta_overlay: false,
+            page_filter: None,
+            filter_hints: None,
+        })
+        .collect();
+    for member in present {
+        if let Some(slot) = full.get_mut(usize::from(member.shard)) {
+            *slot = member;
+        }
+    }
+    full
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_group_directory_from_resident_cache_inner(
+    engine: &Engine,
+    cache_lock: &RwLock<crate::checkpoint::GroupDirectoryCache>,
+    _refresh_guard: GroupDirectoryRefreshGuard,
+    binding: crate::checkpoint::GroupDirectoryBinding,
+    shards: &[IndexId],
+    max_staleness_ms: u64,
+    expected_epoch: u64,
+    updated_at_ms: u64,
+) {
+    let present = engine.collect_resident_group_directory_members(shards, max_staleness_ms);
+    if present.is_empty() {
+        return;
+    }
+    let members = expand_resident_group_directory_members(binding.shard_count, present);
+    match refresh_group_directory_with_epoch(
+        cache_lock,
+        binding,
+        GROUP_DIRECTORY_AUTO_GROUP_SIZE,
+        &members,
+        updated_at_ms,
+        Some(expected_epoch),
+    ) {
+        Ok(_) | Err(Error::Fenced) => {}
+        Err(_) => {}
+    }
+}
 struct CachedGlobalTreeEntry {
     cached_at: tokio::time::Instant,
     eviction_epoch: u64,
@@ -1243,6 +1427,10 @@ pub struct Api {
     global_tree_bg_sem: Arc<Semaphore>,
     // Leaf lock: never acquire other cache/engine locks while holding `group_directory_cache`.
     group_directory_cache: Arc<RwLock<crate::checkpoint::GroupDirectoryCache>>,
+    // Leaf lock: never acquire other cache/engine locks while holding `group_directory_refresh_last_ms`.
+    group_directory_refresh_last_ms:
+        Arc<parking_lot::Mutex<LruCache<crate::checkpoint::GroupDirectoryCacheKey, u64>>>,
+    group_directory_refresh_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     group_directory_enabled: bool,
     warm_hint_tracker: WarmHintLifecycle,
     warm_hint_sem: Arc<Semaphore>,
@@ -2098,6 +2286,17 @@ impl Api {
             .write()
             .expect("group directory cache lock")
             .invalidate_tenant(tenant);
+        {
+            let mut last = self.group_directory_refresh_last_ms.lock();
+            let doomed: Vec<_> = last
+                .iter()
+                .filter(|(k, _)| k.tenant == tenant)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in doomed {
+                last.pop(&key);
+            }
+        }
         removed
     }
     pub fn metrics(&self) -> Arc<crate::metrics::Metrics> {
@@ -2167,6 +2366,11 @@ impl Api {
             group_directory_cache: Arc::new(RwLock::new(
                 crate::checkpoint::GroupDirectoryCache::default(),
             )),
+            group_directory_refresh_last_ms: Arc::new(parking_lot::Mutex::new(LruCache::new(
+                NonZeroUsize::new(GROUP_DIRECTORY_REFRESH_CACHE_CAP)
+                    .expect("non-zero group directory refresh cache cap"),
+            ))),
+            group_directory_refresh_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             group_directory_enabled: true,
             warm_hint_tracker: WarmHintLifecycle::default(),
             warm_hint_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_WARM_HINTS)),
@@ -2280,6 +2484,7 @@ impl Api {
             .write()
             .expect("group directory cache lock")
             .invalidate(&key);
+        self.group_directory_refresh_last_ms.lock().pop(&key);
     }
 
     /// Builds or incrementally refreshes the cached [`GroupDirectory`] for `binding`
@@ -2294,54 +2499,84 @@ impl Api {
         members: &[crate::checkpoint::MemberShardSummaryInput],
         updated_at_ms: u64,
     ) -> crate::Result<(Arc<crate::checkpoint::GroupDirectory>, usize)> {
-        let key = crate::checkpoint::GroupDirectoryCacheKey::new(
-            binding.tenant.clone(),
-            binding.logical_index.clone(),
-        );
-        let (epoch, existing) = {
-            let mut cache = self
-                .group_directory_cache
-                .write()
-                .expect("group directory cache lock");
-            let epoch = cache.current_epoch(&key);
-            let existing = cache.get(&key, epoch);
-            (epoch, existing)
-        };
-        let (directory, rebuilt_groups) = match existing {
-            Some(current)
-                if current.shard_count() == binding.shard_count
-                    && current.group_size() == group_size
-                    && current.manifest().tenant == binding.tenant
-                    && current.manifest().logical_index == binding.logical_index =>
-            {
-                let refreshed = crate::checkpoint::refresh_group_directory_incremental(
-                    &current,
-                    &binding,
-                    members,
-                    updated_at_ms,
-                )?;
-                (refreshed.directory, refreshed.rebuilt_groups)
-            }
-            _ => {
-                let dir = crate::checkpoint::build_group_directory(
-                    binding,
-                    group_size,
-                    members,
-                    updated_at_ms,
-                )?;
-                let group_count = dir.groups().len();
-                (dir, group_count)
-            }
-        };
-        let inserted = self
-            .group_directory_cache
-            .write()
-            .expect("group directory cache lock")
-            .insert(key, Arc::clone(&directory), epoch);
-        if !inserted {
-            return Err(Error::Fenced);
+        refresh_group_directory_with_epoch(
+            &self.group_directory_cache,
+            binding,
+            group_size,
+            members,
+            updated_at_ms,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn refresh_group_directory_from_member_summaries_at_epoch(
+        &self,
+        binding: crate::checkpoint::GroupDirectoryBinding,
+        group_size: usize,
+        members: &[crate::checkpoint::MemberShardSummaryInput],
+        updated_at_ms: u64,
+        expected_epoch: u64,
+    ) -> crate::Result<(Arc<crate::checkpoint::GroupDirectory>, usize)> {
+        refresh_group_directory_with_epoch(
+            &self.group_directory_cache,
+            binding,
+            group_size,
+            members,
+            updated_at_ms,
+            Some(expected_epoch),
+        )
+    }
+
+    /// Schedules a bounded, throttled, non-blocking background refresh of the
+    /// cached [`GroupDirectory`] from resident snapshot summaries with zero
+    /// remote GETs. Ignores [`Error::Fenced`] cleanly if an eviction races.
+    pub(crate) fn maybe_refresh_group_directory_from_resident_cache(
+        &self,
+        record: &IndexRecord,
+        max_staleness_ms: u64,
+    ) {
+        if !self.group_directory_enabled {
+            return;
         }
-        Ok((directory, rebuilt_groups))
+        let shards = record.effective_shards();
+        if shards.len() < GROUP_DIRECTORY_MIN_SHARDS {
+            return;
+        }
+        let key = crate::checkpoint::GroupDirectoryCacheKey::new(
+            record.id.tenant.as_str(),
+            record.id.index.as_str(),
+        );
+        let now_ms = self.now_ms();
+        let Some(refresh_guard) = reserve_group_directory_refresh(
+            &self.group_directory_refresh_last_ms,
+            &self.group_directory_refresh_in_flight,
+            &key,
+            now_ms,
+        ) else {
+            return;
+        };
+        let expected_epoch = self
+            .group_directory_cache
+            .read()
+            .expect("group directory cache lock")
+            .current_epoch(&key);
+        let engine = Arc::clone(&self.engine);
+        let cache_lock = Arc::clone(&self.group_directory_cache);
+        let binding = Self::group_directory_binding_for_record(record);
+        let shards = shards.to_vec();
+        tokio::spawn(async move {
+            refresh_group_directory_from_resident_cache_inner(
+                &engine,
+                &cache_lock,
+                refresh_guard,
+                binding,
+                &shards,
+                max_staleness_ms,
+                expected_epoch,
+                now_ms,
+            );
+        });
     }
 
     /// Loads an optional persisted [`GroupDirectory`] from object storage and
@@ -4235,6 +4470,30 @@ impl Api {
         let global_tree_inflight = Arc::clone(&self.global_tree_inflight);
         let is_sharded = record.is_sharded();
         let logical_index = record.id.index.clone();
+        let warm_gd_target = (self.group_directory_enabled
+            && record.effective_shards().len() >= GROUP_DIRECTORY_MIN_SHARDS)
+            .then(|| {
+                let gd_key = crate::checkpoint::GroupDirectoryCacheKey::new(
+                    key.0.as_str(),
+                    logical_index.as_str(),
+                );
+                let gd_epoch = self
+                    .group_directory_cache
+                    .read()
+                    .expect("group directory cache lock")
+                    .current_epoch(&gd_key);
+                (
+                    gd_key,
+                    Self::group_directory_binding_for_record(&record),
+                    record.effective_shards().to_vec(),
+                    gd_epoch,
+                    Arc::clone(&self.group_directory_cache),
+                    Arc::clone(&self.group_directory_refresh_last_ms),
+                    Arc::clone(&self.group_directory_refresh_in_flight),
+                    self.clock_epoch_ms,
+                    self.clock_start,
+                )
+            });
         let global_tree_pin = is_sharded.then(|| {
             let (epoch, load_id, version, retire_seq) = {
                 let mut guard = global_tree_cache.write().expect("global tree cache lock");
@@ -4386,6 +4645,36 @@ impl Api {
                 && !any_shard_incomplete.load(Ordering::Relaxed)
                 && current
                 && engine.current_tenant_eviction_epoch(&guard.key.0) == start_eviction_epoch;
+            if guard.completed_cleanly
+                && let Some((
+                    gd_key,
+                    gd_binding,
+                    gd_shards,
+                    gd_epoch,
+                    gd_cache,
+                    gd_last_ms,
+                    gd_in_flight,
+                    clock_epoch_ms,
+                    clock_start,
+                )) = warm_gd_target
+            {
+                let elapsed = u64::try_from(clock_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let now_ms = clock_epoch_ms.saturating_add(elapsed);
+                if let Some(refresh_guard) =
+                    reserve_group_directory_refresh(&gd_last_ms, &gd_in_flight, &gd_key, now_ms)
+                {
+                    refresh_group_directory_from_resident_cache_inner(
+                        &engine,
+                        &gd_cache,
+                        refresh_guard,
+                        gd_binding,
+                        &gd_shards,
+                        GROUP_DIRECTORY_WARM_MAX_STALENESS_MS,
+                        gd_epoch,
+                        now_ms,
+                    );
+                }
+            }
         });
         self.warm_hint_tracker
             .lock()

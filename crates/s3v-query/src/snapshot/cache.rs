@@ -2364,6 +2364,56 @@ impl SnapshotCache {
         self.cached_shard_filter_definitely_empty_compiled(index, snapshot, &compiled, filter)
     }
 
+    /// Zero-I/O, non-promoting peek of a resident shard filter summary matching
+    /// `snapshot.manifest` (no LRU promotion, no remote reads, no mutation).
+    /// Returns `Some((merged_hints, has_delta_overlay))` only when a matching
+    /// entry is resident in `shard_filter_summaries`.
+    pub fn peek_resident_shard_filter_hints(
+        &self,
+        index: &IndexId,
+        snapshot: &Snapshot,
+    ) -> Option<(Option<s3v_index::centroid_blocks::ClusterFilterHints>, bool)> {
+        let manifest = snapshot.manifest.as_ref()?;
+        let key = CheckpointKeyRef {
+            index,
+            schema: &snapshot.schema,
+            manifest,
+        };
+        let summary = self.shard_filter_summaries.peek_ref(&key)?;
+        Some((summary.merged_hints.clone(), summary.has_delta_overlay))
+    }
+
+    /// Zero-I/O, non-promoting peek of a resident packed shard filter summary
+    /// matching `snapshot.manifest` (no LRU promotion, no remote reads, no
+    /// mutation). Returns
+    /// `Some((aggregate_page_filter, merged_hints, has_delta_overlay))` only
+    /// when a matching packed entry is resident in `shard_filter_summaries`.
+    pub fn peek_resident_shard_filter_summary(
+        &self,
+        index: &IndexId,
+        snapshot: &Snapshot,
+    ) -> Option<(
+        Option<s3v_format::checkpoint::PageFilter>,
+        Option<s3v_index::centroid_blocks::ClusterFilterHints>,
+        bool,
+    )> {
+        let manifest = snapshot.manifest.as_ref()?;
+        let key = CheckpointKeyRef {
+            index,
+            schema: &snapshot.schema,
+            manifest,
+        };
+        let summary = self.shard_filter_summaries.peek_ref(&key)?;
+        if !summary.packed {
+            return None;
+        }
+        Some((
+            summary.aggregate_page_filter.clone(),
+            summary.merged_hints.clone(),
+            summary.has_delta_overlay,
+        ))
+    }
+
     /// Total resident bytes currently accounted across all sub-caches of this `SnapshotCache`.
     pub fn resident_bytes(&self) -> usize {
         self.byte_pool.used_bytes()

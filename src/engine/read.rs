@@ -1113,6 +1113,94 @@ impl Engine {
         }
         result
     }
+
+    /// Collects resident, fresh, zero-I/O shard summary inputs for building or
+    /// refreshing a [`crate::checkpoint::GroupDirectory`].
+    ///
+    /// Captures matching `eventual_snapshot_cache` entries under a single short
+    /// read lock and immediately releases the lock before peeking
+    /// `checkpoint_cache.shard_filter_summaries` off-lock. Missing, stale,
+    /// manifest-less, non-packed, WAL-dirty, or incomplete shards are omitted so
+    /// their groups remain `complete = false` (fail-closed).
+    pub(crate) fn collect_resident_group_directory_members(
+        &self,
+        shards: &[IndexId],
+        max_staleness_ms: u64,
+    ) -> Vec<crate::checkpoint::MemberShardSummaryInput> {
+        if !self.ram_cache_enabled || shards.is_empty() {
+            return Vec::new();
+        }
+        let Some(checkpoint_cache) = self.checkpoint_cache.as_ref() else {
+            return Vec::new();
+        };
+        let max_age = Duration::from_millis(max_staleness_ms);
+        let collected: Vec<(u16, Arc<Snapshot>)> = {
+            let cache = self.eventual_snapshot_cache.read();
+            let now = Instant::now();
+            let mut entries = Vec::with_capacity(shards.len());
+            for (idx, id) in shards.iter().enumerate() {
+                let Ok(shard) = u16::try_from(idx) else {
+                    break;
+                };
+                if let Some((fetched_at, snapshot)) = cache.peek(id)
+                    && now.saturating_duration_since(*fetched_at) <= max_age
+                {
+                    entries.push((shard, Arc::clone(&snapshot.0)));
+                }
+            }
+            entries
+        };
+        if collected.is_empty() {
+            return Vec::new();
+        }
+        let mut members = Vec::with_capacity(collected.len());
+        for (shard, snapshot) in collected {
+            let Some(manifest) = snapshot.manifest.as_ref() else {
+                continue;
+            };
+            let watermark = manifest.indexed_through;
+            let has_newer_wal = snapshot.cursor > watermark
+                || snapshot
+                    .wal
+                    .iter()
+                    .any(|entry| entry.token.last_sequence > watermark);
+            if has_newer_wal {
+                continue;
+            }
+            let shard_id = &shards[usize::from(shard)];
+            let Some((page_filter, filter_hints, has_delta_overlay)) =
+                checkpoint_cache.peek_resident_shard_filter_summary(shard_id, &snapshot)
+            else {
+                continue;
+            };
+            if has_delta_overlay {
+                members.push(crate::checkpoint::MemberShardSummaryInput {
+                    shard,
+                    generation: manifest.generation,
+                    covered_wal_position: watermark,
+                    has_delta_overlay: true,
+                    page_filter: None,
+                    filter_hints: None,
+                });
+                continue;
+            }
+            let (Some(page_filter), Some(filter_hints)) = (page_filter, filter_hints) else {
+                continue;
+            };
+            if !filter_hints.is_valid() || filter_hints.fields_truncated {
+                continue;
+            }
+            members.push(crate::checkpoint::MemberShardSummaryInput {
+                shard,
+                generation: manifest.generation,
+                covered_wal_position: watermark,
+                has_delta_overlay: false,
+                page_filter: Some(page_filter),
+                filter_hints: Some(filter_hints),
+            });
+        }
+        members
+    }
 }
 
 #[cfg(test)]

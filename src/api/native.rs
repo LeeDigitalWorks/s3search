@@ -1870,7 +1870,7 @@ impl NativeApi {
                             let group_binding = cached_group_dir
                                 .as_ref()
                                 .map(|_| super::Api::group_directory_binding_for_record(record));
-                            super::sharded::ShardFilterEligibility::from_eventual_cache_with_group_directory(
+                            let elig = super::sharded::ShardFilterEligibility::from_eventual_cache_with_group_directory(
                                 &self.engine,
                                 record.effective_shards(),
                                 max_staleness_ms,
@@ -1878,7 +1878,18 @@ impl NativeApi {
                                 cached_group_dir
                                     .as_deref()
                                     .zip(group_binding.as_ref()),
-                            )
+                            );
+                            if active_filter.is_some()
+                                && self.api.group_directory_enabled()
+                                && record.effective_shards().len()
+                                    >= super::GROUP_DIRECTORY_MIN_SHARDS
+                            {
+                                self.api.maybe_refresh_group_directory_from_resident_cache(
+                                    record,
+                                    max_staleness_ms,
+                                );
+                            }
+                            elig
                         }
                         ReadConsistency::Strong => None,
                     };

@@ -11120,3 +11120,672 @@ async fn group_directory_eligibility_releases_snapshot_cache_lock_for_concurrent
     assert!(elig.allows(2));
     assert!(elig.allows(3));
 }
+
+struct GdGetCountStore {
+    inner: Arc<object_store::memory::InMemory>,
+    get_calls: std::sync::atomic::AtomicUsize,
+    range_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl GdGetCountStore {
+    fn new(inner: Arc<object_store::memory::InMemory>) -> Self {
+        Self {
+            inner,
+            get_calls: std::sync::atomic::AtomicUsize::new(0),
+            range_calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn reset(&self) {
+        self.get_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.range_calls
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn total_reads(&self) -> usize {
+        self.get_calls.load(std::sync::atomic::Ordering::SeqCst)
+            + self.range_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl std::fmt::Display for GdGetCountStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GdGetCountStore")
+    }
+}
+
+impl std::fmt::Debug for GdGetCountStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GdGetCountStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for GdGetCountStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        let is_head = opts.head;
+        let res = self.inner.get_opts(location, opts).await?;
+        if !is_head {
+            self.get_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(res)
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &object_store::path::Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> object_store::Result<Vec<bytes::Bytes>> {
+        self.range_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        opts: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}
+
+struct AutoGdFixture {
+    metadata: Arc<crate::metadata::memory::MemoryMetadata>,
+    counter: Arc<GdGetCountStore>,
+    writer_engine: Arc<Engine>,
+    engine: Arc<Engine>,
+    api: Arc<Api>,
+    principal: Principal,
+    record: IndexRecord,
+    shards: Vec<IndexId>,
+    writers: Vec<crate::model::WriterToken>,
+}
+
+async fn setup_auto_gd_fixture(tenant: &str, shard_count: usize) -> AutoGdFixture {
+    use crate::api::ApiConfig;
+    use crate::metadata::Metadata;
+    use crate::model::{Document, IndexSchema, Metric};
+    use s3v_catalog::Catalog;
+
+    let inner = Arc::new(object_store::memory::InMemory::new());
+    let counter = Arc::new(GdGetCountStore::new(inner));
+    let blobs = Arc::new(
+        crate::storage::ObjectStoreBlob::with_limits(counter.clone(), 64, Duration::from_secs(5))
+            .unwrap(),
+    );
+    let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+    let catalog = Arc::new(crate::catalog::MemoryCatalog::new(metadata.clone()));
+    let writer_engine = Arc::new(
+        Engine::with_limits_and_metrics(
+            metadata.clone(),
+            blobs.clone(),
+            crate::engine::EngineLimits {
+                cpu_tasks: 8,
+                background_operations: 8,
+                ..crate::engine::EngineLimits::default()
+            },
+            Arc::new(crate::metrics::Metrics::default()),
+        )
+        .unwrap()
+        .with_vector_only_checkpoints(true)
+        .with_centroid_blocks(true),
+    );
+    let engine = Arc::new(
+        Engine::with_limits_and_metrics(
+            metadata.clone(),
+            blobs,
+            crate::engine::EngineLimits {
+                cpu_tasks: 8,
+                background_operations: 8,
+                ..crate::engine::EngineLimits::default()
+            },
+            Arc::new(crate::metrics::Metrics::default()),
+        )
+        .unwrap()
+        .with_checkpoint_cache(64 * 1024 * 1024)
+        .with_vector_only_checkpoints(true)
+        .with_centroid_blocks(true)
+        .with_centroid_probes(4),
+    );
+    let principal = Principal::local(tenant.into()).unwrap();
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 4,
+        metric: Metric::Cosine,
+    };
+    catalog
+        .create_bucket(principal.tenant(), "bucket")
+        .await
+        .unwrap();
+    let record = catalog
+        .create_sharded_index(
+            principal.tenant(),
+            "bucket",
+            "auto-gd",
+            &schema,
+            Vec::new(),
+            shard_count,
+        )
+        .await
+        .unwrap();
+    let shards = record.effective_shards().to_vec();
+    let mut writers = vec![None; shard_count];
+    let results: Vec<(usize, crate::model::WriterToken, Snapshot)> =
+        futures::stream::iter(shards.iter().cloned().enumerate())
+            .map(|(i, shard_id)| {
+                let writer_engine = writer_engine.clone();
+                let metadata = metadata.clone();
+                let principal = principal.clone();
+                let schema = schema.clone();
+                async move {
+                    writer_engine
+                        .create_index(&principal, &shard_id, &schema)
+                        .await
+                        .unwrap();
+                    let writer = writer_engine
+                        .claim_writer(&principal, &shard_id, "w-auto-gd")
+                        .await
+                        .unwrap();
+                    let tag = if i < 16 { "alpha" } else { "beta" };
+                    let mut mutations = Vec::with_capacity(s3v_index::MIN_RECORDS);
+                    for d in 0..s3v_index::MIN_RECORDS {
+                        let mut meta = BTreeMap::new();
+                        meta.insert("tag".into(), serde_json::json!(tag));
+                        meta.insert(
+                            "bucket_id".into(),
+                            serde_json::json!(if i < 16 { 10 } else { 100 }),
+                        );
+                        let vector = if i < 16 {
+                            vec![1.0, (d % 13) as f32 * 0.01, 0.0, 0.0]
+                        } else {
+                            vec![0.0, 1.0, (d % 13) as f32 * 0.01, 0.0]
+                        };
+                        mutations.push(Mutation::Upsert {
+                            document: Document {
+                                key: format!("s{i}-doc-{d:04}"),
+                                vector,
+                                metadata: meta,
+                                text: None,
+                            },
+                        });
+                    }
+                    for (chunk_idx, chunk) in mutations.chunks(256).enumerate() {
+                        writer_engine
+                            .apply(
+                                &principal,
+                                &shard_id,
+                                &writer,
+                                &format!("auto-gd-req-{i}-{chunk_idx}"),
+                                chunk.to_vec(),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    writer_engine
+                        .checkpoint(&principal, &shard_id, &writer, 0)
+                        .await
+                        .unwrap();
+                    let snap = metadata.snapshot(&shard_id).await.unwrap();
+                    (i, writer, snap)
+                }
+            })
+            .buffer_unordered(8)
+            .collect()
+            .await;
+    for (i, writer, snap) in results {
+        engine.seed_cached_eventual_snapshot_for_test(&shards[i], snap);
+        writers[i] = Some(writer);
+    }
+    let writers: Vec<_> = writers.into_iter().map(Option::unwrap).collect();
+    let api = Arc::new(
+        Api::new(
+            engine.clone(),
+            catalog,
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "auto-gd-reader".into(),
+            },
+        )
+        .unwrap()
+        .with_group_directory_enabled(true),
+    );
+    AutoGdFixture {
+        metadata,
+        counter,
+        writer_engine,
+        engine,
+        api,
+        principal,
+        record,
+        shards,
+        writers,
+    }
+}
+
+#[tokio::test]
+async fn hint_cache_warm_populates_group_directory_with_zero_extra_gets() {
+    let fx = setup_auto_gd_fixture("gd-warm-tenant", 32).await;
+    let res = fx
+        .api
+        .hint_cache_warm_lookup_and_trigger(fx.principal.tenant(), "bucket", "auto-gd")
+        .await
+        .expect("hint_cache_warm succeeds");
+    assert_eq!(res.status, crate::api::CacheWarmStatus::Accepted);
+    fx.api
+        .wait_for_warm_hint(fx.principal.tenant(), "bucket", "auto-gd")
+        .await;
+
+    let dir = fx
+        .api
+        .cached_group_directory(&fx.record.id.tenant, &fx.record.id.index)
+        .expect("hint_cache_warm must populate GroupDirectoryCache");
+    assert_eq!(dir.shard_count(), 32);
+    assert_eq!(dir.group_size(), 16);
+    assert_eq!(dir.groups().len(), 2);
+    assert!(dir.groups()[0].complete);
+    assert!(dir.groups()[1].complete);
+
+    // Clear only the GroupDirectoryCache and confirm auto-refresh rebuilds from
+    // resident summaries with zero S3 GETs or range reads.
+    fx.api
+        .invalidate_cached_group_directory(&fx.record.id.tenant, &fx.record.id.index);
+    assert!(
+        fx.api
+            .cached_group_directory(&fx.record.id.tenant, &fx.record.id.index)
+            .is_none()
+    );
+    fx.counter.reset();
+    fx.api
+        .maybe_refresh_group_directory_from_resident_cache(&fx.record, 30_000);
+    let rebuilt = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(d) = fx
+                .api
+                .cached_group_directory(&fx.record.id.tenant, &fx.record.id.index)
+            {
+                break d;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("auto-refresh must repopulate GroupDirectoryCache");
+    assert_eq!(fx.counter.total_reads(), 0);
+    assert!(rebuilt.groups().iter().all(|g| g.complete));
+    assert_eq!(
+        fx.api
+            .group_directory_refresh_in_flight
+            .load(std::sync::atomic::Ordering::Acquire),
+        0
+    );
+}
+
+#[tokio::test]
+async fn auto_refreshed_group_directory_excludes_proven_empty_groups_without_false_exclusions() {
+    use crate::api::native::{
+        NamespaceRef, NativeApi, NativeQueryMode, NativeQueryOptions, NativeQueryRequest,
+    };
+
+    let fx = setup_auto_gd_fixture("gd-prune-tenant", 32).await;
+    fx.api
+        .hint_cache_warm_lookup_and_trigger(fx.principal.tenant(), "bucket", "auto-gd")
+        .await
+        .unwrap();
+    fx.api
+        .wait_for_warm_hint(fx.principal.tenant(), "bucket", "auto-gd")
+        .await;
+
+    let dir = fx
+        .api
+        .cached_group_directory(&fx.record.id.tenant, &fx.record.id.index)
+        .expect("group directory cached after warm");
+    let binding = Api::group_directory_binding_for_record(&fx.record);
+
+    let filter_beta = Filter::Eq {
+        field: "tag".into(),
+        value: serde_json::json!("beta"),
+    };
+    let elig_beta = ShardFilterEligibility::from_eventual_cache_with_group_directory(
+        &fx.engine,
+        &fx.shards,
+        30_000,
+        Some(&filter_beta),
+        Some((dir.as_ref(), &binding)),
+    )
+    .expect("beta eligibility");
+    assert_eq!(elig_beta.skipped_count(), 16);
+    assert_eq!(elig_beta.eligible_count(), 16);
+    for i in 0..16 {
+        assert!(!elig_beta.allows(i), "group 0 shard {i} must be excluded");
+    }
+    for i in 16..32 {
+        assert!(elig_beta.allows(i), "group 1 shard {i} must stay eligible");
+    }
+
+    let filter_alpha = Filter::Eq {
+        field: "tag".into(),
+        value: serde_json::json!("alpha"),
+    };
+    let elig_alpha = ShardFilterEligibility::from_eventual_cache_with_group_directory(
+        &fx.engine,
+        &fx.shards,
+        30_000,
+        Some(&filter_alpha),
+        Some((dir.as_ref(), &binding)),
+    )
+    .expect("alpha eligibility");
+    assert_eq!(elig_alpha.eligible_count(), 16);
+    for i in 0..16 {
+        assert!(elig_alpha.allows(i));
+    }
+    for i in 16..32 {
+        assert!(!elig_alpha.allows(i));
+    }
+
+    let filter_none = Filter::Eq {
+        field: "tag".into(),
+        value: serde_json::json!("nonexistent"),
+    };
+    let elig_none = ShardFilterEligibility::from_eventual_cache_with_group_directory(
+        &fx.engine,
+        &fx.shards,
+        30_000,
+        Some(&filter_none),
+        Some((dir.as_ref(), &binding)),
+    )
+    .expect("none eligibility");
+    assert!(elig_none.is_empty());
+
+    // Confirm end-to-end filtered eventual query returns all 16 matching docs.
+    let native = NativeApi::new(fx.api.clone());
+    let resp = native
+        .query_with_options(
+            &fx.principal,
+            NativeQueryRequest {
+                namespace: NamespaceRef {
+                    namespace: "bucket".into(),
+                    index: "auto-gd".into(),
+                },
+                mode: NativeQueryMode::Vector,
+                vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                text_query: None,
+                top_k: 32,
+                filter: Some(filter_beta),
+                fusion: crate::text::FusionStrategy::default(),
+                include_vector: false,
+                include_metadata: true,
+                include_text: false,
+            },
+            NativeQueryOptions {
+                consistency: ReadConsistency::Eventual {
+                    max_staleness_ms: 30_000,
+                },
+                ..NativeQueryOptions::default()
+            },
+        )
+        .await
+        .expect("filtered eventual query succeeds");
+    assert_eq!(resp.hits.len(), 32);
+    for hit in &resp.hits {
+        let shard_str = hit
+            .key
+            .strip_prefix('s')
+            .unwrap()
+            .split('-')
+            .next()
+            .unwrap();
+        let ordinal: usize = shard_str.parse().unwrap();
+        assert!(
+            (16..32).contains(&ordinal),
+            "unexpected hit {} from group 0",
+            hit.key
+        );
+    }
+}
+
+#[tokio::test]
+async fn auto_refresh_keeps_stale_missing_and_wal_dirty_groups_incomplete() {
+    use crate::metadata::Metadata;
+    use crate::model::Document;
+
+    let fx = setup_auto_gd_fixture("gd-incomplete-tenant", 32).await;
+    // Warm all 32 shard summaries first.
+    for shard_id in &fx.shards {
+        assert!(fx.engine.prewarm_index_from_storage(shard_id).await);
+    }
+
+    // Make shard 16 (group 1) WAL-dirty with a late write matching "alpha".
+    let mut meta = BTreeMap::new();
+    meta.insert("tag".into(), serde_json::json!("alpha"));
+    fx.writer_engine
+        .apply(
+            &fx.principal,
+            &fx.shards[16],
+            &fx.writers[16],
+            "late-wal-16",
+            vec![Mutation::Upsert {
+                document: Document {
+                    key: "late-16".into(),
+                    vector: vec![1.0, 0.0, 0.0, 0.0],
+                    metadata: meta,
+                    text: None,
+                },
+            }],
+        )
+        .await
+        .unwrap();
+    let dirty_snap = fx.metadata.snapshot(&fx.shards[16]).await.unwrap();
+    fx.engine
+        .seed_cached_eventual_snapshot_for_test(&fx.shards[16], dirty_snap);
+
+    // Trigger refresh: group 0 (shards 0..16) is clean/complete; group 1 has a WAL-dirty shard.
+    fx.api
+        .maybe_refresh_group_directory_from_resident_cache(&fx.record, 30_000);
+    let dir = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(d) = fx
+                .api
+                .cached_group_directory(&fx.record.id.tenant, &fx.record.id.index)
+            {
+                break d;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(dir.groups()[0].complete, "group 0 must remain complete");
+    assert!(
+        !dir.groups()[1].complete,
+        "group 1 with WAL-dirty shard must stay incomplete fail-closed"
+    );
+
+    // Backdate all cached snapshots past max_staleness_ms: refresh omits them all,
+    // keeping previously cached directory from excluding stale shards.
+    fx.engine
+        .backdate_eventual_snapshot_timestamps(Duration::from_secs(60));
+    let stale_members = fx
+        .engine
+        .collect_resident_group_directory_members(&fx.shards, 5_000);
+    assert!(stale_members.is_empty());
+
+    // Evicting shard-level snapshot/summary cache and refreshing leaves missing shards incomplete.
+    fx.engine.evict_tenant_cache(fx.principal.tenant());
+    for shard_id in &fx.shards[..15] {
+        assert!(fx.engine.prewarm_index_from_storage(shard_id).await);
+        let snap = fx.metadata.snapshot(shard_id).await.unwrap();
+        fx.engine
+            .seed_cached_eventual_snapshot_for_test(shard_id, snap);
+    }
+    fx.api
+        .invalidate_cached_group_directory(&fx.record.id.tenant, &fx.record.id.index);
+    fx.api
+        .maybe_refresh_group_directory_from_resident_cache(&fx.record, 30_000);
+    let missing_dir = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(d) = fx
+                .api
+                .cached_group_directory(&fx.record.id.tenant, &fx.record.id.index)
+            {
+                break d;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !missing_dir.groups()[0].complete,
+        "group 0 missing shard 15 must stay incomplete"
+    );
+    assert!(
+        !missing_dir.groups()[1].complete,
+        "group 1 missing all shards must stay incomplete"
+    );
+}
+
+#[tokio::test]
+async fn group_directory_eviction_invalidates_and_fences_concurrent_refresh() {
+    let fx = setup_auto_gd_fixture("gd-fence-tenant", 32).await;
+    fx.api
+        .hint_cache_warm_lookup_and_trigger(fx.principal.tenant(), "bucket", "auto-gd")
+        .await
+        .unwrap();
+    fx.api
+        .wait_for_warm_hint(fx.principal.tenant(), "bucket", "auto-gd")
+        .await;
+    assert!(
+        fx.api
+            .cached_group_directory(&fx.record.id.tenant, &fx.record.id.index)
+            .is_some()
+    );
+
+    let key =
+        crate::checkpoint::GroupDirectoryCacheKey::new(&fx.record.id.tenant, &fx.record.id.index);
+    let stale_epoch = fx
+        .api
+        .group_directory_cache
+        .read()
+        .expect("group directory cache lock")
+        .current_epoch(&key);
+    let present = fx
+        .engine
+        .collect_resident_group_directory_members(&fx.shards, 30_000);
+    let full = crate::api::expand_resident_group_directory_members(32, present);
+    let binding = Api::group_directory_binding_for_record(&fx.record);
+
+    // Tenant eviction clears cached directory and advances fencing epoch.
+    fx.api.evict_tenant_cache(fx.principal.tenant());
+    assert!(
+        fx.api
+            .cached_group_directory(&fx.record.id.tenant, &fx.record.id.index)
+            .is_none()
+    );
+
+    // Pre-eviction refresh attempt must be fenced and must not repopulate.
+    let err = fx
+        .api
+        .refresh_group_directory_from_member_summaries_at_epoch(
+            binding.clone(),
+            16,
+            &full,
+            2_000,
+            stale_epoch,
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::Fenced));
+    assert!(
+        fx.api
+            .cached_group_directory(&fx.record.id.tenant, &fx.record.id.index)
+            .is_none()
+    );
+
+    // Fresh post-eviction refresh succeeds and index invalidation fences again.
+    let new_epoch = fx
+        .api
+        .group_directory_cache
+        .read()
+        .expect("group directory cache lock")
+        .current_epoch(&key);
+    assert_ne!(new_epoch, stale_epoch);
+    assert!(
+        fx.api
+            .refresh_group_directory_from_member_summaries_at_epoch(
+                binding.clone(),
+                16,
+                &full,
+                2_100,
+                new_epoch,
+            )
+            .is_ok()
+    );
+    fx.api
+        .invalidate_cached_group_directory(&fx.record.id.tenant, &fx.record.id.index);
+    assert!(
+        fx.api
+            .cached_group_directory(&fx.record.id.tenant, &fx.record.id.index)
+            .is_none()
+    );
+    let err2 = fx
+        .api
+        .refresh_group_directory_from_member_summaries_at_epoch(
+            binding, 16, &full, 2_200, new_epoch,
+        )
+        .unwrap_err();
+    assert!(matches!(err2, Error::Fenced));
+    assert_eq!(
+        fx.api
+            .group_directory_refresh_in_flight
+            .load(std::sync::atomic::Ordering::Acquire),
+        0
+    );
+}

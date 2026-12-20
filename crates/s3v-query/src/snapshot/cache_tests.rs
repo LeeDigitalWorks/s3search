@@ -23641,4 +23641,264 @@ mod adaptive_cache_policy_and_manifest_tests {
         assert_eq!(cache.resident_bytes(), 0);
         assert_eq!(cache.stats().live_bytes, 0);
     }
+
+    #[test]
+    fn peek_resident_shard_filter_hints_is_zero_io_and_non_promoting() {
+        use s3v_format::checkpoint::PageFilter;
+        use s3v_index::centroid_blocks::ClusterFilterHints;
+        use s3v_proto::{Metric, model::FORMAT_VERSION};
+
+        let make_key = |idx_name: &str, generation: u64| {
+            let id = IndexId {
+                tenant: "peek-tenant".into(),
+                index: idx_name.into(),
+            };
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 4,
+                metric: Metric::Cosine,
+            };
+            let manifest = ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation,
+                indexed_through: 10 * generation,
+                object: ObjectRef {
+                    key: format!("m-{idx_name}-{generation}"),
+                    sha256: format!("{generation:064x}"),
+                    bytes: 64,
+                },
+            };
+            let snap = Snapshot {
+                wal_floor: 0,
+                cursor: 10 * generation,
+                manifest: Some(manifest.clone()),
+                slot_cut: None,
+                wal: Vec::new(),
+                schema: schema.clone(),
+            };
+            let key = CheckpointKey::new(id.clone(), schema, manifest);
+            (id, snap, key)
+        };
+
+        let cache = SnapshotCache::new(
+            4 * 1024 * 1024,
+            Arc::new(NoopFactory),
+            Arc::new(UnitObserver),
+        );
+
+        let (id_a, snap_a, key_a) = make_key("shard-a", 1);
+        let (id_a_v2, snap_a_v2, _key_a_v2) = make_key("shard-a", 2);
+        let no_manifest_snap = Snapshot {
+            manifest: None,
+            ..snap_a.clone()
+        };
+
+        // Missing manifest or missing cache entry returns None.
+        assert!(
+            cache
+                .peek_resident_shard_filter_hints(&id_a, &no_manifest_snap)
+                .is_none()
+        );
+        assert!(
+            cache
+                .peek_resident_shard_filter_summary(&id_a, &no_manifest_snap)
+                .is_none()
+        );
+        assert!(
+            cache
+                .peek_resident_shard_filter_hints(&id_a, &snap_a)
+                .is_none()
+        );
+        assert!(
+            cache
+                .peek_resident_shard_filter_summary(&id_a, &snap_a)
+                .is_none()
+        );
+
+        let mut hints_a = ClusterFilterHints::default();
+        let mut meta_a = std::collections::BTreeMap::new();
+        meta_a.insert("tag".to_owned(), serde_json::json!("alpha"));
+        hints_a.observe_metadata(&meta_a);
+        let view_a = super::TestSummaryView {
+            packed: true,
+            has_delta: Some(false),
+            pages: Vec::new(),
+            obj: ObjectRef {
+                key: "pa".into(),
+                sha256: "1".repeat(64),
+                bytes: 16,
+            },
+        };
+        let summary_a =
+            cache::CachedShardFilterSummary::from_view(&view_a).with_merged_hints(hints_a.clone());
+        let charge_a = summary_a.charge();
+        assert!(cache.shard_filter_summaries.try_remember_if(
+            key_a.clone(),
+            summary_a,
+            charge_a,
+            || true
+        ));
+
+        // Matching entry returns exact hints and overlay flag; mismatched generation misses.
+        assert_eq!(
+            cache.peek_resident_shard_filter_hints(&id_a, &snap_a),
+            Some((Some(hints_a.clone()), false))
+        );
+        assert_eq!(
+            cache.peek_resident_shard_filter_summary(&id_a, &snap_a),
+            Some((None, Some(hints_a.clone()), false))
+        );
+        assert!(
+            cache
+                .peek_resident_shard_filter_hints(&id_a_v2, &snap_a_v2)
+                .is_none()
+        );
+
+        // Non-packed summary is visible to hints peek, hidden from packed summary peek.
+        let (id_np, snap_np, key_np) = make_key("shard-np", 1);
+        let view_np = super::TestSummaryView {
+            packed: false,
+            has_delta: Some(true),
+            pages: Vec::new(),
+            obj: ObjectRef {
+                key: "pnp".into(),
+                sha256: "2".repeat(64),
+                bytes: 16,
+            },
+        };
+        let summary_np =
+            cache::CachedShardFilterSummary::from_view(&view_np).with_merged_hints(hints_a.clone());
+        let charge_np = summary_np.charge();
+        assert!(cache.shard_filter_summaries.try_remember_if(
+            key_np,
+            summary_np,
+            charge_np,
+            || true
+        ));
+        assert_eq!(
+            cache.peek_resident_shard_filter_hints(&id_np, &snap_np),
+            Some((Some(hints_a.clone()), true))
+        );
+        assert!(
+            cache
+                .peek_resident_shard_filter_summary(&id_np, &snap_np)
+                .is_none()
+        );
+
+        // Non-promoting check: peeking key_a must not increment CLOCK frequency.
+        let freq_of = |key: &CheckpointKey| {
+            let hash = super::read_cache::cache_key_hash(key);
+            let idx = (hash as usize) & (super::read_cache::READ_CACHE_STRIPES - 1);
+            let stripe = cache.shard_filter_summaries.stripes[idx].read();
+            stripe
+                .entries
+                .peek_hashed_with_freq(hash, key)
+                .expect("entry resident")
+                .0
+        };
+        let freq_before = freq_of(&key_a);
+        for _ in 0..5 {
+            let _ = cache.peek_resident_shard_filter_hints(&id_a, &snap_a);
+            let _ = cache.peek_resident_shard_filter_summary(&id_a, &snap_a);
+        }
+        assert_eq!(freq_of(&key_a), freq_before);
+
+        // Confirm PageFilter::default() passes through summary peek cleanly.
+        let (id_pf, snap_pf, key_pf) = make_key("shard-pf", 1);
+        struct PfView(PageFilter);
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for PfView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn has_delta_overlay(&self) -> bool {
+                false
+            }
+            fn page_count(&self) -> usize {
+                1
+            }
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                true
+            }
+            fn aggregate_page_filter(&self) -> Option<&PageFilter> {
+                Some(&self.0)
+            }
+            fn packed_totals(&self) -> Option<(usize, u64, u64)> {
+                Some((1, 1, 1))
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+                None
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+        let pf = PageFilter::default();
+        let pf_view = PfView(pf.clone());
+        let summary_pf =
+            cache::CachedShardFilterSummary::from_view(&pf_view).with_merged_hints(hints_a.clone());
+        let charge_pf = summary_pf.charge();
+        assert!(cache.shard_filter_summaries.try_remember_if(
+            key_pf,
+            summary_pf,
+            charge_pf,
+            || true
+        ));
+        assert_eq!(
+            cache.peek_resident_shard_filter_summary(&id_pf, &snap_pf),
+            Some((Some(pf), Some(hints_a), false))
+        );
+    }
 }
