@@ -2172,6 +2172,9 @@ impl NativeApi {
                                         active_filter,
                                     )
                                 {
+                                    s3v_query::snapshot::explain::record_eligibility_source(
+                                        "warm_view",
+                                    );
                                     if needs_refresh && !self.api.freshness_authority_enabled() {
                                         self.api.maybe_schedule_warm_snapshot_refresh(
                                             record,
@@ -2189,7 +2192,9 @@ impl NativeApi {
                                     }
                                     Some(warm_elig)
                                 } else {
-                                    let proof_elig = if self.api.freshness_authority_enabled()
+                                    let (proof_elig, fallback_reason) = if self
+                                        .api
+                                        .freshness_authority_enabled()
                                         && record.effective_shards().len()
                                             >= super::GROUP_DIRECTORY_MIN_SHARDS
                                     {
@@ -2198,25 +2203,33 @@ impl NativeApi {
                                             .refresh_index_freshness_proof(record, max_staleness_ms)
                                             .await
                                         {
-                                            let res = self
+                                            let (res, reason) = self
                                                 .api
-                                                .resolve_warm_filter_eligibility_with_proof(
+                                                .resolve_warm_filter_eligibility_with_proof_detailed(
                                                     record,
                                                     max_staleness_ms,
                                                     active_filter,
                                                     &proof,
                                                 );
                                             freshness_proof = Some(proof);
-                                            res.map(|(e, _)| e)
+                                            (res.map(|(e, _)| e), reason)
                                         } else {
-                                            None
+                                            (None, None)
                                         }
                                     } else {
-                                        None
+                                        (None, None)
                                     };
                                     if let Some(elig) = proof_elig {
+                                        s3v_query::snapshot::explain::record_eligibility_source(
+                                            "proof_view",
+                                        );
                                         Some(elig)
                                     } else {
+                                        if let Some(reason) = fallback_reason {
+                                            s3v_query::snapshot::explain::record_proof_eligibility_fallback_reason(
+                                                reason,
+                                            );
+                                        }
                                         let cached_group_dir = self.api.cached_group_directory(
                                             &record.id.tenant,
                                             &record.id.index,
@@ -2224,7 +2237,23 @@ impl NativeApi {
                                         let group_binding = cached_group_dir.as_ref().map(|_| {
                                             super::Api::group_directory_binding_for_record(record)
                                         });
-                                        let elig = super::sharded::ShardFilterEligibility::from_eventual_cache_with_group_directory(
+                                        let validated_proof =
+                                            freshness_proof.as_deref().filter(|p| {
+                                                p.binding
+                                                == super::Api::freshness_binding_for_record(record)
+                                                && p.incarnation
+                                                    == super::Api::freshness_incarnation_for_record(
+                                                        record,
+                                                    )
+                                            });
+                                        s3v_query::snapshot::explain::record_eligibility_source(
+                                            if validated_proof.is_some() {
+                                                "proof_fallback"
+                                            } else {
+                                                "cache_fallback"
+                                            },
+                                        );
+                                        let elig = super::sharded::ShardFilterEligibility::from_eventual_cache_with_group_directory_with_proof(
                                             &self.engine,
                                             record.effective_shards(),
                                             max_staleness_ms,
@@ -2232,6 +2261,7 @@ impl NativeApi {
                                             cached_group_dir
                                                 .as_deref()
                                                 .zip(group_binding.as_ref()),
+                                            validated_proof,
                                         );
                                         if self.api.group_directory_enabled()
                                             && record.effective_shards().len()
@@ -2401,6 +2431,7 @@ impl NativeApi {
                                 options.consistency,
                                 snapshot_age_ms,
                                 eligibility,
+                                freshness_proof.as_deref(),
                                 request,
                                 options.facets,
                                 self.limits.max_facet_buckets_per_field,
@@ -2431,6 +2462,7 @@ impl NativeApi {
                             options.consistency,
                             snapshot_age_ms,
                             eligibility,
+                            freshness_proof.as_deref(),
                             request.clone(),
                             options.facets.clone(),
                             self.limits.max_facet_buckets_per_field,

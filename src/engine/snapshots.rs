@@ -1536,6 +1536,28 @@ impl Engine {
             &crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof,
         >,
     ) -> Result<(Snapshot, u64)> {
+        let (snapshot, age_ms, _) = self
+            .select_query_snapshot_admitted_with_freshness_proof_detailed(
+                principal,
+                id,
+                shard_ordinal,
+                consistency,
+                freshness_proof,
+            )
+            .await?;
+        Ok((snapshot, age_ms))
+    }
+
+    pub(crate) async fn select_query_snapshot_admitted_with_freshness_proof_detailed(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        shard_ordinal: usize,
+        consistency: ReadConsistency,
+        freshness_proof: Option<
+            &crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof,
+        >,
+    ) -> Result<(Snapshot, u64, bool)> {
         principal.authorize(id)?;
         validate_read_consistency(consistency)?;
         if let (ReadConsistency::Eventual { max_staleness_ms }, Some(proof)) =
@@ -1550,6 +1572,7 @@ impl Engine {
                 let mut observed_verdict: Option<
                     crate::checkpoint::snapshot_freshness::FreshnessVerdict,
                 > = None;
+                let mut verified_expired = false;
                 let verified_snapshot = {
                     let cache = self.eventual_snapshot_cache.read();
                     cache.peek(id).and_then(|(fetched_at, snapshot)| {
@@ -1563,6 +1586,11 @@ impl Engine {
                         );
                         if is_expired {
                             observed_verdict = Some(verdict);
+                            if verdict
+                                == crate::checkpoint::snapshot_freshness::FreshnessVerdict::VerifiedUnchanged
+                            {
+                                verified_expired = true;
+                            }
                         }
                         (verdict
                             == crate::checkpoint::snapshot_freshness::FreshnessVerdict::VerifiedUnchanged)
@@ -1573,12 +1601,18 @@ impl Engine {
                     observe_freshness_verdict(&self.metrics, verdict);
                 }
                 if let Some(snapshot) = verified_snapshot {
-                    return Ok((snapshot.into_snapshot(), proof_elapsed.as_millis() as u64));
+                    return Ok((
+                        snapshot.into_snapshot(),
+                        proof_elapsed.as_millis() as u64,
+                        verified_expired,
+                    ));
                 }
             }
         }
-        self.select_query_snapshot_admitted(principal, id, consistency)
-            .await
+        let (snapshot, age_ms) = self
+            .select_query_snapshot_admitted(principal, id, consistency)
+            .await?;
+        Ok((snapshot, age_ms, false))
     }
 
     pub(crate) async fn select_query_snapshot_admitted(

@@ -3214,21 +3214,24 @@ impl Api {
         }
     }
 
-    pub(in crate::api) fn resolve_warm_filter_eligibility_with_proof(
+    pub(in crate::api) fn resolve_warm_filter_eligibility_with_proof_detailed(
         &self,
         record: &IndexRecord,
         max_staleness_ms: u64,
         filter: &crate::query::Filter,
         proof: &crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof,
-    ) -> Option<(sharded::ShardFilterEligibility, bool)> {
+    ) -> (
+        Option<(sharded::ShardFilterEligibility, bool)>,
+        Option<&'static str>,
+    ) {
         if !self.group_directory_enabled {
-            return None;
+            return (None, Some("disabled"));
         }
         let expected_freshness_binding = Self::freshness_binding_for_record(record);
         let expected_incarnation = Self::freshness_incarnation_for_record(record);
         if proof.binding != expected_freshness_binding || proof.incarnation != expected_incarnation
         {
-            return None;
+            return (None, Some("binding_mismatch"));
         }
         let shards = record.effective_shards();
         let key = crate::checkpoint::GroupDirectoryCacheKey::new(
@@ -3237,22 +3240,27 @@ impl Api {
         );
         let expected_binding = Self::group_directory_binding_for_record(record);
         if expected_binding.shard_count != shards.len() {
-            return None;
+            return (None, Some("dir_binding_mismatch"));
         }
         let (dir, eviction_epoch, publish_seq) = {
             let gd = self
                 .group_directory_cache
                 .read()
                 .expect("group directory cache lock");
-            let (dir, epoch) = gd.peek_current(&key)?;
-            let seq = self
+            let Some((dir, epoch)) = gd.peek_current(&key) else {
+                return (None, Some("no_directory"));
+            };
+            let Some(seq) = self
                 .group_directory_publish_order
                 .lock()
-                .published_seq_of(&key)?;
+                .published_seq_of(&key)
+            else {
+                return (None, Some("no_publish_seq"));
+            };
             (dir, epoch, seq)
         };
         if !dir.matches_binding(&expected_binding) {
-            return None;
+            return (None, Some("dir_binding_mismatch"));
         }
         let (verified_content_epoch, certs, oldest_verified_at) = self
             .engine
@@ -3262,7 +3270,9 @@ impl Api {
                 max_staleness_ms,
                 proof,
             );
-        oldest_verified_at?;
+        let Some(oldest_verified_at) = oldest_verified_at else {
+            return (None, Some("no_verified_groups"));
+        };
         let view = Arc::new(
             crate::checkpoint::group_directory::VerifiedGroupDirectoryView {
                 binding: expected_binding,
@@ -3271,7 +3281,7 @@ impl Api {
                 eviction_epoch,
                 directory: dir,
                 group_certs: Arc::from(certs.into_boxed_slice()),
-                oldest_verified_at,
+                oldest_verified_at: Some(oldest_verified_at),
             },
         );
         {
@@ -3288,10 +3298,10 @@ impl Api {
                     .write()
                     .put(key, Arc::clone(&view));
             } else {
-                return None;
+                return (None, Some("epoch_raced"));
             }
         }
-        let (elig, oldest_excluded) =
+        let Some((elig, oldest_excluded)) =
             sharded::ShardFilterEligibility::from_verified_view_and_cache_with_freshness_proof(
                 &self.engine,
                 shards,
@@ -3300,12 +3310,15 @@ impl Api {
                 &view,
                 &self.filter_eligibility_cache,
                 Some(proof),
-            )?;
+            )
+        else {
+            return (None, Some("view_eval_failed"));
+        };
         let max_age = Duration::from_millis(max_staleness_ms);
         let now = std::time::Instant::now();
         let needs_refresh = oldest_excluded
             .is_some_and(|oldest| crosses_warm_bg_refresh_threshold(oldest, max_age, now));
-        Some((elig, needs_refresh))
+        (Some((elig, needs_refresh)), None)
     }
 
     pub(in crate::api) fn resolve_warm_filter_eligibility(

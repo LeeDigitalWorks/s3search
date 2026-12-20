@@ -134,6 +134,16 @@ pub struct ExplainObserved {
     pub scored_rows: u64,
     pub reranked_rows: u64,
     pub stage_b_pages: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_selected_shards: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expansion_selected_shards: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_verified_expansion_shards: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eligibility_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_eligibility_fallback_reason: Option<String>,
     pub cache_hits: ExplainCacheHits,
     pub io: ExplainIoCounters,
     pub timings_us: ExplainTimingsUs,
@@ -245,6 +255,8 @@ struct ShardPlanRecord {
 struct ExplainMeta {
     top_level_override: Option<(&'static str, &'static str, ExplainEstimates)>,
     shard_records: Vec<ShardPlanRecord>,
+    eligibility_source: Option<&'static str>,
+    proof_eligibility_fallback_reason: Option<&'static str>,
 }
 
 /// Request-scoped accumulator installed only when `options.explain == true`.
@@ -257,6 +269,10 @@ pub struct QueryExplainCollector {
     eligible_shards: AtomicUsize,
     probed_shards: AtomicUsize,
     pruned_empty_shards: AtomicUsize,
+    has_sharded_selection_diag: AtomicBool,
+    initial_selected_shards: AtomicUsize,
+    expansion_selected_shards: AtomicUsize,
+    proof_verified_expansion_shards: AtomicUsize,
     scored_rows: AtomicU64,
     reranked_rows: AtomicU64,
     stage_b_pages: AtomicU64,
@@ -298,6 +314,10 @@ impl QueryExplainCollector {
             eligible_shards: AtomicUsize::new(0),
             probed_shards: AtomicUsize::new(0),
             pruned_empty_shards: AtomicUsize::new(0),
+            has_sharded_selection_diag: AtomicBool::new(false),
+            initial_selected_shards: AtomicUsize::new(0),
+            expansion_selected_shards: AtomicUsize::new(0),
+            proof_verified_expansion_shards: AtomicUsize::new(0),
             scored_rows: AtomicU64::new(0),
             reranked_rows: AtomicU64::new(0),
             stage_b_pages: AtomicU64::new(0),
@@ -423,8 +443,12 @@ impl QueryExplainCollector {
                     ExplainEstimates::default(),
                 )
             };
+        let eligibility_source = meta.eligibility_source.map(str::to_owned);
+        let proof_eligibility_fallback_reason =
+            meta.proof_eligibility_fallback_reason.map(str::to_owned);
         drop(meta);
         let shard_decisions = shard_records.into_iter().map(|entry| entry.plan).collect();
+        let has_sel_diag = self.has_sharded_selection_diag.load(Relaxed);
 
         QueryExplain {
             schema_version: EXPLAIN_SCHEMA_VERSION,
@@ -444,6 +468,14 @@ impl QueryExplainCollector {
                 scored_rows: self.scored_rows.load(Relaxed),
                 reranked_rows: self.reranked_rows.load(Relaxed),
                 stage_b_pages: self.stage_b_pages.load(Relaxed),
+                initial_selected_shards: has_sel_diag
+                    .then(|| self.initial_selected_shards.load(Relaxed)),
+                expansion_selected_shards: has_sel_diag
+                    .then(|| self.expansion_selected_shards.load(Relaxed)),
+                proof_verified_expansion_shards: has_sel_diag
+                    .then(|| self.proof_verified_expansion_shards.load(Relaxed)),
+                eligibility_source,
+                proof_eligibility_fallback_reason,
                 cache_hits: ExplainCacheHits {
                     wal: self.hit_wal.load(Relaxed),
                     centroid_pages: self.hit_centroid_pages.load(Relaxed),
@@ -619,6 +651,46 @@ pub fn add_probed_shards(n: usize) {
 #[inline]
 pub fn record_pruned_empty_shards(n: usize) {
     let _ = ACTIVE_EXPLAIN.try_with(|c| c.pruned_empty_shards.store(n, Relaxed));
+}
+
+#[inline]
+pub fn record_initial_selected_shards(n: usize) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| {
+        c.has_sharded_selection_diag.store(true, Relaxed);
+        c.initial_selected_shards.store(n, Relaxed);
+    });
+}
+
+#[inline]
+pub fn add_expansion_selected_shards(n: usize) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| {
+        c.has_sharded_selection_diag.store(true, Relaxed);
+        c.expansion_selected_shards.fetch_add(n, Relaxed);
+    });
+}
+
+#[inline]
+pub fn add_proof_verified_expansion_shards(n: usize) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| {
+        c.has_sharded_selection_diag.store(true, Relaxed);
+        c.proof_verified_expansion_shards.fetch_add(n, Relaxed);
+    });
+}
+
+#[inline]
+pub fn record_eligibility_source(source: &'static str) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| {
+        let mut meta = c.meta.lock().expect("explain meta lock");
+        meta.eligibility_source = Some(source);
+    });
+}
+
+#[inline]
+pub fn record_proof_eligibility_fallback_reason(reason: &'static str) {
+    let _ = ACTIVE_EXPLAIN.try_with(|c| {
+        let mut meta = c.meta.lock().expect("explain meta lock");
+        meta.proof_eligibility_fallback_reason = Some(reason);
+    });
 }
 
 #[inline]

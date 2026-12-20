@@ -13706,3 +13706,632 @@ async fn encrypted_rebalance_idempotency_receipt_create_replay_and_conflict() {
         "expected IdempotencyConflict on conflicting replay, got {err:?}"
     );
 }
+
+#[tokio::test]
+async fn freshness_proof_propagates_through_filtered_expansion_without_shard_metadata_gets() {
+    use crate::api::ApiConfig;
+    use crate::api::native::{NativeQueryMode, NativeQueryRequest};
+    use crate::checkpoint::{
+        GlobalReadTreeManifest, LoadedGlobalReadTree,
+        global_read_tree::GLOBAL_READ_TREE_FORMAT_VERSION,
+    };
+    use crate::metadata::Metadata;
+    use crate::model::{Document, IndexSchema, Metric};
+    use crate::query::Filter;
+    use s3v_catalog::Catalog;
+    use std::sync::atomic::AtomicUsize;
+
+    const SHARD_COUNT: usize = 16;
+    let counters = Arc::new(FreshnessTestCounters::default());
+    let inner_store = Arc::new(object_store::memory::InMemory::new());
+    let counting_store = Arc::new(FreshnessCountingStore {
+        inner: inner_store,
+        counters: counters.clone(),
+    });
+    let blobs = Arc::new(
+        crate::storage::ObjectStoreBlob::with_limits(counting_store, 64, Duration::from_secs(5))
+            .unwrap(),
+    );
+    let inner_meta = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+    let counting_meta = Arc::new(FreshnessCountingMetadata {
+        inner: inner_meta.clone(),
+        counters: counters.clone(),
+    });
+    let catalog = Arc::new(crate::catalog::MemoryCatalog::new(inner_meta.clone()));
+    let writer_engine = Arc::new(
+        Engine::with_limits_and_metrics(
+            inner_meta.clone(),
+            blobs.clone(),
+            crate::engine::EngineLimits {
+                cpu_tasks: 8,
+                background_operations: 8,
+                ..crate::engine::EngineLimits::default()
+            },
+            Arc::new(crate::metrics::Metrics::default()),
+        )
+        .unwrap()
+        .with_vector_only_checkpoints(true)
+        .with_centroid_blocks(true),
+    );
+    let reader_engine = Arc::new(
+        Engine::with_limits_and_metrics(
+            counting_meta,
+            blobs.clone(),
+            crate::engine::EngineLimits {
+                cpu_tasks: 8,
+                background_operations: 8,
+                ..crate::engine::EngineLimits::default()
+            },
+            Arc::new(crate::metrics::Metrics::default()),
+        )
+        .unwrap()
+        .with_checkpoint_cache(64 * 1024 * 1024)
+        .with_vector_only_checkpoints(true)
+        .with_centroid_blocks(true)
+        .with_centroid_probes(4),
+    );
+    let principal = Principal::local("fresh-exp-tenant".into()).unwrap();
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 4,
+        metric: Metric::Cosine,
+    };
+    catalog
+        .create_bucket(principal.tenant(), "bucket")
+        .await
+        .unwrap();
+    let record = catalog
+        .create_sharded_index(
+            principal.tenant(),
+            "bucket",
+            "fresh-exp-idx",
+            &schema,
+            Vec::new(),
+            SHARD_COUNT,
+        )
+        .await
+        .unwrap();
+    let shards = record.effective_shards().to_vec();
+    let mut snaps = Vec::with_capacity(SHARD_COUNT);
+    for (i, shard_id) in shards.iter().enumerate() {
+        writer_engine
+            .create_index(&principal, shard_id, &schema)
+            .await
+            .unwrap();
+        let writer = writer_engine
+            .claim_writer(&principal, shard_id, "w-exp")
+            .await
+            .unwrap();
+        let mut mutations = Vec::with_capacity(s3v_index::MIN_RECORDS);
+        for d in 0..s3v_index::MIN_RECORDS {
+            let mut meta = BTreeMap::new();
+            meta.insert("shard_id".into(), serde_json::json!(i as i64));
+            mutations.push(Mutation::Upsert {
+                document: Document {
+                    key: format!("s{i}-doc-{d:04}"),
+                    vector: vec![1.0, (d % 13) as f32 * 0.01, 0.0, 0.0],
+                    metadata: meta,
+                    text: None,
+                },
+            });
+        }
+        for (chunk_idx, chunk) in mutations.chunks(256).enumerate() {
+            writer_engine
+                .apply(
+                    &principal,
+                    shard_id,
+                    &writer,
+                    &format!("exp-req-{i}-{chunk_idx}"),
+                    chunk.to_vec(),
+                )
+                .await
+                .unwrap();
+        }
+        writer_engine
+            .checkpoint(&principal, shard_id, &writer, 0)
+            .await
+            .unwrap();
+        snaps.push(inner_meta.snapshot(shard_id).await.unwrap());
+    }
+
+    let api = Arc::new(
+        Api::new(
+            reader_engine.clone(),
+            catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "w-exp".into(),
+            },
+        )
+        .unwrap()
+        .with_group_directory_enabled(true)
+        .with_freshness_authority_enabled(true)
+        .with_global_tree_shard_probes(8),
+    );
+    for (i, snap) in snaps.iter().enumerate() {
+        reader_engine.seed_cached_eventual_snapshot_for_test(&shards[i], snap.clone());
+        assert!(reader_engine.prewarm_index_from_storage(&shards[i]).await);
+    }
+    reader_engine.backdate_eventual_snapshot_timestamps(Duration::from_secs(10));
+
+    let native = crate::api::native::NativeApi::new(api.clone());
+    let ns_ref = crate::api::native::NamespaceRef {
+        namespace: "bucket".into(),
+        index: "fresh-exp-idx".into(),
+    };
+    let pub_res = native
+        .publish_freshness_authority(&principal, &ns_ref)
+        .await
+        .unwrap();
+    assert_eq!(pub_res.clean_shards, SHARD_COUNT);
+    assert_eq!(pub_res.active_shards, 0);
+
+    let proof = api
+        .refresh_index_freshness_proof(&record, 500)
+        .await
+        .expect("clean freshness proof must load");
+
+    let centers: Vec<Vec<f64>> = (0..SHARD_COUNT)
+        .map(|i| vec![if i < 8 { 1.0 } else { -1.0 }, 0.0, 0.0, 0.0])
+        .collect();
+    let tree = Arc::new(LoadedGlobalReadTree {
+        manifest: GlobalReadTreeManifest {
+            format_version: GLOBAL_READ_TREE_FORMAT_VERSION,
+            tenant: record.id.tenant.clone(),
+            logical_index: record.id.index.clone(),
+            shard_count: SHARD_COUNT,
+            shard_ids: shards.clone(),
+            l0_count: SHARD_COUNT,
+            l0_centers: Vec::new(),
+            coarse_shard_routing: (0..SHARD_COUNT).map(|i| vec![i]).collect(),
+            shard_manifest_digests: Vec::new(),
+            shard_rep_counts: Vec::new(),
+            shard_rep_objects: Vec::new(),
+            partition_map_version: None,
+            partition_map_digest: None,
+            created_at_ms: 1,
+        },
+        l0_centers_f32: s3v_index::FlatCentersF32::from_f64_rows(&centers),
+        l0_centers: centers,
+    });
+
+    let all_eligible = || {
+        let mut bits = s3v_format::ShardBitSet::new(SHARD_COUNT);
+        let sparse: Vec<usize> = (0..SHARD_COUNT).collect();
+        for &idx in &sparse {
+            bits.insert(idx);
+        }
+        super::ShardFilterEligibility::from_cached_parts(
+            Arc::new(bits),
+            Arc::from(sparse.into_boxed_slice()),
+            SHARD_COUNT,
+            SHARD_COUNT,
+            0,
+        )
+    };
+    let initial_indices: Vec<usize> = (0..8).collect();
+    let initial_snaps: BTreeMap<usize, Snapshot> = (0..8).map(|i| (i, snaps[i].clone())).collect();
+    let make_req = |filter: Filter| NativeQueryRequest {
+        namespace: ns_ref.clone(),
+        mode: NativeQueryMode::Vector,
+        vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+        text_query: None,
+        top_k: 4,
+        filter: Some(filter),
+        fusion: crate::text::FusionStrategy::default(),
+        include_vector: false,
+        include_metadata: true,
+        include_text: false,
+    };
+
+    // (1) Clean post-TTL expansion: zero-match forces expanding shards 8..16 with 0 metadata GETs.
+    counters.reset();
+    let collector = Arc::new(s3v_query::snapshot::explain::QueryExplainCollector::new());
+    let hedge_budget = AtomicUsize::new(0);
+    let (resp, _, _) = s3v_query::snapshot::explain::scope(
+        Arc::clone(&collector),
+        super::execute_native_vector_query_sharded_with_eligibility_and_budget(
+            &api,
+            &principal,
+            &record,
+            Some(initial_indices.clone()),
+            Some(Arc::clone(&tree)),
+            initial_snaps.clone(),
+            ReadConsistency::Eventual {
+                max_staleness_ms: 500,
+            },
+            0,
+            Some(all_eligible()),
+            Some(&proof),
+            make_req(Filter::Eq {
+                field: "shard_id".into(),
+                value: serde_json::json!(-1),
+            }),
+            Vec::new(),
+            0,
+            &hedge_budget,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        ),
+    )
+    .await
+    .unwrap();
+    let explain = collector.finish();
+    assert!(resp.hits.is_empty());
+    assert!(explain.plan.expansion_rounds > 0, "expansion must execute");
+    assert_eq!(explain.observed.initial_selected_shards, Some(8));
+    assert_eq!(explain.observed.expansion_selected_shards, Some(8));
+    assert_eq!(
+        explain.observed.proof_verified_expansion_shards,
+        Some(8),
+        "all 8 expired clean expansion shards must verify via freshness proof"
+    );
+    assert_eq!(
+        counters.snapshot_calls(),
+        0,
+        "proof-verified expansion shards must issue 0 ordinary snapshot metadata GETs"
+    );
+
+    // (2) Active/changed member in the expansion set (shard 12) MUST fall back authoritatively.
+    let late_key = (0..1000)
+        .map(|k| format!("exp-late-key-{k}"))
+        .find(|k| s3v_format::shard_for_key(k, SHARD_COUNT) == 12)
+        .expect("find key hashing to shard 12");
+    let mut late_meta = BTreeMap::new();
+    late_meta.insert("shard_id".into(), serde_json::json!(12_i64));
+    late_meta.insert("tag".into(), serde_json::json!("late-s12"));
+    super::write_mutations_sharded(
+        &api,
+        &principal,
+        &record,
+        "exp-active-s12",
+        vec![Mutation::Upsert {
+            document: Document {
+                key: late_key.clone(),
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                metadata: late_meta,
+                text: None,
+            },
+        }],
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    let binding = Api::freshness_binding_for_record(&record);
+    let incarnation = Api::freshness_incarnation_for_record(&record);
+    let (active_proof, _) = api
+        .index_freshness_cache
+        .get_or_refresh(blobs.as_ref(), &binding, &incarnation, Duration::ZERO)
+        .await
+        .unwrap()
+        .expect("updated proof with active shard 12 must load");
+    assert!(
+        active_proof.bitmap.active_writer_mask().contains(12),
+        "shard 12 must be marked active in updated freshness proof"
+    );
+    counters.reset();
+    let collector2 = Arc::new(s3v_query::snapshot::explain::QueryExplainCollector::new());
+    let (resp2, _, _) = s3v_query::snapshot::explain::scope(
+        Arc::clone(&collector2),
+        super::execute_native_vector_query_sharded_with_eligibility_and_budget(
+            &api,
+            &principal,
+            &record,
+            Some(initial_indices.clone()),
+            Some(Arc::clone(&tree)),
+            initial_snaps.clone(),
+            ReadConsistency::Eventual {
+                max_staleness_ms: 500,
+            },
+            0,
+            Some(all_eligible()),
+            Some(&active_proof),
+            make_req(Filter::Eq {
+                field: "tag".into(),
+                value: serde_json::json!("late-s12"),
+            }),
+            Vec::new(),
+            0,
+            &hedge_budget,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        ),
+    )
+    .await
+    .unwrap();
+    let explain2 = collector2.finish();
+    assert!(
+        resp2.hits.iter().any(|h| h.key == late_key),
+        "active shard in expansion set must return newly written doc {late_key}, got {:?}",
+        resp2.hits
+    );
+    assert!(
+        counters.snapshot_calls() >= 1,
+        "active shard 12 must fall back to authoritative snapshot read"
+    );
+    assert!(
+        explain2
+            .observed
+            .proof_verified_expansion_shards
+            .unwrap_or(0)
+            < 8,
+        "active shard 12 must not be counted as proof-verified"
+    );
+    assert!(
+        active_proof.verified_at.elapsed() < Duration::from_secs(10),
+        "proof sanity check"
+    );
+
+    // (3) Expired proof cannot authorize stale reuse during expansion.
+    reader_engine.backdate_eventual_snapshot_timestamps(Duration::from_secs(10));
+    let mut expired_proof = (*proof).clone();
+    expired_proof.verified_at = std::time::Instant::now() - Duration::from_secs(10);
+    counters.reset();
+    let collector3 = Arc::new(s3v_query::snapshot::explain::QueryExplainCollector::new());
+    let _ = s3v_query::snapshot::explain::scope(
+        Arc::clone(&collector3),
+        super::execute_native_vector_query_sharded_with_eligibility_and_budget(
+            &api,
+            &principal,
+            &record,
+            Some(initial_indices),
+            Some(tree),
+            initial_snaps,
+            ReadConsistency::Eventual {
+                max_staleness_ms: 500,
+            },
+            0,
+            Some(all_eligible()),
+            Some(&expired_proof),
+            make_req(Filter::Eq {
+                field: "shard_id".into(),
+                value: serde_json::json!(-1),
+            }),
+            Vec::new(),
+            0,
+            &hedge_budget,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        ),
+    )
+    .await
+    .unwrap();
+    let explain3 = collector3.finish();
+    assert!(
+        counters.snapshot_calls() >= 8,
+        "expired proof must not suppress expansion snapshot GETs, got {}",
+        counters.snapshot_calls()
+    );
+    assert_eq!(
+        explain3.observed.proof_verified_expansion_shards,
+        Some(0),
+        "expired proof must verify 0 expansion shards"
+    );
+}
+
+#[tokio::test]
+async fn fallback_eligibility_preserves_pruning_with_freshness_proof() {
+    use crate::api::ApiConfig;
+    use crate::metadata::Metadata;
+    use crate::model::{Document, IndexSchema, Metric};
+    use crate::query::Filter;
+    use s3v_catalog::Catalog;
+
+    const SHARD_COUNT: usize = 16;
+    let inner_store = Arc::new(object_store::memory::InMemory::new());
+    let blobs = Arc::new(
+        crate::storage::ObjectStoreBlob::with_limits(inner_store, 64, Duration::from_secs(5))
+            .unwrap(),
+    );
+    let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+    let catalog = Arc::new(crate::catalog::MemoryCatalog::new(metadata.clone()));
+    let writer_engine = Arc::new(
+        Engine::with_limits_and_metrics(
+            metadata.clone(),
+            blobs.clone(),
+            crate::engine::EngineLimits {
+                cpu_tasks: 8,
+                background_operations: 8,
+                ..crate::engine::EngineLimits::default()
+            },
+            Arc::new(crate::metrics::Metrics::default()),
+        )
+        .unwrap()
+        .with_vector_only_checkpoints(true)
+        .with_centroid_blocks(true),
+    );
+    let engine = Arc::new(
+        Engine::with_limits_and_metrics(
+            metadata.clone(),
+            blobs.clone(),
+            crate::engine::EngineLimits {
+                cpu_tasks: 8,
+                background_operations: 8,
+                ..crate::engine::EngineLimits::default()
+            },
+            Arc::new(crate::metrics::Metrics::default()),
+        )
+        .unwrap()
+        .with_checkpoint_cache(64 * 1024 * 1024)
+        .with_vector_only_checkpoints(true)
+        .with_centroid_blocks(true)
+        .with_centroid_probes(4),
+    );
+    let principal = Principal::local("fresh-fb-tenant".into()).unwrap();
+    let schema = IndexSchema {
+        version: 1,
+        dimension: 4,
+        metric: Metric::Cosine,
+    };
+    catalog
+        .create_bucket(principal.tenant(), "bucket")
+        .await
+        .unwrap();
+    let record = catalog
+        .create_sharded_index(
+            principal.tenant(),
+            "bucket",
+            "fresh-fb-idx",
+            &schema,
+            Vec::new(),
+            SHARD_COUNT,
+        )
+        .await
+        .unwrap();
+    let shards = record.effective_shards().to_vec();
+    for (i, shard_id) in shards.iter().enumerate() {
+        writer_engine
+            .create_index(&principal, shard_id, &schema)
+            .await
+            .unwrap();
+        let writer = writer_engine
+            .claim_writer(&principal, shard_id, "w-fb")
+            .await
+            .unwrap();
+        let mut mutations = Vec::with_capacity(s3v_index::MIN_RECORDS);
+        for d in 0..s3v_index::MIN_RECORDS {
+            let mut meta = BTreeMap::new();
+            meta.insert("shard_id".into(), serde_json::json!(i as i64));
+            mutations.push(Mutation::Upsert {
+                document: Document {
+                    key: format!("fb-s{i}-doc-{d:04}"),
+                    vector: vec![1.0, (d % 11) as f32 * 0.01, 0.0, 0.0],
+                    metadata: meta,
+                    text: None,
+                },
+            });
+        }
+        for (chunk_idx, chunk) in mutations.chunks(256).enumerate() {
+            writer_engine
+                .apply(
+                    &principal,
+                    shard_id,
+                    &writer,
+                    &format!("fb-req-{i}-{chunk_idx}"),
+                    chunk.to_vec(),
+                )
+                .await
+                .unwrap();
+        }
+        writer_engine
+            .checkpoint(&principal, shard_id, &writer, 0)
+            .await
+            .unwrap();
+        let snap = metadata.snapshot(shard_id).await.unwrap();
+        engine.seed_cached_eventual_snapshot_for_test(shard_id, snap);
+        assert!(engine.prewarm_index_from_storage(shard_id).await);
+    }
+
+    let api = Arc::new(
+        Api::new(
+            engine.clone(),
+            catalog,
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "w-fb".into(),
+            },
+        )
+        .unwrap()
+        .with_group_directory_enabled(true)
+        .with_freshness_authority_enabled(true),
+    );
+    let native = crate::api::native::NativeApi::new(api.clone());
+    let ns_ref = crate::api::native::NamespaceRef {
+        namespace: "bucket".into(),
+        index: "fresh-fb-idx".into(),
+    };
+    let members = engine.collect_resident_group_directory_members(&shards, 3_600_000);
+    let gd_binding = Api::group_directory_binding_for_record(&record);
+    let (gd, _) = api
+        .refresh_group_directory_from_member_summaries(gd_binding.clone(), 8, &members, 1_000)
+        .unwrap();
+    engine.backdate_eventual_snapshot_timestamps(Duration::from_secs(10));
+
+    native
+        .publish_freshness_authority(&principal, &ns_ref)
+        .await
+        .unwrap();
+    let proof = api
+        .refresh_index_freshness_proof(&record, 500)
+        .await
+        .unwrap();
+
+    let zero_filter = Filter::Eq {
+        field: "shard_id".into(),
+        value: serde_json::json!(-1),
+    };
+    let s0_filter = Filter::Eq {
+        field: "shard_id".into(),
+        value: serde_json::json!(0),
+    };
+
+    // (a) Absent group directory: proof-aware fallback still prunes expired clean shards.
+    let elig_absent =
+        super::ShardFilterEligibility::from_eventual_cache_with_group_directory_with_proof(
+            &engine,
+            &shards,
+            500,
+            Some(&zero_filter),
+            None,
+            Some(&proof),
+        )
+        .unwrap();
+    assert_eq!(elig_absent.eligible_count(), 0);
+    assert!(elig_absent.skipped_max_age_ms() < 500);
+
+    let elig_absent_s0 =
+        super::ShardFilterEligibility::from_eventual_cache_with_group_directory_with_proof(
+            &engine,
+            &shards,
+            500,
+            Some(&s0_filter),
+            None,
+            Some(&proof),
+        )
+        .unwrap();
+    assert_eq!(elig_absent_s0.eligible_count(), 1);
+    assert!(elig_absent_s0.allows(0));
+
+    // (b) Present group directory with expired resident snapshots: proof verifies groups cleanly.
+    let elig_gd =
+        super::ShardFilterEligibility::from_eventual_cache_with_group_directory_with_proof(
+            &engine,
+            &shards,
+            500,
+            Some(&s0_filter),
+            Some((&gd, &gd_binding)),
+            Some(&proof),
+        )
+        .unwrap();
+    assert_eq!(elig_gd.eligible_count(), 1);
+    assert!(elig_gd.allows(0));
+
+    // (c) Mismatched directory binding falls back to proof-aware per-shard pruning.
+    let mut bad_binding = gd_binding.clone();
+    bad_binding.logical_index = "other-index".into();
+    let elig_bad_dir =
+        super::ShardFilterEligibility::from_eventual_cache_with_group_directory_with_proof(
+            &engine,
+            &shards,
+            500,
+            Some(&s0_filter),
+            Some((&gd, &bad_binding)),
+            Some(&proof),
+        )
+        .unwrap();
+    assert_eq!(elig_bad_dir.eligible_count(), 1);
+    assert!(elig_bad_dir.allows(0));
+
+    // (d) Without proof, expired snapshots lose pruning conservatively.
+    let elig_no_proof =
+        super::ShardFilterEligibility::from_eventual_cache_with_group_directory_with_proof(
+            &engine,
+            &shards,
+            500,
+            Some(&s0_filter),
+            Some((&gd, &gd_binding)),
+            None,
+        )
+        .unwrap();
+    assert_eq!(elig_no_proof.eligible_count(), SHARD_COUNT);
+}

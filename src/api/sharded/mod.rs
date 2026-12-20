@@ -31,6 +31,7 @@ pub(super) use self::{
     snapshots::{
         select_sharded_query_snapshots, select_sharded_query_snapshots_for,
         select_sharded_query_snapshots_for_with_freshness_proof,
+        select_sharded_query_snapshots_for_with_freshness_proof_stats,
     },
 };
 
@@ -507,6 +508,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility(
         consistency,
         snapshot_age_ms,
         eligibility,
+        None,
         request,
         facet_fields,
         max_facet_buckets_per_field,
@@ -527,6 +529,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
     consistency: ReadConsistency,
     snapshot_age_ms: u64,
     eligibility: Option<ShardFilterEligibility>,
+    freshness_proof: Option<&crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof>,
     request: NativeQueryRequest,
     facet_fields: Vec<String>,
     max_facet_buckets_per_field: usize,
@@ -579,6 +582,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
     let shards = record.effective_shards();
     let owner_map = ShardOwnershipMap::new(record);
     let mut probed_indices: Vec<usize> = initial_snapshots.keys().copied().collect();
+    s3v_query::snapshot::explain::record_initial_selected_shards(probed_indices.len());
     let targets: Vec<(IndexId, Snapshot)> = initial_snapshots
         .into_iter()
         .map(|(idx, cut)| (shards[idx].clone(), cut))
@@ -645,7 +649,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
                             && let Some(routed) = routed_indices.as_deref()
                         {
                             let expand_plan_started = std::time::Instant::now();
-                            let mut planner = FilteredExpansionPlanner::new(
+                            let mut planner = FilteredExpansionPlanner::new_with_freshness_proof(
                                 api,
                                 record,
                                 routed_tree.as_deref(),
@@ -653,6 +657,7 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
                                 routed,
                                 request.filter.as_ref(),
                                 eligibility.as_ref(),
+                                freshness_proof,
                                 consistency,
                                 &mut snapshot_age_ms,
                                 initial_probed,
@@ -666,15 +671,24 @@ pub(super) async fn execute_native_vector_query_sharded_with_eligibility_and_bud
                                 planner.begin_round(&merged_payloads, request.top_k, true)
                             {
                                 let select_started = s3v_query::snapshot::explain::start_timer();
-                                let (extra_snapshots, extra_age) =
-                                    select_sharded_query_snapshots_for(
+                                let (extra_snapshots, extra_age, proof_verified_expired) =
+                                    select_sharded_query_snapshots_for_with_freshness_proof_stats(
                                         engine,
                                         principal,
                                         record,
                                         consistency,
                                         Some(&batch_indices),
+                                        freshness_proof,
                                     )
                                     .await?;
+                                s3v_query::snapshot::explain::add_expansion_selected_shards(
+                                    extra_snapshots.len(),
+                                );
+                                if proof_verified_expired > 0 {
+                                    s3v_query::snapshot::explain::add_proof_verified_expansion_shards(
+                                        proof_verified_expired,
+                                    );
+                                }
                                 if let Some(started) = select_started {
                                     s3v_query::snapshot::explain::record_snapshot_select_us(
                                         s3v_query::snapshot::explain::saturating_u64_us(

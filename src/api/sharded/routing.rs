@@ -56,6 +56,7 @@ async fn resolve_progressive_remaining_shards_with_distances(
     routed: &[usize],
     filter: Option<&Filter>,
     eligibility: Option<&ShardFilterEligibility>,
+    freshness_proof: Option<&crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof>,
     consistency: ReadConsistency,
     snapshot_age_ms: &mut u64,
 ) -> Result<Vec<(usize, f64)>> {
@@ -88,18 +89,30 @@ async fn resolve_progressive_remaining_shards_with_distances(
     } else if let (Some(active_filter), ReadConsistency::Eventual { max_staleness_ms }) =
         (filter, consistency)
     {
+        let verified_proof = freshness_proof.filter(|p| {
+            p.binding == Api::freshness_binding_for_record(record)
+                && p.incarnation == Api::freshness_incarnation_for_record(record)
+        });
         let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
+        let max_age = std::time::Duration::from_millis(max_staleness_ms);
+        let now = std::time::Instant::now();
         remaining.retain(|&(idx, _)| {
             match api
                 .engine
-                .shard_filter_definitely_empty_cached_eventual_compiled(
+                .shard_filter_definitely_empty_cached_eventual_compiled_with_proof(
                     &shards[idx],
+                    idx,
                     max_staleness_ms,
                     &compiled,
                     active_filter,
+                    verified_proof,
                 ) {
-                Some(skipped_age) => {
-                    *snapshot_age_ms = (*snapshot_age_ms).max(skipped_age);
+                Some(effective_verified_at) => {
+                    let elapsed = now.saturating_duration_since(effective_verified_at);
+                    if elapsed > max_age {
+                        return true;
+                    }
+                    *snapshot_age_ms = (*snapshot_age_ms).max(elapsed.as_millis() as u64);
                     false
                 }
                 None => true,
@@ -135,6 +148,40 @@ impl FilteredExpansionPlanner {
         initial_probed: usize,
         initial_raw_hits: usize,
     ) -> Result<Self> {
+        Self::new_with_freshness_proof(
+            api,
+            record,
+            cached_tree,
+            vector,
+            routed,
+            filter,
+            eligibility,
+            None,
+            consistency,
+            snapshot_age_ms,
+            initial_probed,
+            initial_raw_hits,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn new_with_freshness_proof(
+        api: &Api,
+        record: &IndexRecord,
+        cached_tree: Option<&crate::checkpoint::LoadedGlobalReadTree>,
+        vector: &[f32],
+        routed: &[usize],
+        filter: Option<&Filter>,
+        eligibility: Option<&ShardFilterEligibility>,
+        freshness_proof: Option<
+            &crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof,
+        >,
+        consistency: ReadConsistency,
+        snapshot_age_ms: &mut u64,
+        initial_probed: usize,
+        initial_raw_hits: usize,
+    ) -> Result<Self> {
         let remaining = resolve_progressive_remaining_shards_with_distances(
             api,
             record,
@@ -143,6 +190,7 @@ impl FilteredExpansionPlanner {
             routed,
             filter,
             eligibility,
+            freshness_proof,
             consistency,
             snapshot_age_ms,
         )
@@ -423,15 +471,34 @@ impl ShardFilterEligibility {
         max_staleness_ms: u64,
         filter: Option<&Filter>,
     ) -> Option<Self> {
+        Self::from_eventual_cache_with_proof(engine, shards, max_staleness_ms, filter, None)
+    }
+
+    pub(in crate::api) fn from_eventual_cache_with_proof(
+        engine: &Engine,
+        shards: &[IndexId],
+        max_staleness_ms: u64,
+        filter: Option<&Filter>,
+        freshness_proof: Option<
+            &crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof,
+        >,
+    ) -> Option<Self> {
         let active_filter = filter?;
         let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
+        let max_age = std::time::Duration::from_millis(max_staleness_ms);
+        let now = std::time::Instant::now();
         Some(Self::from_predicate(shards.len(), |idx| {
-            engine.shard_filter_definitely_empty_cached_eventual_compiled(
-                &shards[idx],
-                max_staleness_ms,
-                &compiled,
-                active_filter,
-            )
+            let effective_verified_at = engine
+                .shard_filter_definitely_empty_cached_eventual_compiled_with_proof(
+                    &shards[idx],
+                    idx,
+                    max_staleness_ms,
+                    &compiled,
+                    active_filter,
+                    freshness_proof,
+                )?;
+            let elapsed = now.saturating_duration_since(effective_verified_at);
+            (elapsed <= max_age).then_some(elapsed.as_millis() as u64)
         }))
     }
 
@@ -459,6 +526,36 @@ impl ShardFilterEligibility {
             max_staleness_ms,
             filter,
             group_directory,
+            None,
+            || {},
+        )
+    }
+
+    /// Proof-aware variant of [`Self::from_eventual_cache_with_group_directory`].
+    ///
+    /// Uses a pre-validated [`crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof`]
+    /// to preserve negative pruning over expired clean resident cuts without
+    /// mutating raw snapshot timestamps or relaxing active/changed fallbacks.
+    pub(in crate::api) fn from_eventual_cache_with_group_directory_with_proof(
+        engine: &Engine,
+        shards: &[IndexId],
+        max_staleness_ms: u64,
+        filter: Option<&Filter>,
+        group_directory: Option<(
+            &crate::checkpoint::GroupDirectory,
+            &crate::checkpoint::GroupDirectoryBinding,
+        )>,
+        freshness_proof: Option<
+            &crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof,
+        >,
+    ) -> Option<Self> {
+        Self::from_eventual_cache_with_group_directory_inner(
+            engine,
+            shards,
+            max_staleness_ms,
+            filter,
+            group_directory,
+            freshness_proof,
             || {},
         )
     }
@@ -481,6 +578,7 @@ impl ShardFilterEligibility {
             max_staleness_ms,
             filter,
             group_directory,
+            None,
             during_group_eval,
         )
     }
@@ -494,59 +592,118 @@ impl ShardFilterEligibility {
             &crate::checkpoint::GroupDirectory,
             &crate::checkpoint::GroupDirectoryBinding,
         )>,
+        freshness_proof: Option<
+            &crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof,
+        >,
         during_group_eval: impl FnOnce(),
     ) -> Option<Self> {
         let active_filter = filter?;
         let Some((dir, binding)) = group_directory else {
-            return Self::from_eventual_cache(
+            return Self::from_eventual_cache_with_proof(
                 engine,
                 shards,
                 max_staleness_ms,
                 Some(active_filter),
+                freshness_proof,
             );
         };
         if binding.shard_count != shards.len() || !dir.matches_binding(binding) {
-            return Self::from_eventual_cache(
+            return Self::from_eventual_cache_with_proof(
                 engine,
                 shards,
                 max_staleness_ms,
                 Some(active_filter),
+                freshness_proof,
             );
         }
 
-        let cuts = engine.cached_eventual_snapshot_cuts(shards, max_staleness_ms);
+        let max_age = std::time::Duration::from_millis(max_staleness_ms);
+        let now = std::time::Instant::now();
         let mut during_group_eval = Some(during_group_eval);
         let mut shard_age_ms = vec![0u64; shards.len()];
-        let group_result = crate::checkpoint::evaluate_group_eligibility(
-            dir,
-            binding,
-            active_filter,
-            |shard, expected_gen, covered_wal| {
-                if let Some(hook) = during_group_eval.take() {
-                    hook();
+
+        let group_result = if let Some(proof) = freshness_proof {
+            let (content_epoch, certs, oldest_verified_at) = engine
+                .verify_group_directory_member_cuts_with_freshness_proof(
+                    shards,
+                    dir,
+                    max_staleness_ms,
+                    proof,
+                );
+            if let Some(hook) = during_group_eval.take() {
+                hook();
+            }
+            if oldest_verified_at.is_none() {
+                return Self::from_eventual_cache_with_proof(
+                    engine,
+                    shards,
+                    max_staleness_ms,
+                    Some(active_filter),
+                    Some(proof),
+                );
+            }
+            for (group, cert) in dir.groups().iter().zip(certs.iter()) {
+                if cert.verified
+                    && let Some(oldest) = cert.oldest_fetched_at
+                {
+                    let elapsed = now.saturating_duration_since(oldest);
+                    if elapsed <= max_age {
+                        let age_ms = elapsed.as_millis() as u64;
+                        for &shard in &group.shards {
+                            shard_age_ms[usize::from(shard)] = age_ms;
+                        }
+                    }
                 }
-                let idx = usize::from(shard);
-                let Some((age_ms, cut)) = cuts.get(idx).and_then(|c| *c) else {
-                    return false;
-                };
-                if crate::checkpoint::check_member_cut(Some(cut), expected_gen, covered_wal) {
-                    shard_age_ms[idx] = age_ms;
-                    true
-                } else {
-                    false
-                }
-            },
-        );
+            }
+            let local_view = crate::checkpoint::group_directory::VerifiedGroupDirectoryView {
+                binding: binding.clone(),
+                publish_seq: 0,
+                content_epoch,
+                eviction_epoch: 0,
+                directory: Arc::new(dir.clone()),
+                group_certs: Arc::from(certs.into_boxed_slice()),
+                oldest_verified_at,
+            };
+            crate::checkpoint::group_directory::evaluate_group_eligibility_with_certs(
+                &local_view,
+                active_filter,
+                max_age,
+                now,
+            )
+        } else {
+            let cuts = engine.cached_eventual_snapshot_cuts(shards, max_staleness_ms);
+            crate::checkpoint::evaluate_group_eligibility(
+                dir,
+                binding,
+                active_filter,
+                |shard, expected_gen, covered_wal| {
+                    if let Some(hook) = during_group_eval.take() {
+                        hook();
+                    }
+                    let idx = usize::from(shard);
+                    let Some((age_ms, cut)) = cuts.get(idx).and_then(|c| *c) else {
+                        return false;
+                    };
+                    if crate::checkpoint::check_member_cut(Some(cut), expected_gen, covered_wal) {
+                        shard_age_ms[idx] = age_ms;
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+        };
         if let Some(hook) = during_group_eval.take() {
             hook();
         }
 
         if group_result.excluded_groups == 0 {
-            return Self::from_eventual_cache(
+            return Self::from_eventual_cache_with_proof(
                 engine,
                 shards,
                 max_staleness_ms,
                 Some(active_filter),
+                freshness_proof,
             );
         }
 
@@ -575,14 +732,20 @@ impl ShardFilterEligibility {
             } else {
                 for &shard in &group.shards {
                     let idx = usize::from(shard);
-                    if let Some(skipped_age) = engine
-                        .shard_filter_definitely_empty_cached_eventual_compiled(
+                    let skipped_age = engine
+                        .shard_filter_definitely_empty_cached_eventual_compiled_with_proof(
                             &shards[idx],
+                            idx,
                             max_staleness_ms,
                             &compiled,
                             active_filter,
+                            freshness_proof,
                         )
-                    {
+                        .and_then(|effective_verified_at| {
+                            let elapsed = now.saturating_duration_since(effective_verified_at);
+                            (elapsed <= max_age).then_some(elapsed.as_millis() as u64)
+                        });
+                    if let Some(skipped_age) = skipped_age {
                         skipped_max_age_ms = skipped_max_age_ms.max(skipped_age);
                     } else {
                         bits.insert(idx);

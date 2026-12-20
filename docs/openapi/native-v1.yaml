@@ -1795,6 +1795,34 @@ components:
         stage_b_pages:
           type: integer
           minimum: 0
+        initial_selected_shards:
+          type: integer
+          minimum: 0
+        expansion_selected_shards:
+          type: integer
+          minimum: 0
+        proof_verified_expansion_shards:
+          type: integer
+          minimum: 0
+        eligibility_source:
+          type: string
+          enum:
+            - warm_view
+            - proof_view
+            - proof_fallback
+            - cache_fallback
+            - none
+        proof_eligibility_fallback_reason:
+          type: string
+          enum:
+            - disabled
+            - binding_mismatch
+            - no_directory
+            - no_publish_seq
+            - dir_binding_mismatch
+            - no_verified_groups
+            - epoch_raced
+            - view_eval_failed
         cache_hits:
           $ref: "#/components/schemas/ExplainCacheHits"
         io:
