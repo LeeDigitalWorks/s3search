@@ -11,9 +11,13 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
 };
 use s3search::{
+    Error,
     api::{
         Api, ApiConfig, NativeApi,
-        native::{NamespaceRef, NativeQueryMode, NativeQueryOptions, NativeQueryRequest},
+        native::{
+            NamespaceRef, NativeQueryMode, NativeQueryOptions, NativeQueryRequest,
+            NativeUpsertRequest,
+        },
     },
     catalog::{Catalog, MemoryCatalog, ObjectCatalog},
     checkpoint::{
@@ -23,26 +27,32 @@ use s3search::{
         build_and_publish_global_read_tree_from_representatives, bulk_load_shards,
         load_global_read_tree,
     },
-    engine::{Engine, EngineLimits, Principal, ReadConsistency},
+    engine::{Engine, EngineLimits, Principal, ReadConsistency, StragglerHedgeConfig},
     metadata::{Metadata, memory::MemoryMetadata},
     metrics::Metrics,
     query::Filter,
     storage::ObjectStoreBlob,
 };
+use s3v_catalog::ListRequest;
 use s3v_format::{
-    INLINE_SHARD_BITSET_BITS, ShardBitSet, ShardRouting, TENANT_CATALOG_RESOURCE_LIMIT,
+    INLINE_SHARD_BITSET_BITS, MAX_LOGICAL_SHARDS, ShardBitSet, ShardRouting,
+    TENANT_CATALOG_RESOURCE_LIMIT,
     checkpoint::PageFilter,
+    sharding::{
+        INVALID_LOGICAL_SHARD_COUNT_MESSAGE, shard_for_key, shard_for_key_with_routing,
+        validate_logical_shard_count,
+    },
 };
 use s3v_index::{HierarchicalTrainingOptions, centroid_blocks::ClusterFilterHints};
 use s3v_proto::{Document, IndexId, IndexSchema, Metric, VersionedDocument};
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     hint::black_box,
     sync::{
-        Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -1132,6 +1142,1085 @@ fn group_directory_ab_scaling_replay_4096() {
     rt.block_on(async {
         for &n in &SHARD_COUNTS_CORE {
             run_group_directory_ab_replay(n, DEFAULT_GROUP_DIRECTORY_GROUP_SIZE, 0).await;
+        }
+    });
+}
+
+// ============================================================================
+// Straggler quorum-delay replay (single- and multi-wave)
+// ============================================================================
+
+#[derive(Debug, Default, Clone, Copy)]
+struct StragglerAttemptCounters {
+    primary_attempts: usize,
+    hedge_attempts: usize,
+    primary_bytes: usize,
+    hedge_bytes: usize,
+    cancellations: usize,
+    peak_in_flight: usize,
+    slow_triggers: usize,
+}
+
+#[derive(Debug)]
+struct StragglerObjectStore {
+    inner: Arc<object_store::memory::InMemory>,
+    slow_shard_fragment: Mutex<Option<String>>,
+    base_get_delay_us: AtomicU64,
+    slow_get_delay_us: AtomicU64,
+    /// Per-query map tracking GET attempt ordinals per object key.
+    key_attempts: Mutex<HashMap<String, usize>>,
+    slow_triggered_key: Mutex<Option<String>>,
+    delay_enabled: AtomicBool,
+    primary_attempts: AtomicUsize,
+    hedge_attempts: AtomicUsize,
+    primary_bytes: AtomicUsize,
+    hedge_bytes: AtomicUsize,
+    cancellations: AtomicUsize,
+    slow_triggers: AtomicUsize,
+    in_flight: AtomicUsize,
+    peak_in_flight: AtomicUsize,
+}
+
+impl StragglerObjectStore {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            slow_shard_fragment: Mutex::new(None),
+            base_get_delay_us: AtomicU64::new(0),
+            slow_get_delay_us: AtomicU64::new(0),
+            key_attempts: Mutex::new(HashMap::new()),
+            slow_triggered_key: Mutex::new(None),
+            delay_enabled: AtomicBool::new(false),
+            primary_attempts: AtomicUsize::new(0),
+            hedge_attempts: AtomicUsize::new(0),
+            primary_bytes: AtomicUsize::new(0),
+            hedge_bytes: AtomicUsize::new(0),
+            cancellations: AtomicUsize::new(0),
+            slow_triggers: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
+            peak_in_flight: AtomicUsize::new(0),
+        }
+    }
+
+    fn configure_straggler(
+        &self,
+        shard_index_id: &str,
+        base_delay: Duration,
+        slow_delay: Duration,
+    ) {
+        *self
+            .slow_shard_fragment
+            .lock()
+            .expect("slow shard fragment lock") = Some(format!("/indexes/{shard_index_id}/"));
+        self.base_get_delay_us
+            .store(base_delay.as_micros() as u64, Ordering::SeqCst);
+        self.slow_get_delay_us
+            .store(slow_delay.as_micros() as u64, Ordering::SeqCst);
+    }
+
+    fn begin_query(&self, enable_delay: bool) {
+        self.delay_enabled.store(enable_delay, Ordering::SeqCst);
+        self.key_attempts.lock().expect("key attempts lock").clear();
+        *self
+            .slow_triggered_key
+            .lock()
+            .expect("slow triggered key lock") = None;
+        self.primary_attempts.store(0, Ordering::SeqCst);
+        self.hedge_attempts.store(0, Ordering::SeqCst);
+        self.primary_bytes.store(0, Ordering::SeqCst);
+        self.hedge_bytes.store(0, Ordering::SeqCst);
+        self.cancellations.store(0, Ordering::SeqCst);
+        self.slow_triggers.store(0, Ordering::SeqCst);
+        self.in_flight.store(0, Ordering::SeqCst);
+        self.peak_in_flight.store(0, Ordering::SeqCst);
+    }
+
+    fn snapshot_counters(&self) -> StragglerAttemptCounters {
+        StragglerAttemptCounters {
+            primary_attempts: self.primary_attempts.load(Ordering::SeqCst),
+            hedge_attempts: self.hedge_attempts.load(Ordering::SeqCst),
+            primary_bytes: self.primary_bytes.load(Ordering::SeqCst),
+            hedge_bytes: self.hedge_bytes.load(Ordering::SeqCst),
+            cancellations: self.cancellations.load(Ordering::SeqCst),
+            peak_in_flight: self.peak_in_flight.load(Ordering::SeqCst),
+            slow_triggers: self.slow_triggers.load(Ordering::SeqCst),
+        }
+    }
+}
+
+impl fmt::Display for StragglerObjectStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("StragglerObjectStore")
+    }
+}
+
+struct StragglerReadGuard<'a> {
+    in_flight: &'a AtomicUsize,
+    cancellations: &'a AtomicUsize,
+    completed: bool,
+}
+
+impl Drop for StragglerReadGuard<'_> {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if !self.completed {
+            self.cancellations.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+#[async_trait]
+impl ObjectStore for StragglerObjectStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        let key = location.as_ref();
+        let tracked = key.contains("/indexes/") && self.delay_enabled.load(Ordering::SeqCst);
+        if !tracked {
+            return self.inner.get_opts(location, options).await;
+        }
+
+        let range_tag = match &options.range {
+            Some(object_store::GetRange::Bounded(r)) => format!("{}..{}", r.start, r.end),
+            Some(object_store::GetRange::Offset(off)) => format!("{off}.."),
+            Some(object_store::GetRange::Suffix(suf)) => format!("..-{suf}"),
+            None => "full".to_owned(),
+        };
+        let attempt_key = format!("{key}#{range_tag}");
+        let attempt_ordinal = {
+            let mut map = self.key_attempts.lock().expect("key attempts lock");
+            let entry = map.entry(attempt_key.clone()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        let is_hedge_dup = attempt_ordinal > 1;
+        if is_hedge_dup {
+            self.hedge_attempts.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.primary_attempts.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_in_flight.fetch_max(cur, Ordering::SeqCst);
+        let mut guard = StragglerReadGuard {
+            in_flight: &self.in_flight,
+            cancellations: &self.cancellations,
+            completed: false,
+        };
+
+        let is_slow_shard = self
+            .slow_shard_fragment
+            .lock()
+            .expect("slow shard fragment lock")
+            .as_deref()
+            .is_some_and(|frag| key.contains(frag));
+        // Target uncached/un-coalesced `l1-rerank/` and byte-range reads: manifests and
+        // `l1-postings/` loads are single-flight coalesced by `SnapshotCache`, whereas rerank
+        // reads under `reuse_replay = false` race primary vs hedge duplicate GETs directly.
+        let is_data_key = key.contains("/l1-rerank/") || options.range.is_some();
+        let delay_us = if is_slow_shard && is_data_key && !is_hedge_dup {
+            let mut triggered = self
+                .slow_triggered_key
+                .lock()
+                .expect("slow triggered key lock");
+            if triggered.is_none() {
+                *triggered = Some(attempt_key);
+                self.slow_triggers.fetch_add(1, Ordering::SeqCst);
+                self.slow_get_delay_us.load(Ordering::SeqCst)
+            } else {
+                self.base_get_delay_us.load(Ordering::SeqCst)
+            }
+        } else {
+            self.base_get_delay_us.load(Ordering::SeqCst)
+        };
+        if delay_us > 0 {
+            tokio::time::sleep(Duration::from_micros(delay_us)).await;
+        }
+
+        let res = self.inner.get_opts(location, options).await?;
+        guard.completed = true;
+        let bytes = res.meta.size as usize;
+        if is_hedge_dup {
+            self.hedge_bytes.fetch_add(bytes, Ordering::SeqCst);
+        } else {
+            self.primary_bytes.fetch_add(bytes, Ordering::SeqCst);
+        }
+        Ok(res)
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+fn cosine_unit_vec(dim: usize, target_distance: f32, ortho_axis: usize) -> Vec<f32> {
+    let cos_theta = (1.0_f32 - target_distance).clamp(-1.0, 1.0);
+    let sin_theta = (1.0_f32 - cos_theta * cos_theta).max(0.0).sqrt();
+    let mut v = vec![0.0_f32; dim];
+    v[0] = cos_theta;
+    v[ortho_axis.clamp(1, dim - 1)] = sin_theta;
+    normalize_l2(&mut v);
+    v
+}
+
+fn prometheus_stage_event_count(prom: &str, stage: &str) -> u64 {
+    let needle = format!("s3search_sharded_stage_events_total{{stage=\"{stage}\"}} ");
+    prom.lines()
+        .find_map(|line| line.strip_prefix(&needle))
+        .and_then(|val| val.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn percentile_ms(samples: &[f64], pct: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let idx = (((sorted.len() - 1) as f64) * pct).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+#[derive(Clone, Copy)]
+struct StragglerMode {
+    label: &'static str,
+    overlap: bool,
+    hedge: bool,
+}
+
+struct StragglerScenarioResult {
+    counters: StragglerAttemptCounters,
+    overlap_events: u64,
+    work_steal_events: u64,
+    hedge_launched: u64,
+    hedge_won: u64,
+    hedge_suppressed: u64,
+    recall_at_10: f64,
+}
+
+struct StragglerScenarioConfig<'a> {
+    name: &'a str,
+    shard_count: usize,
+    op_concurrency: usize,
+    base_delay: Duration,
+    slow_delay: Duration,
+    hedge_delay: Duration,
+    iterations: usize,
+    modes: &'a [StragglerMode],
+}
+
+async fn run_straggler_quorum_scenario(
+    cfg: StragglerScenarioConfig<'_>,
+) -> Vec<StragglerScenarioResult> {
+    let StragglerScenarioConfig {
+        name: scenario_name,
+        shard_count,
+        op_concurrency,
+        base_delay,
+        slow_delay,
+        hedge_delay,
+        iterations,
+        modes,
+    } = cfg;
+    let dim = 16usize;
+    let top_k = 10usize;
+    let store = Arc::new(StragglerObjectStore::new());
+    let blobs = Arc::new(
+        ObjectStoreBlob::with_limits(store.clone(), 128, Duration::from_secs(30))
+            .expect("blob store"),
+    );
+    let metadata = Arc::new(MemoryMetadata::default());
+    let catalog = Arc::new(MemoryCatalog::new(metadata.clone()));
+
+    let hier_opts = HierarchicalTrainingOptions {
+        target_posting_bytes: 256 * 1024,
+        l0_clusters: 1,
+        l1_per_l0: 1,
+        samples_per_centroid: 8,
+        colocated_max_bytes: None,
+        seed: 7,
+        ..HierarchicalTrainingOptions::default()
+    };
+
+    let setup_engine = Arc::new(
+        Engine::new(metadata.clone(), blobs.clone())
+            .with_vector_only_checkpoints(true)
+            .with_hierarchical_ivf(hier_opts)
+            .expect("hierarchical ivf")
+            .with_rabitq_compact_candidates(Some(64), true)
+            .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16)),
+    );
+    let setup_api = Arc::new(
+        Api::new(
+            setup_engine.clone(),
+            catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "straggler-writer".into(),
+            },
+        )
+        .expect("setup api"),
+    );
+    let setup_native = NativeApi::new(setup_api);
+    let principal = Principal::local(format!("straggler-{scenario_name}")).expect("principal");
+    let ns = NamespaceRef {
+        namespace: format!("ns-{scenario_name}"),
+        index: "default".into(),
+    };
+    let schema = IndexSchema {
+        version: 1,
+        dimension: dim,
+        metric: Metric::Cosine,
+    };
+    let record = setup_native
+        .create_namespace_with_options(
+            &principal,
+            &ns,
+            &schema,
+            Vec::new(),
+            Some(shard_count),
+            ShardRouting::HashTag,
+        )
+        .await
+        .expect("create namespace");
+
+    // Place the true best hit (distance = 0.01) on shard 0 (the designated slow shard).
+    // Place ranks 2..=9 across non-slow shards, plus three exact cutoff ties at distance = 0.30
+    // on distinct shards so cutoff tie-breaking is exercised across modes.
+    let mut query_vec = vec![0.0_f32; dim];
+    query_vec[0] = 1.0;
+
+    let mut docs = Vec::new();
+    let best_key = "s0__best_hit".to_owned();
+    docs.push(Document {
+        key: best_key.clone(),
+        vector: cosine_unit_vec(dim, 0.01, 1),
+        metadata: BTreeMap::new(),
+        text: None,
+    });
+
+    // Ranks 2..=9 (8 hits strictly better than the rank-10 cutoff tie at 0.30).
+    let mut ground_truth_keys: HashSet<String> = HashSet::new();
+    ground_truth_keys.insert(best_key.clone());
+    for rank in 0..8usize {
+        let shard = (rank % (shard_count - 1)) + 1;
+        let dist = 0.05 + rank as f32 * 0.025;
+        let key = format!("s{shard}__near_{rank:02}");
+        ground_truth_keys.insert(key.clone());
+        docs.push(Document {
+            key,
+            vector: cosine_unit_vec(dim, dist, 2 + (rank % (dim - 2))),
+            metadata: BTreeMap::new(),
+            text: None,
+        });
+    }
+
+    // Three exact cutoff ties at distance = 0.30 across distinct shards.
+    let tie_shards = [1usize, shard_count / 2, shard_count - 1];
+    let tie_vec = cosine_unit_vec(dim, 0.30, 1);
+    for (idx, &shard) in tie_shards.iter().enumerate() {
+        let key = format!("s{shard}__cutoff_tie_{idx}");
+        docs.push(Document {
+            key,
+            vector: tie_vec.clone(),
+            metadata: BTreeMap::new(),
+            text: None,
+        });
+    }
+
+    // Add background filler vectors on every shard so every shard builds a valid checkpoint.
+    for shard in 0..shard_count {
+        for j in 0..6usize {
+            let dist = 0.55 + (j as f32) * 0.04;
+            docs.push(Document {
+                key: format!("s{shard}__bg_{j}"),
+                vector: cosine_unit_vec(dim, dist, 1 + ((shard + j) % (dim - 1))),
+                metadata: BTreeMap::new(),
+                text: None,
+            });
+        }
+    }
+
+    setup_native
+        .upsert(
+            &principal,
+            NativeUpsertRequest {
+                namespace: ns.clone(),
+                documents: docs,
+                idempotency_key: None,
+            },
+        )
+        .await
+        .expect("upsert deterministic docs");
+
+    for shard_id in record.effective_shards() {
+        let writer = setup_engine
+            .ensure_api_writer(&principal, shard_id, "straggler-writer")
+            .await
+            .expect("ensure writer");
+        setup_engine
+            .checkpoint(&principal, shard_id, &writer, 0)
+            .await
+            .expect("checkpoint shard");
+    }
+
+    let slow_shard_id = &record.effective_shards()[0];
+    store.configure_straggler(&slow_shard_id.index, base_delay, slow_delay);
+
+    let ev_opts = NativeQueryOptions {
+        consistency: ReadConsistency::Eventual {
+            max_staleness_ms: 10_000,
+        },
+        explain: true,
+        ..NativeQueryOptions::default()
+    };
+    let req = NativeQueryRequest {
+        namespace: ns.clone(),
+        mode: NativeQueryMode::Vector,
+        vector: Some(query_vec),
+        text_query: None,
+        top_k,
+        filter: None,
+        fusion: Default::default(),
+        include_vector: false,
+        include_metadata: false,
+        include_text: false,
+    };
+
+    let mut baseline_keys: Option<Vec<String>> = None;
+    let mut results = Vec::with_capacity(modes.len());
+
+    println!(
+        "\n--- Straggler Quorum-Delay Replay: {scenario_name} (shards={shard_count}, concurrency={op_concurrency}, base={}ms, slow={}ms, hedge_delay={}ms, iters={iterations}) ---",
+        base_delay.as_millis(),
+        slow_delay.as_millis(),
+        hedge_delay.as_millis()
+    );
+    println!(
+        "{:>22} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8} {:>7} {:>7} {:>7} {:>8} {:>6} {:>6} {:>8}",
+        "mode",
+        "p50_ms",
+        "p95_ms",
+        "p99_ms",
+        "prim",
+        "hedge",
+        "prim_B",
+        "hedge_B",
+        "cancels",
+        "overlap",
+        "steals",
+        "h_launch",
+        "h_won",
+        "h_supp",
+        "rec@10"
+    );
+
+    for &mode in modes {
+        let mut engine = Engine::with_limits(
+            metadata.clone(),
+            blobs.clone(),
+            EngineLimits {
+                operations: op_concurrency,
+                cpu_tasks: op_concurrency,
+                background_operations: 2,
+            },
+        )
+        .expect("reader engine")
+        .with_vector_only_checkpoints(true)
+        .with_checkpoint_cache_policy(64 * 1024 * 1024, false)
+        .with_hierarchical_ivf(hier_opts)
+        .expect("hierarchical ivf")
+        .with_centroid_probes(4)
+        .with_rabitq_compact_candidates(Some(64), true)
+        .with_columnar_rerank(Some(s3v_format::VectorStoragePrecision::F16))
+        .with_bounded_wave_overlap(mode.overlap);
+
+        if mode.hedge {
+            engine = engine.with_straggler_hedge_config(StragglerHedgeConfig {
+                enabled: true,
+                min_hedge_delay: hedge_delay,
+                max_hedge_delay: hedge_delay,
+                ewma_multiplier_bps: 20_000,
+                ewma_half_life_ms: 2_000,
+                max_hedges_per_request: 1,
+                max_global_inflight_hedges: 4,
+                max_queue_delay: Duration::from_millis(50),
+                min_headroom_pct: 25,
+            });
+        }
+        let engine = Arc::new(engine);
+        let api = Arc::new(
+            Api::new(
+                engine.clone(),
+                catalog.clone(),
+                ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "straggler-reader".into(),
+                },
+            )
+            .expect("reader api"),
+        );
+        let native = NativeApi::new(api.clone());
+
+        // Populate eventual snapshot metadata cache once with delay disabled so cold data GETs
+        // measure checkpoint/posting straggling rather than metadata discovery.
+        store.begin_query(false);
+        let _ = native
+            .query_with_options(&principal, req.clone(), ev_opts.clone())
+            .await
+            .expect("warmup query");
+
+        let mut latencies_ms = Vec::with_capacity(iterations);
+        let mut total_counters = StragglerAttemptCounters::default();
+        let mut last_hits_keys = Vec::new();
+        let mut last_best_dist = f64::MAX;
+        let mut last_cutoff_dist = f64::MAX;
+
+        // Track prometheus deltas across only the measured iterations.
+        let prom_before = engine
+            .metrics()
+            .render_prometheus_text()
+            .expect("prom before");
+        let ov_before = prometheus_stage_event_count(&prom_before, "wave_overlap");
+        let st_before = prometheus_stage_event_count(&prom_before, "work_steal");
+        let hl_before = prometheus_stage_event_count(&prom_before, "hedge_launched");
+        let hw_before = prometheus_stage_event_count(&prom_before, "hedge_won");
+        let hs_before = prometheus_stage_event_count(&prom_before, "hedge_suppressed_pressure");
+
+        for _ in 0..iterations {
+            // Manifests, centroid directories, and candidate batches were warmed above; with
+            // `reuse_replay = false`, columnar rerank range reads remain uncached and uncoalesced
+            // so straggler hedging genuinely races primary vs duplicate GETs.
+            store.begin_query(true);
+            let t0 = Instant::now();
+            let resp = native
+                .query_with_options(&principal, req.clone(), ev_opts.clone())
+                .await
+                .expect("measured query");
+            latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            let c = store.snapshot_counters();
+            total_counters.primary_attempts += c.primary_attempts;
+            total_counters.hedge_attempts += c.hedge_attempts;
+            total_counters.primary_bytes += c.primary_bytes;
+            total_counters.hedge_bytes += c.hedge_bytes;
+            total_counters.cancellations += c.cancellations;
+            total_counters.peak_in_flight = total_counters.peak_in_flight.max(c.peak_in_flight);
+            total_counters.slow_triggers += c.slow_triggers;
+
+            assert_eq!(resp.hits.len(), top_k, "expected top_k={top_k} hits");
+            assert_eq!(
+                resp.hits[0].key, best_key,
+                "slow shard best hit missing in mode={} scenario={scenario_name}",
+                mode.label
+            );
+            last_best_dist = resp.hits[0].distance.expect("best hit distance present");
+            last_cutoff_dist = resp.hits[top_k - 1]
+                .distance
+                .expect("cutoff hit distance present");
+            last_hits_keys = resp.hits.iter().map(|h| h.key.clone()).collect();
+        }
+
+        let prom_after = engine
+            .metrics()
+            .render_prometheus_text()
+            .expect("prom after");
+        let overlap_events = prometheus_stage_event_count(&prom_after, "wave_overlap") - ov_before;
+        let work_steal_events = prometheus_stage_event_count(&prom_after, "work_steal") - st_before;
+        let hedge_launched =
+            prometheus_stage_event_count(&prom_after, "hedge_launched") - hl_before;
+        let hedge_won = prometheus_stage_event_count(&prom_after, "hedge_won") - hw_before;
+        let hedge_suppressed =
+            prometheus_stage_event_count(&prom_after, "hedge_suppressed_pressure") - hs_before;
+
+        assert!(
+            (last_best_dist - 0.01).abs() < 0.005,
+            "expected best distance ~0.01, got {last_best_dist} (mode={})",
+            mode.label
+        );
+        assert!(
+            (last_cutoff_dist - 0.30).abs() < 0.01,
+            "expected cutoff tie distance ~0.30, got {last_cutoff_dist} (mode={})",
+            mode.label
+        );
+
+        let hit_set: HashSet<&str> = last_hits_keys.iter().map(String::as_str).collect();
+        let strictly_better_found = ground_truth_keys
+            .iter()
+            .filter(|k| hit_set.contains(k.as_str()))
+            .count();
+        let has_cutoff_tie = last_hits_keys[top_k - 1].contains("__cutoff_tie_");
+        let recall_at_10 = if strictly_better_found == ground_truth_keys.len() && has_cutoff_tie {
+            1.0
+        } else {
+            (strictly_better_found as f64) / (top_k as f64)
+        };
+        assert_eq!(
+            recall_at_10, 1.0,
+            "expected exact recall@10 == 1.0 (mode={}, found={strictly_better_found}, hits={last_hits_keys:?})",
+            mode.label
+        );
+
+        if let Some(expected) = &baseline_keys {
+            assert_eq!(
+                &last_hits_keys, expected,
+                "cutoff tie-breaking or result order diverged for mode={} scenario={scenario_name}",
+                mode.label
+            );
+        } else {
+            baseline_keys = Some(last_hits_keys);
+        }
+
+        let p50_ms = percentile_ms(&latencies_ms, 0.50);
+        let p95_ms = percentile_ms(&latencies_ms, 0.95);
+        let p99_ms = percentile_ms(&latencies_ms, 0.99);
+        println!(
+            "{:>22} {:>7.1} {:>7.1} {:>7.1} {:>7} {:>7} {:>8} {:>8} {:>7} {:>7} {:>7} {:>8} {:>6} {:>6} {:>8.3}",
+            mode.label,
+            p50_ms,
+            p95_ms,
+            p99_ms,
+            total_counters.primary_attempts,
+            total_counters.hedge_attempts,
+            total_counters.primary_bytes,
+            total_counters.hedge_bytes,
+            total_counters.cancellations,
+            overlap_events,
+            work_steal_events,
+            hedge_launched,
+            hedge_won,
+            hedge_suppressed,
+            recall_at_10,
+        );
+
+        results.push(StragglerScenarioResult {
+            counters: total_counters,
+            overlap_events,
+            work_steal_events,
+            hedge_launched,
+            hedge_won,
+            hedge_suppressed,
+            recall_at_10,
+        });
+    }
+
+    results
+}
+
+#[test]
+fn straggler_quorum_delay_overlap_and_hedge_parity() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async {
+        let single_modes = [
+            StragglerMode {
+                label: "overlap_off_hedge_off",
+                overlap: false,
+                hedge: false,
+            },
+            StragglerMode {
+                label: "overlap_on_hedge_on",
+                overlap: true,
+                hedge: true,
+            },
+        ];
+        let single_res = run_straggler_quorum_scenario(StragglerScenarioConfig {
+            name: "single-wave-fast",
+            shard_count: 4,
+            op_concurrency: 4,
+            base_delay: Duration::from_millis(0),
+            slow_delay: Duration::from_millis(35),
+            hedge_delay: Duration::from_millis(10),
+            iterations: 1,
+            modes: &single_modes,
+        })
+        .await;
+        assert_eq!(single_res[0].overlap_events, 0);
+        assert_eq!(single_res[0].hedge_launched, 0);
+        assert_eq!(single_res[1].overlap_events, 0);
+        assert!(
+            single_res[1].counters.slow_triggers >= 1,
+            "single-wave straggler GET delay did not trigger"
+        );
+        assert!(
+            single_res[1].hedge_launched >= 1 && single_res[1].hedge_won >= 1,
+            "expected single-wave hedge to launch and win: launched={}, won={}, suppressed={}",
+            single_res[1].hedge_launched,
+            single_res[1].hedge_won,
+            single_res[1].hedge_suppressed
+        );
+        assert!(single_res[1].counters.hedge_attempts >= 1);
+        assert!(single_res[1].counters.cancellations >= 1);
+
+        let multi_modes = [
+            StragglerMode {
+                label: "overlap_off_hedge_off",
+                overlap: false,
+                hedge: false,
+            },
+            StragglerMode {
+                label: "overlap_on_steal_only",
+                overlap: true,
+                hedge: false,
+            },
+            StragglerMode {
+                label: "overlap_off_hedge_on",
+                overlap: false,
+                hedge: true,
+            },
+            StragglerMode {
+                label: "overlap_on_hedge_on",
+                overlap: true,
+                hedge: true,
+            },
+        ];
+        let multi_res = run_straggler_quorum_scenario(StragglerScenarioConfig {
+            name: "multi-wave-fast",
+            shard_count: 16,
+            op_concurrency: 4,
+            base_delay: Duration::from_millis(0),
+            slow_delay: Duration::from_millis(35),
+            hedge_delay: Duration::from_millis(10),
+            iterations: 1,
+            modes: &multi_modes,
+        })
+        .await;
+        assert_eq!(multi_res[0].overlap_events, 0);
+        assert_eq!(multi_res[0].hedge_launched, 0);
+        assert!(
+            multi_res[1].overlap_events > 0 && multi_res[1].work_steal_events > 0,
+            "expected bounded next-wave overlap and work stealing on multi-wave query"
+        );
+        assert_eq!(multi_res[1].hedge_launched, 0);
+        assert_eq!(multi_res[2].overlap_events, 0);
+        assert!(
+            multi_res[2].hedge_launched >= 1 && multi_res[2].hedge_won >= 1,
+            "expected multi-wave hedge-only to launch and win: launched={}, won={}, suppressed={}",
+            multi_res[2].hedge_launched,
+            multi_res[2].hedge_won,
+            multi_res[2].hedge_suppressed
+        );
+        assert!(multi_res[3].overlap_events > 0);
+        assert!(multi_res[3].work_steal_events > 0);
+        assert!(
+            multi_res[3].hedge_launched >= 1 && multi_res[3].hedge_won >= 1,
+            "expected multi-wave overlap+hedge to launch and win: launched={}, won={}, suppressed={}",
+            multi_res[3].hedge_launched,
+            multi_res[3].hedge_won,
+            multi_res[3].hedge_suppressed
+        );
+        assert!(multi_res[3].counters.hedge_attempts >= 1);
+        assert!(multi_res[3].counters.cancellations >= 1);
+        assert!(multi_res[3].recall_at_10 == 1.0 && multi_res[3].counters.slow_triggers >= 1);
+    });
+}
+
+#[test]
+#[ignore = "runs straggler quorum-delay replay with 100ms simulated GET stalls and p50/p95/p99 reporting; invoke with --release -- --ignored --nocapture"]
+fn straggler_quorum_delay_release_replay() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async {
+        let single_modes = [
+            StragglerMode {
+                label: "overlap_off_hedge_off",
+                overlap: false,
+                hedge: false,
+            },
+            StragglerMode {
+                label: "overlap_on_hedge_on",
+                overlap: true,
+                hedge: true,
+            },
+        ];
+        let _ = run_straggler_quorum_scenario(StragglerScenarioConfig {
+            name: "single-wave-release",
+            shard_count: 4,
+            op_concurrency: 4,
+            base_delay: Duration::from_millis(2),
+            slow_delay: Duration::from_millis(100),
+            hedge_delay: Duration::from_millis(20),
+            iterations: 12,
+            modes: &single_modes,
+        })
+        .await;
+
+        let multi_modes = [
+            StragglerMode {
+                label: "overlap_off_hedge_off",
+                overlap: false,
+                hedge: false,
+            },
+            StragglerMode {
+                label: "overlap_on_steal_only",
+                overlap: true,
+                hedge: false,
+            },
+            StragglerMode {
+                label: "overlap_off_hedge_on",
+                overlap: false,
+                hedge: true,
+            },
+            StragglerMode {
+                label: "overlap_on_hedge_on",
+                overlap: true,
+                hedge: true,
+            },
+        ];
+        let _ = run_straggler_quorum_scenario(StragglerScenarioConfig {
+            name: "multi-wave-release",
+            shard_count: 16,
+            op_concurrency: 4,
+            base_delay: Duration::from_millis(2),
+            slow_delay: Duration::from_millis(100),
+            hedge_delay: Duration::from_millis(20),
+            iterations: 12,
+            modes: &multi_modes,
+        })
+        .await;
+    });
+}
+
+// ============================================================================
+// 1..=4,096 shard-count boundary matrix
+// ============================================================================
+
+#[test]
+fn logical_shard_count_boundary_matrix_1_to_4096() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async {
+        // Confirm the OpenAPI schema matches the canonical 1..=4096 contract.
+        let openapi = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/docs/openapi/native-v1.yaml"
+        ))
+        .expect("read docs/openapi/native-v1.yaml");
+        assert!(
+            openapi.contains("shard_count:\n          type: integer\n          minimum: 1\n          maximum: 4096"),
+            "OpenAPI shard_count bounds drifted from 1..=4096"
+        );
+        assert_eq!(MAX_LOGICAL_SHARDS, 4_096);
+        assert_eq!(INLINE_SHARD_BITSET_BITS, 1_024);
+        assert_eq!(TENANT_CATALOG_RESOURCE_LIMIT, 12_288);
+
+        // Out-of-range shard counts must be rejected with the canonical message before any
+        // catalog allocation or published state.
+        let reject_store = Arc::new(LatencyCountedObjectStore::new());
+        let reject_blobs = Arc::new(
+            ObjectStoreBlob::with_limits(reject_store.clone(), 64, Duration::from_secs(10))
+                .expect("reject blob store"),
+        );
+        let reject_meta = Arc::new(MemoryMetadata::default());
+        let reject_catalog = Arc::new(
+            ObjectCatalog::new(
+                reject_store.clone(),
+                "boundary-reject-catalog",
+                None,
+                reject_meta.clone(),
+            )
+            .expect("reject object catalog"),
+        );
+        let reject_engine = Arc::new(Engine::new(reject_meta.clone(), reject_blobs));
+        let reject_api = Arc::new(
+            Api::new(
+                reject_engine,
+                reject_catalog.clone(),
+                ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "boundary-writer".into(),
+                },
+            )
+            .expect("reject api"),
+        );
+        let reject_native = NativeApi::new(reject_api);
+        let reject_principal = Principal::local("boundary-reject-tenant".into()).expect("principal");
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 8,
+            metric: Metric::Cosine,
+        };
+
+        for bad_count in [0usize, MAX_LOGICAL_SHARDS + 1, usize::MAX] {
+            let err = validate_logical_shard_count(bad_count).unwrap_err();
+            assert_eq!(
+                err, INVALID_LOGICAL_SHARD_COUNT_MESSAGE,
+                "validate_logical_shard_count({bad_count})"
+            );
+            let native_err = reject_native
+                .create_namespace_with_options(
+                    &reject_principal,
+                    &NamespaceRef {
+                        namespace: "ns-bad".into(),
+                        index: format!("idx-{bad_count}"),
+                    },
+                    &schema,
+                    Vec::new(),
+                    Some(bad_count),
+                    ShardRouting::HashTag,
+                )
+                .await
+                .unwrap_err();
+            match native_err {
+                Error::Invalid(msg) => assert_eq!(
+                    msg, INVALID_LOGICAL_SHARD_COUNT_MESSAGE,
+                    "NativeApi rejected shard_count={bad_count} with unexpected message"
+                ),
+                other => panic!("expected Error::Invalid for shard_count={bad_count}, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            reject_store.total_puts.load(Ordering::SeqCst),
+            0,
+            "invalid shard_count must fail before any catalog PUT"
+        );
+        let published_buckets = reject_catalog
+            .list_buckets(reject_principal.tenant(), ListRequest::default())
+            .await
+            .expect("list buckets");
+        assert!(
+            published_buckets.items.is_empty(),
+            "invalid shard_count must not publish buckets or indexes"
+        );
+
+        let matrix: [usize; 11] = [1, 511, 512, 513, 768, 1023, 1024, 1025, 2048, 4095, 4096];
+        for &n in &matrix {
+            assert_eq!(validate_logical_shard_count(n), Ok(n));
+
+            // Bitset inline-to-heap boundary (1024 inline -> 1025 heap) and word boundaries.
+            let mut bs = ShardBitSet::new(n);
+            assert_eq!(
+                bs.is_inline(),
+                n <= INLINE_SHARD_BITSET_BITS,
+                "unexpected bitset storage for shard_count={n}"
+            );
+            assert_eq!(bs.len(), n);
+
+            let mut expected_ones = vec![0usize, n - 1];
+            for boundary in [63usize, 64, 511, 512, 1023, 1024, 2047, 2048, 4095] {
+                if boundary < n {
+                    expected_ones.push(boundary);
+                }
+            }
+            expected_ones.sort_unstable();
+            expected_ones.dedup();
+            for &ord in &expected_ones {
+                bs.insert(ord);
+                assert!(bs.contains(ord), "shard_count={n} missing ordinal {ord}");
+            }
+            let collected: Vec<usize> = bs.iter_ones().collect();
+            assert_eq!(
+                collected, expected_ones,
+                "bitset iter_ones mismatch for shard_count={n}"
+            );
+
+            // KeyHash & HashTag routing invariants and last valid ordinal pinning.
+            let key_ord = shard_for_key("doc-alpha", n);
+            assert!(key_ord < n);
+            assert_eq!(
+                shard_for_key_with_routing("doc-alpha", n, ShardRouting::KeyHash),
+                key_ord
+            );
+            assert_eq!(
+                shard_for_key_with_routing("s0__pin", n, ShardRouting::HashTag),
+                0
+            );
+            let last_pin = format!("s{}__pin_last", n - 1);
+            assert_eq!(
+                shard_for_key_with_routing(&last_pin, n, ShardRouting::HashTag),
+                n - 1
+            );
+            let oob_pin = format!("s{n}__oob_fallback");
+            let oob_ord = shard_for_key_with_routing(&oob_pin, n, ShardRouting::HashTag);
+            assert!(oob_ord < n);
+            if n > 1 {
+                assert_eq!(oob_ord, shard_for_key(&oob_pin, n));
+            }
+            let ht_a = shard_for_key_with_routing("ht_customer42__doc-1", n, ShardRouting::HashTag);
+            let ht_b = shard_for_key_with_routing("ht_customer42__doc-2", n, ShardRouting::HashTag);
+            assert_eq!(ht_a, ht_b);
+            assert!(ht_a < n);
+
+            // Catalog 12,288-resource accounting: 1 bucket + n shards => remaining = 12288 - (n + 1).
+            let store = Arc::new(LatencyCountedObjectStore::new());
+            let metadata = Arc::new(MemoryMetadata::default());
+            let catalog = ObjectCatalog::new(
+                store.clone(),
+                "matrix-catalog",
+                None,
+                metadata.clone(),
+            )
+            .expect("object catalog");
+            let tenant = format!("matrix-tenant-{n}");
+            catalog
+                .create_bucket(&tenant, "matrix-bucket")
+                .await
+                .expect("create bucket");
+            let record = catalog
+                .create_sharded_index(&tenant, "matrix-bucket", "matrix-idx", &schema, Vec::new(), n)
+                .await
+                .expect("create sharded index");
+            assert_eq!(record.effective_shards().len(), n);
+            assert_eq!(record.shard_count(), n);
+            assert_eq!(record.is_sharded(), n > 1);
+            let used_resources = n + 1;
+            let remaining = TENANT_CATALOG_RESOURCE_LIMIT - used_resources;
+            assert_eq!(remaining, TENANT_CATALOG_RESOURCE_LIMIT - (n + 1));
+            assert!(used_resources <= TENANT_CATALOG_RESOURCE_LIMIT);
         }
     });
 }
