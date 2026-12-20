@@ -598,11 +598,11 @@ async fn eventual_snapshot_soft_refresh_updates_cache_in_background_at_half_ttl(
     assert!(age_before < MAX_STALENESS_MS / 2);
     assert_eq!(metadata.snapshot_calls.load(Ordering::SeqCst), 1);
 
-    // Backdate past half-TTL: triggering read returns cursor 1 immediately and refreshes in bg.
+    // Backdate past the 80% stagger ceiling: triggering read returns cursor 1 and refreshes in bg.
     backdate_eventual_cache(
         &engine,
         &id,
-        Duration::from_millis(MAX_STALENESS_MS / 2 + 50),
+        Duration::from_millis(MAX_STALENESS_MS * 4 / 5 + 50),
     );
     let (triggering, trigger_age_ms) = engine
         .select_query_snapshot(
@@ -615,7 +615,7 @@ async fn eventual_snapshot_soft_refresh_updates_cache_in_background_at_half_ttl(
         .await
         .unwrap();
     assert_eq!(triggering.cursor, 1);
-    assert!(trigger_age_ms >= MAX_STALENESS_MS / 2);
+    assert!(trigger_age_ms >= MAX_STALENESS_MS * 4 / 5);
 
     wait_within_deadline("background soft refresh completes", || {
         metadata.snapshot_calls.load(Ordering::SeqCst) == 2
@@ -663,7 +663,7 @@ async fn eventual_snapshot_soft_refresh_coalesces_concurrent_triggers() {
     backdate_eventual_cache(
         &engine,
         &id,
-        Duration::from_millis(MAX_STALENESS_MS / 2 + 50),
+        Duration::from_millis(MAX_STALENESS_MS * 4 / 5 + 50),
     );
     metadata.pause_snapshot.store(true, Ordering::SeqCst);
 
@@ -686,7 +686,7 @@ async fn eventual_snapshot_soft_refresh_coalesces_concurrent_triggers() {
     for task in tasks {
         let (snap, age_ms) = task.await.unwrap().unwrap();
         assert_eq!(snap.cursor, 1);
-        assert!(age_ms >= MAX_STALENESS_MS / 2);
+        assert!(age_ms >= MAX_STALENESS_MS * 4 / 5);
     }
 
     wait_within_deadline("single background soft refresh enters snapshot", || {
@@ -744,7 +744,7 @@ async fn eventual_snapshot_soft_refresh_discarded_after_tenant_or_index_eviction
     backdate_eventual_cache(
         &engine,
         &id,
-        Duration::from_millis(MAX_STALENESS_MS / 2 + 50),
+        Duration::from_millis(MAX_STALENESS_MS * 4 / 5 + 50),
     );
     metadata.pause_snapshot.store(true, Ordering::SeqCst);
 
@@ -797,7 +797,7 @@ async fn eventual_snapshot_soft_refresh_discarded_after_tenant_or_index_eviction
     backdate_eventual_cache(
         &engine,
         &id,
-        Duration::from_millis(MAX_STALENESS_MS / 2 + 50),
+        Duration::from_millis(MAX_STALENESS_MS * 4 / 5 + 50),
     );
     metadata.pause_snapshot.store(true, Ordering::SeqCst);
 
@@ -855,7 +855,7 @@ async fn eventual_snapshot_soft_refresh_never_regresses_newer_cursor() {
     backdate_eventual_cache(
         &engine,
         &id,
-        Duration::from_millis(MAX_STALENESS_MS / 2 + 50),
+        Duration::from_millis(MAX_STALENESS_MS * 4 / 5 + 50),
     );
     metadata.forced_cursor.store(5, Ordering::SeqCst);
     metadata.pause_snapshot.store(true, Ordering::SeqCst);

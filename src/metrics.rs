@@ -187,6 +187,12 @@ pub struct MetricsInner {
     observability_emitted_events: IntCounter,
     observability_dropped_events: IntCounter,
     observability_flush_errors: IntCounter,
+    eventual_bg_refresh_attempt: IntCounter,
+    eventual_bg_refresh_ok: IntCounter,
+    eventual_bg_refresh_error: IntCounter,
+    eventual_bg_refresh_fenced: IntCounter,
+    eventual_bg_refresh_gets: IntCounter,
+    eventual_bg_refresh_get_errors: IntCounter,
 }
 
 impl Default for Metrics {
@@ -1259,6 +1265,37 @@ impl Default for MetricsInner {
         registry
             .register(Box::new(observability_flush_errors.clone()))
             .expect("unique metric");
+        let eventual_bg_refresh = IntCounterVec::new(
+            Opts::new(
+                "s3search_eventual_bg_refresh_total",
+                "Eventual snapshot background refresh attempts and outcomes.",
+            ),
+            &["outcome"],
+        )
+        .expect("static metric descriptor");
+        let eventual_bg_refresh_attempt = eventual_bg_refresh.with_label_values(&["attempt"]);
+        let eventual_bg_refresh_ok = eventual_bg_refresh.with_label_values(&["ok"]);
+        let eventual_bg_refresh_error = eventual_bg_refresh.with_label_values(&["error"]);
+        let eventual_bg_refresh_fenced = eventual_bg_refresh.with_label_values(&["fenced"]);
+        let eventual_bg_refresh_gets = IntCounter::new(
+            "s3search_eventual_bg_refresh_gets_total",
+            "Backend object-store GET attempts issued by eventual snapshot background refreshes.",
+        )
+        .expect("static metric descriptor");
+        let eventual_bg_refresh_get_errors = IntCounter::new(
+            "s3search_eventual_bg_refresh_get_errors_total",
+            "Failed or cancelled backend object-store GET attempts issued by eventual snapshot background refreshes.",
+        )
+        .expect("static metric descriptor");
+        registry
+            .register(Box::new(eventual_bg_refresh))
+            .expect("unique metric");
+        registry
+            .register(Box::new(eventual_bg_refresh_gets.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(eventual_bg_refresh_get_errors.clone()))
+            .expect("unique metric");
         Self {
             registry,
             filtered_queries,
@@ -1358,6 +1395,12 @@ impl Default for MetricsInner {
             observability_emitted_events,
             observability_dropped_events,
             observability_flush_errors,
+            eventual_bg_refresh_attempt,
+            eventual_bg_refresh_ok,
+            eventual_bg_refresh_error,
+            eventual_bg_refresh_fenced,
+            eventual_bg_refresh_gets,
+            eventual_bg_refresh_get_errors,
         }
     }
 }
@@ -2198,6 +2241,31 @@ impl Metrics {
         self.metering_flush_errors.get()
     }
 
+    pub(crate) fn observe_eventual_bg_refresh_attempt(&self) {
+        self.inner.eventual_bg_refresh_attempt.inc();
+    }
+
+    pub(crate) fn observe_eventual_bg_refresh_ok(&self) {
+        self.inner.eventual_bg_refresh_ok.inc();
+    }
+
+    pub(crate) fn observe_eventual_bg_refresh_error(&self) {
+        self.inner.eventual_bg_refresh_error.inc();
+    }
+
+    pub(crate) fn observe_eventual_bg_refresh_fenced(&self) {
+        self.inner.eventual_bg_refresh_fenced.inc();
+    }
+
+    pub(crate) fn observe_eventual_bg_refresh_gets(&self, gets: u64, errors: u64) {
+        if gets > 0 {
+            self.inner.eventual_bg_refresh_gets.inc_by(gets);
+        }
+        if errors > 0 {
+            self.inner.eventual_bg_refresh_get_errors.inc_by(errors);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn encode_for_test(&self) -> Result<Vec<u8>> {
         self.encode()
@@ -2423,5 +2491,23 @@ mod inner_unit_tests {
         assert!(text.contains(
             "s3search_checkpoint_disk_cache_events_total{operation=\"eviction\",outcome=\"corrupt\"} 1\n"
         ));
+    }
+
+    #[test]
+    fn eventual_bg_refresh_metrics_are_registered_and_encoded() {
+        let metrics = Metrics::default();
+        metrics.observe_eventual_bg_refresh_attempt();
+        metrics.observe_eventual_bg_refresh_attempt();
+        metrics.observe_eventual_bg_refresh_ok();
+        metrics.observe_eventual_bg_refresh_error();
+        metrics.observe_eventual_bg_refresh_fenced();
+        metrics.observe_eventual_bg_refresh_gets(5, 1);
+        let text = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+        assert!(text.contains("s3search_eventual_bg_refresh_total{outcome=\"attempt\"} 2\n"));
+        assert!(text.contains("s3search_eventual_bg_refresh_total{outcome=\"ok\"} 1\n"));
+        assert!(text.contains("s3search_eventual_bg_refresh_total{outcome=\"error\"} 1\n"));
+        assert!(text.contains("s3search_eventual_bg_refresh_total{outcome=\"fenced\"} 1\n"));
+        assert!(text.contains("s3search_eventual_bg_refresh_gets_total 5\n"));
+        assert!(text.contains("s3search_eventual_bg_refresh_get_errors_total 1\n"));
     }
 }

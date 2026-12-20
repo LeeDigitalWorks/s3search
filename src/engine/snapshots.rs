@@ -22,7 +22,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -166,6 +166,65 @@ impl Drop for EventualBgRefreshGuard {
         let mut inflight = self.inflight.lock();
         inflight.remove(&self.id);
     }
+}
+
+#[derive(Default)]
+struct EventualBgRefreshIoCounts {
+    gets: AtomicU64,
+    failed_gets: AtomicU64,
+}
+
+impl s3v_objstore::PhysicalIoObserver for EventualBgRefreshIoCounts {
+    fn begin_get(&self, _key: &str) -> u8 {
+        self.gets.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    fn add_get_bytes(&self, _tag: u8, _bytes: u64) {}
+
+    fn finish_get(&self, _tag: u8, succeeded: bool) {
+        if !succeeded {
+            self.failed_gets.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn record_disk_cache_hit(&self, _key: &str) {}
+}
+
+struct EventualBgRefreshIoFlush {
+    counts: Arc<EventualBgRefreshIoCounts>,
+    metrics: Arc<crate::metrics::Metrics>,
+}
+
+impl Drop for EventualBgRefreshIoFlush {
+    fn drop(&mut self) {
+        let gets = self.counts.gets.load(Ordering::Relaxed);
+        let errors = self.counts.failed_gets.load(Ordering::Relaxed);
+        self.metrics.observe_eventual_bg_refresh_gets(gets, errors);
+    }
+}
+
+/// Computes a deterministic per-shard background refresh threshold in
+/// `[max_age * 40 / 100, max_age * 80 / 100]` using FNV-1a 64-bit over
+/// `(tenant, 0xff, index)` so shards stagger their refreshes instead of
+/// expiring in lockstep.
+fn eventual_bg_refresh_threshold(id: &IndexId, max_age: Duration) -> Duration {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in id.tenant.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash ^= 0xff;
+    hash = hash.wrapping_mul(0x0100_0000_01b3);
+    for byte in id.index.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let bps = 4_000u128 + u128::from(hash % 4_001);
+    let nanos = max_age.as_nanos().saturating_mul(bps) / 10_000;
+    let secs = (nanos / 1_000_000_000) as u64;
+    let subsec_nanos = (nanos % 1_000_000_000) as u32;
+    Duration::new(secs, subsec_nanos)
 }
 
 pub(super) type EventualSnapshotFlights =
@@ -540,7 +599,7 @@ impl Engine {
     ) {
         self.maybe_schedule_eventual_bg_refresh(
             id,
-            Duration::from_secs(20),
+            Duration::from_secs(25),
             Duration::from_secs(30),
             fill_epoch,
         );
@@ -1580,7 +1639,7 @@ impl Engine {
         after_initial_check: impl FnOnce(),
     ) {
         if max_age < Duration::from_millis(200)
-            || elapsed < max_age / 2
+            || elapsed < eventual_bg_refresh_threshold(id, max_age)
             || self.eviction_epochs.epoch_of_index(id) != fill_epoch
         {
             return;
@@ -1608,24 +1667,41 @@ impl Engine {
         let cache = self.eventual_snapshot_cache.clone();
         let eviction_epochs = self.eviction_epochs.clone();
         let snapshot_pending_wait = self.snapshot_pending_wait;
+        let metrics = self.metrics.clone();
+        metrics.observe_eventual_bg_refresh_attempt();
         let id = id.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let _guard = guard;
             let _epoch_pin = epoch_pin;
             if eviction_epochs.epoch_of_index(&id) != fill_epoch {
+                metrics.observe_eventual_bg_refresh_fenced();
                 return;
             }
-            if let Ok(fresh) = s3v_objstore::with_snapshot_pending_wait(
-                snapshot_pending_wait,
-                metadata.snapshot(&id),
+            let io_counts = Arc::new(EventualBgRefreshIoCounts::default());
+            let _io_flush = EventualBgRefreshIoFlush {
+                counts: Arc::clone(&io_counts),
+                metrics: metrics.clone(),
+            };
+            let result = s3v_objstore::with_physical_io_observer(
+                io_counts,
+                s3v_objstore::with_snapshot_pending_wait(
+                    snapshot_pending_wait,
+                    metadata.snapshot(&id),
+                ),
             )
-            .await
-            {
-                let fresh = CachedSnapshot::new(fresh);
-                let mut cache = cache.write();
-                if eviction_epochs.epoch_of_index(&id) == fill_epoch {
-                    cache.put_if_not_older(id.clone(), (std::time::Instant::now(), fresh));
+            .await;
+            match result {
+                Ok(fresh) => {
+                    metrics.observe_eventual_bg_refresh_ok();
+                    let fresh = CachedSnapshot::new(fresh);
+                    let mut cache = cache.write();
+                    if eviction_epochs.epoch_of_index(&id) == fill_epoch {
+                        cache.put_if_not_older(id.clone(), (std::time::Instant::now(), fresh));
+                    }
+                }
+                Err(_) => {
+                    metrics.observe_eventual_bg_refresh_error();
                 }
             }
         });
@@ -1714,35 +1790,61 @@ impl Engine {
         shards: &[IndexId],
         max_staleness_ms: u64,
     ) -> Vec<Option<(u64, crate::checkpoint::MemberCutState)>> {
+        self.cached_eventual_snapshot_cuts_with_hook(shards, max_staleness_ms, || {})
+    }
+
+    fn cached_eventual_snapshot_cuts_with_hook(
+        &self,
+        shards: &[IndexId],
+        max_staleness_ms: u64,
+        before_schedule: impl FnOnce(),
+    ) -> Vec<Option<(u64, crate::checkpoint::MemberCutState)>> {
         let mut cuts = vec![None; shards.len()];
         if !self.ram_cache_enabled || shards.is_empty() {
             return cuts;
         }
         let max_age = Duration::from_millis(max_staleness_ms);
-        let cache = self.eventual_snapshot_cache.read();
-        let now = std::time::Instant::now();
-        for (slot, id) in cuts.iter_mut().zip(shards.iter()) {
-            *slot = cache.peek(id).and_then(|(fetched_at, snapshot)| {
-                let elapsed = now.saturating_duration_since(*fetched_at);
-                if elapsed > max_age {
-                    return None;
-                }
-                let manifest = snapshot.manifest.as_ref()?;
-                let watermark = manifest.indexed_through;
-                let has_newer_wal = snapshot.cursor > watermark
-                    || snapshot
-                        .wal
-                        .iter()
-                        .any(|entry| entry.token.last_sequence > watermark);
-                Some((
-                    elapsed.as_millis() as u64,
-                    crate::checkpoint::MemberCutState {
-                        generation: manifest.generation,
-                        cursor: snapshot.cursor,
-                        has_newer_wal,
-                    },
-                ))
-            });
+        let mut bg_refresh = Vec::new();
+        {
+            let cache = self.eventual_snapshot_cache.read();
+            let now = std::time::Instant::now();
+            for (slot, id) in cuts.iter_mut().zip(shards.iter()) {
+                *slot = cache.peek(id).and_then(|(fetched_at, snapshot)| {
+                    let elapsed = now.saturating_duration_since(*fetched_at);
+                    if elapsed > max_age {
+                        return None;
+                    }
+                    if max_age >= Duration::from_millis(200)
+                        && elapsed >= eventual_bg_refresh_threshold(id, max_age)
+                    {
+                        bg_refresh.push((
+                            id.clone(),
+                            elapsed,
+                            self.eviction_epochs.epoch_of_index(id),
+                        ));
+                    }
+                    let manifest = snapshot.manifest.as_ref()?;
+                    let watermark = manifest.indexed_through;
+                    let has_newer_wal = snapshot.cursor > watermark
+                        || snapshot
+                            .wal
+                            .iter()
+                            .any(|entry| entry.token.last_sequence > watermark);
+                    Some((
+                        elapsed.as_millis() as u64,
+                        crate::checkpoint::MemberCutState {
+                            generation: manifest.generation,
+                            cursor: snapshot.cursor,
+                            has_newer_wal,
+                        },
+                    ))
+                });
+            }
+        }
+        // Release eventual_snapshot_cache.read() before acquiring bg_inflight or spawning.
+        before_schedule();
+        for (id, elapsed, fill_epoch) in bg_refresh {
+            self.maybe_schedule_eventual_bg_refresh(&id, elapsed, max_age, fill_epoch);
         }
         cuts
     }
@@ -2839,5 +2941,210 @@ mod tests {
         assert!(engine.has_cached_eventual_snapshot_for_test(&id2));
         assert!(engine.has_cached_eventual_snapshot_for_test(&id3));
         assert!(engine.has_cached_eventual_snapshot_for_test(&id4));
+    }
+
+    #[test]
+    fn eventual_bg_refresh_threshold_is_deterministic_bounded_and_staggered() {
+        let max_age = Duration::from_secs(30);
+        let low = max_age * 40 / 100;
+        let high = max_age * 80 / 100;
+
+        let mut distinct = std::collections::BTreeSet::new();
+        let mut saw_below_half = false;
+        let mut saw_above_half = false;
+        for i in 0..256 {
+            let id = shard_id(i);
+            let t1 = eventual_bg_refresh_threshold(&id, max_age);
+            let t2 = eventual_bg_refresh_threshold(&id, max_age);
+            assert_eq!(t1, t2, "threshold must be deterministic for {id:?}");
+            assert!(
+                t1 >= low && t1 <= high && t1 < max_age,
+                "threshold {t1:?} out of bounds [{low:?}, {high:?}] for {id:?}"
+            );
+            saw_below_half |= t1 < max_age / 2;
+            saw_above_half |= t1 > max_age / 2;
+            distinct.insert(t1);
+        }
+        assert!(
+            distinct.len() >= 100,
+            "expected broad stagger spread across 256 shards, got {} distinct thresholds",
+            distinct.len()
+        );
+        assert!(saw_below_half && saw_above_half);
+
+        // Tenant/index delimiter prevents boundary collisions.
+        let a = IndexId {
+            tenant: "ab".into(),
+            index: "c".into(),
+        };
+        let b = IndexId {
+            tenant: "a".into(),
+            index: "bc".into(),
+        };
+        assert_ne!(
+            eventual_bg_refresh_threshold(&a, max_age),
+            eventual_bg_refresh_threshold(&b, max_age)
+        );
+    }
+
+    #[tokio::test]
+    async fn eventual_bg_refresh_respects_min_max_age_guard_and_records_metrics() {
+        use crate::metadata::Metadata as _;
+        let metadata = Arc::new(MemoryMetadata::default());
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let engine = Engine::new(metadata.clone(), blobs);
+        let id = shard_id(7);
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        metadata.create_index(&id, &schema).await.unwrap();
+
+        let epoch = engine.current_index_eviction_epoch(&id);
+        // max_age < 200ms must never schedule background refresh even when elapsed == max_age.
+        engine.maybe_schedule_eventual_bg_refresh(
+            &id,
+            Duration::from_millis(199),
+            Duration::from_millis(199),
+            epoch,
+        );
+        // elapsed strictly below this shard's stagger threshold must not schedule.
+        let max_age = Duration::from_secs(10);
+        let threshold = eventual_bg_refresh_threshold(&id, max_age);
+        engine.maybe_schedule_eventual_bg_refresh(
+            &id,
+            threshold.saturating_sub(Duration::from_millis(1)),
+            max_age,
+            epoch,
+        );
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        let encoded = String::from_utf8(engine.metrics.encode_for_test().unwrap()).unwrap();
+        assert!(encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"attempt\"} 0\n"));
+
+        // At threshold with valid epoch, refresh runs and records attempt + ok.
+        engine.maybe_schedule_eventual_bg_refresh(&id, threshold, max_age, epoch);
+        for _ in 0..256 {
+            if engine.has_cached_eventual_snapshot_for_test(&id)
+                && engine.eventual_snapshot_bg_inflight.lock().is_empty()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(engine.has_cached_eventual_snapshot_for_test(&id));
+        let encoded = String::from_utf8(engine.metrics.encode_for_test().unwrap()).unwrap();
+        assert!(encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"attempt\"} 1\n"));
+        assert!(encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"ok\"} 1\n"));
+        assert!(encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"error\"} 0\n"));
+        assert!(encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"fenced\"} 0\n"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cached_eventual_snapshot_cuts_schedules_bg_refresh_after_releasing_read_lock() {
+        use crate::metadata::Metadata as _;
+        let metadata = Arc::new(MemoryMetadata::default());
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let engine = Arc::new(
+            Engine::new(metadata.clone(), blobs)
+                .with_checkpoint_cache(1024 * 1024)
+                .with_eventual_snapshot_cache_entries(16),
+        );
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let fresh_id = shard_id(10);
+        let due_id = shard_id(11);
+        let stale_id = shard_id(12);
+        for id in [&fresh_id, &due_id, &stale_id] {
+            metadata.create_index(id, &schema).await.unwrap();
+        }
+
+        let max_staleness_ms = 10_000u64;
+        let max_age = Duration::from_millis(max_staleness_ms);
+        let now = std::time::Instant::now();
+        let due_age = eventual_bg_refresh_threshold(&due_id, max_age) + Duration::from_millis(50);
+        {
+            let mut cache = engine.eventual_snapshot_cache.write();
+            cache.put(fresh_id.clone(), (now, test_snapshot(1)));
+            cache.put(due_id.clone(), (now - due_age, test_snapshot(2)));
+            cache.put(
+                stale_id.clone(),
+                (now - (max_age + Duration::from_secs(1)), test_snapshot(3)),
+            );
+        }
+
+        // Prove eventual_snapshot_cache.read() is already released before scheduling starts.
+        let mut write_unlocked_before_schedule = false;
+        let cuts = engine.cached_eventual_snapshot_cuts_with_hook(
+            &[fresh_id.clone(), due_id.clone(), stale_id.clone()],
+            max_staleness_ms,
+            || {
+                write_unlocked_before_schedule =
+                    engine.eventual_snapshot_cache.try_write().is_some();
+            },
+        );
+        assert_eq!(cuts.len(), 3);
+        assert!(
+            write_unlocked_before_schedule,
+            "eventual_snapshot_cache read lock must be dropped before scheduling background refresh"
+        );
+
+        for _ in 0..256 {
+            let encoded = String::from_utf8(engine.metrics.encode_for_test().unwrap()).unwrap();
+            if encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"ok\"} 1\n")
+                && engine.eventual_snapshot_bg_inflight.lock().is_empty()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let encoded = String::from_utf8(engine.metrics.encode_for_test().unwrap()).unwrap();
+        assert!(
+            encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"attempt\"} 1\n"),
+            "only the fresh shard past its stagger threshold should schedule bg refresh: {encoded}"
+        );
+        assert!(
+            encoded.contains("s3search_eventual_bg_refresh_total{outcome=\"ok\"} 1\n"),
+            "scheduled bg refresh should complete: {encoded}"
+        );
+        // Stale shard must remain absent from cache after cut inspection.
+        assert_eq!(
+            engine
+                .eventual_snapshot_cache
+                .read()
+                .peek(&stale_id)
+                .unwrap()
+                .1
+                .cursor,
+            3
+        );
+        // Fresh shard below threshold must not have been refreshed either.
+        assert_eq!(
+            engine
+                .eventual_snapshot_cache
+                .read()
+                .peek(&fresh_id)
+                .unwrap()
+                .1
+                .cursor,
+            1
+        );
+        // Due shard was refreshed from metadata (cursor 0).
+        assert_eq!(
+            engine
+                .eventual_snapshot_cache
+                .read()
+                .peek(&due_id)
+                .unwrap()
+                .1
+                .cursor,
+            2,
+            "put_if_not_older must preserve newer cached cursor 2 over empty metadata cursor 0"
+        );
     }
 }
