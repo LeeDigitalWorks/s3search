@@ -1561,10 +1561,7 @@ impl Engine {
                             shard_ordinal,
                             Some(cut),
                         );
-                        if is_expired
-                            || verdict
-                                == crate::checkpoint::snapshot_freshness::FreshnessVerdict::VerifiedUnchanged
-                        {
+                        if is_expired {
                             observed_verdict = Some(verdict);
                         }
                         (verdict
@@ -3899,5 +3896,133 @@ mod tests {
         assert_eq!(oldest, Some(t_old));
         // Must not schedule any background refresh during read-lock verification.
         assert!(engine.eventual_snapshot_bg_inflight.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn freshness_proof_selection_counts_only_expired_members_as_verified() {
+        use crate::checkpoint::snapshot_freshness::{
+            ChangedShardBitmap, FreshnessBinding, VerifiedIndexFreshnessProof,
+        };
+        use crate::metadata::Metadata;
+        use s3v_format::ShardBitSet;
+
+        let metadata = Arc::new(MemoryMetadata::default());
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let engine = Engine::with_limits_and_metrics(
+            metadata.clone(),
+            blobs,
+            EngineLimits::default(),
+            metrics.clone(),
+        )
+        .unwrap()
+        .with_checkpoint_cache(4 * 1024 * 1024);
+        let principal = Principal::local("tenant-l2".into()).unwrap();
+        let schema = crate::model::IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Cosine,
+        };
+        let shards = [
+            IndexId {
+                tenant: "tenant-l2".into(),
+                index: "s0".into(),
+            },
+            IndexId {
+                tenant: "tenant-l2".into(),
+                index: "s1".into(),
+            },
+        ];
+        for s in &shards {
+            metadata.create_index(s, &schema).await.unwrap();
+        }
+        let make_snap = |gen_num: u64, cursor: u64, indexed_through: u64| Snapshot {
+            wal_floor: 0,
+            schema: schema.clone(),
+            manifest: Some(ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: gen_num,
+                indexed_through,
+                object: crate::model::ObjectRef {
+                    key: format!("v1/m/{gen_num}"),
+                    bytes: 16,
+                    sha256: "0".repeat(64),
+                },
+            }),
+            cursor,
+            wal: Vec::new(),
+            slot_cut: None,
+        };
+        let now = std::time::Instant::now();
+        {
+            let mut cache = engine.eventual_snapshot_cache.write();
+            // Shard 0 is expired (10s old); shard 1 is fresh (0s old).
+            cache.put(
+                shards[0].clone(),
+                (
+                    now - Duration::from_secs(10),
+                    CachedSnapshot::new(make_snap(1, 2, 2)),
+                ),
+            );
+            cache.put(
+                shards[1].clone(),
+                (now, CachedSnapshot::new(make_snap(1, 2, 2))),
+            );
+        }
+        let binding = FreshnessBinding::new("tenant-l2", "logical", 2, None, None);
+        let bitmap = Arc::new(
+            ChangedShardBitmap::new(
+                binding.clone(),
+                1,
+                ShardBitSet::new(2),
+                vec![1, 1],
+                vec![2, 2],
+            )
+            .unwrap(),
+        );
+        let proof = VerifiedIndexFreshnessProof {
+            verified_at: now,
+            binding,
+            incarnation: "logical:1".into(),
+            epoch: 1,
+            bitmap_ref: crate::model::ObjectRef {
+                key: format!(
+                    "v1/tenants/tenant-l2/indexes/logical/snapshot-freshness/bitmaps/{:020}/{}",
+                    1u64,
+                    uuid::Uuid::new_v4()
+                ),
+                bytes: 64,
+                sha256: "a".repeat(64),
+            },
+            bitmap,
+        };
+        let consistency = ReadConsistency::Eventual {
+            max_staleness_ms: 1_000,
+        };
+        let _ = engine
+            .select_query_snapshot_admitted_with_freshness_proof(
+                &principal,
+                &shards[0],
+                0,
+                consistency,
+                Some(&proof),
+            )
+            .await
+            .unwrap();
+        let _ = engine
+            .select_query_snapshot_admitted_with_freshness_proof(
+                &principal,
+                &shards[1],
+                1,
+                consistency,
+                Some(&proof),
+            )
+            .await
+            .unwrap();
+        let rendered = metrics.render_prometheus_text().unwrap();
+        assert!(
+            rendered.contains("s3search_index_freshness_shards_total{outcome=\"verified\"} 1\n"),
+            "only the expired member should be counted as proof-verified, got:\n{rendered}"
+        );
     }
 }

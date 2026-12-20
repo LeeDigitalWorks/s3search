@@ -8224,12 +8224,70 @@ async fn online_rebalance_transitions_freshness_head_without_manual_republish() 
     assert_eq!(recovered_head.binding.shard_count, 5);
     assert_eq!(recovered_head.binding.partition_map_version, Some(2));
 
+    // Advance v2 -> v3, then simulate TWO missed transitions (head stuck at v1 while catalog is v3).
+    let plan_v3 = v2
+        .virtual_partition_map
+        .as_ref()
+        .unwrap()
+        .plan_hot_shard_split(1, 6)
+        .unwrap();
+    let report_v3 = api
+        .execute_online_rebalance(
+            &principal,
+            &ns.namespace,
+            &ns.index,
+            &plan_v3,
+            RebalanceOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report_v3.to_version, 3);
+    let v3 = &report_v3.committed_record;
+    let (cur_head_v3, cur_etag_v3) =
+        load_freshness_head(blobs.as_ref(), &v3.id.tenant, &v3.id.index)
+            .await
+            .unwrap()
+            .unwrap();
+    let inc_v3 = format!("{}:{}", v3.id.index, v3.created_at_ms);
+    reset_freshness_authority_for_new_incarnation(
+        blobs.as_ref(),
+        cur_head_v3.epoch,
+        cur_etag_v3.as_deref().unwrap(),
+        &v1_binding,
+        &inc_v3,
+        3_000,
+    )
+    .await
+    .unwrap();
+    let doc_multi = test_doc("h3-multi-missed", 5, "multi");
+    native
+        .upsert(
+            &principal,
+            NativeUpsertRequest {
+                namespace: ns.clone(),
+                documents: vec![doc_multi.clone()],
+                idempotency_key: Some("h3-multi".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let (recovered_v3, _) = load_freshness_head(blobs.as_ref(), &v3.id.tenant, &v3.id.index)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered_v3.binding.shard_count, 6);
+    assert_eq!(recovered_v3.binding.partition_map_version, Some(3));
+
     let fetched = native
         .get(
             &principal,
             NativeGetRequest {
                 namespace: ns,
-                keys: vec!["h3-post-cutover".into(), "h3-recovered".into()],
+                keys: vec![
+                    "h3-post-cutover".into(),
+                    "h3-recovered".into(),
+                    "h3-multi-missed".into(),
+                ],
                 include_vector: true,
                 include_metadata: true,
                 include_text: false,
@@ -8237,5 +8295,5 @@ async fn online_rebalance_transitions_freshness_head_without_manual_republish() 
         )
         .await
         .unwrap();
-    assert_eq!(fetched, vec![doc_post, doc_recov]);
+    assert_eq!(fetched, vec![doc_post, doc_recov, doc_multi]);
 }

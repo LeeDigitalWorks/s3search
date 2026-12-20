@@ -740,6 +740,7 @@ mod tests {
     fn write(id: usize, mutations: usize) -> Write {
         Write {
             _rebalance_guard: None,
+            _freshness_guard: None,
             min_fence_epoch: None,
             _route_permit: None,
             predecessor: None,

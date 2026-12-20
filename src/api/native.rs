@@ -555,8 +555,9 @@ impl NativeApi {
             .get_index(principal.tenant(), &namespace.namespace, &namespace.index)
             .await
             .map_err(catalog_error)?;
-        // Check engine admission before modifying any durable authority state.
-        drop(self.engine.admit_operation()?);
+        // Hold both API and engine admission permits across the entire durable authority
+        // mutation, writer-fencing, snapshot-sampling, and replacement phase.
+        let _engine_permit = self.engine.admit_operation()?;
 
         // Lock order: rebalance_fences (read) -> freshness_write_fences (write).
         let rebalance_fence = self.api.rebalance_fence(
@@ -627,12 +628,12 @@ impl NativeApi {
                     (reloaded, etag)
                 }
                 Some((existing, _)) => {
-                    let authorized = record.last_committed_rebalance.as_ref().is_some_and(|r| {
-                        existing.binding.partition_map_version == Some(r.from_version)
-                            && binding.partition_map_version == Some(r.to_version)
-                    });
-                    if !authorized {
-                        return Err(Error::Fenced);
+                    match (
+                        existing.binding.partition_map_version,
+                        binding.partition_map_version,
+                    ) {
+                        (Some(old_ver), Some(new_ver)) if old_ver < new_ver => {}
+                        _ => return Err(Error::Fenced),
                     }
                     crate::checkpoint::snapshot_freshness::transition_freshness_authority_for_topology(
                         blobs,
@@ -696,8 +697,7 @@ impl NativeApi {
         .await?;
 
         // Fence any stale cross-process writer holding an older writer token on active shards
-        // before strong-sampling their committed state. `claim_writer` acquires its own engine
-        // permit, so run this phase without holding an outer engine permit.
+        // before strong-sampling their committed state using the already-held engine permit.
         let fanout = self.engine.max_operations().clamp(1, 32);
         let active_targets: Vec<crate::model::IndexId> = base_bitmap
             .active_writer_mask()
@@ -719,7 +719,7 @@ impl NativeApi {
                         .writer_predecessor(&shard_id)
                         .map_err(|_| Error::Dependency("writer routing unavailable".into()))?;
                     let _ = engine
-                        .resolve_publication_writer_with_fence(
+                        .resolve_publication_writer_with_fence_admitted(
                             &principal,
                             &shard_id,
                             &writer_owner,
@@ -735,7 +735,6 @@ impl NativeApi {
             .await?;
         }
 
-        let _engine_permit = self.engine.admit_operation()?;
         let targets: Vec<(usize, crate::model::IndexId)> =
             shards.iter().cloned().enumerate().collect();
         let cuts_by_idx: Vec<(usize, u64, u64, bool)> =

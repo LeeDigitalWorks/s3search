@@ -202,6 +202,54 @@ fn mutation_key(mutation: &Mutation) -> &str {
     }
 }
 
+/// Recovers an older `FreshnessHead` for the same index incarnation whose
+/// `partition_map_version` lags strictly behind `record`'s authoritative partition map
+/// by installing a conservative all-active successor head.
+///
+/// Returns `Ok(true)` when a lagged head was transitioned, `Ok(false)` when no head
+/// exists or it already matches `record`, and `Err(Error::Fenced)` for any mismatched
+/// incarnation or non-monotonic version.
+pub(in crate::api) async fn recover_lagging_freshness_authority(
+    blobs: &dyn crate::storage::BlobStore,
+    record: &IndexRecord,
+    now_ms: u64,
+) -> Result<bool> {
+    let incarnation = Api::freshness_incarnation_for_record(record);
+    let new_binding = Api::freshness_binding_for_record(record);
+    let Some((existing, _)) = crate::checkpoint::snapshot_freshness::load_freshness_head(
+        blobs,
+        &new_binding.tenant,
+        &new_binding.logical_index,
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    if existing.index_incarnation != incarnation {
+        return Err(Error::Fenced);
+    }
+    if existing.binding == new_binding {
+        return Ok(false);
+    }
+    match (
+        existing.binding.partition_map_version,
+        new_binding.partition_map_version,
+    ) {
+        (Some(old_ver), Some(new_ver)) if old_ver < new_ver => {
+            crate::checkpoint::snapshot_freshness::transition_freshness_authority_for_topology(
+                blobs,
+                &existing.binding,
+                &new_binding,
+                &incarnation,
+                now_ms,
+            )
+            .await?;
+            Ok(true)
+        }
+        _ => Err(Error::Fenced),
+    }
+}
+
 /// Derives the [`crate::checkpoint::snapshot_freshness::FreshnessBinding`] for `record`
 /// and fences `target_shards` as active in the authoritative freshness head before
 /// mutating shard WAL state.
@@ -425,7 +473,7 @@ pub(in crate::api) async fn write_mutations_sharded(
         // Lock order: rebalance_fences (read) -> freshness_write_fences (read).
         let freshness_fence =
             api.freshness_write_fence(&active.id.tenant, &active.bucket, &active.name);
-        let _freshness_write_guard = freshness_fence.read_owned().await;
+        let freshness_write_guard = Arc::new(freshness_fence.read_owned().await);
 
         if api.freshness_authority_enabled() {
             let incarnation = Api::freshness_incarnation_for_record(active);
@@ -439,27 +487,14 @@ pub(in crate::api) async fn write_mutations_sharded(
             .await
             {
                 if matches!(err, Error::Fenced)
-                    && let Some(receipt) = active.last_committed_rebalance.as_ref()
-                    && let Ok(Some((existing, _))) =
-                        crate::checkpoint::snapshot_freshness::load_freshness_head(
-                            api.engine.blob_store(),
-                            &active.id.tenant,
-                            &active.id.index,
-                        )
-                        .await
-                    && existing.index_incarnation == incarnation
-                    && existing.binding.partition_map_version == Some(receipt.from_version)
-                {
-                    let new_binding = Api::freshness_binding_for_record(active);
-                    let _ = crate::checkpoint::snapshot_freshness::transition_freshness_authority_for_topology(
+                    && recover_lagging_freshness_authority(
                         api.engine.blob_store(),
-                        &existing.binding,
-                        &new_binding,
-                        &incarnation,
+                        active,
                         api.now_ms(),
                     )
                     .await
-                    .map_err(WriteError::from_error)?;
+                    .map_err(WriteError::from_error)?
+                {
                     ensure_shards_marked_active_before_write(
                         api.engine.blob_store(),
                         active,
@@ -558,11 +593,12 @@ pub(in crate::api) async fn write_mutations_sharded(
 
         let mut stream = futures::stream::iter(plans.into_iter().map(|(shard_id, chunks)| {
             let guard = Arc::clone(&rebalance_guard);
+            let fguard = Arc::clone(&freshness_write_guard);
             async move {
                 let mut committed_keys = Vec::new();
                 for (chunk_write_id, chunk, bytes, chunk_keys) in chunks {
                     if let Err(err) = api
-                        .write_raw(
+                        .write_raw_with_freshness_guard(
                             principal,
                             &shard_id,
                             &chunk_write_id,
@@ -571,6 +607,7 @@ pub(in crate::api) async fn write_mutations_sharded(
                             fresh_server_id,
                             min_fence_epoch,
                             Some(Arc::clone(&guard)),
+                            Some(Arc::clone(&fguard)),
                         )
                         .await
                     {

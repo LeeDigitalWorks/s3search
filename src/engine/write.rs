@@ -373,6 +373,45 @@ impl Engine {
         predecessor: Option<&WriterToken>,
         min_fence_epoch: Option<u64>,
     ) -> Result<PublicationWriter<'a>> {
+        self.resolve_publication_writer_with_fence_inner(
+            principal,
+            id,
+            owner,
+            predecessor,
+            min_fence_epoch,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) async fn resolve_publication_writer_with_fence_admitted<'a>(
+        &'a self,
+        principal: &Principal,
+        id: &'a IndexId,
+        owner: &str,
+        predecessor: Option<&WriterToken>,
+        min_fence_epoch: Option<u64>,
+    ) -> Result<PublicationWriter<'a>> {
+        self.resolve_publication_writer_with_fence_inner(
+            principal,
+            id,
+            owner,
+            predecessor,
+            min_fence_epoch,
+            true,
+        )
+        .await
+    }
+
+    async fn resolve_publication_writer_with_fence_inner<'a>(
+        &'a self,
+        principal: &Principal,
+        id: &'a IndexId,
+        owner: &str,
+        predecessor: Option<&WriterToken>,
+        min_fence_epoch: Option<u64>,
+        pre_admitted: bool,
+    ) -> Result<PublicationWriter<'a>> {
         principal.authorize(id)?;
         let cell_epoch = self.resolve_cell_write_fence(&id.tenant)?;
         let rebalance_epoch = min_fence_epoch.filter(|&epoch| epoch > 0);
@@ -383,7 +422,11 @@ impl Engine {
         query::validate_request_id(owner)?;
         let observation = self.metrics.start(crate::metrics::Operation::ClaimWriter);
         let result = async {
-            let _permit = self.admit()?;
+            let _permit = if pre_admitted {
+                None
+            } else {
+                Some(self.admit()?)
+            };
             tokio::time::timeout(Duration::from_secs(30), async {
                 let effective_owner: std::borrow::Cow<'_, str> = if required.is_fenced() {
                     std::borrow::Cow::Owned(s3v_commit::format_scoped_writer_owner(

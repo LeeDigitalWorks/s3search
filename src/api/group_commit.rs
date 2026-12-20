@@ -77,6 +77,7 @@ fn clone_engine_error(error: &Error) -> Error {
 
 pub(super) struct Write {
     pub(super) _rebalance_guard: Option<Arc<super::HeldRebalanceFenceGuard>>,
+    pub(super) _freshness_guard: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
     pub(super) min_fence_epoch: Option<u64>,
     pub(super) _route_permit: Option<super::writer_routes::RoutePermit>,
     pub(super) predecessor: Option<WriterToken>,

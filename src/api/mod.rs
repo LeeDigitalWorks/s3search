@@ -5842,7 +5842,7 @@ impl Api {
         min_fence_epoch: Option<u64>,
         rebalance_guard: Option<Arc<HeldRebalanceFenceGuard>>,
     ) -> crate::Result<()> {
-        self.write_raw(
+        self.write_fenced_engine_with_freshness_guard(
             principal,
             id,
             request_id,
@@ -5851,6 +5851,34 @@ impl Api {
             fresh_server_id,
             min_fence_epoch,
             rebalance_guard,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn write_fenced_engine_with_freshness_guard(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        request_id: &str,
+        mutations: Vec<Mutation>,
+        put_bytes: Option<usize>,
+        fresh_server_id: bool,
+        min_fence_epoch: Option<u64>,
+        rebalance_guard: Option<Arc<HeldRebalanceFenceGuard>>,
+        freshness_guard: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
+    ) -> crate::Result<()> {
+        self.write_raw_with_freshness_guard(
+            principal,
+            id,
+            request_id,
+            mutations,
+            put_bytes,
+            fresh_server_id,
+            min_fence_epoch,
+            rebalance_guard,
+            freshness_guard,
         )
         .await
         .map_err(group_commit::WriteError::into_engine_error)
@@ -5867,6 +5895,33 @@ impl Api {
         fresh_server_id: bool,
         min_fence_epoch: Option<u64>,
         rebalance_guard: Option<Arc<HeldRebalanceFenceGuard>>,
+    ) -> std::result::Result<(), group_commit::WriteError> {
+        self.write_raw_with_freshness_guard(
+            principal,
+            id,
+            request_id,
+            mutations,
+            put_bytes,
+            fresh_server_id,
+            min_fence_epoch,
+            rebalance_guard,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_raw_with_freshness_guard(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        request_id: &str,
+        mutations: Vec<Mutation>,
+        put_bytes: Option<usize>,
+        fresh_server_id: bool,
+        min_fence_epoch: Option<u64>,
+        rebalance_guard: Option<Arc<HeldRebalanceFenceGuard>>,
+        freshness_guard: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
     ) -> std::result::Result<(), group_commit::WriteError> {
         let predecessor =
             self.writer_predecessor(id)
@@ -5885,6 +5940,7 @@ impl Api {
                     id,
                     group_commit::Write {
                         _rebalance_guard: rebalance_guard,
+                        _freshness_guard: freshness_guard,
                         min_fence_epoch,
                         _route_permit: writer_routes::WRITE_TARGET
                             .try_with(|(_, _, permit)| permit.clone())
@@ -5906,6 +5962,7 @@ impl Api {
         group_commit::FOREGROUND_WRITE
             .scope(self.metrics(), async {
                 let _guard = rebalance_guard;
+                let _freshness = freshness_guard;
                 if put_bytes.is_some() {
                     self.metrics().observe_commit_wait(arrived.elapsed());
                     self.metrics().observe_put_group(1);

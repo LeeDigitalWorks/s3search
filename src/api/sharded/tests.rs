@@ -12811,3 +12811,82 @@ async fn disabled_freshness_authority_blocks_publish_and_marks_all_active_on_fir
         "disabled writer must mark all shards active before writing under an existing head"
     );
 }
+
+#[tokio::test]
+async fn queued_write_holds_freshness_guard_across_caller_drop_and_publish_checks_engine_capacity()
+{
+    use crate::api::ApiConfig;
+    use crate::api::native::{NamespaceRef, NativeApi};
+    use crate::checkpoint::snapshot_freshness::load_freshness_head;
+
+    // 1. Freshness guard held inside a queued group_commit::Write blocks exclusive publish lock
+    //    even after the submitting caller drops its handle.
+    let fx = setup_auto_gd_fixture("fresh-c1-queue-m5", 32).await;
+    let api = Arc::new(
+        Api::new(
+            fx.writer_engine.clone(),
+            fx.catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "w-auto-gd".into(),
+            },
+        )
+        .unwrap()
+        .with_freshness_authority_enabled(true),
+    );
+    let fence = api.freshness_write_fence(&fx.record.id.tenant, &fx.record.bucket, &fx.record.name);
+    let guard = Arc::new(fence.clone().read_owned().await);
+    let queued = crate::api::group_commit::Write {
+        _rebalance_guard: None,
+        _freshness_guard: Some(Arc::clone(&guard)),
+        min_fence_epoch: None,
+        _route_permit: None,
+        predecessor: None,
+        id: "queued-guard-test".into(),
+        mutations: Vec::new(),
+        arrived: std::time::Instant::now(),
+        put_bytes: Some(1),
+        fresh_server_id: false,
+    };
+    drop(guard); // Caller released its clone; queued Write still owns the read guard.
+    assert!(
+        fence.try_write().is_err(),
+        "exclusive freshness publish lock must stay blocked while queued write owns guard"
+    );
+    drop(queued); // Publisher completes durable write and drops Write.
+    assert!(
+        fence.try_write().is_ok(),
+        "exclusive freshness publish lock must succeed once queued write drops guard"
+    );
+
+    // 2. Engine permit exhaustion rejects publish_freshness_authority BEFORE creating a head.
+    let mut held_permits = Vec::new();
+    for _ in 0..fx.writer_engine.max_operations() {
+        held_permits.push(fx.writer_engine.admit_operation().unwrap());
+    }
+    let ns_ref = NamespaceRef {
+        namespace: "bucket".into(),
+        index: "auto-gd".into(),
+    };
+    let err = NativeApi::new(api)
+        .publish_freshness_authority(&fx.principal, &ns_ref)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Capacity(_)),
+        "expected Capacity error under exhausted engine permits, got {err:?}"
+    );
+    assert!(
+        load_freshness_head(
+            fx.writer_engine.blob_store(),
+            &fx.record.id.tenant,
+            &fx.record.id.index,
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "rejected publish must not create a durable FreshnessHead"
+    );
+    drop(held_permits);
+}

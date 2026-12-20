@@ -535,17 +535,38 @@ impl Api {
                 if !deletes.is_empty() {
                     let freshness_fence =
                         self.freshness_write_fence(principal.tenant(), bucket, index);
-                    let _freshness_write_guard = freshness_fence.read_owned().await;
+                    let freshness_write_guard = Arc::new(freshness_fence.read_owned().await);
                     if self.freshness_authority_enabled() {
                         let incarnation = Api::freshness_incarnation_for_record(&auth);
-                        super::sharded::ensure_shards_marked_active_before_write(
+                        if let Err(err) = super::sharded::ensure_shards_marked_active_before_write(
                             self.engine.blob_store(),
                             &auth,
                             &incarnation,
                             &[source_shard],
                             self.now_ms(),
                         )
-                        .await?;
+                        .await
+                        {
+                            if matches!(err, Error::Fenced)
+                                && super::sharded::recover_lagging_freshness_authority(
+                                    self.engine.blob_store(),
+                                    &auth,
+                                    self.now_ms(),
+                                )
+                                .await?
+                            {
+                                super::sharded::ensure_shards_marked_active_before_write(
+                                    self.engine.blob_store(),
+                                    &auth,
+                                    &incarnation,
+                                    &[source_shard],
+                                    self.now_ms(),
+                                )
+                                .await?;
+                            } else {
+                                return Err(err);
+                            }
+                        }
                     } else if !self.is_disabled_freshness_checked(&auth.id.tenant, &auth.id.index) {
                         crate::checkpoint::snapshot_freshness::cas_mark_all_shards_active(
                             self.engine.blob_store(),
@@ -565,7 +586,7 @@ impl Api {
                             expected_shard_id,
                             chunk,
                         )?;
-                        self.write_fenced_engine(
+                        self.write_fenced_engine_with_freshness_guard(
                             principal,
                             expected_shard_id,
                             &write_id,
@@ -574,6 +595,7 @@ impl Api {
                             false,
                             min_fence_epoch,
                             Some(Arc::clone(&reclaim_guard)),
+                            Some(Arc::clone(&freshness_write_guard)),
                         )
                         .await?;
                     }
@@ -653,6 +675,17 @@ impl Api {
 
         let fence = self.rebalance_fence(principal.tenant(), bucket, index);
         let fence_guard = Arc::clone(&fence.lock).write_owned().await;
+
+        // Reconcile any lagging freshness authority before advancing the catalog topology.
+        if let Err(err) = super::sharded::recover_lagging_freshness_authority(
+            self.engine.blob_store(),
+            topology.source_record,
+            self.now_ms(),
+        )
+        .await
+        {
+            return StagedOutcome::AbortAndFail(err);
+        }
 
         let cutover = match self
             .catalog
