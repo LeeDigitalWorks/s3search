@@ -572,7 +572,7 @@ impl NativeApi {
             .await?;
         let freshness_fence =
             self.api
-                .freshness_write_fence(&record.id.tenant, &record.bucket, &record.name);
+                .freshness_write_fence(&record.id.tenant, &record.bucket, &record.name)?;
         let _pub_write_guard = freshness_fence.write_owned().await;
 
         if !record.is_sharded() {

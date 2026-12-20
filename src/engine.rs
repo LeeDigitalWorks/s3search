@@ -275,7 +275,6 @@ pub struct Engine {
     straggler_hedge_policy: Option<Arc<crate::api::wave_policy::StragglerHedgePolicy>>,
     queue_delay_ewma: Arc<s3v_query::snapshot::QueueDelayEwma>,
     pub(crate) cell_placement: Option<Arc<crate::cell_placement::CellPlacementFence>>,
-    freshness_write_fences: crate::metadata::FreshnessWriteFenceMap,
 }
 impl Engine {
     pub fn new(metadata: Arc<dyn Metadata>, blobs: Arc<dyn BlobStore>) -> Self {
@@ -413,7 +412,6 @@ impl Engine {
             straggler_hedge_policy: None,
             queue_delay_ewma: Arc::new(s3v_query::snapshot::QueueDelayEwma::new()),
             cell_placement: None,
-            freshness_write_fences: crate::metadata::FreshnessWriteFenceMap::new(),
         })
     }
 
@@ -453,13 +451,8 @@ impl Engine {
         tenant: &str,
         bucket: &str,
         name: &str,
-    ) -> Arc<tokio::sync::RwLock<()>> {
-        self.metadata
-            .freshness_write_fence(tenant, bucket, name)
-            .unwrap_or_else(|| {
-                self.freshness_write_fences
-                    .get_or_insert(tenant, bucket, name)
-            })
+    ) -> Option<Arc<tokio::sync::RwLock<()>>> {
+        self.metadata.freshness_write_fence(tenant, bucket, name)
     }
 
     pub(crate) fn resolve_cell_write_fence(&self, tenant: &str) -> Result<Option<u64>> {

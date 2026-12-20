@@ -534,7 +534,7 @@ impl Api {
                 drop(page);
                 if !deletes.is_empty() {
                     let freshness_fence =
-                        self.freshness_write_fence(principal.tenant(), bucket, index);
+                        self.freshness_write_fence(principal.tenant(), bucket, index)?;
                     let freshness_write_guard = Arc::new(freshness_fence.read_owned().await);
                     let binding = Api::freshness_binding_for_record(&auth);
                     let incarnation = Api::freshness_incarnation_for_record(&auth);

@@ -13822,8 +13822,21 @@ async fn separate_engines_sharing_object_metadata_serialize_publish_and_pre_appl
         .await
         .expect("disabled writer paused before apply");
 
-    // Publisher on a DIFFERENT Engine sharing the same ObjectMetadata must block on the
-    // metadata-scoped freshness_write_fence until the pre-apply writer completes.
+    // Publisher on a DIFFERENT Engine sharing the same ObjectMetadata must share the exact
+    // metadata-scoped freshness_write_fence and reject try_write while the pre-apply writer holds it.
+    let pub_fence = pub_api
+        .freshness_write_fence(
+            &cluster.record.id.tenant,
+            &cluster.record.bucket,
+            &cluster.record.name,
+        )
+        .expect("shared metadata provides freshness write fence");
+    assert!(
+        pub_fence.try_write().is_err(),
+        "publisher fence must reject try_write while pre-apply writer on separate Engine holds read guard"
+    );
+    drop(pub_fence);
+
     let pub_api_task = pub_api.clone();
     let principal_p = cluster.principal.clone();
     let ns_p = cluster.ns_ref.clone();
@@ -13895,6 +13908,178 @@ async fn separate_engines_sharing_object_metadata_serialize_publish_and_pre_appl
 }
 
 #[tokio::test]
+async fn custom_metadata_wrapper_without_freshness_fence_fails_closed() {
+    use crate::api::native::NativeApi;
+    use crate::checkpoint::snapshot_freshness::load_freshness_head;
+    use crate::model::Document;
+
+    struct UnfencedDelegatingMetadata {
+        inner: Arc<crate::metadata::object::ObjectMetadata>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::metadata::Metadata for UnfencedDelegatingMetadata {
+        async fn create_index(
+            &self,
+            id: &IndexId,
+            schema: &crate::model::IndexSchema,
+        ) -> Result<()> {
+            self.inner.create_index(id, schema).await
+        }
+
+        async fn schema(&self, id: &IndexId) -> Result<crate::model::IndexSchema> {
+            self.inner.schema(id).await
+        }
+
+        async fn claim_writer(
+            &self,
+            id: &IndexId,
+            owner: &str,
+        ) -> Result<crate::model::WriterToken> {
+            self.inner.claim_writer(id, owner).await
+        }
+
+        async fn ensure_api_writer(
+            &self,
+            id: &IndexId,
+            owner: &str,
+        ) -> Result<crate::model::WriterToken> {
+            self.inner.ensure_api_writer(id, owner).await
+        }
+
+        async fn assigned_api_writer(
+            &self,
+            id: &IndexId,
+            expected: &crate::model::WriterToken,
+            successor: &str,
+        ) -> Result<crate::model::WriterToken> {
+            self.inner
+                .assigned_api_writer(id, expected, successor)
+                .await
+        }
+
+        async fn lookup_request(
+            &self,
+            id: &IndexId,
+            request_id: &str,
+            digest: &str,
+        ) -> Result<Option<crate::model::CommitToken>> {
+            self.inner.lookup_request(id, request_id, digest).await
+        }
+
+        async fn commit(
+            &self,
+            request: crate::metadata::CommitRequest<'_>,
+        ) -> Result<crate::model::CommitToken> {
+            self.inner.commit(request).await
+        }
+
+        async fn snapshot(&self, id: &IndexId) -> Result<crate::model::Snapshot> {
+            self.inner.snapshot(id).await
+        }
+    }
+
+    let cluster = ObjectFreshnessCluster::new("fresh-unfenced-wrapper", 4).await;
+    let inner_meta = Arc::new(
+        crate::metadata::object::ObjectMetadata::new(
+            cluster.store.clone(),
+            &cluster.bucket_prefix,
+            None,
+        )
+        .unwrap(),
+    );
+    let catalog = Arc::new(
+        crate::catalog::ObjectCatalog::new(
+            cluster.store.clone(),
+            &cluster.bucket_prefix,
+            None,
+            inner_meta.clone(),
+        )
+        .unwrap(),
+    );
+    let wrapped_meta: Arc<dyn crate::metadata::Metadata> =
+        Arc::new(UnfencedDelegatingMetadata { inner: inner_meta });
+    let engine = Arc::new(Engine::new(wrapped_meta, cluster.blobs.clone()));
+    let api = Arc::new(
+        Api::new(
+            engine,
+            catalog,
+            crate::api::ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "w-unfenced".into(),
+            },
+        )
+        .unwrap()
+        .with_group_directory_enabled(true)
+        .with_freshness_authority_enabled(true),
+    );
+
+    // 1. publish_freshness_authority fails closed with Error::Unsupported and creates no head.
+    let pub_err = NativeApi::new(api.clone())
+        .publish_freshness_authority(&cluster.principal, &cluster.ns_ref)
+        .await
+        .expect_err("unfenced metadata wrapper must fail closed on publish");
+    assert!(
+        matches!(pub_err, Error::Unsupported(_)),
+        "expected Error::Unsupported on publish, got {pub_err:?}"
+    );
+    let binding = Api::freshness_binding_for_record(&cluster.record);
+    assert!(
+        load_freshness_head(
+            cluster.blobs.as_ref(),
+            &binding.tenant,
+            &binding.logical_index
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "rejected publish must not create a FreshnessHead"
+    );
+
+    // 2. Sharded write also fails closed with Error::Unsupported before mutating any shard.
+    let key = (0..2000)
+        .map(|i| format!("unfenced-{i}"))
+        .find(|k| s3v_format::shard_for_key(k, 4) == 2)
+        .expect("key hashing to shard 2");
+    let write_err = super::write_mutations_sharded(
+        &api,
+        &cluster.principal,
+        &cluster.record,
+        "unfenced-mut",
+        vec![Mutation::Upsert {
+            document: Document {
+                key,
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        }],
+        false,
+        true,
+    )
+    .await
+    .expect_err("unfenced metadata wrapper must fail closed on sharded write");
+    assert!(
+        matches!(write_err.error.as_ref(), Error::Unsupported(_)),
+        "expected Error::Unsupported on write, got {:?}",
+        write_err.error
+    );
+    let shard2_id = cluster.record.effective_shards()[2].clone();
+    use crate::metadata::Metadata;
+    let snap = crate::metadata::object::ObjectMetadata::new(
+        cluster.store.clone(),
+        &cluster.bucket_prefix,
+        None,
+    )
+    .unwrap()
+    .snapshot(&shard2_id)
+    .await
+    .unwrap();
+    assert_eq!(snap.cursor, 0, "rejected write must not mutate shard 2");
+}
+
+#[tokio::test]
 async fn queued_write_holds_freshness_guard_across_caller_drop_and_publish_checks_engine_capacity()
 {
     use crate::api::ApiConfig;
@@ -13917,7 +14102,9 @@ async fn queued_write_holds_freshness_guard_across_caller_drop_and_publish_check
         .unwrap()
         .with_freshness_authority_enabled(true),
     );
-    let fence = api.freshness_write_fence(&fx.record.id.tenant, &fx.record.bucket, &fx.record.name);
+    let fence = api
+        .freshness_write_fence(&fx.record.id.tenant, &fx.record.bucket, &fx.record.name)
+        .unwrap();
     let guard = Arc::new(fence.clone().read_owned().await);
     let queued = crate::api::group_commit::Write {
         _rebalance_guard: None,

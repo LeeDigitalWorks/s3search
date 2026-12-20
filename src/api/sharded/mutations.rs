@@ -564,8 +564,9 @@ pub(in crate::api) async fn write_mutations_sharded(
         }
 
         // Lock order: rebalance_fences (read) -> freshness_write_fences (read).
-        let freshness_fence =
-            api.freshness_write_fence(&active.id.tenant, &active.bucket, &active.name);
+        let freshness_fence = api
+            .freshness_write_fence(&active.id.tenant, &active.bucket, &active.name)
+            .map_err(WriteError::from_error)?;
         let freshness_write_guard = Arc::new(freshness_fence.read_owned().await);
 
         let freshness_binding = Api::freshness_binding_for_record(active);

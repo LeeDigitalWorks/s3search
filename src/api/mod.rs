@@ -3115,8 +3115,12 @@ impl Api {
         tenant: &str,
         bucket: &str,
         name: &str,
-    ) -> Arc<tokio::sync::RwLock<()>> {
-        self.engine.freshness_write_fence(tenant, bucket, name)
+    ) -> crate::Result<Arc<tokio::sync::RwLock<()>>> {
+        self.engine
+            .freshness_write_fence(tenant, bucket, name)
+            .ok_or_else(|| {
+                Error::Unsupported("freshness authority requires a metadata-scoped write fence")
+            })
     }
 
     pub(in crate::api) async fn refresh_index_freshness_proof(
