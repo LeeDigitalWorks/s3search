@@ -82,6 +82,7 @@ pub mod group_directory;
 mod hierarchical_ivf;
 pub(crate) mod protected_view;
 pub(crate) mod scaled_flat;
+pub mod snapshot_freshness;
 #[allow(unused_imports)]
 pub use global_read_tree::{
     DEFAULT_GLOBAL_TREE_L0_CLUSTERS, DEFAULT_GLOBAL_TREE_MULTI_ASSIGN, GlobalReadTreeHead,
@@ -107,6 +108,14 @@ pub use group_directory::{
 };
 #[allow(unused_imports)]
 pub(crate) use hierarchical_ivf::HierarchicalBuildConfig;
+#[allow(unused_imports)]
+pub use snapshot_freshness::{
+    CHANGED_SHARD_BITMAP_ZSTD_MAGIC, ChangedShardBitmap, DEFAULT_GROUP_GEN_REF_GROUP_SIZE,
+    FreshnessBinding, FreshnessFallbackReason, FreshnessVerdict, GROUP_GENERATION_REF_ZSTD_MAGIC,
+    GroupGenerationRef, MAX_GROUP_GEN_REF_GROUP_SIZE, MAX_GROUP_GEN_REF_UNCOMPRESSED_BYTES,
+    MAX_SNAPSHOT_BITMAP_UNCOMPRESSED_BYTES, SNAPSHOT_FRESHNESS_FORMAT_VERSION,
+    SNAPSHOT_FRESHNESS_ZSTD_LEVEL, SNAPSHOT_FRESHNESS_ZSTD_WINDOW_LOG, build_group_generation_refs,
+};
 mod spill_builder;
 mod tree_manifest;
 pub(crate) use tree_manifest::TREE_MANIFEST_VERSION;
