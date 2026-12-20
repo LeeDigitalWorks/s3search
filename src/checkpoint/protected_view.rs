@@ -274,6 +274,7 @@ struct RootCheckpointView {
     aggregate_page_filter: Option<PageFilter>,
     packed_totals: Option<(usize, u64, u64)>,
     resident_bytes: usize,
+    metrics: Option<Arc<crate::metrics::Metrics>>,
 }
 
 fn object_ref_heap_bytes(reference: &ObjectRef) -> usize {
@@ -526,6 +527,12 @@ impl RootCheckpointView {
         Self::from_parts(checkpoint, None, None, None)
     }
 
+    #[allow(dead_code)] // Stage B will wire Arc<Metrics> through RootCheckpointFactory.
+    fn with_metrics(mut self, metrics: Arc<crate::metrics::Metrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
     fn from_parts(
         mut checkpoint: Checkpoint,
         existing_compact: Option<Arc<CompactRecordPages>>,
@@ -570,6 +577,7 @@ impl RootCheckpointView {
             aggregate_page_filter,
             packed_totals,
             resident_bytes,
+            metrics: None,
         }
     }
 
@@ -962,12 +970,14 @@ macro_rules! impl_protected_view {
                     .await
                     .map_err(QueryError::backend)?;
                 let preserve_compact = self.compact_records.clone();
-                Ok(Some(Arc::new(RootCheckpointView::from_parts(
+                let mut view = RootCheckpointView::from_parts(
                     checkpoint,
                     preserve_compact,
                     self.aggregate_page_filter.clone(),
                     self.packed_totals,
-                ))))
+                );
+                view.metrics = self.metrics.clone();
+                Ok(Some(Arc::new(view)))
             }
 
             fn external_centroid_bytes(&self) -> usize {
@@ -1738,7 +1748,7 @@ macro_rules! impl_protected_view {
                     colocated_rerank,
                     colocated_backing_bytes,
                     cpu,
-                    None,
+                    self.metrics.as_deref(),
                     || {},
                 )
                 .await?;
@@ -4525,5 +4535,137 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(trait_got, got);
+    }
+
+    #[tokio::test]
+    async fn read_candidate_batch_with_cpu_records_permit_metrics() {
+        use crate::storage::{BlobStore, ObjectStoreBlob, query::RootQueryStore};
+
+        let store = ObjectStoreBlob::new(Arc::new(object_store::memory::InMemory::new()));
+        let dim = 4usize;
+        let id = IndexId {
+            tenant: "t-cpu-metrics".into(),
+            index: "idx-cpu-metrics".into(),
+        };
+        let schema = IndexSchema {
+            version: crate::model::FORMAT_VERSION,
+            dimension: dim,
+            metric: Metric::Cosine,
+        };
+        let docs = vec![VersionedDocument {
+            sequence: 1,
+            document: Document {
+                key: "cpu-doc-0".into(),
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        }];
+        let center = vec![1.0_f64, 0.0, 0.0, 0.0];
+        let payload = crate::checkpoint::compact_candidates::encode_with_metric(
+            s3v_index::Encoding::ExRaBitQ4,
+            Metric::Cosine,
+            &center,
+            dim,
+            docs.iter()
+                .enumerate()
+                .map(|(ordinal, doc)| (ordinal as u32, doc)),
+        )
+        .unwrap();
+        let part_prefix = "v1/tenants/t-cpu-metrics/indexes/idx-cpu-metrics/checkpoints/c1";
+        let part_ref = store
+            .put(
+                &format!("{part_prefix}/l1-dir/0"),
+                Bytes::from_static(b"part"),
+            )
+            .await
+            .unwrap();
+        let postings_ref = store
+            .put(&format!("{part_prefix}/l1-postings/0/0/0"), payload)
+            .await
+            .unwrap();
+        let checkpoint = super::super::Checkpoint {
+            format_version: super::super::TREE_MANIFEST_VERSION,
+            index: id,
+            schema,
+            indexed_through: 1,
+            records_pages: Vec::new(),
+            record_page_ranges: None,
+            text_files: Vec::new(),
+            centroids: None,
+            scaled_flat: None,
+            page_watermarks: None,
+            lexical_pack: None,
+            record_directory: None,
+            centroid_directory: None,
+            lexical_packs: None,
+            hierarchical_ivf: Some(super::super::hierarchical_ivf::HierarchicalIvfDirectory {
+                recipe: super::super::hierarchical_ivf::RECIPE_COMPACT_EXRABITQ4,
+                training: Default::default(),
+                l0_centers: Vec::new(),
+                l0_count: 1,
+                l1_partitions: vec![part_ref],
+                center_f32: true,
+                compact_encoding: Some(super::super::CompactEncoding::ExRaBitQ4),
+                local_rerank: false,
+                columnar_rerank: None,
+                l1_partition_watermarks: vec![1],
+                l1_partition_leaf_counts: Vec::new(),
+                l0_filter_hints: None,
+            }),
+            delta_segments: None,
+            l0_centers_cache: None,
+        };
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let view = RootCheckpointView::new(checkpoint).with_metrics(Arc::clone(&metrics));
+        let root_store = RootQueryStore::new(&store);
+        let read_ref: SnapshotReadRef<'_> = &root_store;
+
+        let cpu = Arc::new(tokio::sync::Semaphore::new(1));
+        let batch = view
+            .read_candidate_batch_with_cpu(
+                read_ref,
+                &postings_ref,
+                s3v_index::Encoding::ExRaBitQ4,
+                Some(s3v_query::snapshot::CandidateDecodeBudget {
+                    shared: Arc::clone(&cpu),
+                    wait: std::time::Duration::ZERO,
+                    query_gate: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch.frames(0).unwrap().len(), 1);
+
+        let held = Arc::clone(&cpu).try_acquire_owned().unwrap();
+        let err = match view
+            .read_candidate_batch_with_cpu(
+                read_ref,
+                &postings_ref,
+                s3v_index::Encoding::ExRaBitQ4,
+                Some(s3v_query::snapshot::CandidateDecodeBudget {
+                    shared: Arc::clone(&cpu),
+                    wait: std::time::Duration::ZERO,
+                    query_gate: None,
+                }),
+            )
+            .await
+        {
+            Ok(_) => panic!("expected zero-wait saturated decode to fail with capacity"),
+            Err(err) => err,
+        };
+        drop(held);
+        assert!(
+            matches!(err, QueryError::Capacity(ref msg) if msg == "candidate decode CPU operations"),
+            "unexpected error: {err:?}"
+        );
+
+        let rendered = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+        assert!(rendered.contains(
+            "s3search_cpu_permit_events_total{outcome=\"immediate\",stage=\"candidate_decode\"} 1\n"
+        ));
+        assert!(rendered.contains(
+            "s3search_cpu_permit_events_total{outcome=\"zero_wait_rejected\",stage=\"candidate_decode\"} 1\n"
+        ));
     }
 }

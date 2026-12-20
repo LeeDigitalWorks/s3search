@@ -57,6 +57,7 @@ class NativeOpenApiContractTests(unittest.TestCase):
             "/v1/namespaces": {"get"},
             "/v1/namespaces/{namespace}": {"put", "get", "delete"},
             "/v1/namespaces/{namespace}/hint_cache_warm": {"get"},
+            "/v1/namespaces/{namespace}/freshness:publish": {"post"},
             "/v1/namespaces/{namespace}/documents": {"post"},
             "/v1/namespaces/{namespace}/documents:delete": {"post"},
             "/v1/namespaces/{namespace}/documents:fetch": {"post"},

@@ -2345,7 +2345,6 @@ fn classify_native_workload(
         NativeRoute::ListNamespaces { .. }
         | NativeRoute::GetNamespace(_)
         | NativeRoute::HintCacheWarm(_)
-        | NativeRoute::PublishFreshness(_)
         | NativeRoute::FetchDocuments(_)
         | NativeRoute::FetchMemories(_) => AdmissionWorkloadClass::PointRead,
         NativeRoute::QueryNamespace(_) => {
@@ -2379,9 +2378,9 @@ fn classify_native_workload(
                 serde_json::from_slice::<NativeIdsPeek>(body).map_or(1, |peek| peek.ids);
             AdmissionWorkloadClass::Mutation { batch_len }
         }
-        NativeRoute::CreateNamespace(_) | NativeRoute::DeleteNamespace(_) => {
-            AdmissionWorkloadClass::Admin
-        }
+        NativeRoute::CreateNamespace(_)
+        | NativeRoute::DeleteNamespace(_)
+        | NativeRoute::PublishFreshness(_) => AdmissionWorkloadClass::Admin,
     }
 }
 
@@ -5792,11 +5791,11 @@ mod tests {
                 expected_units: 1,
             },
             Case {
-                name: "publish_freshness_point_read",
+                name: "publish_freshness_admin",
                 route: NativeRoute::PublishFreshness(ns.clone()),
                 content_type: None,
                 body: b"",
-                expected_class: AdmissionWorkloadClass::PointRead,
+                expected_class: AdmissionWorkloadClass::Admin,
                 expected_units: 1,
             },
             Case {

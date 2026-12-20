@@ -5772,3 +5772,122 @@ async fn native_http_strong_and_hybrid_explain_match_backend_gets_and_initial_sh
 
     server.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn native_http_publish_freshness_endpoint_contract() {
+    use s3search::auth::BearerAction;
+
+    let tenant = "freshness-http-tenant";
+    let (api, base_verifier) = setup_api(tenant).await;
+    let admin_tok = "s3s_live_freshadm_secret_admin_0001";
+    let query_tok = "s3s_live_freshqry_secret_query_0002";
+
+    let mut query_cred = BearerCredential::new("freshqry".into(), query_tok.into(), tenant.into());
+    query_cred.actions = Some(vec![BearerAction::Query]);
+
+    let verifier = Arc::new(
+        Arc::try_unwrap(base_verifier)
+            .ok()
+            .unwrap()
+            .with_bearer_credentials(vec![
+                BearerCredential::new("freshadm".into(), admin_tok.into(), tenant.into()),
+                query_cred,
+            ])
+            .unwrap(),
+    );
+    let server = NativeApiServer::bind("127.0.0.1:0".parse().unwrap(), true, api, verifier)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let client = reqwest::Client::new();
+
+    let create_body = serde_json::to_vec(&json!({
+        "vector": { "dimension": 2, "metric": "cosine" },
+        "shard_count": 2
+    }))
+    .unwrap();
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        admin_tok,
+        "PUT",
+        "/v1/namespaces/freshness-ns",
+        Some(&create_body),
+    )
+    .await;
+    assert_eq!(status, 201, "create freshness namespace: {err:?}");
+
+    // Success: POST with empty body returns 200 and full response schema fields.
+    let (status, err, body) = send_bearer(
+        &client,
+        addr,
+        admin_tok,
+        "POST",
+        "/v1/namespaces/freshness-ns/freshness:publish",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "publish freshness: {err:?}");
+    assert_eq!(body["namespace"], "freshness-ns");
+    let epoch = body["epoch"].as_u64().expect("epoch must be u64");
+    let shard_count = body["shard_count"]
+        .as_u64()
+        .expect("shard_count must be u64");
+    let active_shards = body["active_shards"]
+        .as_u64()
+        .expect("active_shards must be u64");
+    let clean_shards = body["clean_shards"]
+        .as_u64()
+        .expect("clean_shards must be u64");
+    let updated_at_ms = body["updated_at_ms"]
+        .as_u64()
+        .expect("updated_at_ms must be u64");
+    assert!(epoch >= 1, "expected positive epoch, got {epoch}");
+    assert_eq!(shard_count, 2);
+    assert_eq!(active_shards + clean_shards, shard_count);
+    assert!(
+        updated_at_ms > 0,
+        "expected positive updated_at_ms, got {updated_at_ms}"
+    );
+
+    // Wrong method: GET -> 405 MethodNotAllowedException.
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        admin_tok,
+        "GET",
+        "/v1/namespaces/freshness-ns/freshness:publish",
+        None,
+    )
+    .await;
+    assert_eq!(status, 405);
+    assert_eq!(err.as_deref(), Some("MethodNotAllowedException"));
+
+    // Non-empty body: POST with {} -> 400 ValidationException.
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        admin_tok,
+        "POST",
+        "/v1/namespaces/freshness-ns/freshness:publish",
+        Some(b"{}"),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(err.as_deref(), Some("ValidationException"));
+
+    // Insufficient bearer scope: query-only token -> 403 AccessDeniedException.
+    let (status, err, _) = send_bearer(
+        &client,
+        addr,
+        query_tok,
+        "POST",
+        "/v1/namespaces/freshness-ns/freshness:publish",
+        None,
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(err.as_deref(), Some("AccessDeniedException"));
+
+    server.shutdown().await.unwrap();
+}
