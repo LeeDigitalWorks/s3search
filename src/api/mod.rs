@@ -179,6 +179,60 @@ impl FilterEligibilityCacheInner {
     }
 }
 
+#[derive(Default)]
+struct FreshnessAbsentCache {
+    epoch: u64,
+    entries: Option<LruCache<crate::checkpoint::GroupDirectoryCacheKey, std::time::Instant>>,
+}
+
+impl FreshnessAbsentCache {
+    fn new(cap: NonZeroUsize) -> Self {
+        Self {
+            epoch: 0,
+            entries: Some(LruCache::new(cap)),
+        }
+    }
+
+    fn entries_mut(
+        &mut self,
+    ) -> &mut LruCache<crate::checkpoint::GroupDirectoryCacheKey, std::time::Instant> {
+        self.entries
+            .as_mut()
+            .expect("freshness absent cache initialized")
+    }
+
+    fn invalidate_key(&mut self, key: &crate::checkpoint::GroupDirectoryCacheKey) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.entries_mut().pop(key);
+    }
+
+    fn invalidate_tenant(&mut self, tenant: &str) {
+        self.epoch = self.epoch.wrapping_add(1);
+        let doomed: Vec<_> = self
+            .entries_mut()
+            .iter()
+            .filter(|(k, _)| k.tenant == tenant)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in doomed {
+            self.entries_mut().pop(&key);
+        }
+    }
+
+    fn insert_if_epoch(
+        &mut self,
+        expected_epoch: u64,
+        key: crate::checkpoint::GroupDirectoryCacheKey,
+        until: std::time::Instant,
+    ) -> bool {
+        if self.epoch != expected_epoch {
+            return false;
+        }
+        self.entries_mut().put(key, until);
+        true
+    }
+}
+
 /// Bounded LRU cache mapping exact canonicalized filters + directory/content/
 /// eviction fences to precomputed sparse shard eligibility sets.
 ///
@@ -1760,15 +1814,7 @@ pub struct Api {
     group_directory_enabled: bool,
     index_freshness_cache: Arc<crate::checkpoint::snapshot_freshness::IndexFreshnessCache>,
     // Leaf lock: never acquire other cache/engine locks while holding `freshness_absent_until`.
-    freshness_absent_until: Arc<
-        parking_lot::Mutex<LruCache<crate::checkpoint::GroupDirectoryCacheKey, std::time::Instant>>,
-    >,
-    // Tracks logical indexes already verified to have no clean `FreshnessHead` (or marked
-    // all-active) when `freshness_authority_enabled == false`, keeping steady-state overhead zero.
-    // Leaf lock: never acquire other cache/engine locks while holding `disabled_freshness_checked`.
-    disabled_freshness_checked: Arc<
-        parking_lot::Mutex<LruCache<crate::checkpoint::GroupDirectoryCacheKey, std::time::Instant>>,
-    >,
+    freshness_absent_until: Arc<parking_lot::Mutex<FreshnessAbsentCache>>,
     // Per-index async RwLock synchronizing writers (read lock) with `publish_freshness_authority`
     // (write lock). Weak refs pruned lazily like `rebalance_fences`.
     // Lock ordering: acquire `rebalance_fences` before `freshness_write_fences` when holding both.
@@ -2642,28 +2688,7 @@ impl Api {
         }
         self.filter_eligibility_cache.invalidate_tenant(tenant);
         self.index_freshness_cache.invalidate_tenant(tenant);
-        {
-            let mut absent = self.freshness_absent_until.lock();
-            let doomed: Vec<_> = absent
-                .iter()
-                .filter(|(k, _)| k.tenant == tenant)
-                .map(|(k, _)| k.clone())
-                .collect();
-            for key in doomed {
-                absent.pop(&key);
-            }
-        }
-        {
-            let mut checked = self.disabled_freshness_checked.lock();
-            let doomed: Vec<_> = checked
-                .iter()
-                .filter(|(k, _)| k.tenant == tenant)
-                .map(|(k, _)| k.clone())
-                .collect();
-            for key in doomed {
-                checked.pop(&key);
-            }
-        }
+        self.freshness_absent_until.lock().invalidate_tenant(tenant);
         {
             let mut last = self.warm_snapshot_refresh_last_ms.lock();
             let doomed: Vec<_> = last
@@ -2776,13 +2801,9 @@ impl Api {
             index_freshness_cache: Arc::new(
                 crate::checkpoint::snapshot_freshness::IndexFreshnessCache::default(),
             ),
-            freshness_absent_until: Arc::new(parking_lot::Mutex::new(LruCache::new(
+            freshness_absent_until: Arc::new(parking_lot::Mutex::new(FreshnessAbsentCache::new(
                 NonZeroUsize::new(GROUP_DIRECTORY_REFRESH_CACHE_CAP)
                     .expect("non-zero freshness absent cache cap"),
-            ))),
-            disabled_freshness_checked: Arc::new(parking_lot::Mutex::new(LruCache::new(
-                NonZeroUsize::new(GROUP_DIRECTORY_REFRESH_CACHE_CAP)
-                    .expect("non-zero disabled freshness checked cache cap"),
             ))),
             freshness_write_fences: std::sync::Mutex::new(HashMap::new()),
             freshness_authority_enabled: false,
@@ -2903,8 +2924,7 @@ impl Api {
             .invalidate_index(tenant, logical_index);
         self.index_freshness_cache
             .invalidate_index(tenant, logical_index);
-        self.freshness_absent_until.lock().pop(&key);
-        self.disabled_freshness_checked.lock().pop(&key);
+        self.freshness_absent_until.lock().invalidate_key(&key);
         self.warm_snapshot_refresh_last_ms.lock().pop(&key);
         self.group_directory_refresh_last_ms.lock().pop(&key);
     }
@@ -3070,8 +3090,7 @@ impl Api {
 
     pub(in crate::api) fn clear_freshness_absent(&self, tenant: &str, logical_index: &str) {
         let key = crate::checkpoint::GroupDirectoryCacheKey::new(tenant, logical_index);
-        self.freshness_absent_until.lock().pop(&key);
-        self.disabled_freshness_checked.lock().pop(&key);
+        self.freshness_absent_until.lock().invalidate_key(&key);
     }
 
     pub(in crate::api) fn peek_fresh_index_freshness_proof(
@@ -3095,37 +3114,6 @@ impl Api {
             return None;
         }
         Some(proof)
-    }
-
-    pub(in crate::api) fn is_disabled_freshness_checked(
-        &self,
-        tenant: &str,
-        logical_index: &str,
-    ) -> bool {
-        let key = crate::checkpoint::GroupDirectoryCacheKey::new(tenant, logical_index);
-        let now = std::time::Instant::now();
-        let mut checked = self.disabled_freshness_checked.lock();
-        match checked.peek(&key).copied() {
-            Some(until) if now < until => true,
-            Some(_) => {
-                checked.pop(&key);
-                false
-            }
-            None => false,
-        }
-    }
-
-    pub(in crate::api) fn mark_disabled_freshness_checked(
-        &self,
-        tenant: &str,
-        logical_index: &str,
-    ) {
-        const DISABLED_FRESHNESS_CHECKED_TTL: Duration = Duration::from_secs(2);
-        let key = crate::checkpoint::GroupDirectoryCacheKey::new(tenant, logical_index);
-        self.disabled_freshness_checked.lock().put(
-            key,
-            std::time::Instant::now() + DISABLED_FRESHNESS_CHECKED_TTL,
-        );
     }
 
     pub(in crate::api) fn freshness_write_fence(
@@ -3164,23 +3152,24 @@ impl Api {
             record.id.tenant.as_str(),
             record.id.index.as_str(),
         );
-        if max_staleness_ms > 0 {
+        let absent_epoch_before = if max_staleness_ms > 0 {
             let now = std::time::Instant::now();
-            let is_absent = {
-                let mut absent = self.freshness_absent_until.lock();
-                match absent.peek(&absent_key).copied() {
-                    Some(until) if now < until => true,
-                    Some(_) => {
-                        absent.pop(&absent_key);
-                        false
-                    }
-                    None => false,
+            let mut absent = self.freshness_absent_until.lock();
+            let is_absent = match absent.entries_mut().peek(&absent_key).copied() {
+                Some(until) if now < until => true,
+                Some(_) => {
+                    absent.entries_mut().pop(&absent_key);
+                    false
                 }
+                None => false,
             };
             if is_absent {
                 return None;
             }
-        }
+            absent.epoch
+        } else {
+            self.freshness_absent_until.lock().epoch
+        };
         let metrics = self.engine.metrics();
         metrics.observe_index_freshness_refresh_attempt();
         let binding = Self::freshness_binding_for_record(record);
@@ -3199,7 +3188,10 @@ impl Api {
         }
         match result {
             Ok(crate::checkpoint::snapshot_freshness::FreshnessCacheOutcome::Proof(proof)) => {
-                self.freshness_absent_until.lock().pop(&absent_key);
+                self.freshness_absent_until
+                    .lock()
+                    .entries_mut()
+                    .pop(&absent_key);
                 if !stats.singleflight_join {
                     if stats.reused_bitmap {
                         metrics.observe_index_freshness_refresh_reused_bitmap();
@@ -3213,7 +3205,8 @@ impl Api {
             Ok(crate::checkpoint::snapshot_freshness::FreshnessCacheOutcome::Absent) => {
                 if max_staleness_ms > 0 {
                     const FRESHNESS_ABSENT_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(2);
-                    self.freshness_absent_until.lock().put(
+                    self.freshness_absent_until.lock().insert_if_epoch(
+                        absent_epoch_before,
                         absent_key,
                         std::time::Instant::now() + FRESHNESS_ABSENT_NEGATIVE_CACHE_TTL,
                     );
@@ -16991,27 +16984,24 @@ mod tests {
     }
 
     #[test]
-    fn disabled_freshness_checked_expires_after_ttl() {
-        let mut checked = LruCache::new(std::num::NonZeroUsize::new(8).unwrap());
-        let key = crate::checkpoint::GroupDirectoryCacheKey::new("t-dis", "idx-dis");
-        let expired = std::time::Instant::now() - Duration::from_millis(1);
-        checked.put(key.clone(), expired);
-        let now = std::time::Instant::now();
-        let valid = match checked.peek(&key).copied() {
-            Some(until) if now < until => true,
-            Some(_) => {
-                checked.pop(&key);
-                false
-            }
-            None => false,
-        };
+    fn freshness_absent_cache_rejects_stale_insert_after_invalidation() {
+        let mut cache = FreshnessAbsentCache::new(std::num::NonZeroUsize::new(8).unwrap());
+        let key = crate::checkpoint::GroupDirectoryCacheKey::new("t-abs", "idx-abs");
+        let epoch_before = cache.epoch;
+        cache.invalidate_key(&key);
+        let until = std::time::Instant::now() + Duration::from_secs(2);
         assert!(
-            !valid,
-            "expired disabled_freshness_checked entry must re-trigger check"
+            !cache.insert_if_epoch(epoch_before, key.clone(), until),
+            "stale Absent result must not repopulate negative cache after invalidation"
         );
-        assert!(
-            checked.peek(&key).is_none(),
-            "expired entry must be evicted"
-        );
+        assert!(cache.entries_mut().peek(&key).is_none());
+
+        let fresh_epoch = cache.epoch;
+        assert!(cache.insert_if_epoch(fresh_epoch, key.clone(), until));
+        assert!(cache.entries_mut().peek(&key).is_some());
+
+        cache.invalidate_tenant("t-abs");
+        assert!(cache.entries_mut().peek(&key).is_none());
+        assert!(!cache.insert_if_epoch(fresh_epoch, key, until));
     }
 }

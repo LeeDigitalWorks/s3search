@@ -12810,6 +12810,80 @@ async fn disabled_freshness_authority_blocks_publish_and_marks_all_active_on_fir
         32,
         "disabled writer must mark all shards active before writing under an existing head"
     );
+
+    // Checkpoint the mutated shard so the subsequent publish establishes an all-clean head.
+    let s1 = s3v_format::shard_for_key("disabled-doc-1", 32);
+    let shard1_id = fx.record.effective_shards()[s1].clone();
+    let w1 = fx
+        .writer_engine
+        .claim_writer(&fx.principal, &shard1_id, "w-auto-gd")
+        .await
+        .unwrap();
+    fx.writer_engine
+        .checkpoint(&fx.principal, &shard1_id, &w1, 1)
+        .await
+        .unwrap();
+
+    // Publish a fresh clean head between writes on a separate enabled API instance.
+    let enabled_api2 = Arc::new(
+        Api::new(
+            fx.writer_engine.clone(),
+            fx.catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "w-auto-gd".into(),
+            },
+        )
+        .unwrap()
+        .with_freshness_authority_enabled(true),
+    );
+    let pub1 = NativeApi::new(enabled_api2)
+        .publish_freshness_authority(&fx.principal, &ns_ref)
+        .await
+        .unwrap();
+    assert_eq!(pub1.active_shards, 0);
+
+    // Immediate second write on the disabled writer must re-check and mark all shards active.
+    super::write_mutations_sharded(
+        &disabled_api,
+        &fx.principal,
+        &fx.record,
+        "disabled-mut-2",
+        vec![Mutation::Upsert {
+            document: Document {
+                key: "disabled-doc-2".into(),
+                vector: vec![0.0, 1.0, 0.0, 0.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        }],
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    let (head2, _) = load_freshness_head(
+        fx.engine.blob_store(),
+        &binding.tenant,
+        &binding.logical_index,
+    )
+    .await
+    .unwrap()
+    .expect("head exists after second disabled write");
+    let bitmap2 = load_freshness_bitmap(
+        fx.engine.blob_store(),
+        &binding,
+        head2.epoch,
+        &head2.bitmap_ref,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bitmap2.active_writer_mask().count_ones(),
+        32,
+        "disabled writer must re-mark all shards active after intervening clean publish"
+    );
 }
 
 #[tokio::test]

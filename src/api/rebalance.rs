@@ -568,7 +568,7 @@ impl Api {
                                 return Err(err);
                             }
                         }
-                    } else if !self.is_disabled_freshness_checked(&auth.id.tenant, &auth.id.index) {
+                    } else {
                         crate::checkpoint::snapshot_freshness::cas_mark_all_shards_active(
                             self.engine.blob_store(),
                             &auth.id.tenant,
@@ -576,7 +576,6 @@ impl Api {
                             self.now_ms(),
                         )
                         .await?;
-                        self.mark_disabled_freshness_checked(&auth.id.tenant, &auth.id.index);
                     }
                     for chunk in deletes.chunks(MAX_MUTATIONS) {
                         let write_id = rebalance_batch_write_id(

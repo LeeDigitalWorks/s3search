@@ -571,8 +571,9 @@ pub(in crate::api) async fn write_mutations_sharded(
                 Ok::<(), WriteError>(())
             })
             .await?;
-        } else if !api.is_disabled_freshness_checked(&active.id.tenant, &active.id.index) {
-            // Disabled-writer safeguard: never write unprotected under an existing clean head.
+        } else {
+            // Disabled-writer safeguard: always verify before writing so a concurrent
+            // enabled publisher cannot leave a clean head guarding mutated shards.
             Box::pin(
                 crate::checkpoint::snapshot_freshness::cas_mark_all_shards_active(
                     api.engine.blob_store(),
@@ -583,7 +584,6 @@ pub(in crate::api) async fn write_mutations_sharded(
             )
             .await
             .map_err(WriteError::from_error)?;
-            api.mark_disabled_freshness_checked(&active.id.tenant, &active.id.index);
         }
 
         if let Some((receipt_key, payload_digest, map_version)) = receipt_ctx.as_ref() {

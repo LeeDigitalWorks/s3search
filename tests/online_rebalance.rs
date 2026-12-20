@@ -6022,7 +6022,9 @@ async fn m4_01_s3vectors_sharded_admission_rejection_returns_429() {
                     fault_store.arm_pause_wal_once(&shard0_id)
                 } else {
                     let needle = format!("/indexes/{shard0_id}/");
-                    fault_store.arm_pause_get_predicate_once(move |loc| loc.contains(&needle))
+                    fault_store.arm_pause_get_predicate_once(move |loc| {
+                        loc.contains(&needle) && !loc.contains("/snapshot-freshness/")
+                    })
                 };
                 let api_c = Arc::clone(&api);
                 let principal_c = principal.clone();

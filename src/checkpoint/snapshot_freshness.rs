@@ -268,6 +268,9 @@ impl ChangedShardBitmap {
         if self.format_version != SNAPSHOT_FRESHNESS_FORMAT_VERSION {
             return Err(corrupt("unsupported changed shard bitmap format_version"));
         }
+        if self.epoch == 0 {
+            return Err(corrupt("changed shard bitmap epoch must be positive"));
+        }
         self.binding.validate()?;
         let n = self.binding.shard_count;
         if self.active_writer_mask.len() != n {
@@ -1320,6 +1323,9 @@ fn validate_freshness_bitmap_ref(
     epoch: u64,
     bitmap_ref: &ObjectRef,
 ) -> Result<()> {
+    if epoch == 0 {
+        return Err(corrupt("freshness bitmap_ref epoch must be positive"));
+    }
     if bitmap_ref.bytes == 0 {
         return Err(corrupt("freshness bitmap_ref bytes must be non-zero"));
     }
@@ -2569,15 +2575,21 @@ impl IndexFreshnessCache {
                     (Ok(FreshnessCacheOutcome::Invalidated), stats)
                 }
             }
-            FlightCellOutcome::Absent => (
-                Ok(FreshnessCacheOutcome::Absent),
-                IndexFreshnessFetchStats {
+            FlightCellOutcome::Absent => {
+                let still_fresh =
+                    self.state.lock().current_inv_epoch(&cache_key) == flight.inv_epoch;
+                let stats = IndexFreshnessFetchStats {
                     head_gets: 0,
                     bitmap_gets: 0,
                     reused_bitmap: false,
                     singleflight_join: true,
-                },
-            ),
+                };
+                if still_fresh {
+                    (Ok(FreshnessCacheOutcome::Absent), stats)
+                } else {
+                    (Ok(FreshnessCacheOutcome::Invalidated), stats)
+                }
+            }
             FlightCellOutcome::Invalidated => (
                 Ok(FreshnessCacheOutcome::Invalidated),
                 IndexFreshnessFetchStats {
@@ -2658,19 +2670,20 @@ impl IndexFreshnessCache {
             }
             Ok(None) => {
                 let mut state = self.state.lock();
-                state.remove_entry_if_epoch_matches(cache_key, inv_epoch);
                 if let Some(f) = flight {
                     state.remove_flight_if_same(f);
                 }
-                (
-                    Ok(FreshnessCacheOutcome::Absent),
-                    IndexFreshnessFetchStats {
-                        head_gets,
-                        bitmap_gets,
-                        reused_bitmap: false,
-                        singleflight_join,
-                    },
-                )
+                let stats = IndexFreshnessFetchStats {
+                    head_gets,
+                    bitmap_gets,
+                    reused_bitmap: false,
+                    singleflight_join,
+                };
+                if state.current_inv_epoch(cache_key) != inv_epoch {
+                    return (Ok(FreshnessCacheOutcome::Invalidated), stats);
+                }
+                state.remove_entry_if_epoch_matches(cache_key, inv_epoch);
+                (Ok(FreshnessCacheOutcome::Absent), stats)
             }
             Err(err) => {
                 let mut state = self.state.lock();
@@ -3457,6 +3470,64 @@ mod tests {
         assert!(
             matches!(absent.unwrap(), FreshnessCacheOutcome::Absent),
             "authoritative NotFound must return Absent"
+        );
+
+        // Concurrent invalidation during an Absent (NotFound) fetch must return Invalidated.
+        let raced_absent_epoch = cache.state.lock().current_inv_epoch(&cache_key);
+        cache.invalidate_index(&cache_key.tenant, &cache_key.logical_index);
+        let (raced_absent, _) = cache.finalize_fetch(
+            &cache_key,
+            raced_absent_epoch,
+            None,
+            RawFetchResult {
+                result: Ok(None),
+                head_gets: 1,
+                bitmap_gets: 0,
+            },
+            false,
+        );
+        assert!(
+            matches!(raced_absent.unwrap(), FreshnessCacheOutcome::Invalidated),
+            "invalidation race during NotFound fetch must return Invalidated, not Absent"
+        );
+    }
+
+    #[test]
+    fn head_and_bitmap_validation_reject_zero_epoch() {
+        let binding = sample_binding(8);
+        let err = ChangedShardBitmap::new(
+            binding.clone(),
+            0,
+            ShardBitSet::new(8),
+            vec![1; 8],
+            vec![0; 8],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Corrupt(_)),
+            "expected Corrupt, got {err:?}"
+        );
+
+        let zero_head = FreshnessHead {
+            format_version: FRESHNESS_HEAD_FORMAT_VERSION,
+            binding,
+            index_incarnation: "idx:1".into(),
+            epoch: 0,
+            bitmap_ref: ObjectRef {
+                key: "v1/tenants/t/indexes/idx/snapshot-freshness/bitmaps/00000000000000000000/00000000-0000-0000-0000-000000000001".into(),
+                bytes: 64,
+                sha256: "a".repeat(64),
+            },
+            updated_at_ms: 1_000,
+        };
+        assert!(
+            matches!(zero_head.validate(), Err(Error::Corrupt(_))),
+            "zero-epoch FreshnessHead must fail validation"
+        );
+        let encoded = serde_json::to_vec(&zero_head).unwrap();
+        assert!(
+            matches!(FreshnessHead::decode_json(&encoded), Err(Error::Corrupt(_))),
+            "zero-epoch FreshnessHead JSON decode must fail validation"
         );
     }
 }
