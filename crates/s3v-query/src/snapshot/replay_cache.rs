@@ -60,7 +60,7 @@ impl CacheKeyCharge for ReplayKey {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct ReplayOverlay {
     pub(super) changed: BTreeSet<String>,
     pub(super) records: Records,

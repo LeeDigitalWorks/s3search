@@ -15605,3 +15605,527 @@ async fn fallback_eligibility_preserves_pruning_with_freshness_proof() {
         .unwrap();
     assert_eq!(elig_no_proof.eligible_count(), SHARD_COUNT);
 }
+
+#[tokio::test]
+async fn proof_aware_group_directory_bootstrap_and_eligibility_cache_hit() {
+    use crate::api::ApiConfig;
+    use crate::api::native::{NamespaceRef, NativeApi, NativeQueryMode, NativeQueryRequest};
+    use crate::engine::ReadConsistency;
+    use crate::query::Filter;
+
+    let fx = setup_auto_gd_fixture("proof-gd-boot", 32).await;
+    for shard_id in &fx.shards {
+        assert!(fx.engine.prewarm_index_from_storage(shard_id).await);
+    }
+    let api = Arc::new(
+        Api::new(
+            fx.engine.clone(),
+            fx.catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "auto-gd-reader".into(),
+            },
+        )
+        .unwrap()
+        .with_group_directory_enabled(true)
+        .with_freshness_authority_enabled(true),
+    );
+    let writer_api = Arc::new(
+        Api::new(
+            fx.writer_engine.clone(),
+            fx.catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "w-auto-gd".into(),
+            },
+        )
+        .unwrap()
+        .with_group_directory_enabled(true)
+        .with_freshness_authority_enabled(true),
+    );
+    let writer_native = NativeApi::new(writer_api);
+    let native = NativeApi::new(api.clone());
+    let ns_ref = NamespaceRef {
+        namespace: "bucket".into(),
+        index: "auto-gd".into(),
+    };
+    writer_native
+        .publish_freshness_authority(&fx.principal, &ns_ref)
+        .await
+        .unwrap();
+
+    // Expire all resident snapshots past max_staleness_ms=500 while keeping them clean.
+    fx.engine
+        .backdate_eventual_snapshot_timestamps(Duration::from_secs(10));
+    let proof = api
+        .refresh_index_freshness_proof(&fx.record, 500)
+        .await
+        .unwrap();
+
+    // Legacy proof-less collector still omits expired snapshots.
+    assert!(
+        fx.engine
+            .collect_resident_group_directory_members(&fx.shards, 500)
+            .is_empty()
+    );
+    // Proof-aware collector admits expired clean snapshots without mutating fetched_at.
+    assert_eq!(
+        fx.engine
+            .collect_resident_group_directory_members_with_proof(&fx.shards, 500, Some(&proof))
+            .len(),
+        32
+    );
+    assert!(
+        fx.engine
+            .collect_resident_group_directory_members(&fx.shards, 500)
+            .is_empty(),
+        "proof-aware collection must not refresh original fetched_at"
+    );
+    assert!(
+        api.cached_group_directory(fx.record.id.tenant.as_str(), fx.record.id.index.as_str())
+            .is_none()
+    );
+
+    let filter_beta = Filter::Eq {
+        field: "tag".into(),
+        value: serde_json::json!("beta"),
+    };
+    let make_req = || NativeQueryRequest {
+        namespace: ns_ref.clone(),
+        mode: NativeQueryMode::Vector,
+        vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+        text_query: None,
+        top_k: 4,
+        filter: Some(filter_beta.clone()),
+        fusion: crate::text::FusionStrategy::default(),
+        include_metadata: false,
+        include_text: false,
+        include_vector: false,
+    };
+    let make_opts = || crate::api::native::NativeQueryOptions {
+        consistency: ReadConsistency::Eventual {
+            max_staleness_ms: 500,
+        },
+        explain: true,
+        ..crate::api::native::NativeQueryOptions::default()
+    };
+    // First filtered query triggers proof-aware background GroupDirectory bootstrap.
+    let _ = native
+        .query_with_options(&fx.principal, make_req(), make_opts())
+        .await
+        .unwrap();
+
+    let key = crate::checkpoint::GroupDirectoryCacheKey::new(
+        fx.record.id.tenant.as_str(),
+        fx.record.id.index.as_str(),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if api
+                .cached_group_directory(&key.tenant, &key.logical_index)
+                .is_some_and(|d| d.groups().iter().all(|g| g.complete))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("proof-aware background refresh must populate a complete GroupDirectory");
+
+    // Subsequent filtered query resolves via proof_view / warm_view and caches eligibility.
+    let second = native
+        .query_with_options(&fx.principal, make_req(), make_opts())
+        .await
+        .unwrap();
+    let second_obs = &second.explain.as_ref().expect("explain on second").observed;
+    assert!(
+        matches!(
+            second_obs.eligibility_source.as_deref(),
+            Some("proof_view" | "warm_view")
+        ),
+        "expected proof_view/warm_view after bootstrap, got {:?}",
+        second_obs.eligibility_source
+    );
+    assert_eq!(second_obs.io.by_family.wal.attempts, 0);
+    assert_eq!(second_obs.io.by_family.other.attempts, 0);
+    let hits_before_third = api
+        .filter_eligibility_cache
+        .hits
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let third = native
+        .query_with_options(&fx.principal, make_req(), make_opts())
+        .await
+        .unwrap();
+    let third_obs = &third.explain.as_ref().expect("explain on third").observed;
+    assert!(
+        api.filter_eligibility_cache
+            .hits
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > hits_before_third,
+        "repeated identical filter must hit filter_eligibility_cache"
+    );
+    assert_eq!(third_obs.io.by_family.wal.attempts, 0);
+    assert_eq!(third_obs.io.by_family.other.attempts, 0);
+
+    // A no-op incremental refresh with unchanged resident members must preserve
+    // publish_seq and keep filter_eligibility_cache warm.
+    let seq_before = api
+        .group_directory_publish_order
+        .lock()
+        .published_seq_of(&key)
+        .expect("published_seq after bootstrap");
+    let full_members = fx
+        .engine
+        .collect_resident_group_directory_members_with_proof(&fx.shards, 500, Some(&proof));
+    let binding = Api::group_directory_binding_for_record(&fx.record);
+    let (_, rebuilt) = api
+        .refresh_group_directory_from_member_summaries(binding, 16, &full_members, 9_999)
+        .unwrap();
+    assert_eq!(
+        rebuilt, 0,
+        "unchanged members must be a no-op incremental refresh"
+    );
+    assert_eq!(
+        api.group_directory_publish_order
+            .lock()
+            .published_seq_of(&key),
+        Some(seq_before),
+        "no-op incremental refresh must not bump publish_seq"
+    );
+}
+
+#[tokio::test]
+async fn proof_aware_partial_group_directory_upgrades_without_bg_refresh() {
+    use crate::api::ApiConfig;
+    use crate::api::native::{NamespaceRef, NativeApi, NativeQueryMode, NativeQueryRequest};
+    use crate::engine::ReadConsistency;
+    use crate::query::Filter;
+
+    let fx = setup_auto_gd_fixture("proof-gd-upgrade", 32).await;
+    for shard_id in &fx.shards {
+        assert!(fx.engine.prewarm_index_from_storage(shard_id).await);
+    }
+    let all_members = fx
+        .engine
+        .collect_resident_group_directory_members(&fx.shards, 30_000);
+    assert_eq!(all_members.len(), 32);
+
+    let api = Arc::new(
+        Api::new(
+            fx.engine.clone(),
+            fx.catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "auto-gd-reader".into(),
+            },
+        )
+        .unwrap()
+        .with_group_directory_enabled(true)
+        .with_freshness_authority_enabled(true),
+    );
+    // Seed a partial directory (only shards 0..8 complete; remaining groups incomplete).
+    let partial_members: Vec<_> = all_members
+        .iter()
+        .cloned()
+        .map(|mut m| {
+            if m.shard >= 8 {
+                m.page_filter = None;
+                m.filter_hints = None;
+            }
+            m
+        })
+        .collect();
+    let binding = Api::group_directory_binding_for_record(&fx.record);
+    let (partial_dir, _) = api
+        .refresh_group_directory_from_member_summaries(binding, 8, &partial_members, 1_000)
+        .unwrap();
+    assert!(partial_dir.groups().iter().any(|g| !g.complete));
+
+    let writer_api = Arc::new(
+        Api::new(
+            fx.writer_engine.clone(),
+            fx.catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "w-auto-gd".into(),
+            },
+        )
+        .unwrap()
+        .with_group_directory_enabled(true)
+        .with_freshness_authority_enabled(true),
+    );
+    let writer_native = NativeApi::new(writer_api);
+    let native = NativeApi::new(api.clone());
+    let ns_ref = NamespaceRef {
+        namespace: "bucket".into(),
+        index: "auto-gd".into(),
+    };
+    writer_native
+        .publish_freshness_authority(&fx.principal, &ns_ref)
+        .await
+        .unwrap();
+    fx.engine
+        .backdate_eventual_snapshot_timestamps(Duration::from_secs(10));
+
+    let req = NativeQueryRequest {
+        namespace: ns_ref.clone(),
+        mode: NativeQueryMode::Vector,
+        vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+        text_query: None,
+        top_k: 4,
+        filter: Some(Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("beta"),
+        }),
+        fusion: crate::text::FusionStrategy::default(),
+        include_metadata: false,
+        include_text: false,
+        include_vector: false,
+    };
+    let res = native
+        .query_with_options(
+            &fx.principal,
+            req,
+            crate::api::native::NativeQueryOptions {
+                consistency: ReadConsistency::Eventual {
+                    max_staleness_ms: 500,
+                },
+                explain: true,
+                ..crate::api::native::NativeQueryOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    let elig_src = res
+        .explain
+        .as_ref()
+        .and_then(|e| e.observed.eligibility_source.as_deref());
+    assert_eq!(elig_src, Some("proof_view"));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if api
+                .cached_group_directory(fx.record.id.tenant.as_str(), fx.record.id.index.as_str())
+                .is_some_and(|d| d.groups().iter().all(|g| g.complete))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("partial GroupDirectory must upgrade to complete groups under freshness authority");
+}
+
+#[tokio::test]
+async fn collect_resident_group_directory_members_with_proof_negative_controls() {
+    use crate::api::ApiConfig;
+    use crate::api::native::{NamespaceRef, NativeApi};
+    use crate::checkpoint::snapshot_freshness::{ChangedShardBitmap, VerifiedIndexFreshnessProof};
+
+    let fx = setup_auto_gd_fixture("proof-gd-neg", 32).await;
+    for shard_id in &fx.shards {
+        assert!(fx.engine.prewarm_index_from_storage(shard_id).await);
+    }
+    let api = Arc::new(
+        Api::new(
+            fx.engine.clone(),
+            fx.catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "auto-gd-reader".into(),
+            },
+        )
+        .unwrap()
+        .with_group_directory_enabled(true)
+        .with_freshness_authority_enabled(true),
+    );
+    let writer_api = Arc::new(
+        Api::new(
+            fx.writer_engine.clone(),
+            fx.catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "w-auto-gd".into(),
+            },
+        )
+        .unwrap()
+        .with_group_directory_enabled(true)
+        .with_freshness_authority_enabled(true),
+    );
+    let writer_native = NativeApi::new(writer_api);
+    let ns_ref = NamespaceRef {
+        namespace: "bucket".into(),
+        index: "auto-gd".into(),
+    };
+    writer_native
+        .publish_freshness_authority(&fx.principal, &ns_ref)
+        .await
+        .unwrap();
+    fx.engine
+        .backdate_eventual_snapshot_timestamps(Duration::from_secs(10));
+    let base = api
+        .refresh_index_freshness_proof(&fx.record, 500)
+        .await
+        .unwrap();
+
+    let mut active_mask = base.bitmap.active_writer_mask().clone();
+    active_mask.insert(0);
+    let active_bitmap = ChangedShardBitmap::new(
+        base.binding.clone(),
+        base.epoch,
+        active_mask,
+        base.bitmap.shard_generations().to_vec(),
+        base.bitmap.covered_wal_positions().to_vec(),
+    )
+    .unwrap();
+    let mut changed_gens = base.bitmap.shard_generations().to_vec();
+    changed_gens[1] = changed_gens[1].saturating_add(1);
+    let changed_bitmap = ChangedShardBitmap::new(
+        base.binding.clone(),
+        base.epoch,
+        base.bitmap.active_writer_mask().clone(),
+        changed_gens,
+        base.bitmap.covered_wal_positions().to_vec(),
+    )
+    .unwrap();
+
+    let make_proof =
+        |binding, incarnation, epoch, bitmap, verified_at| VerifiedIndexFreshnessProof {
+            binding,
+            incarnation,
+            epoch,
+            bitmap_ref: base.bitmap_ref.clone(),
+            bitmap: Arc::new(bitmap),
+            verified_at,
+        };
+    let mut bad_idx_binding = base.binding.clone();
+    bad_idx_binding.logical_index = "other-idx".into();
+    let mut bad_tenant_binding = base.binding.clone();
+    bad_tenant_binding.tenant = "other-tenant".into();
+    let mut bad_count_binding = base.binding.clone();
+    bad_count_binding.shard_count = 16;
+
+    let cases: Vec<(&str, Option<VerifiedIndexFreshnessProof>, usize)> = vec![
+        ("missing_proof", None, 0),
+        (
+            "expired_proof",
+            Some(make_proof(
+                base.binding.clone(),
+                base.incarnation.clone(),
+                base.epoch,
+                (*base.bitmap).clone(),
+                std::time::Instant::now()
+                    .checked_sub(Duration::from_secs(10))
+                    .unwrap(),
+            )),
+            0,
+        ),
+        (
+            "active_writer_shard0",
+            Some(make_proof(
+                base.binding.clone(),
+                base.incarnation.clone(),
+                base.epoch,
+                active_bitmap,
+                std::time::Instant::now(),
+            )),
+            31,
+        ),
+        (
+            "changed_shard1",
+            Some(make_proof(
+                base.binding.clone(),
+                base.incarnation.clone(),
+                base.epoch,
+                changed_bitmap,
+                std::time::Instant::now(),
+            )),
+            31,
+        ),
+        (
+            "mismatched_logical_index",
+            Some(make_proof(
+                bad_idx_binding,
+                base.incarnation.clone(),
+                base.epoch,
+                (*base.bitmap).clone(),
+                std::time::Instant::now(),
+            )),
+            0,
+        ),
+        (
+            "mismatched_tenant",
+            Some(make_proof(
+                bad_tenant_binding,
+                base.incarnation.clone(),
+                base.epoch,
+                (*base.bitmap).clone(),
+                std::time::Instant::now(),
+            )),
+            0,
+        ),
+        (
+            "mismatched_shard_count",
+            Some(make_proof(
+                bad_count_binding,
+                base.incarnation.clone(),
+                base.epoch,
+                (*base.bitmap).clone(),
+                std::time::Instant::now(),
+            )),
+            0,
+        ),
+    ];
+
+    for (name, proof, expected_len) in cases {
+        let got = fx
+            .engine
+            .collect_resident_group_directory_members_with_proof(&fx.shards, 500, proof.as_ref());
+        assert_eq!(
+            got.len(),
+            expected_len,
+            "case {name}: unexpected member count"
+        );
+        if name == "active_writer_shard0" {
+            assert!(
+                got.iter().all(|m| m.shard != 0),
+                "case {name}: shard 0 must be omitted"
+            );
+        }
+        if name == "changed_shard1" {
+            assert!(
+                got.iter().all(|m| m.shard != 1),
+                "case {name}: shard 1 must be omitted"
+            );
+        }
+    }
+
+    // Mismatched incarnation passed to maybe_refresh_group_directory_from_resident_cache_with_proof
+    // must be dropped so expired snapshots cannot publish a directory.
+    let bad_inc_proof = Arc::new(make_proof(
+        base.binding.clone(),
+        format!("{}-mismatch", base.incarnation),
+        base.epoch,
+        (*base.bitmap).clone(),
+        std::time::Instant::now(),
+    ));
+    api.maybe_refresh_group_directory_from_resident_cache_with_proof(
+        &fx.record,
+        500,
+        Some(bad_inc_proof),
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        api.cached_group_directory(fx.record.id.tenant.as_str(), fx.record.id.index.as_str())
+            .is_none(),
+        "mismatched incarnation proof must be dropped before directory refresh"
+    );
+}

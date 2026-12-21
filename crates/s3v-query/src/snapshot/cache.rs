@@ -5682,6 +5682,9 @@ impl SnapshotCache {
         key: &CheckpointKey,
         keys: &std::collections::BTreeSet<&str>,
     ) -> Result<TrackedArc<replay_cache::ReplayOverlay>> {
+        if !view.has_delta_overlay() {
+            return Ok(TrackedArc::untracked(replay_cache::ReplayOverlay::default()));
+        }
         if let Some(overlay) = self.delta_overlays.get(key) {
             return Ok(overlay);
         }
@@ -5719,6 +5722,9 @@ impl SnapshotCache {
         view: &dyn ProtectedCheckpointView,
         key: &CheckpointKey,
     ) -> Result<TrackedArc<replay_cache::ReplayOverlay>> {
+        if !view.has_delta_overlay() {
+            return Ok(TrackedArc::untracked(replay_cache::ReplayOverlay::default()));
+        }
         if let Some(overlay) = self.delta_overlays.get(key) {
             super::explain::record_replay_cache_hit();
             return Ok(overlay);

@@ -5946,6 +5946,9 @@ pub(super) async fn merge_delta_and_wal_overlay(
     wal_overlay: impl Into<TrackedArc<replay_cache::ReplayOverlay>>,
 ) -> Result<TrackedArc<replay_cache::ReplayOverlay>> {
     let wal_overlay = wal_overlay.into();
+    if !directory.has_delta_overlay() {
+        return Ok(wal_overlay);
+    }
     let delta_overlay = cache.delta_overlay(blobs, directory, key).await?;
     if delta_overlay.changed.is_empty() && delta_overlay.records.is_empty() {
         return Ok(wal_overlay);

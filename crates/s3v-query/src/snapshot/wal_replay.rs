@@ -637,7 +637,7 @@ async fn materialize_snapshot(
                                 Ok::<_, Error>(records)
                             };
                             let delta_read = async {
-                                if keys.is_empty() {
+                                if keys.is_empty() || !view.has_delta_overlay() {
                                     return Ok(None);
                                 }
                                 cache
@@ -2450,5 +2450,272 @@ mod slice2_wal_replay_tests {
         assert_eq!(budget.reserved_bytes(), expected_page_bytes);
         drop(page2);
         assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn materialize_vector_keys_skips_delta_admission_when_checkpoint_has_no_delta_overlay() {
+        struct NoDeltaKeyView {
+            page: (ObjectRef, Records),
+            page_key_reads: AtomicUsize,
+            delta_key_reads: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for NoDeltaKeyView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                1
+            }
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                true
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                CanonicalPageIdentity {
+                    object: std::borrow::Cow::Borrowed(&self.page.0),
+                    watermark: 1,
+                    first: "a",
+                    last: "z",
+                    bytes: self.page.0.bytes,
+                    summary: None,
+                }
+            }
+            fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+                None
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            fn has_delta_overlay(&self) -> bool {
+                false
+            }
+            async fn load_delta_overlay(
+                &self,
+                _: SnapshotReadRef<'_>,
+            ) -> Result<(BTreeSet<String>, Records)> {
+                panic!("delta-free checkpoint must not load full delta overlay");
+            }
+            async fn load_delta_overlay_for_keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &BTreeSet<&str>,
+            ) -> Result<(BTreeSet<String>, Records)> {
+                self.delta_key_reads.fetch_add(1, Ordering::SeqCst);
+                panic!("delta-free checkpoint must not load keyed delta overlay");
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_page_keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                keys: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                self.page_key_reads.fetch_add(1, Ordering::SeqCst);
+                Ok(self
+                    .page
+                    .1
+                    .iter()
+                    .filter(|(k, _)| keys.contains(k.as_str()))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect())
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+
+        struct NoDeltaFactory(Arc<NoDeltaKeyView>);
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointFactory for NoDeltaFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, Option<TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<ProtectedView> {
+                Ok(self.0.clone())
+            }
+            async fn open_record_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &ManifestRef,
+            ) -> Result<ProtectedView> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let id = IndexId {
+            tenant: "t-nd".into(),
+            index: "i-nd".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let doc_a = VersionedDocument {
+            sequence: 1,
+            document: Document {
+                key: "a".into(),
+                vector: vec![1.0, 2.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        };
+        let view = Arc::new(NoDeltaKeyView {
+            page: (
+                ObjectRef {
+                    key: "page-0".into(),
+                    sha256: "1".repeat(64),
+                    bytes: 64,
+                },
+                BTreeMap::from([("a".into(), doc_a.clone())]),
+            ),
+            page_key_reads: AtomicUsize::new(0),
+            delta_key_reads: AtomicUsize::new(0),
+        });
+        let factory = Arc::new(NoDeltaFactory(view.clone()));
+        let mut cache =
+            SnapshotCache::new(4 * 1024 * 1024, factory.clone(), Arc::new(UnitObserver));
+        cache.cold_hydration = super::super::cache::ColdHydrationBudget::with_test_limits(
+            1,
+            1,
+            1024,
+            std::time::Duration::from_millis(20),
+        );
+        let _held_leader = cache
+            .cold_hydration
+            .leaders
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let store = MapWalStore {
+            blobs: Mutex::new(HashMap::new()),
+            fetched: Mutex::new(Vec::new()),
+        };
+        let snapshot = Snapshot {
+            schema,
+            cursor: 1,
+            wal_floor: 1,
+            manifest: Some(ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 1,
+                object: ObjectRef {
+                    key: "manifest".into(),
+                    sha256: "6".repeat(64),
+                    bytes: 64,
+                },
+            }),
+            slot_cut: None,
+            wal: Vec::new(),
+        };
+        let out = materialize_vector_keys(
+            &store,
+            factory.as_ref(),
+            &id,
+            snapshot,
+            Arc::new(Semaphore::new(2)),
+            &["a".to_string()],
+            Some(&cache),
+            &SharedWalBatchBudget::new(Arc::new(UnitObserver)),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.records.get("a").map(|d| d.sequence), Some(1));
+        assert_eq!(view.page_key_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(view.delta_key_reads.load(Ordering::SeqCst), 0);
     }
 }

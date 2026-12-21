@@ -1122,10 +1122,26 @@ impl Engine {
     /// `checkpoint_cache.shard_filter_summaries` off-lock. Missing, stale,
     /// manifest-less, non-packed, WAL-dirty, or incomplete shards are omitted so
     /// their groups remain `complete = false` (fail-closed).
+    #[cfg(test)]
     pub(crate) fn collect_resident_group_directory_members(
         &self,
         shards: &[IndexId],
         max_staleness_ms: u64,
+    ) -> Vec<crate::checkpoint::MemberShardSummaryInput> {
+        self.collect_resident_group_directory_members_with_proof(shards, max_staleness_ms, None)
+    }
+
+    /// Variant of [`Self::collect_resident_group_directory_members`] that also
+    /// accepts an expired resident snapshot when its actual member cut returns
+    /// `VerifiedUnchanged` against a still-fresh matching `freshness_proof`.
+    /// Never mutates original `fetched_at` timestamps or issues remote GETs.
+    pub(crate) fn collect_resident_group_directory_members_with_proof(
+        &self,
+        shards: &[IndexId],
+        max_staleness_ms: u64,
+        freshness_proof: Option<
+            &crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof,
+        >,
     ) -> Vec<crate::checkpoint::MemberShardSummaryInput> {
         if !self.ram_cache_enabled || shards.is_empty() {
             return Vec::new();
@@ -1137,15 +1153,36 @@ impl Engine {
         let collected: Vec<(u16, Arc<Snapshot>)> = {
             let cache = self.eventual_snapshot_cache.read();
             let now = Instant::now();
+            let proof_fresh = freshness_proof.filter(|p| {
+                now.saturating_duration_since(p.verified_at) <= max_age
+                    && p.binding.shard_count == shards.len()
+            });
             let mut entries = Vec::with_capacity(shards.len());
             for (idx, id) in shards.iter().enumerate() {
                 let Ok(shard) = u16::try_from(idx) else {
                     break;
                 };
-                if let Some((fetched_at, snapshot)) = cache.peek(id)
-                    && now.saturating_duration_since(*fetched_at) <= max_age
-                {
+                let Some((fetched_at, snapshot)) = cache.peek(id) else {
+                    continue;
+                };
+                if now.saturating_duration_since(*fetched_at) <= max_age {
                     entries.push((shard, Arc::clone(&snapshot.0)));
+                } else if let Some(proof) = proof_fresh
+                    && proof.binding.tenant == id.tenant
+                    && idx < proof.binding.shard_count
+                {
+                    let Some(cut) = super::snapshots::snapshot_member_cut(&snapshot.0) else {
+                        continue;
+                    };
+                    if proof.bitmap.verify_member_unchanged(
+                        &proof.binding,
+                        proof.epoch,
+                        idx,
+                        Some(cut),
+                    ) == crate::checkpoint::snapshot_freshness::FreshnessVerdict::VerifiedUnchanged
+                    {
+                        entries.push((shard, Arc::clone(&snapshot.0)));
+                    }
                 }
             }
             entries

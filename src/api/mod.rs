@@ -541,6 +541,9 @@ fn refresh_group_directory_with_epoch(
                 members,
                 updated_at_ms,
             )?;
+            if refreshed.rebuilt_groups == 0 {
+                return Ok((current, 0));
+            }
             (refreshed.directory, refreshed.rebuilt_groups)
         }
         _ => {
@@ -606,11 +609,23 @@ fn refresh_group_directory_from_resident_cache_inner(
     max_staleness_ms: u64,
     expected_epoch: u64,
     updated_at_ms: u64,
+    freshness_proof: Option<
+        Arc<crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof>,
+    >,
 ) {
     // Capture the publication sequence before snapshotting resident summaries so
     // an older snapshot completing after a newer refresh cannot overwrite it.
     let publish_seq = publish_order.lock().allocate_seq();
-    let present = engine.collect_resident_group_directory_members(shards, max_staleness_ms);
+    let validated_proof = freshness_proof.as_deref().filter(|p| {
+        p.binding.tenant == binding.tenant
+            && p.binding.logical_index == binding.logical_index
+            && p.binding.shard_count == binding.shard_count
+    });
+    let present = engine.collect_resident_group_directory_members_with_proof(
+        shards,
+        max_staleness_ms,
+        validated_proof,
+    );
     if present.is_empty() {
         return;
     }
@@ -2366,6 +2381,23 @@ fn pick_freshest_index_record(
     }
 }
 
+pub(in crate::api) struct WarmFilterEligibilityResolution {
+    pub(in crate::api) eligibility: sharded::ShardFilterEligibility,
+    pub(in crate::api) needs_refresh: bool,
+    pub(in crate::api) dir_needs_upgrade: bool,
+}
+
+fn verified_view_needs_directory_upgrade(
+    view: &crate::checkpoint::group_directory::VerifiedGroupDirectoryView,
+) -> bool {
+    let groups = view.directory.groups();
+    groups.len() != view.group_certs.len()
+        || groups
+            .iter()
+            .zip(view.group_certs.iter())
+            .any(|(g, c)| !g.complete || (!g.has_delta_overlay && !c.verified))
+}
+
 impl Api {
     pub fn with_admission(mut self, admission: Arc<crate::admission::LocalAdmission>) -> Self {
         self.metrics().set_admission_enforced(true);
@@ -3216,7 +3248,7 @@ impl Api {
         filter: &crate::query::Filter,
         proof: &crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof,
     ) -> (
-        Option<(sharded::ShardFilterEligibility, bool)>,
+        Option<WarmFilterEligibilityResolution>,
         Option<&'static str>,
     ) {
         if !self.group_directory_enabled {
@@ -3313,7 +3345,15 @@ impl Api {
         let now = std::time::Instant::now();
         let needs_refresh = oldest_excluded
             .is_some_and(|oldest| crosses_warm_bg_refresh_threshold(oldest, max_age, now));
-        (Some((elig, needs_refresh)), None)
+        let dir_needs_upgrade = verified_view_needs_directory_upgrade(&view);
+        (
+            Some(WarmFilterEligibilityResolution {
+                eligibility: elig,
+                needs_refresh,
+                dir_needs_upgrade,
+            }),
+            None,
+        )
     }
 
     pub(in crate::api) fn resolve_warm_filter_eligibility(
@@ -3321,7 +3361,7 @@ impl Api {
         record: &IndexRecord,
         max_staleness_ms: u64,
         filter: &crate::query::Filter,
-    ) -> Option<(sharded::ShardFilterEligibility, bool)> {
+    ) -> Option<WarmFilterEligibilityResolution> {
         let view = self.get_or_build_verified_group_directory_view(record, max_staleness_ms)?;
         let proof = self.peek_fresh_index_freshness_proof(record, max_staleness_ms);
         let (elig, oldest_excluded) =
@@ -3338,7 +3378,12 @@ impl Api {
         let now = std::time::Instant::now();
         let needs_refresh = oldest_excluded
             .is_some_and(|oldest| crosses_warm_bg_refresh_threshold(oldest, max_age, now));
-        Some((elig, needs_refresh))
+        let dir_needs_upgrade = verified_view_needs_directory_upgrade(&view);
+        Some(WarmFilterEligibilityResolution {
+            eligibility: elig,
+            needs_refresh,
+            dir_needs_upgrade,
+        })
     }
 
     pub(crate) fn maybe_schedule_warm_snapshot_refresh(
@@ -3423,10 +3468,26 @@ impl Api {
     /// Schedules a bounded, throttled, non-blocking background refresh of the
     /// cached [`GroupDirectory`] from resident snapshot summaries with zero
     /// remote GETs. Ignores [`Error::Fenced`] cleanly if an eviction races.
+    #[cfg(test)]
     pub(crate) fn maybe_refresh_group_directory_from_resident_cache(
         &self,
         record: &IndexRecord,
         max_staleness_ms: u64,
+    ) {
+        self.maybe_refresh_group_directory_from_resident_cache_with_proof(
+            record,
+            max_staleness_ms,
+            None,
+        );
+    }
+
+    pub(crate) fn maybe_refresh_group_directory_from_resident_cache_with_proof(
+        &self,
+        record: &IndexRecord,
+        max_staleness_ms: u64,
+        freshness_proof: Option<
+            Arc<crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof>,
+        >,
     ) {
         if !self.group_directory_enabled {
             return;
@@ -3435,6 +3496,13 @@ impl Api {
         if shards.len() < GROUP_DIRECTORY_MIN_SHARDS {
             return;
         }
+        let expected_freshness_binding = Self::freshness_binding_for_record(record);
+        let expected_incarnation = Self::freshness_incarnation_for_record(record);
+        let validated_proof = freshness_proof.filter(|proof| {
+            proof.binding == expected_freshness_binding
+                && proof.incarnation == expected_incarnation
+                && proof.binding.shard_count == shards.len()
+        });
         let key = crate::checkpoint::GroupDirectoryCacheKey::new(
             record.id.tenant.as_str(),
             record.id.index.as_str(),
@@ -3469,6 +3537,7 @@ impl Api {
                 max_staleness_ms,
                 expected_epoch,
                 now_ms,
+                validated_proof,
             );
         });
     }
@@ -5583,6 +5652,7 @@ impl Api {
                         GROUP_DIRECTORY_WARM_MAX_STALENESS_MS,
                         gd_epoch,
                         now_ms,
+                        None,
                     );
                 }
             }

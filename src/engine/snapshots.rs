@@ -2415,7 +2415,9 @@ pub(super) async fn run_prewarm_for_manifest(
     }
 }
 
-fn snapshot_member_cut(snapshot: &Snapshot) -> Option<crate::checkpoint::MemberCutState> {
+pub(super) fn snapshot_member_cut(
+    snapshot: &Snapshot,
+) -> Option<crate::checkpoint::MemberCutState> {
     let manifest = snapshot.manifest.as_ref()?;
     let watermark = manifest.indexed_through;
     let has_newer_wal = snapshot.cursor > watermark

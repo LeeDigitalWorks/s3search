@@ -23901,4 +23901,266 @@ mod adaptive_cache_policy_and_manifest_tests {
             Some((Some(pf), Some(hints_a), false))
         );
     }
+
+    #[tokio::test]
+    async fn empty_delta_overlay_skips_hydration_admission_and_preserves_wal_overlay() {
+        use s3v_proto::{Document, Metric, model::FORMAT_VERSION};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DeltaToggleView {
+            obj: ObjectRef,
+            has_delta: bool,
+            load_calls: AtomicUsize,
+            key_load_calls: AtomicUsize,
+            delta_deleted: BTreeSet<String>,
+            delta_records: Records,
+        }
+
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for DeltaToggleView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                0
+            }
+            fn page_may_match(&self, _: usize, _: &s3v_filter::Filter) -> bool {
+                false
+            }
+            fn page_identity(&self, _: usize) -> CanonicalPageIdentity<'_> {
+                CanonicalPageIdentity {
+                    object: std::borrow::Cow::Borrowed(&self.obj),
+                    watermark: 1,
+                    first: "",
+                    last: "",
+                    bytes: 0,
+                    summary: None,
+                }
+            }
+            fn clusters(&self) -> Option<&[s3v_index::centroid_blocks::Cluster]> {
+                None
+            }
+            fn has_delta_overlay(&self) -> bool {
+                self.has_delta
+            }
+            fn delta_overlay_encoded_bytes(&self) -> usize {
+                if self.has_delta { 256 } else { 0 }
+            }
+            async fn load_delta_overlay(
+                &self,
+                _: SnapshotReadRef<'_>,
+            ) -> Result<(BTreeSet<String>, Records)> {
+                self.load_calls.fetch_add(1, Ordering::SeqCst);
+                Ok((self.delta_deleted.clone(), self.delta_records.clone()))
+            }
+            async fn load_delta_overlay_for_keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &BTreeSet<&str>,
+            ) -> Result<(BTreeSet<String>, Records)> {
+                self.key_load_calls.fetch_add(1, Ordering::SeqCst);
+                Ok((self.delta_deleted.clone(), self.delta_records.clone()))
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_page_keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedDecodedCentroidPageBudget,
+            ) -> Result<CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &ObjectRef,
+                _: s3v_index::Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+
+        let make_doc = |key: &str, sequence: u64, x: f32| VersionedDocument {
+            sequence,
+            document: Document {
+                key: key.into(),
+                vector: vec![x, 0.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Cosine,
+        };
+        let ckpt = CheckpointKey::new(
+            IndexId {
+                tenant: "t-no-delta".into(),
+                index: "idx-no-delta".into(),
+            },
+            schema,
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 1,
+                object: ObjectRef {
+                    key: "checkpoints/1/manifest".into(),
+                    sha256: "a".repeat(64),
+                    bytes: 128,
+                },
+            },
+        );
+        let obj = ObjectRef {
+            key: "checkpoints/1/page".into(),
+            sha256: "b".repeat(64),
+            bytes: 64,
+        };
+        let mut cache =
+            SnapshotCache::new(128 * 1024, Arc::new(NoopFactory), Arc::new(UnitObserver));
+        cache.cold_hydration = crate::snapshot::cache::ColdHydrationBudget::with_test_limits(
+            1,
+            1,
+            1024,
+            Duration::from_millis(20),
+        );
+        let blobs = crate::snapshot::cache_tests::EmptySnapshotRead;
+        let held_leader = cache
+            .cold_hydration
+            .leaders
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+
+        // 1. Confirmed delta-free checkpoint bypasses leader permits, loader, and cache insert.
+        let empty_view = DeltaToggleView {
+            obj: obj.clone(),
+            has_delta: false,
+            load_calls: AtomicUsize::new(0),
+            key_load_calls: AtomicUsize::new(0),
+            delta_deleted: BTreeSet::new(),
+            delta_records: BTreeMap::new(),
+        };
+        let keys = BTreeSet::from(["k-wal"]);
+        let direct = cache
+            .delta_overlay(&blobs, &empty_view, &ckpt)
+            .await
+            .unwrap();
+        assert!(direct.changed.is_empty() && direct.records.is_empty());
+        let direct_keys = cache
+            .delta_overlay_for_keys(&blobs, &empty_view, &ckpt, &keys)
+            .await
+            .unwrap();
+        assert!(direct_keys.changed.is_empty() && direct_keys.records.is_empty());
+
+        let wal_only = Arc::new(replay_cache::ReplayOverlay {
+            changed: BTreeSet::from(["k-wal".into(), "k-del".into()]),
+            records: BTreeMap::from([("k-wal".into(), make_doc("k-wal", 5, 1.0))]),
+        });
+        let merged_empty = super::compact_search::merge_delta_and_wal_overlay(
+            &blobs,
+            &cache,
+            &ckpt,
+            &empty_view,
+            wal_only,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            merged_empty.changed,
+            BTreeSet::from(["k-wal".into(), "k-del".into()])
+        );
+        assert_eq!(merged_empty.records["k-wal"].sequence, 5);
+        assert_eq!(empty_view.load_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(empty_view.key_load_calls.load(Ordering::SeqCst), 0);
+        assert!(cache.delta_overlays.get(&ckpt).is_none());
+
+        // 2. Positive control: genuine delta still enforces leader permits and preserves WAL precedence.
+        let delta_view = DeltaToggleView {
+            obj,
+            has_delta: true,
+            load_calls: AtomicUsize::new(0),
+            key_load_calls: AtomicUsize::new(0),
+            delta_deleted: BTreeSet::from(["d-del".into()]),
+            delta_records: BTreeMap::from([
+                ("d-only".into(), make_doc("d-only", 2, 0.25)),
+                ("k-wal".into(), make_doc("k-wal", 2, 0.5)),
+                ("k-del".into(), make_doc("k-del", 2, 0.75)),
+            ]),
+        };
+        let err = match cache.delta_overlay(&blobs, &delta_view, &ckpt).await {
+            Ok(_) => panic!("genuine delta must be blocked when leader permits are exhausted"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, Error::Capacity(_)),
+            "expected Capacity error for genuine delta under exhausted leader permit, got: {err:?}"
+        );
+        assert_eq!(delta_view.load_calls.load(Ordering::SeqCst), 0);
+
+        drop(held_leader);
+        let wal_override = Arc::new(replay_cache::ReplayOverlay {
+            changed: BTreeSet::from(["k-wal".into(), "k-del".into()]),
+            records: BTreeMap::from([("k-wal".into(), make_doc("k-wal", 9, 1.0))]),
+        });
+        let merged = super::compact_search::merge_delta_and_wal_overlay(
+            &blobs,
+            &cache,
+            &ckpt,
+            &delta_view,
+            wal_override,
+        )
+        .await
+        .unwrap();
+        assert_eq!(delta_view.load_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(merged.records["d-only"].sequence, 2);
+        assert_eq!(merged.records["k-wal"].sequence, 9);
+        assert!(!merged.records.contains_key("k-del"));
+        assert!(merged.changed.contains("d-del"));
+        assert!(merged.changed.contains("k-del"));
+    }
 }
