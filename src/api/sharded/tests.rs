@@ -15811,25 +15811,50 @@ async fn proof_aware_group_directory_bootstrap_and_eligibility_cache_hit() {
         "public no-op refresh must keep filter_eligibility_cache warm"
     );
     let rendered = String::from_utf8(fx.engine.metrics().encode_for_test().unwrap()).unwrap();
-    assert!(
-        rendered.contains(
-            "s3search_group_directory_member_collect_total{outcome=\"stale_without_proof\"} 32\n"
-        ) || rendered.contains(
-            "s3search_group_directory_member_collect_total{outcome=\"stale_without_proof\"} 64\n"
+    let metric_val = |metric: &str, outcome: &str| -> u64 {
+        let needle = format!("{metric}{{outcome=\"{outcome}\"}} ");
+        rendered
+            .lines()
+            .find_map(|line| line.strip_prefix(&needle))
+            .unwrap_or_else(|| panic!("missing metric series {needle} in:\n{rendered}"))
+            .parse::<u64>()
+            .unwrap_or_else(|e| panic!("invalid counter value for {needle}: {e}"))
+    };
+    assert_eq!(
+        metric_val(
+            "s3search_group_directory_member_collect_total",
+            "stale_without_proof"
         ),
-        "expected stale_without_proof counter from legacy proof-less collector calls: {rendered}"
+        64,
+        "two legacy proof-less collections of 32 stale shards must record exactly 64 stale_without_proof"
+    );
+    assert_eq!(
+        metric_val(
+            "s3search_group_directory_member_collect_total",
+            "missing_snapshot"
+        ),
+        0
     );
     assert!(
-        !rendered.contains(
-            "s3search_group_directory_member_collect_total{outcome=\"complete_member\"} 0\n"
-        ),
-        "expected non-zero complete_member counter after proof-aware bootstrap: {rendered}"
+        metric_val(
+            "s3search_group_directory_member_collect_total",
+            "complete_member"
+        ) >= 64,
+        "two explicit proof-aware collections of 32 shards must record at least 64 complete_member"
     );
     assert!(
-        !rendered.contains(
-            "s3search_group_directory_group_verify_total{outcome=\"verified_group\"} 0\n"
+        metric_val(
+            "s3search_group_directory_group_verify_total",
+            "verified_group"
+        ) >= 2,
+        "proof_view verification over two 16-shard groups must record at least 2 verified_group"
+    );
+    assert_eq!(
+        metric_val(
+            "s3search_group_directory_group_verify_total",
+            "incomplete_group"
         ),
-        "expected non-zero verified_group counter after proof_view verification: {rendered}"
+        0
     );
 }
 

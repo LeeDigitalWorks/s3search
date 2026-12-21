@@ -549,22 +549,15 @@ impl AdaptivePoolPolicy {
     }
 
     pub(crate) fn policy_stats(&self) -> AdaptivePoolPolicyStats {
-        let (rerank_target_bytes, candidates_target_bytes, cand_pressure_hold_epochs) = {
-            let guard = self.state.lock();
-            (
-                guard.targets[CacheClass::CompactRerank.index()],
-                guard.targets[CacheClass::CompactCandidates.index()],
-                u64::from(guard.cand_pressure_hold_epochs),
-            )
-        };
+        let guard = self.state.lock();
         AdaptivePoolPolicyStats {
-            epoch: self.epoch.load(Acquire),
-            rerank_floor_bytes: self.published_rerank_floor.load(Acquire),
-            candidates_ceiling_bytes: self.published_candidates_ceiling.load(Acquire),
-            metadata_ceiling_bytes: self.published_metadata_ceiling.load(Acquire),
-            rerank_target_bytes,
-            candidates_target_bytes,
-            cand_pressure_hold_epochs,
+            epoch: guard.epoch,
+            rerank_floor_bytes: guard.rerank_floor,
+            candidates_ceiling_bytes: guard.candidates_ceiling,
+            metadata_ceiling_bytes: guard.metadata_ceiling,
+            rerank_target_bytes: guard.targets[CacheClass::CompactRerank.index()],
+            candidates_target_bytes: guard.targets[CacheClass::CompactCandidates.index()],
+            cand_pressure_hold_epochs: u64::from(guard.cand_pressure_hold_epochs),
         }
     }
 
@@ -2175,7 +2168,7 @@ mod tests {
         assert_eq!(after_pressure, expected);
         assert!(after_pressure > limit / 8);
 
-        let hold_clean_epochs = usize::from(CAND_PRESSURE_HOLD_EPOCHS - 1);
+        let hold_clean_epochs = usize::from(CAND_PRESSURE_HOLD_EPOCHS - 2);
         for i in 0..hold_clean_epochs {
             policy.record_hit(CacheClass::CompactRerank, i, 64 * 1024);
             policy.force_recompute_epoch();
@@ -2185,14 +2178,19 @@ mod tests {
                 "clean cooldown epoch {i} must preserve rerank floor exactly"
             );
         }
-        // An elevated legacy floor above limit/4 clamps down to limit/4 during cooldown too.
+        // An elevated legacy floor above limit/4 clamps down to limit/4 while still in cooldown.
         {
             let mut state = policy.state.lock();
             state.rerank_floor = (limit * 2) / 5;
         }
         policy.record_hit(CacheClass::CompactRerank, 0, 64 * 1024);
         policy.force_recompute_epoch();
-        assert_eq!(policy.rerank_floor(), limit / 4);
+        let clamped_stats = policy.policy_stats();
+        assert!(
+            clamped_stats.cand_pressure_hold_epochs > 0,
+            "legacy floor clamp assertion must run before cooldown expires"
+        );
+        assert_eq!(clamped_stats.rerank_floor_bytes, limit / 4);
     }
 
     #[test]
