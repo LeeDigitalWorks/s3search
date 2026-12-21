@@ -2002,6 +2002,7 @@ fn packed_manifest_from_directory(
 pub struct ShardHintUpgradeToken {
     pub tenant_rev: u64,
     pub shard_rev: u64,
+    pub overflow_rev: u64,
 }
 
 const HINT_UPGRADE_TENANT_STRIPES: usize = 256;
@@ -2019,9 +2020,11 @@ fn hint_upgrade_tenant_stripe(tenant: &str) -> usize {
 
 /// Bounded tracker for same-cut shard filter hint upgrades.
 ///
-/// Updates commit `per_shard` before releasing `tenant_stripes`, so callers
-/// that read `tenant_stripes` (Acquire) before `per_shard` and before reading
-/// `shard_filter_summaries` never miss a committed hint upgrade.
+/// Updates commit `per_shard` and `overflow_rev` under the write lock before
+/// releasing `tenant_stripes`, so callers that read `overflow_rev` /
+/// `tenant_stripes` (Acquire) before `per_shard` and before reading
+/// `shard_filter_summaries` never miss a committed hint upgrade or let an
+/// eviction numerically cancel a legitimate revision increment.
 pub(super) struct ShardHintUpgradeTracker {
     tenant_stripes: Box<[std::sync::atomic::AtomicU64; HINT_UPGRADE_TENANT_STRIPES]>,
     per_shard: parking_lot::RwLock<lru::LruCache<IndexId, u64>>,
@@ -2030,6 +2033,15 @@ pub(super) struct ShardHintUpgradeTracker {
 
 impl ShardHintUpgradeTracker {
     pub(super) fn new() -> Self {
+        Self::with_capacity_inner(HINT_UPGRADE_PER_SHARD_CAP)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_capacity(cap: usize) -> Self {
+        Self::with_capacity_inner(cap)
+    }
+
+    fn with_capacity_inner(cap: usize) -> Self {
         let stripes: Vec<std::sync::atomic::AtomicU64> = (0..HINT_UPGRADE_TENANT_STRIPES)
             .map(|_| std::sync::atomic::AtomicU64::new(0))
             .collect();
@@ -2040,7 +2052,7 @@ impl ShardHintUpgradeTracker {
         Self {
             tenant_stripes,
             per_shard: parking_lot::RwLock::new(lru::LruCache::new(
-                std::num::NonZeroUsize::new(HINT_UPGRADE_PER_SHARD_CAP).expect("non-zero cap"),
+                std::num::NonZeroUsize::new(cap).expect("non-zero cap"),
             )),
             overflow_rev: std::sync::atomic::AtomicU64::new(0),
         }
@@ -2064,15 +2076,16 @@ impl ShardHintUpgradeTracker {
         self.tenant_stripes[hint_upgrade_tenant_stripe(tenant)].load(Acquire)
     }
 
-    fn shard_revision(&self, shards: &[IndexId]) -> u64 {
+    fn shard_and_overflow_revision(&self, shards: &[IndexId]) -> (u64, u64) {
         let map = self.per_shard.read();
-        let mut sum = self.overflow_rev.load(Acquire);
+        let overflow_rev = self.overflow_rev.load(Acquire);
+        let mut sum = 0u64;
         for shard in shards {
             if let Some(&rev) = map.peek(shard) {
                 sum = sum.wrapping_add(rev);
             }
         }
-        sum
+        (sum, overflow_rev)
     }
 
     pub(super) fn token_for_shards(
@@ -2081,10 +2094,11 @@ impl ShardHintUpgradeTracker {
         shards: &[IndexId],
     ) -> ShardHintUpgradeToken {
         let tenant_rev = self.tenant_revision(tenant);
-        let shard_rev = self.shard_revision(shards);
+        let (shard_rev, overflow_rev) = self.shard_and_overflow_revision(shards);
         ShardHintUpgradeToken {
             tenant_rev,
             shard_rev,
+            overflow_rev,
         }
     }
 
@@ -2094,10 +2108,14 @@ impl ShardHintUpgradeTracker {
         shards: &[IndexId],
         last: ShardHintUpgradeToken,
     ) -> bool {
+        if self.overflow_rev.load(Acquire) != last.overflow_rev {
+            return true;
+        }
         if self.tenant_revision(tenant) == last.tenant_rev {
             return false;
         }
-        self.shard_revision(shards) != last.shard_rev
+        let (cur_shard, cur_overflow) = self.shard_and_overflow_revision(shards);
+        cur_overflow != last.overflow_rev || cur_shard != last.shard_rev
     }
 }
 

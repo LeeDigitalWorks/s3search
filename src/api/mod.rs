@@ -598,7 +598,11 @@ impl GroupDirectoryPublishOrder {
         if let Some(entry) = self.published_seq.get_mut(key) {
             entry.accepted_seq = entry.accepted_seq.max(seq);
             if let Some(token) = hint_upgrade_token
-                && token.tenant_rev >= entry.hint_upgrade_token.tenant_rev
+                && (token.overflow_rev, token.tenant_rev)
+                    >= (
+                        entry.hint_upgrade_token.overflow_rev,
+                        entry.hint_upgrade_token.tenant_rev,
+                    )
             {
                 entry.hint_upgrade_token = token;
             }

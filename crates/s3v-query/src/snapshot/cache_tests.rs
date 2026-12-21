@@ -21211,19 +21211,45 @@ mod adaptive_cache_policy_and_manifest_tests {
             agg: Some(agg.clone()),
             obj: obj.clone(),
         });
-        // Bloom-only lands first: token stays unchanged.
+        // True concurrent absent-entry race: key_race is absent when the hint-bearing
+        // writer enters remember_shard_filter_summary_if, so it enters the absent-entry
+        // upsert_if branch. Fire a hook right before evict_lock so the Bloom-only writer
+        // lands first, then verify the hint-bearing writer upgrades in place and advances
+        // only id_race's token.
+        assert!(cache.shard_filter_summaries.peek_ref(&key_race).is_none());
+        let hook_summaries = cache.shard_filter_summaries.clone();
+        let hook_upgrades = Arc::clone(&cache.shard_hint_upgrades);
+        let hook_key = key_race.clone();
+        let hook_bloom = Arc::clone(&race_bloom_view);
+        let hook_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_fired_ref = Arc::clone(&hook_fired);
+        let commit_allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let commit_allowed_hook = Arc::clone(&commit_allowed);
+        cache
+            .shard_filter_summaries
+            .set_before_evict_lock_hook(move || {
+                hook_fired_ref.store(true, std::sync::atomic::Ordering::Release);
+                super::cache::remember_shard_filter_summary_if(
+                    &hook_summaries,
+                    &hook_upgrades,
+                    &hook_key,
+                    hook_bloom.as_ref(),
+                    &|| true,
+                );
+                commit_allowed_hook.store(false, std::sync::atomic::Ordering::Release);
+            });
+        // Denied hint commit must neither overwrite nor bump token even after Bloom-only raced in.
         super::cache::remember_shard_filter_summary_if(
             &cache.shard_filter_summaries,
             &cache.shard_hint_upgrades,
             &key_race,
-            race_bloom_view.as_ref(),
-            &|| true,
+            race_hint_view.as_ref(),
+            &|| commit_allowed.load(std::sync::atomic::Ordering::Acquire),
         );
-        assert!(!cache.shard_hint_upgraded_since(
-            "t-race",
-            std::slice::from_ref(&id_race),
-            tok_race_0
-        ));
+        assert!(
+            hook_fired.load(std::sync::atomic::Ordering::Acquire),
+            "denied commit race test must fire before_evict_lock_hook on absent-entry upsert_if"
+        );
         assert!(
             cache
                 .peek_resident_shard_filter_summary(&id_race, &snap_race)
@@ -21231,20 +21257,34 @@ mod adaptive_cache_policy_and_manifest_tests {
                 .1
                 .is_none()
         );
-        // Denied hint commit must neither overwrite nor bump token.
-        super::cache::remember_shard_filter_summary_if(
-            &cache.shard_filter_summaries,
-            &cache.shard_hint_upgrades,
-            &key_race,
-            race_hint_view.as_ref(),
-            &|| false,
-        );
         assert!(!cache.shard_hint_upgraded_since(
             "t-race",
             std::slice::from_ref(&id_race),
             tok_race_0
         ));
-        // Allowed hint commit upgrades Bloom-only entry in place and bumps only id_race's token.
+
+        // Now test an allowed hint-bearing writer observing absence while a Bloom-only
+        // writer inserts inside before_evict_lock_hook.
+        cache.shard_filter_summaries.invalidate_key(&key_race);
+        assert!(cache.shard_filter_summaries.peek_ref(&key_race).is_none());
+        let hook_summaries = cache.shard_filter_summaries.clone();
+        let hook_upgrades = Arc::clone(&cache.shard_hint_upgrades);
+        let hook_key = key_race.clone();
+        let hook_bloom = Arc::clone(&race_bloom_view);
+        let hook_fired_allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_fired_allowed_ref = Arc::clone(&hook_fired_allowed);
+        cache
+            .shard_filter_summaries
+            .set_before_evict_lock_hook(move || {
+                hook_fired_allowed_ref.store(true, std::sync::atomic::Ordering::Release);
+                super::cache::remember_shard_filter_summary_if(
+                    &hook_summaries,
+                    &hook_upgrades,
+                    &hook_key,
+                    hook_bloom.as_ref(),
+                    &|| true,
+                );
+            });
         super::cache::remember_shard_filter_summary_if(
             &cache.shard_filter_summaries,
             &cache.shard_hint_upgrades,
@@ -21253,12 +21293,16 @@ mod adaptive_cache_policy_and_manifest_tests {
             &|| true,
         );
         assert!(
+            hook_fired_allowed.load(std::sync::atomic::Ordering::Acquire),
+            "allowed commit race test must fire before_evict_lock_hook on absent-entry upsert_if"
+        );
+        assert!(
             cache
                 .peek_resident_shard_filter_summary(&id_race, &snap_race)
                 .unwrap()
                 .1
                 .is_some(),
-            "hint-bearing writer must upgrade existing Bloom-only entry instead of discarding hints"
+            "hint-bearing writer racing after Bloom-only insert must upgrade in place"
         );
         assert!(cache.shard_hint_upgraded_since(
             "t-race",
@@ -21293,6 +21337,47 @@ mod adaptive_cache_policy_and_manifest_tests {
         assert!(
             !cache.shard_hint_upgraded_since("t-race", std::slice::from_ref(&id_race), tok_race_1),
             "duplicate hint-bearing admission must not advance upgrade token"
+        );
+
+        // 1c. Overflow capacity-boundary regression: evicting A (rev=2) while inserting
+        // B (rev=1) advances overflow_rev (0 -> 1); independent overflow_rev tracking
+        // prevents numerical cancellation (2 == 1 + 1).
+        let tracker = super::cache::ShardHintUpgradeTracker::with_capacity(2);
+        let id_a = IndexId {
+            tenant: "t-ovf".into(),
+            index: "a".into(),
+        };
+        let id_b = IndexId {
+            tenant: "t-ovf".into(),
+            index: "b".into(),
+        };
+        let id_c = IndexId {
+            tenant: "t-ovf".into(),
+            index: "c".into(),
+        };
+        let id_other_ovf = IndexId {
+            tenant: "t-ovf-other".into(),
+            index: "x".into(),
+        };
+        tracker.record_upgrade(&id_a);
+        tracker.record_upgrade(&id_a);
+        tracker.record_upgrade(&id_c);
+        let members_ab = [id_a.clone(), id_b.clone()];
+        let tok_before_evict = tracker.token_for_shards("t-ovf", &members_ab);
+        assert_eq!(tok_before_evict.shard_rev, 2);
+        assert_eq!(tok_before_evict.overflow_rev, 0);
+        // Upgrading B evicts A (oldest), setting overflow_rev=1 and B=1.
+        tracker.record_upgrade(&id_b);
+        assert!(
+            tracker.has_upgrade_since("t-ovf", &members_ab, tok_before_evict),
+            "overflow_rev increment must not numerically cancel evicted member revision"
+        );
+        // Cross-tenant eviction also advances overflow_rev and triggers fail-safe true.
+        let tok_before_cross = tracker.token_for_shards("t-ovf", &members_ab);
+        tracker.record_upgrade(&id_other_ovf);
+        assert!(
+            tracker.has_upgrade_since("t-ovf", &members_ab, tok_before_cross),
+            "cross-tenant LRU eviction must trigger fail-safe upgrade detection"
         );
 
         // 2. Hierarchical shard: fail-closed until ALL l0 summaries present; evicted gen fence; overlay safety.
