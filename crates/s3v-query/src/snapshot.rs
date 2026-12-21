@@ -165,6 +165,7 @@ pub struct SnapshotCache {
     byte_pool: Arc<read_cache::SharedSnapshotBytePool>,
     checkpoint_key_interner: CheckpointKeyInterner,
     eviction_generation: Arc<std::sync::atomic::AtomicU64>,
+    shard_hint_upgrade_revision: Arc<std::sync::atomic::AtomicU64>,
     per_tenant_budget: Option<usize>,
     checkpoints: ReadCache<CheckpointKey, Records>,
     checkpoint_loads: CoalescedLoads<CheckpointKey, TrackedArc<Records>>,

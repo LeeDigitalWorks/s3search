@@ -1208,11 +1208,37 @@ impl Engine {
         }
     }
 
+    pub(crate) fn shard_hint_upgrade_revision(&self) -> u64 {
+        self.checkpoint_cache
+            .as_ref()
+            .map_or(0, |cache| cache.shard_hint_upgrade_revision())
+    }
+
     #[cfg(test)]
     pub(crate) fn evict_centroid_directories_for_test(&self, id: &IndexId) -> usize {
         self.checkpoint_cache
             .as_ref()
             .map_or(0, |cache| cache.evict_centroid_directories_for_test(id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn override_shard_filter_summary_for_test(
+        &self,
+        index: &IndexId,
+        snapshot: &crate::model::Snapshot,
+        page_filter: Option<s3v_format::checkpoint::PageFilter>,
+        merged_hints: Option<s3v_index::centroid_blocks::ClusterFilterHints>,
+        bump_upgrade_revision: bool,
+    ) {
+        if let Some(cache) = self.checkpoint_cache.as_ref() {
+            cache.override_shard_filter_summary_for_test(
+                index,
+                snapshot,
+                page_filter,
+                merged_hints,
+                bump_upgrade_revision,
+            );
+        }
     }
 
     /// Lock-free snapshot of current semaphore, queue-delay EWMA, non-evictable memory,

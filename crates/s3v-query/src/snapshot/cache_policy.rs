@@ -879,10 +879,15 @@ impl AdaptivePoolPolicy {
             .min(rerank_floor_default(self.limit))
             .max(active_min_rerank_floor)
             .min(data_budget);
-        let max_rerank_target_cap = (data_budget / 2)
-            .min(self.limit / 2)
-            .max(state.min_floors[rerank_idx])
-            .min(self.limit);
+        // Explicit precedence: half-data-budget cap takes precedence over static limit/8
+        // min_floors when metadata exceeds 75% of the pool. Reconcile any oversized target
+        // immediately while conserving sum(targets) == limit.
+        let max_rerank_target_cap = (data_budget / 2).min(self.limit / 2);
+        if state.targets[rerank_idx] > max_rerank_target_cap {
+            let excess = state.targets[rerank_idx] - max_rerank_target_cap;
+            state.targets[rerank_idx] = max_rerank_target_cap;
+            state.targets[cand_idx] = state.targets[cand_idx].saturating_add(excess);
+        }
         let rerank_pressure = delta_hydration_pressure[rerank_idx];
         let cand_pressure = delta_hydration_pressure[cand_idx];
         let cand_has_hydration_pressure = cand_pressure > 0;
@@ -1017,12 +1022,13 @@ impl AdaptivePoolPolicy {
                 if !winner_has_unmet_demand && donor_active {
                     continue;
                 }
-                // Do not let soft rerank promotion deferrals drain active CompactCandidates target;
-                // only hard rerank hydration capacity failures may take target from active candidates.
+                // Do not let soft rerank promotion deferrals or rerank eviction ghosts without
+                // hard rerank hydration capacity failures (HTTP 429s) drain an active
+                // CompactCandidates target.
                 if winner == CacheClass::CompactRerank
                     && class == CacheClass::CompactCandidates
                     && donor_active
-                    && !rerank_hard_unmet_demand
+                    && rerank_pressure == 0
                 {
                     continue;
                 }
@@ -2314,8 +2320,11 @@ mod tests {
                 }
                 state.targets[idx] = state.min_floors[idx];
             }
-            let remaining = limit - reserved - (state.targets[cand_idx]);
-            state.targets[rerank_idx] = remaining.max(state.min_floors[rerank_idx] + 1024);
+            let remaining = limit - reserved - state.targets[cand_idx];
+            let max_rr_target = (limit - limit / 8) / 2;
+            state.targets[rerank_idx] = remaining
+                .min(max_rr_target)
+                .max(state.min_floors[rerank_idx] + 1024);
             let sum: usize = state.targets.iter().sum();
             if sum > limit {
                 state.targets[cand_idx] -= sum - limit;
@@ -2616,9 +2625,34 @@ mod tests {
         policy.add_resident_bytes(CacheClass::CompactRerank, 8 * 1024 * 1024);
         policy.add_resident_bytes(CacheClass::CompactCandidates, 40 * 1024 * 1024);
 
+        // Drain all alternative donors to their min_floors (transferring slack to
+        // CompactCandidates) so CompactCandidates is the only eligible donor.
+        {
+            let mut state = policy.state.lock();
+            let mut moved = 0usize;
+            for class in CacheClass::ALL {
+                if matches!(
+                    class,
+                    CacheClass::Directory
+                        | CacheClass::CompactRerank
+                        | CacheClass::CompactCandidates
+                ) {
+                    continue;
+                }
+                let idx = class.index();
+                let slack = state.targets[idx].saturating_sub(state.min_floors[idx]);
+                state.targets[idx] -= slack;
+                moved = moved.saturating_add(slack);
+            }
+            state.targets[CacheClass::CompactCandidates.index()] =
+                state.targets[CacheClass::CompactCandidates.index()].saturating_add(moved);
+            assert_eq!(state.targets.iter().sum::<usize>(), limit);
+        }
+
         let initial_cand_target = policy.snapshot().targets[CacheClass::CompactCandidates.index()];
+        let initial_rr_target = policy.snapshot().targets[CacheClass::CompactRerank.index()];
         // Active candidates with hits only (no unmet demand) + repeated soft rerank deferrals
-        // must never drain CompactCandidates target.
+        // must never drain CompactCandidates target even when candidates is the only donor.
         for epoch in 0..48usize {
             policy.record_hit(CacheClass::CompactCandidates, epoch, 64 * 1024);
             let rr_fp = 10_000 + epoch as u64;
@@ -2627,27 +2661,102 @@ mod tests {
             policy.force_recompute_epoch();
         }
         let after_soft = policy.snapshot();
-        assert!(
-            after_soft.targets[CacheClass::CompactCandidates.index()] >= initial_cand_target,
-            "soft rerank deferrals must not drain active CompactCandidates target ({} < {initial_cand_target})",
-            after_soft.targets[CacheClass::CompactCandidates.index()]
+        assert_eq!(
+            after_soft.targets[CacheClass::CompactCandidates.index()],
+            initial_cand_target,
+            "soft rerank deferrals must not drain active CompactCandidates target"
         );
+        assert_eq!(after_soft.targets.iter().sum::<usize>(), limit);
 
-        // Even under sustained hard rerank ghost demand, rerank_target must remain bounded at
-        // min(data_budget / 2, limit / 2).
-        for epoch in 0..96usize {
+        // Rerank eviction ghosts with ZERO hard rerank hydration 429s must also not drain
+        // active CompactCandidates target.
+        for epoch in 0..48usize {
             policy.record_hit(CacheClass::CompactCandidates, epoch, 64 * 1024);
             let rr_fp = 20_000 + epoch as u64;
             policy.record_eviction(CacheClass::CompactRerank, rr_fp, 1, 256 * 1024);
             policy.record_miss(CacheClass::CompactRerank, epoch, rr_fp, 1);
             policy.force_recompute_epoch();
         }
+        let after_ghost = policy.snapshot();
+        assert_eq!(
+            after_ghost.targets[CacheClass::CompactCandidates.index()],
+            initial_cand_target,
+            "rerank eviction ghosts without hard rerank 429s must not drain active CompactCandidates target"
+        );
+        assert_eq!(after_ghost.targets.iter().sum::<usize>(), limit);
+
+        // Hard rerank hydration pressure (>0) MAY transfer target from active candidates up to
+        // min(data_budget / 2, limit / 2), conserving sum(targets) == limit.
+        for epoch in 0..96usize {
+            policy.record_hit(CacheClass::CompactCandidates, epoch, 64 * 1024);
+            policy.record_hydration_pressure(CacheClass::CompactRerank);
+            policy.force_recompute_epoch();
+        }
         let after_hard = policy.snapshot();
+        assert!(
+            after_hard.targets[CacheClass::CompactRerank.index()] > initial_rr_target,
+            "hard rerank hydration pressure must be able to grow CompactRerank target ({} <= {initial_rr_target})",
+            after_hard.targets[CacheClass::CompactRerank.index()]
+        );
         assert!(
             after_hard.targets[CacheClass::CompactRerank.index()] <= max_rerank_target_cap,
             "CompactRerank target must not exceed min(data_budget / 2, limit / 2) ({} > {max_rerank_target_cap})",
             after_hard.targets[CacheClass::CompactRerank.index()]
         );
+        assert!(
+            after_hard.targets[CacheClass::CompactCandidates.index()] < initial_cand_target,
+            "hard rerank hydration pressure must draw from CompactCandidates when it is the only donor"
+        );
+        assert_eq!(after_hard.targets.iter().sum::<usize>(), limit);
+    }
+
+    #[test]
+    fn dynamic_metadata_growth_reconciles_rerank_target_and_conserves_sum() {
+        let limit = 64 * 1024 * 1024usize;
+        let meta_initial = 8 * 1024 * 1024usize;
+        let dir_bytes = Arc::new(AtomicUsize::new(meta_initial));
+        let policy =
+            AdaptivePoolPolicy::with_epoch_observations(limit, Arc::clone(&dir_bytes), 4_096);
+        policy.add_resident_bytes(CacheClass::Directory, meta_initial);
+        policy.add_resident_bytes(CacheClass::CompactRerank, 8 * 1024 * 1024);
+        policy.add_resident_bytes(CacheClass::CompactCandidates, 40 * 1024 * 1024);
+
+        // Drive CompactRerank target to the initial cap: (64 - 8) / 2 = 28 MiB.
+        for _epoch in 0..96usize {
+            policy.record_hydration_pressure(CacheClass::CompactRerank);
+            policy.force_recompute_epoch();
+        }
+        let initial_cap = (limit - meta_initial) / 2;
+        assert_eq!(
+            policy.snapshot().targets[CacheClass::CompactRerank.index()],
+            initial_cap
+        );
+        assert_eq!(policy.snapshot().targets.iter().sum::<usize>(), limit);
+
+        // Metadata grows to 32 MiB -> data_budget = 32 MiB -> cap = 16 MiB.
+        let meta_mid = 32 * 1024 * 1024usize;
+        dir_bytes.store(meta_mid, std::sync::atomic::Ordering::Release);
+        policy.add_resident_bytes(CacheClass::Directory, meta_mid - meta_initial);
+        policy.force_recompute_epoch();
+        let after_mid = policy.snapshot();
+        assert_eq!(
+            after_mid.targets[CacheClass::CompactRerank.index()],
+            (limit - meta_mid) / 2
+        );
+        assert_eq!(after_mid.targets.iter().sum::<usize>(), limit);
+
+        // Metadata exceeds 75% (56 MiB) -> data_budget = 8 MiB -> cap = 4 MiB < limit/8 (8 MiB).
+        let meta_high = 56 * 1024 * 1024usize;
+        dir_bytes.store(meta_high, std::sync::atomic::Ordering::Release);
+        policy.add_resident_bytes(CacheClass::Directory, meta_high - meta_mid);
+        policy.force_recompute_epoch();
+        let after_high = policy.snapshot();
+        assert_eq!(
+            after_high.targets[CacheClass::CompactRerank.index()],
+            (limit - meta_high) / 2
+        );
+        assert!(after_high.targets[CacheClass::CompactRerank.index()] < limit / 8);
+        assert_eq!(after_high.targets.iter().sum::<usize>(), limit);
     }
 
     #[test]

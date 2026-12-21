@@ -16420,3 +16420,224 @@ async fn all_unmergeable_directory_suppresses_fallback_refresh_until_cut_changes
         "changed member cut must re-enable fallback directory refresh"
     );
 }
+
+#[tokio::test]
+async fn bloom_only_collection_metrics_and_same_cut_hint_upgrade_through_proof_view() {
+    use crate::api::ApiConfig;
+    use crate::api::native::{NamespaceRef, NativeApi, NativeQueryMode, NativeQueryRequest};
+    use crate::engine::ReadConsistency;
+    use crate::metadata::Metadata;
+    use crate::query::Filter;
+
+    let fx = setup_auto_gd_fixture("bloom-same-cut", 32).await;
+    for shard_id in &fx.shards {
+        assert!(fx.engine.prewarm_index_from_storage(shard_id).await);
+    }
+
+    let full_members = fx
+        .engine
+        .collect_resident_group_directory_members(&fx.shards, 30_000);
+    assert_eq!(full_members.len(), 32);
+    assert!(
+        full_members
+            .iter()
+            .all(|m| m.page_filter.is_some() && m.filter_hints.is_some())
+    );
+
+    // Override shard 0 as PageFilterOnly and shard 1 as truncated hints (with valid PageFilter).
+    let snap0 = fx.metadata.snapshot(&fx.shards[0]).await.unwrap();
+    let snap1 = fx.metadata.snapshot(&fx.shards[1]).await.unwrap();
+    let pf0 = full_members[0].page_filter.clone();
+    let pf1 = full_members[1].page_filter.clone();
+    let mut truncated_hints = full_members[1].filter_hints.clone().unwrap();
+    truncated_hints.fields_truncated = true;
+    fx.engine.override_shard_filter_summary_for_test(
+        &fx.shards[0],
+        &snap0,
+        pf0.clone(),
+        None,
+        false,
+    );
+    fx.engine.override_shard_filter_summary_for_test(
+        &fx.shards[1],
+        &snap1,
+        pf1.clone(),
+        Some(truncated_hints),
+        false,
+    );
+
+    let metric_val = |rendered: &str, outcome: &str| -> u64 {
+        let needle =
+            format!("s3search_group_directory_member_collect_total{{outcome=\"{outcome}\"}} ");
+        rendered
+            .lines()
+            .find_map(|line| line.strip_prefix(&needle))
+            .unwrap_or_else(|| panic!("missing metric series {needle} in:\n{rendered}"))
+            .parse::<u64>()
+            .unwrap()
+    };
+    let before_rendered =
+        String::from_utf8(fx.engine.metrics().encode_for_test().unwrap()).unwrap();
+    let pfo_before = metric_val(&before_rendered, "page_filter_only");
+    let invalid_before = metric_val(&before_rendered, "invalid_or_truncated_hints");
+    let complete_before = metric_val(&before_rendered, "complete_member");
+
+    let degraded_members = fx
+        .engine
+        .collect_resident_group_directory_members(&fx.shards, 30_000);
+    assert_eq!(degraded_members.len(), 32);
+    assert!(degraded_members[0].page_filter.is_some());
+    assert!(degraded_members[0].filter_hints.is_none());
+    assert!(degraded_members[1].page_filter.is_some());
+    assert!(degraded_members[1].filter_hints.is_none());
+
+    let after_rendered = String::from_utf8(fx.engine.metrics().encode_for_test().unwrap()).unwrap();
+    assert_eq!(
+        metric_val(&after_rendered, "page_filter_only") - pfo_before,
+        1,
+        "shard 0 must emit exactly one page_filter_only collection outcome"
+    );
+    assert_eq!(
+        metric_val(&after_rendered, "invalid_or_truncated_hints") - invalid_before,
+        1,
+        "shard 1 must emit exactly one invalid_or_truncated_hints collection outcome"
+    );
+    assert_eq!(
+        metric_val(&after_rendered, "complete_member") - complete_before,
+        30
+    );
+
+    // Seed verified GroupDirectory with group 0 Bloom-only complete (not unmergeable).
+    let writer_api = Arc::new(
+        Api::new(
+            fx.writer_engine.clone(),
+            fx.catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "w-auto-gd".into(),
+            },
+        )
+        .unwrap()
+        .with_group_directory_enabled(true)
+        .with_freshness_authority_enabled(true),
+    );
+    let api = Arc::new(
+        Api::new(
+            fx.engine.clone(),
+            fx.catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "auto-gd-reader".into(),
+            },
+        )
+        .unwrap()
+        .with_group_directory_enabled(true)
+        .with_freshness_authority_enabled(true),
+    );
+    let binding = Api::group_directory_binding_for_record(&fx.record);
+    let (seeded_dir, _) = api
+        .refresh_group_directory_from_member_summaries(binding, 16, &degraded_members, 1_000)
+        .unwrap();
+    assert!(seeded_dir.groups()[0].complete);
+    assert!(seeded_dir.groups()[0].aggregate_page_filter.is_some());
+    assert!(seeded_dir.groups()[0].merged_hints.is_none());
+
+    let writer_native = NativeApi::new(writer_api);
+    let native = NativeApi::new(api.clone());
+    let ns_ref = NamespaceRef {
+        namespace: "bucket".into(),
+        index: "auto-gd".into(),
+    };
+    writer_native
+        .publish_freshness_authority(&fx.principal, &ns_ref)
+        .await
+        .unwrap();
+    fx.engine
+        .backdate_eventual_snapshot_timestamps(Duration::from_secs(10));
+
+    // Before hint promotion, verified query stays Bloom-only and does not churn.
+    let key = crate::checkpoint::GroupDirectoryCacheKey::new(
+        fx.record.id.tenant.as_str(),
+        fx.record.id.index.as_str(),
+    );
+    assert!(
+        !api.cached_group_directory_needs_refresh(&fx.record, Some(seeded_dir.as_ref())),
+        "Bloom-only directory without hint promotion must stay quiet"
+    );
+
+    // Promote hints for shards 0 and 1 on the SAME cut (generation & WAL unchanged).
+    fx.engine.override_shard_filter_summary_for_test(
+        &fx.shards[0],
+        &snap0,
+        pf0,
+        full_members[0].filter_hints.clone(),
+        true,
+    );
+    fx.engine.override_shard_filter_summary_for_test(
+        &fx.shards[1],
+        &snap1,
+        pf1,
+        full_members[1].filter_hints.clone(),
+        true,
+    );
+    assert!(
+        api.cached_group_directory_needs_refresh(&fx.record, Some(seeded_dir.as_ref())),
+        "hint upgrade revision bump must mark Bloom-only directory for refresh"
+    );
+
+    let req = NativeQueryRequest {
+        namespace: ns_ref,
+        mode: NativeQueryMode::Vector,
+        vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+        text_query: None,
+        top_k: 4,
+        filter: Some(Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("beta"),
+        }),
+        fusion: crate::text::FusionStrategy::default(),
+        include_metadata: false,
+        include_text: false,
+        include_vector: false,
+    };
+    let out = native
+        .query_with_options(
+            &fx.principal,
+            req,
+            crate::api::native::NativeQueryOptions {
+                consistency: ReadConsistency::Eventual {
+                    max_staleness_ms: 500,
+                },
+                explain: true,
+                ..crate::api::native::NativeQueryOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.explain
+            .as_ref()
+            .and_then(|e| e.observed.eligibility_source.as_deref()),
+        Some("proof_view")
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if api
+                .cached_group_directory(&key.tenant, &key.logical_index)
+                .is_some_and(|d| {
+                    d.groups()
+                        .iter()
+                        .all(|g| g.complete && g.merged_hints.is_some())
+                })
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("same-cut hint promotion must upgrade Bloom-only GroupDirectory via proof_view");
+}

@@ -2736,6 +2736,241 @@ mod tests {
     // Acceptance Case 6: Missing/truncated/overflowed/corrupt hints and malformed
     // manifest codec fail closed with zero panics.
     #[test]
+    fn bloom_only_and_degraded_hints_zero_false_exclusions_both_evaluators() {
+        let shard_count = 512usize;
+        let group_size = 64usize;
+        let (binding, shard_docs, mut members, _) = build_fixture(shard_count, group_size);
+
+        // Group 0: missing hints on one member
+        members[5].filter_hints = None;
+        // Group 1: truncated hints on one member
+        members[group_size + 1]
+            .filter_hints
+            .as_mut()
+            .unwrap()
+            .fields_truncated = true;
+        // Group 2: overflowed row_count across members
+        members[group_size * 2]
+            .filter_hints
+            .as_mut()
+            .unwrap()
+            .row_count = u64::MAX - 1;
+        // Group 3: > MAX_FILTER_HINT_FIELDS across merged members
+        let mut h0 = ClusterFilterHints {
+            row_count: 1,
+            ..Default::default()
+        };
+        let mut h1 = ClusterFilterHints {
+            row_count: 1,
+            ..Default::default()
+        };
+        for i in 0..MAX_FILTER_HINT_FIELDS {
+            h0.fields.insert(
+                format!("f{i}"),
+                ClusterFieldHint {
+                    present_count: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        h1.fields.insert(
+            "overflow_field".into(),
+            ClusterFieldHint {
+                present_count: 1,
+                ..Default::default()
+            },
+        );
+        members[group_size * 3].filter_hints = Some(h0);
+        members[group_size * 3 + 1].filter_hints = Some(h1);
+
+        let dir = build_group_directory(binding.clone(), group_size, &members, 1).unwrap();
+        let encoded = encode_group_directory_manifest(dir.manifest()).unwrap();
+        let decoded = GroupDirectory::from_manifest_bytes(&encoded).unwrap();
+        assert_eq!(decoded.manifest(), dir.manifest());
+        for g in 0..4 {
+            assert!(decoded.groups()[g].complete, "group={g} must be complete");
+            assert!(
+                decoded.groups()[g].aggregate_page_filter.is_some(),
+                "group={g} must retain aggregate_page_filter"
+            );
+            assert!(
+                decoded.groups()[g].merged_hints.is_none(),
+                "group={g} must discard degraded hints"
+            );
+        }
+        for g in 4..8 {
+            assert!(decoded.groups()[g].complete && decoded.groups()[g].merged_hints.is_some());
+        }
+
+        let now = std::time::Instant::now();
+        let certs: Arc<[GroupFreshnessCert]> = Arc::from(
+            vec![
+                GroupFreshnessCert {
+                    verified: true,
+                    oldest_fetched_at: Some(now),
+                };
+                decoded.groups().len()
+            ]
+            .into_boxed_slice(),
+        );
+        let view = VerifiedGroupDirectoryView {
+            binding: binding.clone(),
+            publish_seq: 1,
+            content_epoch: 1,
+            eviction_epoch: 0,
+            directory: Arc::new(decoded.clone()),
+            group_certs: certs,
+            oldest_verified_at: Some(now),
+        };
+
+        let filters: Vec<(&str, Filter)> = vec![
+            (
+                "eq-match",
+                Filter::Eq {
+                    field: "cluster".into(),
+                    value: json!(2),
+                },
+            ),
+            (
+                "eq-absent",
+                Filter::Eq {
+                    field: "cluster".into(),
+                    value: json!(99),
+                },
+            ),
+            (
+                "in-mixed",
+                Filter::In {
+                    field: "cluster".into(),
+                    values: vec![json!(2), json!(99)],
+                },
+            ),
+            (
+                "in-absent",
+                Filter::In {
+                    field: "cluster".into(),
+                    values: vec![json!(98), json!(99)],
+                },
+            ),
+            (
+                "and-match",
+                Filter::And {
+                    filters: vec![
+                        Filter::Eq {
+                            field: "tag".into(),
+                            value: json!("hot"),
+                        },
+                        Filter::Eq {
+                            field: "cluster".into(),
+                            value: json!(3),
+                        },
+                    ],
+                },
+            ),
+            (
+                "or-match",
+                Filter::Or {
+                    filters: vec![
+                        Filter::Eq {
+                            field: "cluster".into(),
+                            value: json!(0),
+                        },
+                        Filter::Eq {
+                            field: "cluster".into(),
+                            value: json!(99),
+                        },
+                    ],
+                },
+            ),
+            (
+                "exists-missing-field",
+                Filter::Exists {
+                    field: "nonexistent".into(),
+                    exists: true,
+                },
+            ),
+            (
+                "range-gt-match",
+                Filter::Gt {
+                    field: "score".into(),
+                    value: Number::from(10),
+                },
+            ),
+            (
+                "range-gte-absent",
+                Filter::Gte {
+                    field: "score".into(),
+                    value: Number::from(999),
+                },
+            ),
+            (
+                "range-lt-absent",
+                Filter::Lt {
+                    field: "score".into(),
+                    value: Number::from(-10),
+                },
+            ),
+        ];
+
+        for (name, filter) in &filters {
+            let exhaustive = exhaustive_eligible_shards(&shard_docs, filter);
+            let res_direct = evaluate_group_eligibility(&decoded, &binding, filter, |_, _, _| true);
+            let res_certs = evaluate_group_eligibility_with_certs(
+                &view,
+                filter,
+                std::time::Duration::from_secs(60),
+                now,
+            );
+            assert_eq!(res_direct.verdicts, res_certs.verdicts, "filter={name}");
+            assert_eq!(
+                res_direct.eligible_bits.count_ones() + res_direct.excluded_shards,
+                shard_count,
+                "filter={name}"
+            );
+            assert_eq!(
+                res_certs.eligible_bits.count_ones() + res_certs.excluded_shards,
+                shard_count,
+                "filter={name}"
+            );
+            for shard in exhaustive.iter_ones() {
+                assert!(
+                    res_direct.eligible_bits.contains(shard),
+                    "direct false exclusion filter={name} shard={shard}"
+                );
+                assert!(
+                    res_certs.eligible_bits.contains(shard),
+                    "certs false exclusion filter={name} shard={shard}"
+                );
+            }
+            if *name == "eq-absent" || *name == "in-absent" {
+                assert_eq!(
+                    res_direct.excluded_shards, shard_count,
+                    "Bloom-only groups must still exclude absent {name}"
+                );
+            }
+            if *name == "range-gte-absent"
+                || *name == "range-lt-absent"
+                || *name == "exists-missing-field"
+            {
+                for g in 0..4 {
+                    assert_eq!(
+                        res_direct.verdicts[g],
+                        GroupEligibilityVerdict::Eligible(GroupFallbackReason::FilterMayMatch),
+                        "Bloom-only group={g} must fall back conservatively for {name}"
+                    );
+                }
+                for g in 4..8 {
+                    assert_eq!(
+                        res_direct.verdicts[g],
+                        GroupEligibilityVerdict::ProvenEmpty,
+                        "hinted group={g} must prove empty for {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn missing_truncated_overflowed_hints_fail_closed() {
         let filter = Filter::Eq {
             field: "cluster".into(),

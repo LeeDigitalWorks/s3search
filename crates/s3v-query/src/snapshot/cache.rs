@@ -1998,6 +1998,7 @@ fn packed_manifest_from_directory(
 
 pub(super) fn remember_shard_filter_summary_if(
     summaries: &ReadCache<CheckpointKey, CachedShardFilterSummary>,
+    hint_upgrade_revision: &std::sync::atomic::AtomicU64,
     key: &CheckpointKey,
     view: &dyn ProtectedCheckpointView,
     should_commit: &impl Fn() -> bool,
@@ -2019,18 +2020,25 @@ pub(super) fn remember_shard_filter_summary_if(
             return;
         }
         let charge = summary.charge();
-        let _ = summaries.upsert_if(
+        let committed = summaries.upsert_if(
             key.clone(),
             summary,
             charge,
             |cur| cur.merged_hints.is_none(),
             should_commit,
         );
+        if committed {
+            hint_upgrade_revision.fetch_add(1, Release);
+        }
         return;
     }
     let summary = CachedShardFilterSummary::from_view(view);
+    let has_hints = summary.merged_hints.is_some();
     let charge = summary.charge();
-    let _ = summaries.try_remember_if(key.clone(), summary, charge, should_commit);
+    let committed = summaries.try_remember_if(key.clone(), summary, charge, should_commit);
+    if committed && has_hints {
+        hint_upgrade_revision.fetch_add(1, Release);
+    }
 }
 
 /// Outcome reported by [`SnapshotPrewarmer::prewarm_centroid_directory_if`].
@@ -2050,6 +2058,7 @@ pub struct SnapshotPrewarmer {
     factory: Arc<dyn ProtectedCheckpointFactory>,
     centroid_directories: ReadCache<CheckpointKey, ProtectedView>,
     shard_filter_summaries: ReadCache<CheckpointKey, CachedShardFilterSummary>,
+    shard_hint_upgrade_revision: Arc<std::sync::atomic::AtomicU64>,
     packed_manifests: ReadCache<CheckpointKey, Option<ProtectedView>>,
     packed_record_manifests: ReadCache<CheckpointKey, Option<ProtectedView>>,
     packed_manifest_publish_lock: Arc<parking_lot::Mutex<()>>,
@@ -2074,6 +2083,7 @@ impl SnapshotPrewarmer {
             }
             remember_shard_filter_summary_if(
                 &self.shard_filter_summaries,
+                &self.shard_hint_upgrade_revision,
                 key,
                 directory.as_ref().as_ref(),
                 &should_commit,
@@ -2108,6 +2118,7 @@ impl SnapshotPrewarmer {
         Ok(if retained {
             remember_shard_filter_summary_if(
                 &self.shard_filter_summaries,
+                &self.shard_hint_upgrade_revision,
                 key,
                 summary_view.as_ref(),
                 &should_commit,
@@ -2316,13 +2327,16 @@ impl SnapshotCache {
             hook();
         }
         let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
-        let _ = self.shard_filter_summaries.upsert_if(
+        let committed = self.shard_filter_summaries.upsert_if(
             key.clone(),
             summary,
             charge,
             |existing| existing.merged_hints.is_none(),
             still_valid,
         );
+        if committed {
+            self.shard_hint_upgrade_revision.fetch_add(1, Release);
+        }
     }
 
     fn mark_l0_sidecar_seeded(
@@ -2372,6 +2386,12 @@ impl SnapshotCache {
     ) -> bool {
         let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(filter);
         self.cached_shard_filter_definitely_empty_compiled(index, snapshot, &compiled, filter)
+    }
+
+    /// Monotonic counter incremented whenever a shard filter summary gains
+    /// merged filter hints without requiring a shard cut change.
+    pub fn shard_hint_upgrade_revision(&self) -> u64 {
+        self.shard_hint_upgrade_revision.load(Acquire)
     }
 
     /// Zero-I/O, non-promoting peek of a resident shard filter summary matching
@@ -3156,6 +3176,7 @@ impl SnapshotCache {
             byte_pool,
             checkpoint_key_interner: super::CheckpointKeyInterner::default(),
             eviction_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            shard_hint_upgrade_revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             per_tenant_budget: None,
             checkpoints,
             checkpoint_loads: CoalescedLoads::default(),
@@ -3390,6 +3411,42 @@ impl SnapshotCache {
     #[doc(hidden)]
     pub fn evict_centroid_directories_for_test(&self, id: &IndexId) -> usize {
         self.centroid_directories.evict_index(id)
+    }
+
+    #[doc(hidden)]
+    pub fn override_shard_filter_summary_for_test(
+        &self,
+        index: &IndexId,
+        snapshot: &Snapshot,
+        page_filter: Option<s3v_format::checkpoint::PageFilter>,
+        merged_hints: Option<s3v_index::centroid_blocks::ClusterFilterHints>,
+        bump_upgrade_revision: bool,
+    ) {
+        let Some(manifest) = snapshot.manifest.as_ref() else {
+            return;
+        };
+        let key = CheckpointKey {
+            index: index.clone(),
+            schema: snapshot.schema.clone(),
+            manifest: manifest.clone(),
+        };
+        let summary = CachedShardFilterSummary {
+            packed: true,
+            has_delta_overlay: false,
+            has_packed_totals: true,
+            empty_pages: false,
+            aggregate_page_filter: page_filter,
+            dedup_page_filters: None,
+            merged_hints,
+            l0_sidecar_seeded: false,
+        };
+        let charge = summary.charge();
+        let _ = self
+            .shard_filter_summaries
+            .upsert_if(key, summary, charge, |_| true, || true);
+        if bump_upgrade_revision {
+            self.shard_hint_upgrade_revision.fetch_add(1, Release);
+        }
     }
 
     #[cfg(test)]
@@ -4639,6 +4696,7 @@ impl SnapshotCache {
                 factory: Arc::clone(&self.factory),
                 centroid_directories: self.centroid_directories.clone(),
                 shard_filter_summaries: self.shard_filter_summaries.clone(),
+                shard_hint_upgrade_revision: Arc::clone(&self.shard_hint_upgrade_revision),
                 packed_manifests: self.packed_manifests.clone(),
                 packed_record_manifests: self.packed_record_manifests.clone(),
                 packed_manifest_publish_lock: Arc::clone(&self.packed_manifest_publish_lock),
@@ -4710,6 +4768,7 @@ impl SnapshotCache {
                         let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
                         remember_shard_filter_summary_if(
                             &self.shard_filter_summaries,
+                            &self.shard_hint_upgrade_revision,
                             key,
                             view.as_ref(),
                             &still_valid,
@@ -4745,6 +4804,7 @@ impl SnapshotCache {
                     let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
                     remember_shard_filter_summary_if(
                         &self.shard_filter_summaries,
+                        &self.shard_hint_upgrade_revision,
                         key,
                         view.as_ref(),
                         &still_valid,
@@ -4777,6 +4837,7 @@ impl SnapshotCache {
                 let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
                 remember_shard_filter_summary_if(
                     &self.shard_filter_summaries,
+                    &self.shard_hint_upgrade_revision,
                     key,
                     view.as_ref(),
                     &still_valid,
@@ -4845,6 +4906,7 @@ impl SnapshotCache {
             let still_valid = || self.eviction_generation.load(Acquire) == gen_before_manifest;
             remember_shard_filter_summary_if(
                 &self.shard_filter_summaries,
+                &self.shard_hint_upgrade_revision,
                 key,
                 view.as_ref(),
                 &still_valid,
@@ -4948,6 +5010,7 @@ impl SnapshotCache {
                 let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
                 remember_shard_filter_summary_if(
                     &self.shard_filter_summaries,
+                    &self.shard_hint_upgrade_revision,
                     key,
                     directory.as_ref(),
                     &still_valid,

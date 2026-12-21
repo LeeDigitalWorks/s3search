@@ -16763,6 +16763,7 @@ mod adaptive_cache_policy_and_manifest_tests {
             order_cache.remember_l0_filter_summary_if(part_key.clone(), &l0_part, gen_mid);
             super::cache::remember_shard_filter_summary_if(
                 &order_cache.shard_filter_summaries,
+                &order_cache.shard_hint_upgrade_revision,
                 &key,
                 view.as_ref(),
                 &mid_valid,
@@ -16795,6 +16796,7 @@ mod adaptive_cache_policy_and_manifest_tests {
             order_cache.remember_l0_filter_summary_if(part_key.clone(), &l0_part, gen_mid);
             super::cache::remember_shard_filter_summary_if(
                 &order_cache.shard_filter_summaries,
+                &order_cache.shard_hint_upgrade_revision,
                 &key,
                 view.as_ref(),
                 &mid_valid,
@@ -16944,6 +16946,7 @@ mod adaptive_cache_policy_and_manifest_tests {
             let init_valid = || order_cache.eviction_generation() == gen_init;
             super::cache::remember_shard_filter_summary_if(
                 &order_cache.shard_filter_summaries,
+                &order_cache.shard_hint_upgrade_revision,
                 &key,
                 view.as_ref(),
                 &init_valid,
@@ -20102,6 +20105,7 @@ mod adaptive_cache_policy_and_manifest_tests {
         // Duplicate admissions (helper and direct try_remember_if) must not record hits.
         super::cache::remember_shard_filter_summary_if(
             &cache.shard_filter_summaries,
+            &cache.shard_hint_upgrade_revision,
             &key,
             view.as_ref(),
             &|| true,
@@ -20911,6 +20915,7 @@ mod adaptive_cache_policy_and_manifest_tests {
             };
             super::cache::remember_shard_filter_summary_if(
                 &cache.shard_filter_summaries,
+                &cache.shard_hint_upgrade_revision,
                 &key,
                 &view,
                 &|| true,
@@ -21125,6 +21130,7 @@ mod adaptive_cache_policy_and_manifest_tests {
             .remember(key_c.clone(), Arc::clone(&compact_view), 1024);
         super::cache::remember_shard_filter_summary_if(
             &cache.shard_filter_summaries,
+            &cache.shard_hint_upgrade_revision,
             &key_c,
             compact_view.as_ref(),
             &|| true,
@@ -21148,6 +21154,7 @@ mod adaptive_cache_policy_and_manifest_tests {
         });
         super::cache::remember_shard_filter_summary_if(
             &cache.shard_filter_summaries,
+            &cache.shard_hint_upgrade_revision,
             &key_c,
             bare_view.as_ref(),
             &|| true,
@@ -21261,6 +21268,7 @@ mod adaptive_cache_policy_and_manifest_tests {
             .remember(key_hd.clone(), Arc::clone(&hier_delta_view), 1024);
         super::cache::remember_shard_filter_summary_if(
             &cache.shard_filter_summaries,
+            &cache.shard_hint_upgrade_revision,
             &key_hd,
             hier_delta_view.as_ref(),
             &|| true,

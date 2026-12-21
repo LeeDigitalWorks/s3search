@@ -515,6 +515,7 @@ fn needs_group_directory_completeness_rebuild(
 struct GroupDirectorySeqEntry {
     content_seq: u64,
     accepted_seq: u64,
+    hint_upgrade_revision: u64,
     unmergeable_groups: Arc<Vec<UnmergeableGroupCut>>,
 }
 
@@ -560,9 +561,20 @@ impl GroupDirectoryPublishOrder {
         seq: u64,
         unmergeable_groups: Arc<Vec<UnmergeableGroupCut>>,
     ) {
+        self.record_published_with_state(key, seq, unmergeable_groups, 0);
+    }
+
+    fn record_published_with_state(
+        &mut self,
+        key: crate::checkpoint::GroupDirectoryCacheKey,
+        seq: u64,
+        unmergeable_groups: Arc<Vec<UnmergeableGroupCut>>,
+        hint_upgrade_revision: u64,
+    ) {
         let entry = GroupDirectorySeqEntry {
             content_seq: seq,
             accepted_seq: seq,
+            hint_upgrade_revision,
             unmergeable_groups,
         };
         if let Some((evicted_key, evicted)) = self.published_seq.push(key, entry)
@@ -575,15 +587,17 @@ impl GroupDirectoryPublishOrder {
     /// Advances the accepted refresh fence for an already-tracked directory
     /// without rotating its content revision (`content_seq`). Returns `false`
     /// when the entry was evicted from the publish-order LRU and must be
-    /// restored via [`Self::record_published_with_unmergeable`].
+    /// restored via [`Self::record_published_with_state`].
     fn record_noop(
         &mut self,
         key: &crate::checkpoint::GroupDirectoryCacheKey,
         seq: u64,
         unmergeable_groups: Option<Arc<Vec<UnmergeableGroupCut>>>,
+        hint_upgrade_revision: u64,
     ) -> bool {
         if let Some(entry) = self.published_seq.get_mut(key) {
             entry.accepted_seq = entry.accepted_seq.max(seq);
+            entry.hint_upgrade_revision = entry.hint_upgrade_revision.max(hint_upgrade_revision);
             if let Some(updated) = unmergeable_groups {
                 entry.unmergeable_groups = updated;
             }
@@ -591,6 +605,12 @@ impl GroupDirectoryPublishOrder {
         } else {
             false
         }
+    }
+
+    fn hint_upgrade_revision_of(&self, key: &crate::checkpoint::GroupDirectoryCacheKey) -> u64 {
+        self.published_seq
+            .peek(key)
+            .map_or(0, |e| e.hint_upgrade_revision)
     }
 
     fn unmergeable_groups_of(
@@ -637,6 +657,7 @@ fn crosses_warm_bg_refresh_threshold(
     elapsed.as_nanos().saturating_mul(10) >= max_age.as_nanos().saturating_mul(4)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn refresh_group_directory_with_epoch(
     cache_lock: &RwLock<crate::checkpoint::GroupDirectoryCache>,
@@ -648,7 +669,7 @@ fn refresh_group_directory_with_epoch(
     expected_epoch: Option<u64>,
     publish_seq: Option<u64>,
 ) -> crate::Result<(Arc<crate::checkpoint::GroupDirectory>, usize)> {
-    let (dir, rebuilt, _, _) = refresh_group_directory_with_epoch_detailed(
+    let (dir, rebuilt, _, _) = refresh_group_directory_with_epoch_and_hint_rev(
         cache_lock,
         publish_order,
         binding,
@@ -657,12 +678,14 @@ fn refresh_group_directory_with_epoch(
         updated_at_ms,
         expected_epoch,
         publish_seq,
+        0,
         #[cfg(test)]
         None,
     )?;
     Ok((dir, rebuilt))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn refresh_group_directory_with_epoch_detailed(
     cache_lock: &RwLock<crate::checkpoint::GroupDirectoryCache>,
@@ -673,6 +696,34 @@ fn refresh_group_directory_with_epoch_detailed(
     updated_at_ms: u64,
     expected_epoch: Option<u64>,
     publish_seq: Option<u64>,
+    #[cfg(test)] after_compute: Option<&dyn Fn()>,
+) -> crate::Result<(Arc<crate::checkpoint::GroupDirectory>, usize, bool, bool)> {
+    refresh_group_directory_with_epoch_and_hint_rev(
+        cache_lock,
+        publish_order,
+        binding,
+        group_size,
+        members,
+        updated_at_ms,
+        expected_epoch,
+        publish_seq,
+        0,
+        #[cfg(test)]
+        after_compute,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_group_directory_with_epoch_and_hint_rev(
+    cache_lock: &RwLock<crate::checkpoint::GroupDirectoryCache>,
+    publish_order: &parking_lot::Mutex<GroupDirectoryPublishOrder>,
+    binding: crate::checkpoint::GroupDirectoryBinding,
+    group_size: usize,
+    members: &[crate::checkpoint::MemberShardSummaryInput],
+    updated_at_ms: u64,
+    expected_epoch: Option<u64>,
+    publish_seq: Option<u64>,
+    hint_upgrade_revision: u64,
     #[cfg(test)] after_compute: Option<&dyn Fn()>,
 ) -> crate::Result<(Arc<crate::checkpoint::GroupDirectory>, usize, bool, bool)> {
     let key = crate::checkpoint::GroupDirectoryCacheKey::new(
@@ -767,7 +818,7 @@ fn refresh_group_directory_with_epoch_detailed(
         let updated_unmergeable = (did_full_build
             || unmergeable_groups.as_ref() != prev_unmergeable.as_ref())
         .then(|| Arc::clone(&unmergeable_groups));
-        if order.record_noop(&key, seq, updated_unmergeable) {
+        if order.record_noop(&key, seq, updated_unmergeable, hint_upgrade_revision) {
             return Ok((Arc::clone(prev), 0, false, did_full_build));
         }
         // The sequence entry was evicted independently from the directory cache;
@@ -775,14 +826,14 @@ fn refresh_group_directory_with_epoch_detailed(
         if !cache.insert(key.clone(), Arc::clone(prev), epoch) {
             return Err(Error::Fenced);
         }
-        order.record_published_with_unmergeable(key, seq, unmergeable_groups);
+        order.record_published_with_state(key, seq, unmergeable_groups, hint_upgrade_revision);
         return Ok((Arc::clone(prev), 0, true, did_full_build));
     }
     let inserted = cache.insert(key.clone(), Arc::clone(&directory), epoch);
     if !inserted {
         return Err(Error::Fenced);
     }
-    order.record_published_with_unmergeable(key, seq, unmergeable_groups);
+    order.record_published_with_state(key, seq, unmergeable_groups, hint_upgrade_revision);
     Ok((directory, rebuilt_groups, true, did_full_build))
 }
 
@@ -823,9 +874,10 @@ fn refresh_group_directory_from_resident_cache_inner(
         Arc<crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof>,
     >,
 ) {
-    // Capture the publication sequence before snapshotting resident summaries so
-    // an older snapshot completing after a newer refresh cannot overwrite it.
+    // Capture the publication sequence and hint-upgrade revision before snapshotting
+    // resident summaries so concurrent upgrades cannot be silently swallowed.
     let publish_seq = publish_order.lock().allocate_seq();
+    let hint_upgrade_revision = engine.shard_hint_upgrade_revision();
     let validated_proof = freshness_proof.as_deref().filter(|p| {
         p.binding.tenant == binding.tenant
             && p.binding.logical_index == binding.logical_index
@@ -840,7 +892,7 @@ fn refresh_group_directory_from_resident_cache_inner(
         return;
     }
     let members = expand_resident_group_directory_members(binding.shard_count, present);
-    match refresh_group_directory_with_epoch(
+    match refresh_group_directory_with_epoch_and_hint_rev(
         cache_lock,
         publish_order,
         binding,
@@ -849,6 +901,9 @@ fn refresh_group_directory_from_resident_cache_inner(
         updated_at_ms,
         Some(expected_epoch),
         Some(publish_seq),
+        hint_upgrade_revision,
+        #[cfg(test)]
+        None,
     ) {
         Ok(_) | Err(Error::Fenced) => {}
         Err(_) => {}
@@ -2602,7 +2657,9 @@ fn verified_view_needs_directory_upgrade(
     shards: &[IndexId],
     view: &crate::checkpoint::group_directory::VerifiedGroupDirectoryView,
     unmergeable: &[UnmergeableGroupCut],
+    last_hint_upgrade_revision: u64,
 ) -> bool {
+    let current_hint_rev = engine.shard_hint_upgrade_revision();
     let groups = view.directory.groups();
     groups.len() != view.group_certs.len()
         || groups.iter().zip(view.group_certs.iter()).any(|(g, c)| {
@@ -2610,7 +2667,10 @@ fn verified_view_needs_directory_upgrade(
                 return !engine.group_member_cuts_unchanged(shards, g);
             }
             if g.complete {
-                return !c.verified;
+                return !c.verified
+                    || (g.merged_hints.is_none()
+                        && !is_recorded_unmergeable_group(unmergeable, g)
+                        && current_hint_rev != last_hint_upgrade_revision);
             }
             !(is_recorded_unmergeable_group(unmergeable, g)
                 && engine.group_member_cuts_unchanged(shards, g))
@@ -3568,12 +3628,20 @@ impl Api {
             record.id.tenant.as_str(),
             record.id.index.as_str(),
         );
-        let unmergeable = self
-            .group_directory_publish_order
-            .lock()
-            .unmergeable_groups_of(&gd_key);
-        let dir_needs_upgrade =
-            verified_view_needs_directory_upgrade(&self.engine, shards, &view, &unmergeable);
+        let (unmergeable, last_hint_rev) = {
+            let order = self.group_directory_publish_order.lock();
+            (
+                order.unmergeable_groups_of(&gd_key),
+                order.hint_upgrade_revision_of(&gd_key),
+            )
+        };
+        let dir_needs_upgrade = verified_view_needs_directory_upgrade(
+            &self.engine,
+            shards,
+            &view,
+            &unmergeable,
+            last_hint_rev,
+        );
         (
             Some(WarmFilterEligibilityResolution {
                 eligibility: elig,
@@ -3610,15 +3678,19 @@ impl Api {
             record.id.tenant.as_str(),
             record.id.index.as_str(),
         );
-        let unmergeable = self
-            .group_directory_publish_order
-            .lock()
-            .unmergeable_groups_of(&gd_key);
+        let (unmergeable, last_hint_rev) = {
+            let order = self.group_directory_publish_order.lock();
+            (
+                order.unmergeable_groups_of(&gd_key),
+                order.hint_upgrade_revision_of(&gd_key),
+            )
+        };
         let dir_needs_upgrade = verified_view_needs_directory_upgrade(
             &self.engine,
             record.effective_shards(),
             &view,
             &unmergeable,
+            last_hint_rev,
         );
         Some(WarmFilterEligibilityResolution {
             eligibility: elig,
@@ -3644,18 +3716,26 @@ impl Api {
             record.id.tenant.as_str(),
             record.id.index.as_str(),
         );
-        let (has_seq, unmergeable) = {
+        let current_hint_rev = self.engine.shard_hint_upgrade_revision();
+        let (has_seq, unmergeable, last_hint_rev) = {
             let order = self.group_directory_publish_order.lock();
             (
                 order.published_seq_of(&key).is_some(),
                 order.unmergeable_groups_of(&key),
+                order.hint_upgrade_revision_of(&key),
             )
         };
         if !has_seq {
             return true;
         }
         dir.groups().iter().any(|g| {
-            (!g.has_delta_overlay && !g.complete && !is_recorded_unmergeable_group(&unmergeable, g))
+            let unmergeable_cut = is_recorded_unmergeable_group(&unmergeable, g);
+            (!g.has_delta_overlay && !g.complete && !unmergeable_cut)
+                || (!g.has_delta_overlay
+                    && g.complete
+                    && g.merged_hints.is_none()
+                    && !unmergeable_cut
+                    && current_hint_rev != last_hint_rev)
                 || !self.engine.group_member_cuts_unchanged(shards, g)
         })
     }
@@ -3698,7 +3778,8 @@ impl Api {
         members: &[crate::checkpoint::MemberShardSummaryInput],
         updated_at_ms: u64,
     ) -> crate::Result<(Arc<crate::checkpoint::GroupDirectory>, usize)> {
-        let (dir, rebuilt, did_publish, _) = refresh_group_directory_with_epoch_detailed(
+        let hint_rev = self.engine.shard_hint_upgrade_revision();
+        let (dir, rebuilt, did_publish, _) = refresh_group_directory_with_epoch_and_hint_rev(
             &self.group_directory_cache,
             &self.group_directory_publish_order,
             binding.clone(),
@@ -3707,6 +3788,7 @@ impl Api {
             updated_at_ms,
             None,
             None,
+            hint_rev,
             #[cfg(test)]
             None,
         )?;
@@ -17673,13 +17755,13 @@ mod tests {
             oldest_verified_at: Some(std::time::Instant::now()),
         };
         assert!(
-            !verified_view_needs_directory_upgrade(&engine, &shards_d, &view, &[]),
+            !verified_view_needs_directory_upgrade(&engine, &shards_d, &view, &[], 0),
             "unchanged delta-bearing group must not trigger continuous upgrade churn"
         );
         // Advancing a delta-bearing shard's cut (e.g., compaction removing deltas) must re-enable refresh.
         engine.seed_cached_eventual_snapshot_for_test(&shards_d[0], make_snap(2, 2));
         assert!(
-            verified_view_needs_directory_upgrade(&engine, &shards_d, &view, &[]),
+            verified_view_needs_directory_upgrade(&engine, &shards_d, &view, &[], 0),
             "changed member cut on delta-bearing group must trigger upgrade"
         );
         let clean_after_delta = vec![
@@ -17810,7 +17892,13 @@ mod tests {
             oldest_verified_at: Some(verified_now),
         };
         assert!(
-            !verified_view_needs_directory_upgrade(&engine, &shards_u, &view_u, &unmergeable_cuts),
+            !verified_view_needs_directory_upgrade(
+                &engine,
+                &shards_u,
+                &view_u,
+                &unmergeable_cuts,
+                0
+            ),
             "verified Bloom-only unmergeable group must not trigger upgrade scheduling"
         );
 
@@ -17860,7 +17948,8 @@ mod tests {
                 &engine,
                 &shards_u,
                 &view_u_unverified,
-                &unmergeable_cuts
+                &unmergeable_cuts,
+                0
             ),
             "unverified view after changed member cut must re-enable upgrade scheduling"
         );
