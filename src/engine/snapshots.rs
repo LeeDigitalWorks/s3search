@@ -2070,6 +2070,7 @@ impl Engine {
         Option<std::time::Instant>,
     ) {
         use crate::checkpoint::group_directory::GroupFreshnessCert;
+        use crate::metrics::GroupDirectoryGroupVerifyOutcome as VerifyOutcome;
         let groups = dir.groups();
         let mut certs = Vec::with_capacity(groups.len());
         if !self.ram_cache_enabled || shards.is_empty() {
@@ -2087,6 +2088,7 @@ impl Engine {
                 && p.binding.shard_count == shards.len()
         });
         let mut overall_oldest: Option<std::time::Instant> = None;
+        let mut verify_counts = [0u64; VerifyOutcome::ALL.len()];
 
         for group in groups {
             if !group.complete
@@ -2095,23 +2097,24 @@ impl Engine {
                 || group.shard_generations.len() != group.shards.len()
                 || group.covered_wal_positions.len() != group.shards.len()
             {
+                verify_counts[VerifyOutcome::IncompleteGroup as usize] += 1;
                 certs.push(GroupFreshnessCert::UNVERIFIED);
                 continue;
             }
-            let mut verified = true;
+            let mut fail_reason: Option<VerifyOutcome> = None;
             let mut group_oldest: Option<std::time::Instant> = None;
             for (pos, &shard_ord) in group.shards.iter().enumerate() {
                 let ord = usize::from(shard_ord);
                 let Some(id) = shards.get(ord) else {
-                    verified = false;
+                    fail_reason = Some(VerifyOutcome::MissingMemberSnapshot);
                     break;
                 };
                 let Some((fetched_at, snapshot)) = cache.peek(id) else {
-                    verified = false;
+                    fail_reason = Some(VerifyOutcome::MissingMemberSnapshot);
                     break;
                 };
                 let Some(cut) = snapshot_member_cut(&snapshot.0) else {
-                    verified = false;
+                    fail_reason = Some(VerifyOutcome::MissingMemberSnapshot);
                     break;
                 };
                 let effective_verified_at = if now.saturating_duration_since(*fetched_at) <= max_age
@@ -2131,11 +2134,11 @@ impl Engine {
                         proof.verified_at
                     } else {
                         observe_freshness_verdict(&self.metrics, verdict);
-                        verified = false;
+                        fail_reason = Some(VerifyOutcome::FreshnessVerdictFailed);
                         break;
                     }
                 } else {
-                    verified = false;
+                    fail_reason = Some(VerifyOutcome::FreshnessVerdictFailed);
                     break;
                 };
                 if !crate::checkpoint::check_member_cut(
@@ -2143,7 +2146,7 @@ impl Engine {
                     group.shard_generations[pos],
                     group.covered_wal_positions[pos],
                 ) {
-                    verified = false;
+                    fail_reason = Some(VerifyOutcome::MemberCutMismatch);
                     break;
                 }
                 group_oldest = Some(match group_oldest {
@@ -2151,18 +2154,27 @@ impl Engine {
                     None => effective_verified_at,
                 });
             }
-            if verified && let Some(oldest) = group_oldest {
+            if fail_reason.is_none()
+                && let Some(oldest) = group_oldest
+            {
                 overall_oldest = Some(match overall_oldest {
                     Some(existing) => existing.min(oldest),
                     None => oldest,
                 });
+                verify_counts[VerifyOutcome::VerifiedGroup as usize] += 1;
                 certs.push(GroupFreshnessCert {
                     verified: true,
                     oldest_fetched_at: Some(oldest),
                 });
             } else {
+                let reason = fail_reason.unwrap_or(VerifyOutcome::MissingMemberSnapshot);
+                verify_counts[reason as usize] += 1;
                 certs.push(GroupFreshnessCert::UNVERIFIED);
             }
+        }
+        for outcome in VerifyOutcome::ALL {
+            self.metrics
+                .observe_group_directory_group_verify(outcome, verify_counts[outcome as usize]);
         }
         (content_epoch, certs, overall_oldest)
     }

@@ -85,6 +85,17 @@ impl CacheClass {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AdaptivePoolPolicyStats {
+    pub epoch: u64,
+    pub rerank_floor_bytes: usize,
+    pub candidates_ceiling_bytes: usize,
+    pub metadata_ceiling_bytes: usize,
+    pub rerank_target_bytes: usize,
+    pub candidates_target_bytes: usize,
+    pub cand_pressure_hold_epochs: u64,
+}
+
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CachePolicySnapshot {
@@ -537,6 +548,26 @@ impl AdaptivePoolPolicy {
         })
     }
 
+    pub(crate) fn policy_stats(&self) -> AdaptivePoolPolicyStats {
+        let (rerank_target_bytes, candidates_target_bytes, cand_pressure_hold_epochs) = {
+            let guard = self.state.lock();
+            (
+                guard.targets[CacheClass::CompactRerank.index()],
+                guard.targets[CacheClass::CompactCandidates.index()],
+                u64::from(guard.cand_pressure_hold_epochs),
+            )
+        };
+        AdaptivePoolPolicyStats {
+            epoch: self.epoch.load(Acquire),
+            rerank_floor_bytes: self.published_rerank_floor.load(Acquire),
+            candidates_ceiling_bytes: self.published_candidates_ceiling.load(Acquire),
+            metadata_ceiling_bytes: self.published_metadata_ceiling.load(Acquire),
+            rerank_target_bytes,
+            candidates_target_bytes,
+            cand_pressure_hold_epochs,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> CachePolicySnapshot {
         let guard = self.state.lock();
@@ -852,8 +883,9 @@ impl AdaptivePoolPolicy {
         let rerank_resident = self.class_resident_bytes[rerank_idx].load(Acquire);
         let active_min_rerank_floor = (data_budget / 4).max(self.limit / 8).min(data_budget);
         let active_max_rerank_floor_cap = (data_budget / 2)
+            .min(rerank_floor_default(self.limit))
             .max(active_min_rerank_floor)
-            .min(self.limit / 2);
+            .min(data_budget);
         let rerank_pressure = delta_hydration_pressure[rerank_idx];
         let cand_pressure = delta_hydration_pressure[cand_idx];
         let cand_has_hydration_pressure = cand_pressure > 0;
@@ -2125,23 +2157,23 @@ mod tests {
         let dir_bytes = Arc::new(AtomicUsize::new(limit / 8));
         let policy = AdaptivePoolPolicy::with_epoch_observations(limit, dir_bytes, 4_096);
         policy.add_resident_bytes(CacheClass::Directory, limit / 8);
-        policy.add_resident_bytes(CacheClass::CompactRerank, (limit * 2) / 5);
-        policy.add_resident_bytes(CacheClass::CompactCandidates, limit / 4);
+        policy.add_resident_bytes(CacheClass::CompactRerank, limit / 4);
+        policy.add_resident_bytes(CacheClass::CompactCandidates, limit / 2);
         {
             let mut state = policy.state.lock();
-            state.rerank_floor = (limit * 2) / 5;
-            state.targets[CacheClass::CompactRerank.index()] = (limit * 2) / 5;
+            state.rerank_floor = limit / 4;
+            state.targets[CacheClass::CompactRerank.index()] = limit / 4;
             state.targets[CacheClass::CompactCandidates.index()] =
-                limit - (limit / 8) - ((limit * 2) / 5);
+                limit - (limit / 8) - (limit / 4);
         }
 
         policy.record_hit(CacheClass::CompactRerank, 0, 64 * 1024);
         policy.record_hydration_pressure(CacheClass::CompactCandidates);
         policy.force_recompute_epoch();
         let after_pressure = policy.rerank_floor();
-        let expected = ((limit * 2) / 5) - relief_shift;
+        let expected = (limit / 4) - relief_shift;
         assert_eq!(after_pressure, expected);
-        assert!(after_pressure > limit / 4);
+        assert!(after_pressure > limit / 8);
 
         let hold_clean_epochs = usize::from(CAND_PRESSURE_HOLD_EPOCHS - 1);
         for i in 0..hold_clean_epochs {
@@ -2150,9 +2182,17 @@ mod tests {
             assert_eq!(
                 policy.rerank_floor(),
                 after_pressure,
-                "clean cooldown epoch {i} must preserve elevated rerank floor exactly"
+                "clean cooldown epoch {i} must preserve rerank floor exactly"
             );
         }
+        // An elevated legacy floor above limit/4 clamps down to limit/4 during cooldown too.
+        {
+            let mut state = policy.state.lock();
+            state.rerank_floor = (limit * 2) / 5;
+        }
+        policy.record_hit(CacheClass::CompactRerank, 0, 64 * 1024);
+        policy.force_recompute_epoch();
+        assert_eq!(policy.rerank_floor(), limit / 4);
     }
 
     #[test]
@@ -2447,7 +2487,10 @@ mod tests {
             };
             let data_budget = limit - meta;
             let expected_min = expected_active_min_floor(limit, meta);
-            let expected_max = (data_budget / 2).max(expected_min).min(limit / 2);
+            let expected_max = (data_budget / 2)
+                .min(rerank_floor_default(limit))
+                .max(expected_min)
+                .min(data_budget);
             let dir_bytes = Arc::new(AtomicUsize::new(meta));
             let policy = AdaptivePoolPolicy::with_epoch_observations(limit, dir_bytes, 4_096);
             policy.add_resident_bytes(CacheClass::Directory, meta);
@@ -2630,5 +2673,71 @@ mod tests {
             policy.record_miss(CacheClass::CompactCandidates, 0, 10_000 + i, 1);
         }
         assert_eq!(policy.epoch(), 2);
+    }
+
+    #[test]
+    fn pinned_phase_then_unhinted_candidate_pressure_bounds_rerank_floor() {
+        let limit = 64 * 1024 * 1024usize;
+        let meta = (limit * 175) / 1_000;
+        let data_budget = limit - meta;
+        let floor_cap = rerank_floor_default(limit);
+        let dir_bytes = Arc::new(AtomicUsize::new(meta));
+        let policy = AdaptivePoolPolicy::with_epoch_observations(limit, dir_bytes, 4_096);
+        policy.add_resident_bytes(CacheClass::Directory, meta);
+        policy.add_resident_bytes(CacheClass::CompactRerank, floor_cap);
+        policy.add_resident_bytes(
+            CacheClass::CompactCandidates,
+            data_budget.saturating_sub(floor_cap),
+        );
+
+        // Phase 1: pinned traffic keeps CompactCandidates satisfied while CompactRerank
+        // sees sustained hits, soft rejections, and eviction ghosts across 20 epochs.
+        for epoch in 0..20usize {
+            let rr_fp = (10_000 + epoch) as u64;
+            policy.record_hit(CacheClass::CompactRerank, epoch, 64 * 1024);
+            policy.record_eviction(CacheClass::CompactRerank, rr_fp, 1, 64 * 1024);
+            policy.record_miss(CacheClass::CompactRerank, epoch, rr_fp, 1);
+            policy.record_rejection(
+                CacheClass::CompactRerank,
+                epoch,
+                rr_fp + 1_000,
+                1,
+                64 * 1024,
+            );
+            policy.force_recompute_epoch();
+            let stats = policy.policy_stats();
+            assert!(
+                stats.rerank_floor_bytes <= floor_cap,
+                "pinned epoch {epoch}: rerank_floor={} exceeded limit/4={floor_cap}",
+                stats.rerank_floor_bytes
+            );
+            assert!(
+                stats.candidates_ceiling_bytes >= data_budget.saturating_sub(floor_cap),
+                "pinned epoch {epoch}: candidates_ceiling={} fell below {}",
+                stats.candidates_ceiling_bytes,
+                data_budget.saturating_sub(floor_cap)
+            );
+        }
+
+        // Phase 2: unhinted candidate misses + hydration pressure step rerank_floor down
+        // toward limit/8 and expand candidates_ceiling accordingly.
+        let floor_before_pressure = policy.policy_stats().rerank_floor_bytes;
+        let cand_ceil_before_pressure = policy.policy_stats().candidates_ceiling_bytes;
+        for epoch in 0..8usize {
+            let cand_fp = (20_000 + epoch) as u64;
+            policy.record_eviction(CacheClass::CompactCandidates, cand_fp, 1, 64 * 1024);
+            policy.record_miss(CacheClass::CompactCandidates, epoch, cand_fp, 1);
+            policy.record_hydration_pressure(CacheClass::CompactCandidates);
+            policy.record_hit(CacheClass::CompactRerank, epoch, 64 * 1024);
+            policy.force_recompute_epoch();
+        }
+        let relieved = policy.policy_stats();
+        assert_eq!(relieved.rerank_floor_bytes, limit / 8);
+        assert!(relieved.rerank_floor_bytes < floor_before_pressure);
+        assert!(relieved.candidates_ceiling_bytes > cand_ceil_before_pressure);
+        assert_eq!(
+            relieved.cand_pressure_hold_epochs,
+            u64::from(CAND_PRESSURE_HOLD_EPOCHS)
+        );
     }
 }

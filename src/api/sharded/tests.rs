@@ -15810,6 +15810,27 @@ async fn proof_aware_group_directory_bootstrap_and_eligibility_cache_hit() {
             > hits_before_fourth,
         "public no-op refresh must keep filter_eligibility_cache warm"
     );
+    let rendered = String::from_utf8(fx.engine.metrics().encode_for_test().unwrap()).unwrap();
+    assert!(
+        rendered.contains(
+            "s3search_group_directory_member_collect_total{outcome=\"stale_without_proof\"} 32\n"
+        ) || rendered.contains(
+            "s3search_group_directory_member_collect_total{outcome=\"stale_without_proof\"} 64\n"
+        ),
+        "expected stale_without_proof counter from legacy proof-less collector calls: {rendered}"
+    );
+    assert!(
+        !rendered.contains(
+            "s3search_group_directory_member_collect_total{outcome=\"complete_member\"} 0\n"
+        ),
+        "expected non-zero complete_member counter after proof-aware bootstrap: {rendered}"
+    );
+    assert!(
+        !rendered.contains(
+            "s3search_group_directory_group_verify_total{outcome=\"verified_group\"} 0\n"
+        ),
+        "expected non-zero verified_group counter after proof_view verification: {rendered}"
+    );
 }
 
 #[tokio::test]

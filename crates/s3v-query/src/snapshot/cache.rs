@@ -1091,6 +1091,13 @@ pub struct SnapshotCacheStats {
     pub columnar_rerank_bytes: usize,
     pub delta_overlays_bytes: usize,
     pub other_bytes: usize,
+    pub policy_epoch: u64,
+    pub policy_rerank_floor_bytes: usize,
+    pub policy_candidates_ceiling_bytes: usize,
+    pub policy_metadata_ceiling_bytes: usize,
+    pub policy_rerank_target_bytes: usize,
+    pub policy_candidates_target_bytes: usize,
+    pub policy_cand_relief_hold_epochs: u64,
 }
 
 /// One resident cache entry sampled from a single reader's [`SnapshotCache`].
@@ -2661,6 +2668,7 @@ impl SnapshotCache {
                 .iter()
                 .fold(0u64, |acc, handle| acc.saturating_add(handle.load(Acquire)));
             let hydration_failures_by_stage = hydration_failures.snapshot();
+            let policy_stats = pool.policy().policy_stats();
             SnapshotCacheStats {
                 budget_bytes,
                 total_bytes: pool.used_bytes(),
@@ -2700,6 +2708,13 @@ impl SnapshotCache {
                 other_bytes: other_handles.iter().fold(0usize, |acc, handle| {
                     acc.saturating_add(handle.load(Acquire))
                 }),
+                policy_epoch: policy_stats.epoch,
+                policy_rerank_floor_bytes: policy_stats.rerank_floor_bytes,
+                policy_candidates_ceiling_bytes: policy_stats.candidates_ceiling_bytes,
+                policy_metadata_ceiling_bytes: policy_stats.metadata_ceiling_bytes,
+                policy_rerank_target_bytes: policy_stats.rerank_target_bytes,
+                policy_candidates_target_bytes: policy_stats.candidates_target_bytes,
+                policy_cand_relief_hold_epochs: policy_stats.cand_pressure_hold_epochs,
             }
         })
     }

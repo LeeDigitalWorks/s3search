@@ -15091,10 +15091,16 @@ mod adaptive_cache_policy_and_manifest_tests {
             }
             policy.force_recompute_epoch();
         }
-        let raised_floor = policy.rerank_floor();
+        let raised_target =
+            policy.snapshot().targets[super::cache_policy::CacheClass::CompactRerank.index()];
         assert!(
-            raised_floor > initial_floor,
-            "expected pressure-rejected hot rerank pages to raise rerank_floor above {initial_floor} (got {raised_floor})"
+            raised_target > initial_rerank_target,
+            "expected pressure-rejected hot rerank pages to raise rerank target above {initial_rerank_target} (got {raised_target})"
+        );
+        assert_eq!(
+            policy.rerank_floor(),
+            initial_floor,
+            "rerank_floor must remain capped at limit/4 even when hot rerank demand grows target"
         );
 
         // 3. Structural per_tenant_budget rejections must NOT pollute ghost history or raise floor.
@@ -15121,6 +15127,8 @@ mod adaptive_cache_policy_and_manifest_tests {
         capped_cache.set_per_tenant_budget(MI_B); // compact_rerank per_tenant_budget = 512 KiB < 1 MiB
         let capped_policy = capped_cache.byte_pool.policy();
         let capped_initial_floor = capped_policy.rerank_floor();
+        let capped_initial_target = capped_policy.snapshot().targets
+            [super::cache_policy::CacheClass::CompactRerank.index()];
         for epoch_idx in 0..2usize {
             for page_i in 0..8usize {
                 let over_key = make_page("t-over-cap", 500 + epoch_idx * 8 + page_i);
@@ -15151,6 +15159,11 @@ mod adaptive_cache_policy_and_manifest_tests {
             capped_policy.force_recompute_epoch();
         }
         assert_eq!(capped_policy.rerank_floor(), capped_initial_floor);
+        assert_eq!(
+            capped_policy.snapshot().targets
+                [super::cache_policy::CacheClass::CompactRerank.index()],
+            capped_initial_target
+        );
     }
 
     #[test]

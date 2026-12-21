@@ -919,6 +919,13 @@ mod disk_cache_observation_tests {
                 hydration_corrupt_failures: 1,
                 hydration_flight_timeouts: 2,
                 hydration_failures_by_stage: by_stage,
+                policy_epoch: 17,
+                policy_rerank_floor_bytes: 2_000,
+                policy_candidates_ceiling_bytes: 5_000,
+                policy_metadata_ceiling_bytes: 3_000,
+                policy_rerank_target_bytes: 2_100,
+                policy_candidates_target_bytes: 4_900,
+                policy_cand_relief_hold_epochs: 12,
             }
         })));
         let live = String::from_utf8(metrics.encode().unwrap()).unwrap();
@@ -957,6 +964,28 @@ mod disk_cache_observation_tests {
                 "missing snapshot cache overhead gauge for kind={kind}: {live}"
             );
         }
+        for (kind, value) in [
+            ("rerank_floor", 2_000_usize),
+            ("candidates_ceiling", 5_000),
+            ("metadata_ceiling", 3_000),
+            ("rerank_target", 2_100),
+            ("candidates_target", 4_900),
+        ] {
+            assert!(
+                live.contains(&format!(
+                    "s3search_snapshot_cache_policy_bytes{{kind=\"{kind}\"}} {value}\n"
+                )),
+                "missing snapshot cache policy byte gauge for kind={kind}: {live}"
+            );
+        }
+        for (kind, value) in [("epoch", 17_u64), ("cand_relief_hold_epochs", 12)] {
+            assert!(
+                live.contains(&format!(
+                    "s3search_snapshot_cache_policy_state{{kind=\"{kind}\"}} {value}\n"
+                )),
+                "missing snapshot cache policy state gauge for kind={kind}: {live}"
+            );
+        }
         for (stage, reason, value) in [
             ("checkpoint", "capacity", 7_u64),
             ("manifest", "dependency", 3),
@@ -981,6 +1010,10 @@ mod disk_cache_observation_tests {
         assert!(cleared.contains("s3search_snapshot_cache_bytes{cache=\"total\"} 0\n"));
         assert!(cleared.contains("s3search_snapshot_cache_bytes{cache=\"posting_filters\"} 0\n"));
         assert!(cleared.contains("s3search_snapshot_cache_overhead_bytes{kind=\"live\"} 0\n"));
+        assert!(
+            cleared.contains("s3search_snapshot_cache_policy_bytes{kind=\"rerank_floor\"} 0\n")
+        );
+        assert!(cleared.contains("s3search_snapshot_cache_policy_state{kind=\"epoch\"} 0\n"));
         assert!(
             cleared.contains(
                 "s3search_hydration_failures_total{reason=\"capacity\",stage=\"checkpoint\"} 0\n"

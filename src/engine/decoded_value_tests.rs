@@ -451,6 +451,8 @@ async fn independent_wal_replacement_recovers_without_fencing_page_values() {
     );
     let expected = zero_gauge_family(&expected, "s3search_snapshot_cache_bytes{");
     let expected = zero_gauge_family(&expected, "s3search_snapshot_cache_overhead_bytes{");
+    let expected = zero_gauge_family(&expected, "s3search_snapshot_cache_policy_bytes{");
+    let expected = zero_gauge_family(&expected, "s3search_snapshot_cache_policy_state{");
     assert_eq!(encoded_metrics(&metrics), expected);
     drop(page);
     assert_eq!(page_owner.reserved_bytes(), 0);

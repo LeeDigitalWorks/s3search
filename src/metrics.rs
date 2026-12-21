@@ -239,6 +239,86 @@ pub struct MetricsInner {
     index_freshness_shards_active_writer: IntCounter,
     #[allow(dead_code)]
     index_freshness_shards_unverified: IntCounter,
+    group_dir_member_collect: [IntCounter; GroupDirectoryMemberCollectOutcome::ALL.len()],
+    group_dir_group_verify: [IntCounter; GroupDirectoryGroupVerifyOutcome::ALL.len()],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum GroupDirectoryMemberCollectOutcome {
+    MissingSnapshot = 0,
+    StaleWithoutProof = 1,
+    MissingManifest = 2,
+    NewerWal = 3,
+    MissingResidentSummary = 4,
+    MissingPageFilter = 5,
+    MissingMergedHints = 6,
+    MissingBothSummaries = 7,
+    InvalidOrTruncatedHints = 8,
+    DeltaOverlay = 9,
+    CompleteMember = 10,
+}
+
+impl GroupDirectoryMemberCollectOutcome {
+    pub(crate) const ALL: [Self; 11] = [
+        Self::MissingSnapshot,
+        Self::StaleWithoutProof,
+        Self::MissingManifest,
+        Self::NewerWal,
+        Self::MissingResidentSummary,
+        Self::MissingPageFilter,
+        Self::MissingMergedHints,
+        Self::MissingBothSummaries,
+        Self::InvalidOrTruncatedHints,
+        Self::DeltaOverlay,
+        Self::CompleteMember,
+    ];
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingSnapshot => "missing_snapshot",
+            Self::StaleWithoutProof => "stale_without_proof",
+            Self::MissingManifest => "missing_manifest",
+            Self::NewerWal => "newer_wal",
+            Self::MissingResidentSummary => "missing_resident_summary",
+            Self::MissingPageFilter => "missing_page_filter",
+            Self::MissingMergedHints => "missing_merged_hints",
+            Self::MissingBothSummaries => "missing_both_summaries",
+            Self::InvalidOrTruncatedHints => "invalid_or_truncated_hints",
+            Self::DeltaOverlay => "delta_overlay",
+            Self::CompleteMember => "complete_member",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum GroupDirectoryGroupVerifyOutcome {
+    IncompleteGroup = 0,
+    MissingMemberSnapshot = 1,
+    FreshnessVerdictFailed = 2,
+    MemberCutMismatch = 3,
+    VerifiedGroup = 4,
+}
+
+impl GroupDirectoryGroupVerifyOutcome {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::IncompleteGroup,
+        Self::MissingMemberSnapshot,
+        Self::FreshnessVerdictFailed,
+        Self::MemberCutMismatch,
+        Self::VerifiedGroup,
+    ];
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::IncompleteGroup => "incomplete_group",
+            Self::MissingMemberSnapshot => "missing_member_snapshot",
+            Self::FreshnessVerdictFailed => "freshness_verdict_failed",
+            Self::MemberCutMismatch => "member_cut_mismatch",
+            Self::VerifiedGroup => "verified_group",
+        }
+    }
 }
 
 impl Default for Metrics {
@@ -1408,6 +1488,32 @@ impl Default for MetricsInner {
         registry
             .register(Box::new(index_freshness_shards))
             .expect("unique metric");
+        let group_dir_member_collect_vec = IntCounterVec::new(
+            Opts::new(
+                "s3search_group_directory_member_collect_total",
+                "Per-shard outcomes when collecting resident summaries for group directory construction.",
+            ),
+            &["outcome"],
+        )
+        .expect("static metric descriptor");
+        let group_dir_member_collect = GroupDirectoryMemberCollectOutcome::ALL
+            .map(|outcome| group_dir_member_collect_vec.with_label_values(&[outcome.as_str()]));
+        let group_dir_group_verify_vec = IntCounterVec::new(
+            Opts::new(
+                "s3search_group_directory_group_verify_total",
+                "Per-group outcomes when verifying cached group directory entries against resident cuts and proofs.",
+            ),
+            &["outcome"],
+        )
+        .expect("static metric descriptor");
+        let group_dir_group_verify = GroupDirectoryGroupVerifyOutcome::ALL
+            .map(|outcome| group_dir_group_verify_vec.with_label_values(&[outcome.as_str()]));
+        registry
+            .register(Box::new(group_dir_member_collect_vec))
+            .expect("unique metric");
+        registry
+            .register(Box::new(group_dir_group_verify_vec))
+            .expect("unique metric");
         Self {
             registry,
             filtered_queries,
@@ -1527,6 +1633,8 @@ impl Default for MetricsInner {
             index_freshness_shards_changed,
             index_freshness_shards_active_writer,
             index_freshness_shards_unverified,
+            group_dir_member_collect,
+            group_dir_group_verify,
         }
     }
 }
@@ -2485,6 +2593,26 @@ impl Metrics {
         }
     }
 
+    pub(crate) fn observe_group_directory_member_collect(
+        &self,
+        outcome: GroupDirectoryMemberCollectOutcome,
+        count: u64,
+    ) {
+        if count > 0 {
+            self.inner.group_dir_member_collect[outcome as usize].inc_by(count);
+        }
+    }
+
+    pub(crate) fn observe_group_directory_group_verify(
+        &self,
+        outcome: GroupDirectoryGroupVerifyOutcome,
+        count: u64,
+    ) {
+        if count > 0 {
+            self.inner.group_dir_group_verify[outcome as usize].inc_by(count);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn encode_for_test(&self) -> Result<Vec<u8>> {
         self.encode()
@@ -2764,6 +2892,18 @@ mod inner_unit_tests {
                 "s3search_index_freshness_shards_total{{outcome=\"{outcome}\"}} 0\n"
             )));
         }
+        for outcome in GroupDirectoryMemberCollectOutcome::ALL {
+            assert!(initial.contains(&format!(
+                "s3search_group_directory_member_collect_total{{outcome=\"{}\"}} 0\n",
+                outcome.as_str()
+            )));
+        }
+        for outcome in GroupDirectoryGroupVerifyOutcome::ALL {
+            assert!(initial.contains(&format!(
+                "s3search_group_directory_group_verify_total{{outcome=\"{}\"}} 0\n",
+                outcome.as_str()
+            )));
+        }
 
         metrics.observe_cpu_permit_event("candidate_decode", "immediate");
         metrics.observe_cpu_permit_event("centroid_scoring", "waited");
@@ -2788,6 +2928,26 @@ mod inner_unit_tests {
         metrics.observe_index_freshness_shards_active_writer(1);
         metrics.observe_index_freshness_shards_unverified(3);
         metrics.observe_index_freshness_shards_unverified(0);
+        metrics.observe_group_directory_member_collect(
+            GroupDirectoryMemberCollectOutcome::CompleteMember,
+            5,
+        );
+        metrics.observe_group_directory_member_collect(
+            GroupDirectoryMemberCollectOutcome::MissingMergedHints,
+            2,
+        );
+        metrics.observe_group_directory_member_collect(
+            GroupDirectoryMemberCollectOutcome::MissingBothSummaries,
+            0,
+        );
+        metrics.observe_group_directory_group_verify(
+            GroupDirectoryGroupVerifyOutcome::VerifiedGroup,
+            3,
+        );
+        metrics.observe_group_directory_group_verify(
+            GroupDirectoryGroupVerifyOutcome::IncompleteGroup,
+            1,
+        );
 
         let text = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
         assert!(text.contains(
@@ -2835,5 +2995,20 @@ mod inner_unit_tests {
             text.contains("s3search_index_freshness_shards_total{outcome=\"active_writer\"} 1\n")
         );
         assert!(text.contains("s3search_index_freshness_shards_total{outcome=\"unverified\"} 3\n"));
+        assert!(text.contains(
+            "s3search_group_directory_member_collect_total{outcome=\"complete_member\"} 5\n"
+        ));
+        assert!(text.contains(
+            "s3search_group_directory_member_collect_total{outcome=\"missing_merged_hints\"} 2\n"
+        ));
+        assert!(text.contains(
+            "s3search_group_directory_member_collect_total{outcome=\"missing_both_summaries\"} 0\n"
+        ));
+        assert!(text.contains(
+            "s3search_group_directory_group_verify_total{outcome=\"verified_group\"} 3\n"
+        ));
+        assert!(text.contains(
+            "s3search_group_directory_group_verify_total{outcome=\"incomplete_group\"} 1\n"
+        ));
     }
 }

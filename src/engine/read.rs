@@ -1143,6 +1143,7 @@ impl Engine {
             &crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof,
         >,
     ) -> Vec<crate::checkpoint::MemberShardSummaryInput> {
+        use crate::metrics::GroupDirectoryMemberCollectOutcome as CollectOutcome;
         if !self.ram_cache_enabled || shards.is_empty() {
             return Vec::new();
         }
@@ -1150,6 +1151,7 @@ impl Engine {
             return Vec::new();
         };
         let max_age = Duration::from_millis(max_staleness_ms);
+        let mut collect_counts = [0u64; CollectOutcome::ALL.len()];
         let collected: Vec<(u16, Arc<Snapshot>)> = {
             let cache = self.eventual_snapshot_cache.read();
             let now = Instant::now();
@@ -1163,6 +1165,7 @@ impl Engine {
                     break;
                 };
                 let Some((fetched_at, snapshot)) = cache.peek(id) else {
+                    collect_counts[CollectOutcome::MissingSnapshot as usize] += 1;
                     continue;
                 };
                 if now.saturating_duration_since(*fetched_at) <= max_age {
@@ -1172,6 +1175,7 @@ impl Engine {
                     && idx < proof.binding.shard_count
                 {
                     let Some(cut) = super::snapshots::snapshot_member_cut(&snapshot.0) else {
+                        collect_counts[CollectOutcome::MissingManifest as usize] += 1;
                         continue;
                     };
                     if proof.bitmap.verify_member_unchanged(
@@ -1182,17 +1186,19 @@ impl Engine {
                     ) == crate::checkpoint::snapshot_freshness::FreshnessVerdict::VerifiedUnchanged
                     {
                         entries.push((shard, Arc::clone(&snapshot.0)));
+                    } else {
+                        collect_counts[CollectOutcome::StaleWithoutProof as usize] += 1;
                     }
+                } else {
+                    collect_counts[CollectOutcome::StaleWithoutProof as usize] += 1;
                 }
             }
             entries
         };
-        if collected.is_empty() {
-            return Vec::new();
-        }
         let mut members = Vec::with_capacity(collected.len());
         for (shard, snapshot) in collected {
             let Some(manifest) = snapshot.manifest.as_ref() else {
+                collect_counts[CollectOutcome::MissingManifest as usize] += 1;
                 continue;
             };
             let watermark = manifest.indexed_through;
@@ -1202,15 +1208,18 @@ impl Engine {
                     .iter()
                     .any(|entry| entry.token.last_sequence > watermark);
             if has_newer_wal {
+                collect_counts[CollectOutcome::NewerWal as usize] += 1;
                 continue;
             }
             let shard_id = &shards[usize::from(shard)];
             let Some((page_filter, filter_hints, has_delta_overlay)) =
                 checkpoint_cache.peek_resident_shard_filter_summary(shard_id, &snapshot)
             else {
+                collect_counts[CollectOutcome::MissingResidentSummary as usize] += 1;
                 continue;
             };
             if has_delta_overlay {
+                collect_counts[CollectOutcome::DeltaOverlay as usize] += 1;
                 members.push(crate::checkpoint::MemberShardSummaryInput {
                     shard,
                     generation: manifest.generation,
@@ -1221,12 +1230,26 @@ impl Engine {
                 });
                 continue;
             }
-            let (Some(page_filter), Some(filter_hints)) = (page_filter, filter_hints) else {
-                continue;
+            let (page_filter, filter_hints) = match (page_filter, filter_hints) {
+                (Some(pf), Some(fh)) => (pf, fh),
+                (None, Some(_)) => {
+                    collect_counts[CollectOutcome::MissingPageFilter as usize] += 1;
+                    continue;
+                }
+                (Some(_), None) => {
+                    collect_counts[CollectOutcome::MissingMergedHints as usize] += 1;
+                    continue;
+                }
+                (None, None) => {
+                    collect_counts[CollectOutcome::MissingBothSummaries as usize] += 1;
+                    continue;
+                }
             };
             if !filter_hints.is_valid() || filter_hints.fields_truncated {
+                collect_counts[CollectOutcome::InvalidOrTruncatedHints as usize] += 1;
                 continue;
             }
+            collect_counts[CollectOutcome::CompleteMember as usize] += 1;
             members.push(crate::checkpoint::MemberShardSummaryInput {
                 shard,
                 generation: manifest.generation,
@@ -1235,6 +1258,10 @@ impl Engine {
                 page_filter: Some(page_filter),
                 filter_hints: Some(filter_hints),
             });
+        }
+        for outcome in CollectOutcome::ALL {
+            self.metrics
+                .observe_group_directory_member_collect(outcome, collect_counts[outcome as usize]);
         }
         members
     }

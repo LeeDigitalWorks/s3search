@@ -447,6 +447,8 @@ impl Collector for ProcessMemoryExtraCollector {
 pub(super) struct SnapshotCacheCollector {
     reporter: Arc<RwLock<Option<SnapshotCacheStatsReporter>>>,
     state: IntGaugeVec,
+    policy_bytes: IntGaugeVec,
+    policy_state: IntGaugeVec,
 }
 
 impl SnapshotCacheCollector {
@@ -475,13 +477,49 @@ impl SnapshotCacheCollector {
         ] {
             state.with_label_values(&[label]);
         }
-        Self { reporter, state }
+        let policy_bytes = IntGaugeVec::new(
+            Opts::new(
+                "s3search_snapshot_cache_policy_bytes",
+                "Published adaptive pool policy byte floors, ceilings and targets across SnapshotCache.",
+            ),
+            &["kind"],
+        )
+        .expect("static snapshot cache policy byte metric descriptor");
+        for kind in [
+            "rerank_floor",
+            "candidates_ceiling",
+            "metadata_ceiling",
+            "rerank_target",
+            "candidates_target",
+        ] {
+            policy_bytes.with_label_values(&[kind]);
+        }
+        let policy_state = IntGaugeVec::new(
+            Opts::new(
+                "s3search_snapshot_cache_policy_state",
+                "Adaptive pool policy epoch and cooldown state across SnapshotCache.",
+            ),
+            &["kind"],
+        )
+        .expect("static snapshot cache policy state metric descriptor");
+        for kind in ["epoch", "cand_relief_hold_epochs"] {
+            policy_state.with_label_values(&[kind]);
+        }
+        Self {
+            reporter,
+            state,
+            policy_bytes,
+            policy_state,
+        }
     }
 }
 
 impl Collector for SnapshotCacheCollector {
     fn desc(&self) -> Vec<&Desc> {
-        self.state.desc()
+        let mut descs = self.state.desc();
+        descs.extend(self.policy_bytes.desc());
+        descs.extend(self.policy_state.desc());
+        descs
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
@@ -491,7 +529,7 @@ impl Collector for SnapshotCacheCollector {
             .ok()
             .and_then(|guard| guard.as_ref().cloned());
         let stats = reporter.map_or_else(SnapshotCacheStats::default, |report| report());
-        fixed_label_gauge_samples(
+        let mut families = fixed_label_gauge_samples(
             &self.state,
             "cache",
             &[
@@ -508,7 +546,28 @@ impl Collector for SnapshotCacheCollector {
                 ("delta_overlays", stats.delta_overlays_bytes),
                 ("other", stats.other_bytes),
             ],
-        )
+        );
+        families.extend(fixed_gauge_samples(
+            &self.policy_bytes,
+            &[
+                ("rerank_floor", stats.policy_rerank_floor_bytes),
+                ("candidates_ceiling", stats.policy_candidates_ceiling_bytes),
+                ("metadata_ceiling", stats.policy_metadata_ceiling_bytes),
+                ("rerank_target", stats.policy_rerank_target_bytes),
+                ("candidates_target", stats.policy_candidates_target_bytes),
+            ],
+        ));
+        families.extend(fixed_gauge_u64_samples(
+            &self.policy_state,
+            &[
+                ("epoch", stats.policy_epoch),
+                (
+                    "cand_relief_hold_epochs",
+                    stats.policy_cand_relief_hold_epochs,
+                ),
+            ],
+        ));
+        families
     }
 }
 
