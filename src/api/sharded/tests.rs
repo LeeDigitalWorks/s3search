@@ -16321,8 +16321,10 @@ async fn all_unmergeable_directory_suppresses_fallback_refresh_until_cut_changes
         .refresh_group_directory_from_member_summaries(binding, 16, &members, 1_000)
         .unwrap();
     assert!(
-        dir.groups().iter().all(|g| !g.complete),
-        "every group must be incomplete due to >64 merged hint fields"
+        dir.groups()
+            .iter()
+            .all(|g| g.complete && g.aggregate_page_filter.is_some() && g.merged_hints.is_none()),
+        "every group must be Bloom-only complete when hints exceed 64 merged fields"
     );
 
     fx.engine
@@ -16341,8 +16343,11 @@ async fn all_unmergeable_directory_suppresses_fallback_refresh_until_cut_changes
         &filter_beta,
         &proof,
     );
-    assert!(res.is_none());
-    assert_eq!(reason, Some("no_verified_groups"));
+    assert!(
+        res.is_some(),
+        "Bloom-only complete groups must stay eligible through verified proof view"
+    );
+    assert_eq!(reason, None);
 
     let key = crate::checkpoint::GroupDirectoryCacheKey::new(
         fx.record.id.tenant.as_str(),
@@ -16351,7 +16356,7 @@ async fn all_unmergeable_directory_suppresses_fallback_refresh_until_cut_changes
     let cached = api.cached_group_directory(&key.tenant, &key.logical_index);
     assert!(
         !api.cached_group_directory_needs_refresh(&fx.record, cached.as_deref()),
-        "all-unmergeable directory with unchanged member cuts must suppress fallback refresh"
+        "all-unmergeable Bloom-only directory with unchanged member cuts must suppress fallback refresh"
     );
     let seq_before = api
         .group_directory_publish_order
@@ -16386,14 +16391,14 @@ async fn all_unmergeable_directory_suppresses_fallback_refresh_until_cut_changes
         out.explain
             .as_ref()
             .and_then(|e| e.observed.proof_eligibility_fallback_reason.as_deref()),
-        Some("no_verified_groups")
+        None
     );
     assert!(
         api.group_directory_refresh_last_ms
             .lock()
             .peek(&key)
             .is_none(),
-        "fallback path must not schedule a background refresh for unchanged all-unmergeable groups"
+        "proof view path must not schedule a background refresh for unchanged all-unmergeable groups"
     );
     assert_eq!(
         api.group_directory_publish_order

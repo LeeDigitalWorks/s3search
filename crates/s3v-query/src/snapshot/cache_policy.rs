@@ -879,6 +879,10 @@ impl AdaptivePoolPolicy {
             .min(rerank_floor_default(self.limit))
             .max(active_min_rerank_floor)
             .min(data_budget);
+        let max_rerank_target_cap = (data_budget / 2)
+            .min(self.limit / 2)
+            .max(state.min_floors[rerank_idx])
+            .min(self.limit);
         let rerank_pressure = delta_hydration_pressure[rerank_idx];
         let cand_pressure = delta_hydration_pressure[cand_idx];
         let cand_has_hydration_pressure = cand_pressure > 0;
@@ -970,6 +974,9 @@ impl AdaptivePoolPolicy {
             {
                 continue;
             }
+            if class == CacheClass::CompactRerank && state.targets[idx] >= max_rerank_target_cap {
+                continue;
+            }
             let score = state.ewma_benefit[idx];
             if score > 0
                 && best_winner.is_none_or(|(_, best_unmet, best_score)| {
@@ -1008,6 +1015,15 @@ impl AdaptivePoolPolicy {
                     || delta_rejections[idx] > 0
                     || delta_hydration_pressure[idx] > 0;
                 if !winner_has_unmet_demand && donor_active {
+                    continue;
+                }
+                // Do not let soft rerank promotion deferrals drain active CompactCandidates target;
+                // only hard rerank hydration capacity failures may take target from active candidates.
+                if winner == CacheClass::CompactRerank
+                    && class == CacheClass::CompactCandidates
+                    && donor_active
+                    && !rerank_hard_unmet_demand
+                {
                     continue;
                 }
                 // Probationary filter/L1 classes must not steal from active rerank/candidate caches
@@ -1058,6 +1074,10 @@ impl AdaptivePoolPolicy {
                     if winner == CacheClass::CompactCandidates && rerank_under_pressure {
                         shift = shift.min(max_cand_cap.saturating_sub(state.targets[winner_idx]));
                     }
+                    if winner == CacheClass::CompactRerank {
+                        shift = shift
+                            .min(max_rerank_target_cap.saturating_sub(state.targets[winner_idx]));
+                    }
                     if shift > 0 {
                         state.targets[donor_idx] -= shift;
                         state.targets[winner_idx] += shift;
@@ -1091,9 +1111,10 @@ impl AdaptivePoolPolicy {
             }
         } else if rerank_active {
             let min_rerank_floor = active_min_rerank_floor;
-            // Do not let resident-hit-only or soft-deferred CompactRerank hold a floor above
-            // active_min_rerank_floor while CompactCandidates has unmet demand.
-            let max_rerank_floor = if cand_has_unmet_demand && !rerank_hard_unmet_demand {
+            // Do not let resident-hit-only, soft-deferred, or ghost-churning CompactRerank without
+            // hard rerank hydration capacity failures hold a floor above active_min_rerank_floor
+            // while CompactCandidates has unmet demand.
+            let max_rerank_floor = if cand_has_unmet_demand && rerank_pressure == 0 {
                 min_rerank_floor
             } else {
                 active_max_rerank_floor_cap
@@ -2579,6 +2600,106 @@ mod tests {
         assert!(
             policy.rerank_floor() > before_positive,
             "soft deferral + re-miss must still grow rerank_floor when candidates are satisfied ({} vs {before_positive})",
+            policy.rerank_floor()
+        );
+    }
+
+    #[test]
+    fn soft_rerank_deferrals_never_drain_active_candidates_target_or_exceed_half_data_budget() {
+        let limit = 64 * 1024 * 1024usize;
+        let meta = 8 * 1024 * 1024usize;
+        let data_budget = limit - meta;
+        let max_rerank_target_cap = (data_budget / 2).min(limit / 2);
+        let dir_bytes = Arc::new(AtomicUsize::new(meta));
+        let policy = AdaptivePoolPolicy::with_epoch_observations(limit, dir_bytes, 4_096);
+        policy.add_resident_bytes(CacheClass::Directory, meta);
+        policy.add_resident_bytes(CacheClass::CompactRerank, 8 * 1024 * 1024);
+        policy.add_resident_bytes(CacheClass::CompactCandidates, 40 * 1024 * 1024);
+
+        let initial_cand_target = policy.snapshot().targets[CacheClass::CompactCandidates.index()];
+        // Active candidates with hits only (no unmet demand) + repeated soft rerank deferrals
+        // must never drain CompactCandidates target.
+        for epoch in 0..48usize {
+            policy.record_hit(CacheClass::CompactCandidates, epoch, 64 * 1024);
+            let rr_fp = 10_000 + epoch as u64;
+            policy.record_rejection(CacheClass::CompactRerank, epoch, rr_fp, 1, 256 * 1024);
+            policy.record_miss(CacheClass::CompactRerank, epoch, rr_fp, 1);
+            policy.force_recompute_epoch();
+        }
+        let after_soft = policy.snapshot();
+        assert!(
+            after_soft.targets[CacheClass::CompactCandidates.index()] >= initial_cand_target,
+            "soft rerank deferrals must not drain active CompactCandidates target ({} < {initial_cand_target})",
+            after_soft.targets[CacheClass::CompactCandidates.index()]
+        );
+
+        // Even under sustained hard rerank ghost demand, rerank_target must remain bounded at
+        // min(data_budget / 2, limit / 2).
+        for epoch in 0..96usize {
+            policy.record_hit(CacheClass::CompactCandidates, epoch, 64 * 1024);
+            let rr_fp = 20_000 + epoch as u64;
+            policy.record_eviction(CacheClass::CompactRerank, rr_fp, 1, 256 * 1024);
+            policy.record_miss(CacheClass::CompactRerank, epoch, rr_fp, 1);
+            policy.force_recompute_epoch();
+        }
+        let after_hard = policy.snapshot();
+        assert!(
+            after_hard.targets[CacheClass::CompactRerank.index()] <= max_rerank_target_cap,
+            "CompactRerank target must not exceed min(data_budget / 2, limit / 2) ({} > {max_rerank_target_cap})",
+            after_hard.targets[CacheClass::CompactRerank.index()]
+        );
+    }
+
+    #[test]
+    fn mutual_ghost_churn_eases_rerank_floor_to_active_min_without_rerank_hydration_429() {
+        let limit = 64 * 1024 * 1024usize;
+        let meta = 8 * 1024 * 1024usize;
+        let expected_min = expected_active_min_floor(limit, meta);
+        let max_cap = rerank_floor_default(limit);
+        let dir_bytes = Arc::new(AtomicUsize::new(meta));
+        let policy = AdaptivePoolPolicy::with_epoch_observations(limit, dir_bytes, 4_096);
+        policy.add_resident_bytes(CacheClass::Directory, meta);
+        policy.add_resident_bytes(CacheClass::CompactRerank, max_cap);
+        policy.add_resident_bytes(CacheClass::CompactCandidates, limit - meta - max_cap);
+
+        // First push rerank_floor up to its cap while candidates are idle.
+        for epoch in 0..24usize {
+            let rr_fp = 30_000 + epoch as u64;
+            policy.record_eviction(CacheClass::CompactRerank, rr_fp, 1, 256 * 1024);
+            policy.record_miss(CacheClass::CompactRerank, epoch, rr_fp, 1);
+            policy.force_recompute_epoch();
+        }
+        assert_eq!(policy.rerank_floor(), max_cap);
+        assert!(max_cap > expected_min);
+
+        // Mutual ghost churn with ZERO hard rerank hydration 429s must ease rerank_floor
+        // down to active_min_rerank_floor.
+        for epoch in 0..24usize {
+            let cand_fp = 40_000 + epoch as u64;
+            let rr_fp = 50_000 + epoch as u64;
+            policy.record_eviction(CacheClass::CompactCandidates, cand_fp, 1, 256 * 1024);
+            policy.record_miss(CacheClass::CompactCandidates, epoch, cand_fp, 1);
+            policy.record_eviction(CacheClass::CompactRerank, rr_fp, 1, 256 * 1024);
+            policy.record_miss(CacheClass::CompactRerank, epoch, rr_fp, 1);
+            policy.force_recompute_epoch();
+        }
+        assert_eq!(
+            policy.rerank_floor(),
+            expected_min,
+            "mutual ghost churn without hard rerank 429s must ease rerank_floor to active_min_rerank_floor"
+        );
+
+        // Positive control: once hard rerank hydration pressure arrives, floor may rise again.
+        for epoch in 0..24usize {
+            let cand_fp = 60_000 + epoch as u64;
+            policy.record_eviction(CacheClass::CompactCandidates, cand_fp, 1, 256 * 1024);
+            policy.record_miss(CacheClass::CompactCandidates, epoch, cand_fp, 1);
+            policy.record_hydration_pressure(CacheClass::CompactRerank);
+            policy.force_recompute_epoch();
+        }
+        assert!(
+            policy.rerank_floor() > expected_min,
+            "hard rerank hydration pressure must allow rerank_floor to rise above active_min_rerank_floor ({} vs {expected_min})",
             policy.rerank_floor()
         );
     }

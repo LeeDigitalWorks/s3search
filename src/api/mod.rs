@@ -459,15 +459,15 @@ fn compute_unmergeable_groups(
 ) -> Vec<UnmergeableGroupCut> {
     let mut out = Vec::new();
     for group in dir.groups() {
-        if group.complete || group.has_delta_overlay {
+        if group.has_delta_overlay || (group.complete && group.merged_hints.is_some()) {
             continue;
         }
-        let all_complete_input = group.shards.iter().all(|&shard| {
+        let all_hints_input = group.shards.iter().all(|&shard| {
             members.get(usize::from(shard)).is_some_and(|m| {
                 !m.has_delta_overlay && m.page_filter.is_some() && m.filter_hints.is_some()
             })
         });
-        if all_complete_input {
+        if all_hints_input {
             out.push((
                 group.group_id,
                 group.shard_generations.clone(),
@@ -487,22 +487,27 @@ fn needs_group_directory_completeness_rebuild(
         if group.has_delta_overlay {
             return false;
         }
-        let all_complete_input = group.shards.iter().all(|&shard| {
-            let Some(m) = members.get(usize::from(shard)) else {
-                return false;
-            };
-            !m.has_delta_overlay && m.page_filter.is_some() && m.filter_hints.is_some()
+        let all_page_filter_input = group.shards.iter().all(|&shard| {
+            members
+                .get(usize::from(shard))
+                .is_some_and(|m| !m.has_delta_overlay && m.page_filter.is_some())
         });
-        if group.complete == all_complete_input {
-            return false;
+        if group.complete != all_page_filter_input {
+            return true;
         }
-        if !group.complete
-            && all_complete_input
-            && is_recorded_unmergeable_group_for_members(prev_unmergeable, group, members)
-        {
-            return false;
+        if group.complete && group.merged_hints.is_none() {
+            let all_hints_input = group.shards.iter().all(|&shard| {
+                members.get(usize::from(shard)).is_some_and(|m| {
+                    !m.has_delta_overlay && m.page_filter.is_some() && m.filter_hints.is_some()
+                })
+            });
+            if all_hints_input
+                && !is_recorded_unmergeable_group_for_members(prev_unmergeable, group, members)
+            {
+                return true;
+            }
         }
-        true
+        false
     })
 }
 
@@ -17772,6 +17777,9 @@ mod tests {
         let seq_first = publish_order.lock().published_seq_of(&key_u).unwrap();
         let unmergeable_cuts = publish_order.lock().unmergeable_groups_of(&key_u);
         assert_eq!(unmergeable_cuts.len(), 1);
+        assert!(unmerge_dir.groups()[0].complete);
+        assert!(unmerge_dir.groups()[0].aggregate_page_filter.is_some());
+        assert!(unmerge_dir.groups()[0].merged_hints.is_none());
 
         let shards_u = vec![
             IndexId {
@@ -17785,21 +17793,25 @@ mod tests {
         ];
         engine.seed_cached_eventual_snapshot_for_test(&shards_u[0], make_snap(1, 1));
         engine.seed_cached_eventual_snapshot_for_test(&shards_u[1], make_snap(1, 1));
+        let verified_now = std::time::Instant::now();
         let view_u = crate::checkpoint::group_directory::VerifiedGroupDirectoryView {
             binding: binding_u.clone(),
             publish_seq: seq_first,
             content_epoch: 1,
             eviction_epoch: 0,
-            directory: unmerge_dir,
+            directory: Arc::clone(&unmerge_dir),
             group_certs: Arc::from(
-                vec![crate::checkpoint::group_directory::GroupFreshnessCert::UNVERIFIED]
-                    .into_boxed_slice(),
+                vec![crate::checkpoint::group_directory::GroupFreshnessCert {
+                    verified: true,
+                    oldest_fetched_at: Some(verified_now),
+                }]
+                .into_boxed_slice(),
             ),
-            oldest_verified_at: Some(std::time::Instant::now()),
+            oldest_verified_at: Some(verified_now),
         };
         assert!(
             !verified_view_needs_directory_upgrade(&engine, &shards_u, &view_u, &unmergeable_cuts),
-            "unchanged unmergeable cuts must not trigger upgrade scheduling"
+            "verified Bloom-only unmergeable group must not trigger upgrade scheduling"
         );
 
         let (_, rebuilt_second, pub_second, full_second) =
@@ -17829,11 +17841,28 @@ mod tests {
             Some(seq_first)
         );
 
-        // When a member cut advances and hints become mergeable, upgrade MUST retry.
+        // When a member cut advances and fails freshness verification, upgrade MUST retry.
         engine.seed_cached_eventual_snapshot_for_test(&shards_u[0], make_snap(2, 2));
+        let view_u_unverified = crate::checkpoint::group_directory::VerifiedGroupDirectoryView {
+            binding: binding_u.clone(),
+            publish_seq: seq_first,
+            content_epoch: 1,
+            eviction_epoch: 0,
+            directory: unmerge_dir,
+            group_certs: Arc::from(
+                vec![crate::checkpoint::group_directory::GroupFreshnessCert::UNVERIFIED]
+                    .into_boxed_slice(),
+            ),
+            oldest_verified_at: Some(verified_now),
+        };
         assert!(
-            verified_view_needs_directory_upgrade(&engine, &shards_u, &view_u, &unmergeable_cuts),
-            "changed member cut must re-enable upgrade scheduling"
+            verified_view_needs_directory_upgrade(
+                &engine,
+                &shards_u,
+                &view_u_unverified,
+                &unmergeable_cuts
+            ),
+            "unverified view after changed member cut must re-enable upgrade scheduling"
         );
         let merged_ok_members = vec![
             crate::checkpoint::MemberShardSummaryInput {
@@ -17868,7 +17897,12 @@ mod tests {
             .unwrap();
         assert!(full_third && pub_third);
         assert_eq!(rebuilt_third, 1);
-        assert!(rebuilt_dir.groups().iter().all(|g| g.complete));
+        assert!(
+            rebuilt_dir
+                .groups()
+                .iter()
+                .all(|g| g.complete && g.merged_hints.is_some())
+        );
         assert!(
             publish_order
                 .lock()

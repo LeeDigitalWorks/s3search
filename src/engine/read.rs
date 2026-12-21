@@ -1231,13 +1231,21 @@ impl Engine {
                 continue;
             }
             let (page_filter, filter_hints) = match (page_filter, filter_hints) {
-                (Some(pf), Some(fh)) => (pf, fh),
+                (Some(pf), Some(fh)) => {
+                    if !fh.is_valid() || fh.fields_truncated {
+                        collect_counts[CollectOutcome::InvalidOrTruncatedHints as usize] += 1;
+                        (pf, None)
+                    } else {
+                        collect_counts[CollectOutcome::CompleteMember as usize] += 1;
+                        (pf, Some(fh))
+                    }
+                }
+                (Some(pf), None) => {
+                    collect_counts[CollectOutcome::PageFilterOnly as usize] += 1;
+                    (pf, None)
+                }
                 (None, Some(_)) => {
                     collect_counts[CollectOutcome::MissingPageFilter as usize] += 1;
-                    continue;
-                }
-                (Some(_), None) => {
-                    collect_counts[CollectOutcome::MissingMergedHints as usize] += 1;
                     continue;
                 }
                 (None, None) => {
@@ -1245,18 +1253,13 @@ impl Engine {
                     continue;
                 }
             };
-            if !filter_hints.is_valid() || filter_hints.fields_truncated {
-                collect_counts[CollectOutcome::InvalidOrTruncatedHints as usize] += 1;
-                continue;
-            }
-            collect_counts[CollectOutcome::CompleteMember as usize] += 1;
             members.push(crate::checkpoint::MemberShardSummaryInput {
                 shard,
                 generation: manifest.generation,
                 covered_wal_position: watermark,
                 has_delta_overlay: false,
                 page_filter: Some(page_filter),
-                filter_hints: Some(filter_hints),
+                filter_hints,
             });
         }
         for outcome in CollectOutcome::ALL {

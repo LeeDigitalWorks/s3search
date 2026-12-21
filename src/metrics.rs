@@ -257,10 +257,11 @@ pub(crate) enum GroupDirectoryMemberCollectOutcome {
     InvalidOrTruncatedHints = 8,
     DeltaOverlay = 9,
     CompleteMember = 10,
+    PageFilterOnly = 11,
 }
 
 impl GroupDirectoryMemberCollectOutcome {
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::MissingSnapshot,
         Self::StaleWithoutProof,
         Self::MissingManifest,
@@ -272,6 +273,7 @@ impl GroupDirectoryMemberCollectOutcome {
         Self::InvalidOrTruncatedHints,
         Self::DeltaOverlay,
         Self::CompleteMember,
+        Self::PageFilterOnly,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -287,6 +289,7 @@ impl GroupDirectoryMemberCollectOutcome {
             Self::InvalidOrTruncatedHints => "invalid_or_truncated_hints",
             Self::DeltaOverlay => "delta_overlay",
             Self::CompleteMember => "complete_member",
+            Self::PageFilterOnly => "page_filter_only",
         }
     }
 }
@@ -2933,6 +2936,10 @@ mod inner_unit_tests {
             5,
         );
         metrics.observe_group_directory_member_collect(
+            GroupDirectoryMemberCollectOutcome::PageFilterOnly,
+            4,
+        );
+        metrics.observe_group_directory_member_collect(
             GroupDirectoryMemberCollectOutcome::MissingMergedHints,
             2,
         );
@@ -2997,6 +3004,9 @@ mod inner_unit_tests {
         assert!(text.contains("s3search_index_freshness_shards_total{outcome=\"unverified\"} 3\n"));
         assert!(text.contains(
             "s3search_group_directory_member_collect_total{outcome=\"complete_member\"} 5\n"
+        ));
+        assert!(text.contains(
+            "s3search_group_directory_member_collect_total{outcome=\"page_filter_only\"} 4\n"
         ));
         assert!(text.contains(
             "s3search_group_directory_member_collect_total{outcome=\"missing_merged_hints\"} 2\n"

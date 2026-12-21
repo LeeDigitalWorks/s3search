@@ -145,7 +145,7 @@ impl GroupSummary {
             if !self
                 .merged_hints
                 .as_ref()
-                .is_some_and(|h| !h.fields_truncated)
+                .is_none_or(|h| !h.fields_truncated)
             {
                 return false;
             }
@@ -155,21 +155,25 @@ impl GroupSummary {
 
     /// Returns `false` only when this group is complete, overlay-free, valid,
     /// and the filter is proven empty against its aggregate Bloom filter or
-    /// merged filter hints.
+    /// (when present and untruncated) merged filter hints.
     pub fn may_match(&self, compiled: &CompiledPageFilter, filter: &Filter) -> bool {
         if !self.complete || self.has_delta_overlay {
             return true;
         }
-        let (Some(agg), Some(hints)) = (&self.aggregate_page_filter, &self.merged_hints) else {
+        let Some(agg) = &self.aggregate_page_filter else {
             return true;
         };
-        if !hints.is_valid() || hints.fields_truncated {
+        if let Some(hints) = &self.merged_hints
+            && (!hints.is_valid() || hints.fields_truncated)
+        {
             return true;
         }
         if !compiled.is_always_true() && !compiled.may_match(agg) {
             return false;
         }
-        if !hints.may_match_filter(filter) {
+        if let Some(hints) = &self.merged_hints
+            && !hints.may_match_filter(filter)
+        {
             return false;
         }
         true
@@ -179,16 +183,20 @@ impl GroupSummary {
         if !self.complete || self.has_delta_overlay {
             return true;
         }
-        let (Some(agg), Some(hints)) = (&self.aggregate_page_filter, &self.merged_hints) else {
+        let Some(agg) = &self.aggregate_page_filter else {
             return true;
         };
-        if hints.fields_truncated {
+        if let Some(hints) = &self.merged_hints
+            && hints.fields_truncated
+        {
             return true;
         }
         if !compiled.is_always_true() && !compiled.may_match(agg) {
             return false;
         }
-        if !hints.may_match_filter(filter) {
+        if let Some(hints) = &self.merged_hints
+            && !hints.may_match_filter(filter)
+        {
             return false;
         }
         true
@@ -1113,7 +1121,8 @@ fn merge_group_summary(group_id: u32, members: &[&MemberShardSummaryInput]) -> G
     let (complete, aggregate_page_filter, merged_hints) =
         match (aggregate_page_filter, merged_hints) {
             (Some(agg), Some(hints)) => (true, Some(agg), Some(hints)),
-            _ => (false, None, None),
+            (Some(agg), None) => (true, Some(agg), None),
+            (None, _) => (false, None, None),
         };
 
     GroupSummary {
@@ -1891,19 +1900,17 @@ where
             }
         } else {
             match (&group.aggregate_page_filter, &group.merged_hints) {
-                (None, _) | (_, None) => {
-                    GroupEligibilityVerdict::Eligible(GroupFallbackReason::MissingSummary)
-                }
+                (None, _) => GroupEligibilityVerdict::Eligible(GroupFallbackReason::MissingSummary),
                 (Some(_), Some(hints)) if !hints.is_valid() => {
                     GroupEligibilityVerdict::Eligible(GroupFallbackReason::CorruptOrInvalid)
                 }
                 (Some(_), Some(hints)) if hints.fields_truncated => {
                     GroupEligibilityVerdict::Eligible(GroupFallbackReason::IncompleteGroup)
                 }
-                (Some(_), Some(_)) if ttl_expired => {
+                (Some(_), None | Some(_)) if ttl_expired => {
                     GroupEligibilityVerdict::Eligible(GroupFallbackReason::TtlExpired)
                 }
-                (Some(_), Some(_)) => {
+                (Some(_), None | Some(_)) => {
                     let all_fresh = group.shards.iter().enumerate().all(|(pos, &shard)| {
                         fresh_check(
                             shard,
@@ -2020,7 +2027,7 @@ pub fn evaluate_group_eligibility_with_certs(
                 }
             } else {
                 match (&group.aggregate_page_filter, &group.merged_hints) {
-                    (None, _) | (_, None) => {
+                    (None, _) => {
                         GroupEligibilityVerdict::Eligible(GroupFallbackReason::MissingSummary)
                     }
                     (Some(_), Some(hints)) if !hints.is_valid() => {
@@ -2029,10 +2036,10 @@ pub fn evaluate_group_eligibility_with_certs(
                     (Some(_), Some(hints)) if hints.fields_truncated => {
                         GroupEligibilityVerdict::Eligible(GroupFallbackReason::IncompleteGroup)
                     }
-                    (Some(_), Some(_)) if !group.may_match(&compiled, filter) => {
+                    (Some(_), None | Some(_)) if !group.may_match(&compiled, filter) => {
                         GroupEligibilityVerdict::ProvenEmpty
                     }
-                    (Some(_), Some(_)) => {
+                    (Some(_), None | Some(_)) => {
                         GroupEligibilityVerdict::Eligible(GroupFallbackReason::FilterMayMatch)
                     }
                 }
@@ -2735,24 +2742,41 @@ mod tests {
             value: json!(99),
         };
 
-        // Case A: missing hints on one member
+        // Case A: missing hints on one member keeps aggregate Bloom-only completeness
+        // (proving absent Eq values empty while falling back conservatively on range filters).
         {
             let (binding, _docs, mut members, _) = build_fixture(64, 32);
             members[5].filter_hints = None;
             let dir = build_group_directory(binding.clone(), 32, &members, 1).unwrap();
-            assert!(!dir.groups()[0].complete);
+            assert!(dir.groups()[0].complete);
             assert!(dir.groups()[0].merged_hints.is_none());
-            assert!(dir.groups()[0].aggregate_page_filter.is_none());
+            assert!(dir.groups()[0].aggregate_page_filter.is_some());
             assert!(dir.groups()[1].complete);
+            assert!(dir.groups()[1].merged_hints.is_some());
             let res = evaluate_group_eligibility(&dir, &binding, &filter, |_, _, _| true);
-            assert_eq!(
-                res.verdicts[0],
-                GroupEligibilityVerdict::Eligible(GroupFallbackReason::IncompleteGroup)
-            );
+            assert_eq!(res.verdicts[0], GroupEligibilityVerdict::ProvenEmpty);
             assert_eq!(res.verdicts[1], GroupEligibilityVerdict::ProvenEmpty);
+            let range_filter = Filter::Gt {
+                field: "score".into(),
+                value: Number::from(999),
+            };
+            let range_res =
+                evaluate_group_eligibility(&dir, &binding, &range_filter, |_, _, _| true);
+            assert_eq!(
+                range_res.verdicts[0],
+                GroupEligibilityVerdict::Eligible(GroupFallbackReason::FilterMayMatch)
+            );
+            assert_eq!(range_res.verdicts[1], GroupEligibilityVerdict::ProvenEmpty);
+
+            let encoded = encode_group_directory_manifest(dir.manifest()).unwrap();
+            let decoded = decode_group_directory_manifest(&encoded).unwrap();
+            assert_eq!(decoded, *dir.manifest());
+            assert!(decoded.groups[0].complete);
+            assert!(decoded.groups[0].aggregate_page_filter.is_some());
+            assert!(decoded.groups[0].merged_hints.is_none());
         }
 
-        // Case B: missing page_filter on one member
+        // Case B: missing page_filter on one member stays incomplete
         {
             let (binding, _docs, mut members, _) = build_fixture(64, 32);
             members[3].page_filter = None;
@@ -2762,21 +2786,23 @@ mod tests {
             assert!(dir.groups()[0].merged_hints.is_none());
         }
 
-        // Case C: truncated hints on one member
+        // Case C: truncated hints on one member drops hints while keeping Bloom-only completeness
         {
             let (binding, _docs, mut members, _) = build_fixture(64, 32);
             members[1].filter_hints.as_mut().unwrap().fields_truncated = true;
             let dir = build_group_directory(binding.clone(), 32, &members, 1).unwrap();
-            assert!(!dir.groups()[0].complete);
+            assert!(dir.groups()[0].complete);
+            assert!(dir.groups()[0].aggregate_page_filter.is_some());
             assert!(dir.groups()[0].merged_hints.is_none());
         }
 
-        // Case D: overflowed row_count across members
+        // Case D: overflowed row_count across members drops hints while keeping Bloom-only completeness
         {
             let (binding, _docs, mut members, _) = build_fixture(64, 32);
             members[0].filter_hints.as_mut().unwrap().row_count = u64::MAX - 1;
             let dir = build_group_directory(binding.clone(), 32, &members, 1).unwrap();
-            assert!(!dir.groups()[0].complete);
+            assert!(dir.groups()[0].complete);
+            assert!(dir.groups()[0].aggregate_page_filter.is_some());
             assert!(dir.groups()[0].merged_hints.is_none());
         }
 
@@ -2810,7 +2836,8 @@ mod tests {
             members[0].filter_hints = Some(h0);
             members[1].filter_hints = Some(h1);
             let dir = build_group_directory(binding.clone(), 32, &members, 1).unwrap();
-            assert!(!dir.groups()[0].complete);
+            assert!(dir.groups()[0].complete);
+            assert!(dir.groups()[0].aggregate_page_filter.is_some());
             assert!(dir.groups()[0].merged_hints.is_none());
         }
 
