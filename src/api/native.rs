@@ -2316,6 +2316,10 @@ impl NativeApi {
                                         if self.api.group_directory_enabled()
                                             && record.effective_shards().len()
                                                 >= super::GROUP_DIRECTORY_MIN_SHARDS
+                                            && self.api.cached_group_directory_needs_refresh(
+                                                record,
+                                                cached_group_dir.as_deref(),
+                                            )
                                         {
                                             self.api
                                                 .maybe_refresh_group_directory_from_resident_cache_with_proof(

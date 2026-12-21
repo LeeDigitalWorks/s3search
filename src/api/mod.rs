@@ -3622,6 +3622,42 @@ impl Api {
         })
     }
 
+    pub(in crate::api) fn cached_group_directory_needs_refresh(
+        &self,
+        record: &IndexRecord,
+        cached_dir: Option<&crate::checkpoint::GroupDirectory>,
+    ) -> bool {
+        let Some(dir) = cached_dir else {
+            return true;
+        };
+        let shards = record.effective_shards();
+        let expected_binding = Self::group_directory_binding_for_record(record);
+        if expected_binding.shard_count != shards.len() || !dir.matches_binding(&expected_binding) {
+            return true;
+        }
+        let key = crate::checkpoint::GroupDirectoryCacheKey::new(
+            record.id.tenant.as_str(),
+            record.id.index.as_str(),
+        );
+        let (has_seq, unmergeable) = {
+            let order = self.group_directory_publish_order.lock();
+            (
+                order.published_seq_of(&key).is_some(),
+                order.unmergeable_groups_of(&key),
+            )
+        };
+        if !has_seq {
+            return true;
+        }
+        dir.groups().iter().any(|g| {
+            if g.has_delta_overlay {
+                return false;
+            }
+            (!g.complete && !is_recorded_unmergeable_group(&unmergeable, g))
+                || !self.engine.group_member_cuts_unchanged(shards, g)
+        })
+    }
+
     pub(crate) fn maybe_schedule_warm_snapshot_refresh(
         &self,
         record: &IndexRecord,

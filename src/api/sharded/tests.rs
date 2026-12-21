@@ -16196,3 +16196,176 @@ async fn collect_resident_group_directory_members_with_proof_negative_controls()
         "self-consistent foreign logical_index proof must be dropped before directory refresh"
     );
 }
+
+#[tokio::test]
+async fn all_unmergeable_directory_suppresses_fallback_refresh_until_cut_changes() {
+    use crate::api::ApiConfig;
+    use crate::api::native::{NamespaceRef, NativeApi, NativeQueryMode, NativeQueryRequest};
+    use crate::engine::ReadConsistency;
+    use crate::query::Filter;
+
+    let fx = setup_auto_gd_fixture("all-unmerge-fb", 32).await;
+    for shard_id in &fx.shards {
+        assert!(fx.engine.prewarm_index_from_storage(shard_id).await);
+    }
+    let writer_api = Arc::new(
+        Api::new(
+            fx.writer_engine.clone(),
+            fx.catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "w-auto-gd".into(),
+            },
+        )
+        .unwrap()
+        .with_group_directory_enabled(true)
+        .with_freshness_authority_enabled(true),
+    );
+    let api = Arc::new(
+        Api::new(
+            fx.engine.clone(),
+            fx.catalog.clone(),
+            ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "auto-gd-reader".into(),
+            },
+        )
+        .unwrap()
+        .with_group_directory_enabled(true)
+        .with_freshness_authority_enabled(true),
+    );
+    let writer_native = NativeApi::new(writer_api);
+    let native = NativeApi::new(api.clone());
+    let ns_ref = NamespaceRef {
+        namespace: "bucket".into(),
+        index: "auto-gd".into(),
+    };
+    writer_native
+        .publish_freshness_authority(&fx.principal, &ns_ref)
+        .await
+        .unwrap();
+
+    // Build an all-unmergeable 32-shard directory where every group has valid
+    // member summaries whose combined field count exceeds 64.
+    let mut hints_a = s3v_index::centroid_blocks::ClusterFilterHints::default();
+    let mut hints_b = s3v_index::centroid_blocks::ClusterFilterHints::default();
+    let mut meta_a = BTreeMap::new();
+    let mut meta_b = BTreeMap::new();
+    for i in 0..40 {
+        meta_a.insert(format!("fa_{i}"), serde_json::json!(i));
+        meta_b.insert(format!("fb_{i}"), serde_json::json!(i));
+    }
+    hints_a.observe_metadata(&meta_a);
+    hints_b.observe_metadata(&meta_b);
+    let mut members = fx
+        .engine
+        .collect_resident_group_directory_members(&fx.shards, 30_000);
+    assert_eq!(members.len(), 32);
+    for (idx, m) in members.iter_mut().enumerate() {
+        m.filter_hints = Some(if idx % 2 == 0 {
+            hints_a.clone()
+        } else {
+            hints_b.clone()
+        });
+    }
+    let binding = Api::group_directory_binding_for_record(&fx.record);
+    let (dir, _) = api
+        .refresh_group_directory_from_member_summaries(binding, 16, &members, 1_000)
+        .unwrap();
+    assert!(
+        dir.groups().iter().all(|g| !g.complete),
+        "every group must be incomplete due to >64 merged hint fields"
+    );
+
+    fx.engine
+        .backdate_eventual_snapshot_timestamps(Duration::from_secs(10));
+    let proof = api
+        .refresh_index_freshness_proof(&fx.record, 500)
+        .await
+        .unwrap();
+    let filter_beta = Filter::Eq {
+        field: "tag".into(),
+        value: serde_json::json!("beta"),
+    };
+    let (res, reason) = api.resolve_warm_filter_eligibility_with_proof_detailed(
+        &fx.record,
+        500,
+        &filter_beta,
+        &proof,
+    );
+    assert!(res.is_none());
+    assert_eq!(reason, Some("no_verified_groups"));
+
+    let key = crate::checkpoint::GroupDirectoryCacheKey::new(
+        fx.record.id.tenant.as_str(),
+        fx.record.id.index.as_str(),
+    );
+    let cached = api.cached_group_directory(&key.tenant, &key.logical_index);
+    assert!(
+        !api.cached_group_directory_needs_refresh(&fx.record, cached.as_deref()),
+        "all-unmergeable directory with unchanged member cuts must suppress fallback refresh"
+    );
+    let seq_before = api
+        .group_directory_publish_order
+        .lock()
+        .published_seq_of(&key);
+    let out = native
+        .query_with_options(
+            &fx.principal,
+            NativeQueryRequest {
+                namespace: ns_ref,
+                mode: NativeQueryMode::Vector,
+                vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                text_query: None,
+                top_k: 4,
+                filter: Some(filter_beta),
+                fusion: crate::text::FusionStrategy::default(),
+                include_metadata: false,
+                include_text: false,
+                include_vector: false,
+            },
+            crate::api::native::NativeQueryOptions {
+                consistency: ReadConsistency::Eventual {
+                    max_staleness_ms: 500,
+                },
+                explain: true,
+                ..crate::api::native::NativeQueryOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.explain
+            .as_ref()
+            .and_then(|e| e.observed.proof_eligibility_fallback_reason.as_deref()),
+        Some("no_verified_groups")
+    );
+    assert!(
+        api.group_directory_refresh_last_ms
+            .lock()
+            .peek(&key)
+            .is_none(),
+        "fallback path must not schedule a background refresh for unchanged all-unmergeable groups"
+    );
+    assert_eq!(
+        api.group_directory_publish_order
+            .lock()
+            .published_seq_of(&key),
+        seq_before
+    );
+
+    // Advancing shard 0's cached snapshot cut must re-enable refresh.
+    use crate::metadata::Metadata;
+    let mut updated_snap = fx.metadata.snapshot(&fx.shards[0]).await.unwrap();
+    if let Some(m) = updated_snap.manifest.as_mut() {
+        m.generation = m.generation.saturating_add(1);
+    }
+    fx.engine
+        .seed_cached_eventual_snapshot_for_test(&fx.shards[0], updated_snap);
+    assert!(
+        api.cached_group_directory_needs_refresh(&fx.record, cached.as_deref()),
+        "changed member cut must re-enable fallback directory refresh"
+    );
+}
