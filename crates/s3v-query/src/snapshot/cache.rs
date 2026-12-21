@@ -1996,9 +1996,114 @@ fn packed_manifest_from_directory(
     }
 }
 
+/// Two-level revision token tracking shard filter summary hint upgrades for a
+/// logical index's shard slice without global cross-tenant invalidation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShardHintUpgradeToken {
+    pub tenant_rev: u64,
+    pub shard_rev: u64,
+}
+
+const HINT_UPGRADE_TENANT_STRIPES: usize = 256;
+const HINT_UPGRADE_PER_SHARD_CAP: usize = 16_384;
+
+#[inline]
+fn hint_upgrade_tenant_stripe(tenant: &str) -> usize {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in tenant.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    (hash as usize) & (HINT_UPGRADE_TENANT_STRIPES - 1)
+}
+
+/// Bounded tracker for same-cut shard filter hint upgrades.
+///
+/// Updates commit `per_shard` before releasing `tenant_stripes`, so callers
+/// that read `tenant_stripes` (Acquire) before `per_shard` and before reading
+/// `shard_filter_summaries` never miss a committed hint upgrade.
+pub(super) struct ShardHintUpgradeTracker {
+    tenant_stripes: Box<[std::sync::atomic::AtomicU64; HINT_UPGRADE_TENANT_STRIPES]>,
+    per_shard: parking_lot::RwLock<lru::LruCache<IndexId, u64>>,
+    overflow_rev: std::sync::atomic::AtomicU64,
+}
+
+impl ShardHintUpgradeTracker {
+    pub(super) fn new() -> Self {
+        let stripes: Vec<std::sync::atomic::AtomicU64> = (0..HINT_UPGRADE_TENANT_STRIPES)
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect();
+        let tenant_stripes = stripes
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("fixed tenant stripe count"));
+        Self {
+            tenant_stripes,
+            per_shard: parking_lot::RwLock::new(lru::LruCache::new(
+                std::num::NonZeroUsize::new(HINT_UPGRADE_PER_SHARD_CAP).expect("non-zero cap"),
+            )),
+            overflow_rev: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn record_upgrade(&self, id: &IndexId) {
+        {
+            let mut map = self.per_shard.write();
+            let next = map.get(id).copied().unwrap_or(0).wrapping_add(1);
+            if let Some((evicted_key, _)) = map.push(id.clone(), next)
+                && evicted_key != *id
+            {
+                self.overflow_rev.fetch_add(1, Release);
+            }
+        }
+        self.tenant_stripes[hint_upgrade_tenant_stripe(&id.tenant)].fetch_add(1, Release);
+    }
+
+    #[inline]
+    fn tenant_revision(&self, tenant: &str) -> u64 {
+        self.tenant_stripes[hint_upgrade_tenant_stripe(tenant)].load(Acquire)
+    }
+
+    fn shard_revision(&self, shards: &[IndexId]) -> u64 {
+        let map = self.per_shard.read();
+        let mut sum = self.overflow_rev.load(Acquire);
+        for shard in shards {
+            if let Some(&rev) = map.peek(shard) {
+                sum = sum.wrapping_add(rev);
+            }
+        }
+        sum
+    }
+
+    pub(super) fn token_for_shards(
+        &self,
+        tenant: &str,
+        shards: &[IndexId],
+    ) -> ShardHintUpgradeToken {
+        let tenant_rev = self.tenant_revision(tenant);
+        let shard_rev = self.shard_revision(shards);
+        ShardHintUpgradeToken {
+            tenant_rev,
+            shard_rev,
+        }
+    }
+
+    pub(super) fn has_upgrade_since(
+        &self,
+        tenant: &str,
+        shards: &[IndexId],
+        last: ShardHintUpgradeToken,
+    ) -> bool {
+        if self.tenant_revision(tenant) == last.tenant_rev {
+            return false;
+        }
+        self.shard_revision(shards) != last.shard_rev
+    }
+}
+
 pub(super) fn remember_shard_filter_summary_if(
     summaries: &ReadCache<CheckpointKey, CachedShardFilterSummary>,
-    hint_upgrade_revision: &std::sync::atomic::AtomicU64,
+    hint_upgrades: &ShardHintUpgradeTracker,
     key: &CheckpointKey,
     view: &dyn ProtectedCheckpointView,
     should_commit: &impl Fn() -> bool,
@@ -2028,16 +2133,28 @@ pub(super) fn remember_shard_filter_summary_if(
             should_commit,
         );
         if committed {
-            hint_upgrade_revision.fetch_add(1, Release);
+            hint_upgrades.record_upgrade(&key.index);
         }
         return;
     }
     let summary = CachedShardFilterSummary::from_view(view);
-    let has_hints = summary.merged_hints.is_some();
     let charge = summary.charge();
-    let committed = summaries.try_remember_if(key.clone(), summary, charge, should_commit);
-    if committed && has_hints {
-        hint_upgrade_revision.fetch_add(1, Release);
+    if summary.merged_hints.is_some() {
+        // Use conditional upsert even when absent so a concurrent Bloom-only
+        // insertion cannot cause hints to be silently discarded or spuriously
+        // advance the upgrade revision.
+        let committed = summaries.upsert_if(
+            key.clone(),
+            summary,
+            charge,
+            |cur| cur.merged_hints.is_none(),
+            should_commit,
+        );
+        if committed {
+            hint_upgrades.record_upgrade(&key.index);
+        }
+    } else {
+        let _ = summaries.try_remember_if(key.clone(), summary, charge, should_commit);
     }
 }
 
@@ -2058,7 +2175,7 @@ pub struct SnapshotPrewarmer {
     factory: Arc<dyn ProtectedCheckpointFactory>,
     centroid_directories: ReadCache<CheckpointKey, ProtectedView>,
     shard_filter_summaries: ReadCache<CheckpointKey, CachedShardFilterSummary>,
-    shard_hint_upgrade_revision: Arc<std::sync::atomic::AtomicU64>,
+    shard_hint_upgrades: Arc<ShardHintUpgradeTracker>,
     packed_manifests: ReadCache<CheckpointKey, Option<ProtectedView>>,
     packed_record_manifests: ReadCache<CheckpointKey, Option<ProtectedView>>,
     packed_manifest_publish_lock: Arc<parking_lot::Mutex<()>>,
@@ -2083,7 +2200,7 @@ impl SnapshotPrewarmer {
             }
             remember_shard_filter_summary_if(
                 &self.shard_filter_summaries,
-                &self.shard_hint_upgrade_revision,
+                &self.shard_hint_upgrades,
                 key,
                 directory.as_ref().as_ref(),
                 &should_commit,
@@ -2118,7 +2235,7 @@ impl SnapshotPrewarmer {
         Ok(if retained {
             remember_shard_filter_summary_if(
                 &self.shard_filter_summaries,
-                &self.shard_hint_upgrade_revision,
+                &self.shard_hint_upgrades,
                 key,
                 summary_view.as_ref(),
                 &should_commit,
@@ -2335,7 +2452,7 @@ impl SnapshotCache {
             still_valid,
         );
         if committed {
-            self.shard_hint_upgrade_revision.fetch_add(1, Release);
+            self.shard_hint_upgrades.record_upgrade(&key.index);
         }
     }
 
@@ -2388,10 +2505,26 @@ impl SnapshotCache {
         self.cached_shard_filter_definitely_empty_compiled(index, snapshot, &compiled, filter)
     }
 
-    /// Monotonic counter incremented whenever a shard filter summary gains
-    /// merged filter hints without requiring a shard cut change.
-    pub fn shard_hint_upgrade_revision(&self) -> u64 {
-        self.shard_hint_upgrade_revision.load(Acquire)
+    /// Returns the scoped hint-upgrade token for `shards` under `tenant`.
+    /// Must be captured before collecting member summaries for a group directory.
+    pub fn shard_hint_upgrade_token(
+        &self,
+        tenant: &str,
+        shards: &[IndexId],
+    ) -> ShardHintUpgradeToken {
+        self.shard_hint_upgrades.token_for_shards(tenant, shards)
+    }
+
+    /// Returns `true` when any shard in `shards` under `tenant` committed a
+    /// filter-hint upgrade since `last` (or tracker overflow forced a safe check).
+    pub fn shard_hint_upgraded_since(
+        &self,
+        tenant: &str,
+        shards: &[IndexId],
+        last: ShardHintUpgradeToken,
+    ) -> bool {
+        self.shard_hint_upgrades
+            .has_upgrade_since(tenant, shards, last)
     }
 
     /// Zero-I/O, non-promoting peek of a resident shard filter summary matching
@@ -3176,7 +3309,7 @@ impl SnapshotCache {
             byte_pool,
             checkpoint_key_interner: super::CheckpointKeyInterner::default(),
             eviction_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            shard_hint_upgrade_revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            shard_hint_upgrades: Arc::new(ShardHintUpgradeTracker::new()),
             per_tenant_budget: None,
             checkpoints,
             checkpoint_loads: CoalescedLoads::default(),
@@ -3445,7 +3578,7 @@ impl SnapshotCache {
             .shard_filter_summaries
             .upsert_if(key, summary, charge, |_| true, || true);
         if bump_upgrade_revision {
-            self.shard_hint_upgrade_revision.fetch_add(1, Release);
+            self.shard_hint_upgrades.record_upgrade(index);
         }
     }
 
@@ -4696,7 +4829,7 @@ impl SnapshotCache {
                 factory: Arc::clone(&self.factory),
                 centroid_directories: self.centroid_directories.clone(),
                 shard_filter_summaries: self.shard_filter_summaries.clone(),
-                shard_hint_upgrade_revision: Arc::clone(&self.shard_hint_upgrade_revision),
+                shard_hint_upgrades: Arc::clone(&self.shard_hint_upgrades),
                 packed_manifests: self.packed_manifests.clone(),
                 packed_record_manifests: self.packed_record_manifests.clone(),
                 packed_manifest_publish_lock: Arc::clone(&self.packed_manifest_publish_lock),
@@ -4768,7 +4901,7 @@ impl SnapshotCache {
                         let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
                         remember_shard_filter_summary_if(
                             &self.shard_filter_summaries,
-                            &self.shard_hint_upgrade_revision,
+                            &self.shard_hint_upgrades,
                             key,
                             view.as_ref(),
                             &still_valid,
@@ -4804,7 +4937,7 @@ impl SnapshotCache {
                     let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
                     remember_shard_filter_summary_if(
                         &self.shard_filter_summaries,
-                        &self.shard_hint_upgrade_revision,
+                        &self.shard_hint_upgrades,
                         key,
                         view.as_ref(),
                         &still_valid,
@@ -4837,7 +4970,7 @@ impl SnapshotCache {
                 let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
                 remember_shard_filter_summary_if(
                     &self.shard_filter_summaries,
-                    &self.shard_hint_upgrade_revision,
+                    &self.shard_hint_upgrades,
                     key,
                     view.as_ref(),
                     &still_valid,
@@ -4906,7 +5039,7 @@ impl SnapshotCache {
             let still_valid = || self.eviction_generation.load(Acquire) == gen_before_manifest;
             remember_shard_filter_summary_if(
                 &self.shard_filter_summaries,
-                &self.shard_hint_upgrade_revision,
+                &self.shard_hint_upgrades,
                 key,
                 view.as_ref(),
                 &still_valid,
@@ -5010,7 +5143,7 @@ impl SnapshotCache {
                 let still_valid = || self.eviction_generation.load(Acquire) == gen_before;
                 remember_shard_filter_summary_if(
                     &self.shard_filter_summaries,
-                    &self.shard_hint_upgrade_revision,
+                    &self.shard_hint_upgrades,
                     key,
                     directory.as_ref(),
                     &still_valid,

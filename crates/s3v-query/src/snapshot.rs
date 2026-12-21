@@ -54,8 +54,8 @@ pub use ann_query_workspace_budget::{
 pub use cache::{
     CachedColumnarRerankIndex, CentroidPrewarmOutcome, ColdHydrationPressure,
     ColumnarRerankIndexCache, FleetTierDuplication, HydrationFailureReason, HydrationStage,
-    HydrationStageFailures, ResidentCacheEntry, SnapshotCacheStats, SnapshotPrewarmer,
-    compute_fleet_duplicate_aggregate, compute_fleet_duplicate_stats,
+    HydrationStageFailures, ResidentCacheEntry, ShardHintUpgradeToken, SnapshotCacheStats,
+    SnapshotPrewarmer, compute_fleet_duplicate_aggregate, compute_fleet_duplicate_stats,
 };
 pub(in crate::snapshot) use cache::{
     centroid_page_scratch_charge, json_value_charge, record_charge,
@@ -165,7 +165,7 @@ pub struct SnapshotCache {
     byte_pool: Arc<read_cache::SharedSnapshotBytePool>,
     checkpoint_key_interner: CheckpointKeyInterner,
     eviction_generation: Arc<std::sync::atomic::AtomicU64>,
-    shard_hint_upgrade_revision: Arc<std::sync::atomic::AtomicU64>,
+    shard_hint_upgrades: Arc<cache::ShardHintUpgradeTracker>,
     per_tenant_budget: Option<usize>,
     checkpoints: ReadCache<CheckpointKey, Records>,
     checkpoint_loads: CoalescedLoads<CheckpointKey, TrackedArc<Records>>,

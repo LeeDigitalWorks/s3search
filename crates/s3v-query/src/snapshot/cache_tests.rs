@@ -16763,7 +16763,7 @@ mod adaptive_cache_policy_and_manifest_tests {
             order_cache.remember_l0_filter_summary_if(part_key.clone(), &l0_part, gen_mid);
             super::cache::remember_shard_filter_summary_if(
                 &order_cache.shard_filter_summaries,
-                &order_cache.shard_hint_upgrade_revision,
+                &order_cache.shard_hint_upgrades,
                 &key,
                 view.as_ref(),
                 &mid_valid,
@@ -16796,7 +16796,7 @@ mod adaptive_cache_policy_and_manifest_tests {
             order_cache.remember_l0_filter_summary_if(part_key.clone(), &l0_part, gen_mid);
             super::cache::remember_shard_filter_summary_if(
                 &order_cache.shard_filter_summaries,
-                &order_cache.shard_hint_upgrade_revision,
+                &order_cache.shard_hint_upgrades,
                 &key,
                 view.as_ref(),
                 &mid_valid,
@@ -16946,7 +16946,7 @@ mod adaptive_cache_policy_and_manifest_tests {
             let init_valid = || order_cache.eviction_generation() == gen_init;
             super::cache::remember_shard_filter_summary_if(
                 &order_cache.shard_filter_summaries,
-                &order_cache.shard_hint_upgrade_revision,
+                &order_cache.shard_hint_upgrades,
                 &key,
                 view.as_ref(),
                 &init_valid,
@@ -20105,7 +20105,7 @@ mod adaptive_cache_policy_and_manifest_tests {
         // Duplicate admissions (helper and direct try_remember_if) must not record hits.
         super::cache::remember_shard_filter_summary_if(
             &cache.shard_filter_summaries,
-            &cache.shard_hint_upgrade_revision,
+            &cache.shard_hint_upgrades,
             &key,
             view.as_ref(),
             &|| true,
@@ -20915,7 +20915,7 @@ mod adaptive_cache_policy_and_manifest_tests {
             };
             super::cache::remember_shard_filter_summary_if(
                 &cache.shard_filter_summaries,
-                &cache.shard_hint_upgrade_revision,
+                &cache.shard_hint_upgrades,
                 &key,
                 &view,
                 &|| true,
@@ -21130,7 +21130,7 @@ mod adaptive_cache_policy_and_manifest_tests {
             .remember(key_c.clone(), Arc::clone(&compact_view), 1024);
         super::cache::remember_shard_filter_summary_if(
             &cache.shard_filter_summaries,
-            &cache.shard_hint_upgrade_revision,
+            &cache.shard_hint_upgrades,
             &key_c,
             compact_view.as_ref(),
             &|| true,
@@ -21154,12 +21154,146 @@ mod adaptive_cache_policy_and_manifest_tests {
         });
         super::cache::remember_shard_filter_summary_if(
             &cache.shard_filter_summaries,
-            &cache.shard_hint_upgrade_revision,
+            &cache.shard_hint_upgrades,
             &key_c,
             bare_view.as_ref(),
             &|| true,
         );
         assert!(cache.cached_shard_filter_definitely_empty(&id_c, &snap_c, &fp_eq));
+
+        // 1b. Concurrent-admission race: Bloom-only lands first, then hint-bearing writer
+        // that originally observed absent upgrades in place and records a scoped upgrade token
+        // only when hints commit (never on duplicate, denied commit, or unrelated shard/tenant).
+        let id_race = IndexId {
+            tenant: "t-race".into(),
+            index: "idx-race".into(),
+        };
+        let id_other_same_tenant = IndexId {
+            tenant: "t-race".into(),
+            index: "idx-other".into(),
+        };
+        let id_other_tenant = IndexId {
+            tenant: "t-other".into(),
+            index: "idx-race".into(),
+        };
+        let m_race = ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: 10,
+            object: obj.clone(),
+        };
+        let snap_race = Snapshot {
+            schema: schema.clone(),
+            manifest: Some(m_race.clone()),
+            wal: Vec::new(),
+            wal_floor: 10,
+            cursor: 10,
+            slot_cut: None,
+        };
+        let key_race = CheckpointKey::new(id_race.clone(), schema.clone(), m_race);
+        let tok_race_0 = cache.shard_hint_upgrade_token("t-race", std::slice::from_ref(&id_race));
+        let tok_same_t_0 =
+            cache.shard_hint_upgrade_token("t-race", std::slice::from_ref(&id_other_same_tenant));
+        let tok_other_t_0 =
+            cache.shard_hint_upgrade_token("t-other", std::slice::from_ref(&id_other_tenant));
+
+        let race_bloom_view: ProtectedView = Arc::new(HintsTestView {
+            has_delta: false,
+            l0_centers: Vec::new(),
+            clusters: None,
+            agg: Some(agg.clone()),
+            obj: obj.clone(),
+        });
+        let race_hint_view: ProtectedView = Arc::new(HintsTestView {
+            has_delta: false,
+            l0_centers: Vec::new(),
+            clusters: Some(vec![mk_cluster(Some(mk_hints(49)))]),
+            agg: Some(agg.clone()),
+            obj: obj.clone(),
+        });
+        // Bloom-only lands first: token stays unchanged.
+        super::cache::remember_shard_filter_summary_if(
+            &cache.shard_filter_summaries,
+            &cache.shard_hint_upgrades,
+            &key_race,
+            race_bloom_view.as_ref(),
+            &|| true,
+        );
+        assert!(!cache.shard_hint_upgraded_since(
+            "t-race",
+            std::slice::from_ref(&id_race),
+            tok_race_0
+        ));
+        assert!(
+            cache
+                .peek_resident_shard_filter_summary(&id_race, &snap_race)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        // Denied hint commit must neither overwrite nor bump token.
+        super::cache::remember_shard_filter_summary_if(
+            &cache.shard_filter_summaries,
+            &cache.shard_hint_upgrades,
+            &key_race,
+            race_hint_view.as_ref(),
+            &|| false,
+        );
+        assert!(!cache.shard_hint_upgraded_since(
+            "t-race",
+            std::slice::from_ref(&id_race),
+            tok_race_0
+        ));
+        // Allowed hint commit upgrades Bloom-only entry in place and bumps only id_race's token.
+        super::cache::remember_shard_filter_summary_if(
+            &cache.shard_filter_summaries,
+            &cache.shard_hint_upgrades,
+            &key_race,
+            race_hint_view.as_ref(),
+            &|| true,
+        );
+        assert!(
+            cache
+                .peek_resident_shard_filter_summary(&id_race, &snap_race)
+                .unwrap()
+                .1
+                .is_some(),
+            "hint-bearing writer must upgrade existing Bloom-only entry instead of discarding hints"
+        );
+        assert!(cache.shard_hint_upgraded_since(
+            "t-race",
+            std::slice::from_ref(&id_race),
+            tok_race_0
+        ));
+        assert!(
+            !cache.shard_hint_upgraded_since(
+                "t-race",
+                std::slice::from_ref(&id_other_same_tenant),
+                tok_same_t_0
+            ),
+            "unrelated index in same tenant must not see a hint upgrade"
+        );
+        assert!(
+            !cache.shard_hint_upgraded_since(
+                "t-other",
+                std::slice::from_ref(&id_other_tenant),
+                tok_other_t_0
+            ),
+            "unrelated tenant must not see a hint upgrade"
+        );
+        // Duplicate hint-bearing call must NOT bump token again.
+        let tok_race_1 = cache.shard_hint_upgrade_token("t-race", std::slice::from_ref(&id_race));
+        super::cache::remember_shard_filter_summary_if(
+            &cache.shard_filter_summaries,
+            &cache.shard_hint_upgrades,
+            &key_race,
+            race_hint_view.as_ref(),
+            &|| true,
+        );
+        assert!(
+            !cache.shard_hint_upgraded_since("t-race", std::slice::from_ref(&id_race), tok_race_1),
+            "duplicate hint-bearing admission must not advance upgrade token"
+        );
 
         // 2. Hierarchical shard: fail-closed until ALL l0 summaries present; evicted gen fence; overlay safety.
         let id_h = IndexId {
@@ -21268,7 +21402,7 @@ mod adaptive_cache_policy_and_manifest_tests {
             .remember(key_hd.clone(), Arc::clone(&hier_delta_view), 1024);
         super::cache::remember_shard_filter_summary_if(
             &cache.shard_filter_summaries,
-            &cache.shard_hint_upgrade_revision,
+            &cache.shard_hint_upgrades,
             &key_hd,
             hier_delta_view.as_ref(),
             &|| true,

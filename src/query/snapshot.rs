@@ -659,8 +659,21 @@ impl SnapshotCache {
             .peek_resident_shard_filter_summary(index, snapshot)
     }
 
-    pub(crate) fn shard_hint_upgrade_revision(&self) -> u64 {
-        self.inner.shard_hint_upgrade_revision()
+    pub(crate) fn shard_hint_upgrade_token(
+        &self,
+        tenant: &str,
+        shards: &[IndexId],
+    ) -> s3v_query::snapshot::ShardHintUpgradeToken {
+        self.inner.shard_hint_upgrade_token(tenant, shards)
+    }
+
+    pub(crate) fn shard_hint_upgraded_since(
+        &self,
+        tenant: &str,
+        shards: &[IndexId],
+        last: s3v_query::snapshot::ShardHintUpgradeToken,
+    ) -> bool {
+        self.inner.shard_hint_upgraded_since(tenant, shards, last)
     }
 
     #[cfg(test)]

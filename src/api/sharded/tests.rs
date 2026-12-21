@@ -16536,14 +16536,6 @@ async fn bloom_only_collection_metrics_and_same_cut_hint_upgrade_through_proof_v
         .with_group_directory_enabled(true)
         .with_freshness_authority_enabled(true),
     );
-    let binding = Api::group_directory_binding_for_record(&fx.record);
-    let (seeded_dir, _) = api
-        .refresh_group_directory_from_member_summaries(binding, 16, &degraded_members, 1_000)
-        .unwrap();
-    assert!(seeded_dir.groups()[0].complete);
-    assert!(seeded_dir.groups()[0].aggregate_page_filter.is_some());
-    assert!(seeded_dir.groups()[0].merged_hints.is_none());
-
     let writer_native = NativeApi::new(writer_api);
     let native = NativeApi::new(api.clone());
     let ns_ref = NamespaceRef {
@@ -16557,35 +16549,101 @@ async fn bloom_only_collection_metrics_and_same_cut_hint_upgrade_through_proof_v
     fx.engine
         .backdate_eventual_snapshot_timestamps(Duration::from_secs(10));
 
-    // Before hint promotion, verified query stays Bloom-only and does not churn.
+    // Bootstrap the initial Bloom-only GroupDirectory via the resident-cache refresh path
+    // so the pre-collection scoped hint-upgrade token is captured by production code.
     let key = crate::checkpoint::GroupDirectoryCacheKey::new(
         fx.record.id.tenant.as_str(),
         fx.record.id.index.as_str(),
     );
+    let proof = api
+        .refresh_index_freshness_proof(&fx.record, 500)
+        .await
+        .unwrap();
+    api.maybe_refresh_group_directory_from_resident_cache_with_proof(&fx.record, 500, Some(proof));
+    let seeded_dir = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(d) = api.cached_group_directory(&key.tenant, &key.logical_index) {
+                break d;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("resident-cache refresh must publish initial Bloom-only GroupDirectory");
+    assert!(seeded_dir.groups()[0].complete);
+    assert!(seeded_dir.groups()[0].aggregate_page_filter.is_some());
+    assert!(seeded_dir.groups()[0].merged_hints.is_none());
+
+    // Before hint promotion, verified query stays Bloom-only and does not churn.
     assert!(
         !api.cached_group_directory_needs_refresh(&fx.record, Some(seeded_dir.as_ref())),
         "Bloom-only directory without hint promotion must stay quiet"
+    );
+
+    // Unrelated hint upgrades (different tenant AND different index in same tenant)
+    // must NOT mark this Bloom-only directory for refresh.
+    let unrelated_other_tenant = IndexId {
+        tenant: "unrelated-tenant".into(),
+        index: "other-s0".into(),
+    };
+    let unrelated_same_tenant = IndexId {
+        tenant: fx.record.id.tenant.clone(),
+        index: "other-logical-s0".into(),
+    };
+    fx.engine.override_shard_filter_summary_for_test(
+        &unrelated_other_tenant,
+        &snap0,
+        pf0.clone(),
+        full_members[0].filter_hints.clone(),
+        true,
+    );
+    fx.engine.override_shard_filter_summary_for_test(
+        &unrelated_same_tenant,
+        &snap0,
+        pf0.clone(),
+        full_members[0].filter_hints.clone(),
+        true,
+    );
+    assert!(
+        !api.cached_group_directory_needs_refresh(&fx.record, Some(seeded_dir.as_ref())),
+        "unrelated tenant or sibling index hint upgrades must not churn Bloom-only directory"
     );
 
     // Promote hints for shards 0 and 1 on the SAME cut (generation & WAL unchanged).
     fx.engine.override_shard_filter_summary_for_test(
         &fx.shards[0],
         &snap0,
-        pf0,
+        pf0.clone(),
         full_members[0].filter_hints.clone(),
         true,
     );
     fx.engine.override_shard_filter_summary_for_test(
         &fx.shards[1],
         &snap1,
-        pf1,
+        pf1.clone(),
         full_members[1].filter_hints.clone(),
         true,
     );
     assert!(
         api.cached_group_directory_needs_refresh(&fx.record, Some(seeded_dir.as_ref())),
-        "hint upgrade revision bump must mark Bloom-only directory for refresh"
+        "hint upgrade token bump on member shard must mark Bloom-only directory for refresh"
     );
+
+    // Caller-supplied refresh_group_directory_from_member_summaries with stale Bloom-only
+    // members must NOT swallow the already-committed same-cut hint upgrade.
+    let binding = Api::group_directory_binding_for_record(&fx.record);
+    let (caller_seeded, _) = api
+        .refresh_group_directory_from_member_summaries(binding, 16, &degraded_members, 1_500)
+        .unwrap();
+    assert!(caller_seeded.groups()[0].merged_hints.is_none());
+    assert!(
+        api.cached_group_directory_needs_refresh(&fx.record, Some(caller_seeded.as_ref())),
+        "caller-supplied stale summaries must not acknowledge newer same-cut hint upgrades"
+    );
+
+    // Clear the bootstrap refresh cooldown so the proof_view query can immediately
+    // schedule the same-cut hint upgrade refresh without waiting 2s in the test.
+    api.group_directory_refresh_last_ms.lock().pop(&key);
 
     let req = NativeQueryRequest {
         namespace: ns_ref,

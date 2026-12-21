@@ -1208,10 +1208,27 @@ impl Engine {
         }
     }
 
-    pub(crate) fn shard_hint_upgrade_revision(&self) -> u64 {
+    pub(crate) fn shard_hint_upgrade_token(
+        &self,
+        tenant: &str,
+        shards: &[IndexId],
+    ) -> s3v_query::snapshot::ShardHintUpgradeToken {
         self.checkpoint_cache
             .as_ref()
-            .map_or(0, |cache| cache.shard_hint_upgrade_revision())
+            .map_or_else(Default::default, |cache| {
+                cache.shard_hint_upgrade_token(tenant, shards)
+            })
+    }
+
+    pub(crate) fn shard_hint_upgraded_since(
+        &self,
+        tenant: &str,
+        shards: &[IndexId],
+        last: s3v_query::snapshot::ShardHintUpgradeToken,
+    ) -> bool {
+        self.checkpoint_cache
+            .as_ref()
+            .is_some_and(|cache| cache.shard_hint_upgraded_since(tenant, shards, last))
     }
 
     #[cfg(test)]
