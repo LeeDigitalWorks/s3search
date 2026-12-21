@@ -15795,6 +15795,21 @@ async fn proof_aware_group_directory_bootstrap_and_eligibility_cache_hit() {
         Some(seq_before),
         "no-op incremental refresh must not bump publish_seq"
     );
+    let hits_before_fourth = api
+        .filter_eligibility_cache
+        .hits
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let _fourth = native
+        .query_with_options(&fx.principal, make_req(), make_opts())
+        .await
+        .unwrap();
+    assert!(
+        api.filter_eligibility_cache
+            .hits
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > hits_before_fourth,
+        "public no-op refresh must keep filter_eligibility_cache warm"
+    );
 }
 
 #[tokio::test]
@@ -16008,6 +16023,21 @@ async fn collect_resident_group_directory_members_with_proof_negative_controls()
         };
     let mut bad_idx_binding = base.binding.clone();
     bad_idx_binding.logical_index = "other-idx".into();
+    let bad_idx_bitmap = ChangedShardBitmap::new(
+        bad_idx_binding.clone(),
+        base.epoch,
+        base.bitmap.active_writer_mask().clone(),
+        base.bitmap.shard_generations().to_vec(),
+        base.bitmap.covered_wal_positions().to_vec(),
+    )
+    .unwrap();
+    let bad_idx_proof = Arc::new(make_proof(
+        bad_idx_binding.clone(),
+        base.incarnation.clone(),
+        base.epoch,
+        bad_idx_bitmap,
+        std::time::Instant::now(),
+    ));
     let mut bad_tenant_binding = base.binding.clone();
     bad_tenant_binding.tenant = "other-tenant".into();
     let mut bad_count_binding = base.binding.clone();
@@ -16051,9 +16081,9 @@ async fn collect_resident_group_directory_members_with_proof_negative_controls()
             31,
         ),
         (
-            "mismatched_logical_index",
+            "mismatched_logical_index_bitmap",
             Some(make_proof(
-                bad_idx_binding,
+                bad_idx_binding.clone(),
                 base.incarnation.clone(),
                 base.epoch,
                 (*base.bitmap).clone(),
@@ -16117,15 +16147,52 @@ async fn collect_resident_group_directory_members_with_proof_negative_controls()
         (*base.bitmap).clone(),
         std::time::Instant::now(),
     ));
-    api.maybe_refresh_group_directory_from_resident_cache_with_proof(
-        &fx.record,
-        500,
-        Some(bad_inc_proof),
-    );
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let handle = api
+        .maybe_refresh_group_directory_from_resident_cache_with_proof_handle(
+            &fx.record,
+            500,
+            Some(bad_inc_proof),
+        )
+        .expect("refresh task should be admitted and scheduled");
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("scheduled refresh must finish within deadline")
+        .expect("scheduled refresh must not panic");
     assert!(
         api.cached_group_directory(fx.record.id.tenant.as_str(), fx.record.id.index.as_str())
             .is_none(),
         "mismatched incarnation proof must be dropped before directory refresh"
+    );
+
+    // Self-consistent foreign logical_index proof + bitmap must also be dropped at
+    // the refresh boundary before collecting expired resident snapshots.
+    let api_foreign_idx = Api::new(
+        fx.engine.clone(),
+        fx.catalog.clone(),
+        ApiConfig {
+            region: "us-east-1".into(),
+            account_id: "000000000000".into(),
+            writer_owner: "auto-gd-reader".into(),
+        },
+    )
+    .unwrap()
+    .with_group_directory_enabled(true)
+    .with_freshness_authority_enabled(true);
+    let foreign_handle = api_foreign_idx
+        .maybe_refresh_group_directory_from_resident_cache_with_proof_handle(
+            &fx.record,
+            500,
+            Some(bad_idx_proof),
+        )
+        .expect("foreign-index refresh task should be admitted and scheduled");
+    tokio::time::timeout(Duration::from_secs(5), foreign_handle)
+        .await
+        .expect("foreign-index refresh must finish within deadline")
+        .expect("foreign-index refresh must not panic");
+    assert!(
+        api_foreign_idx
+            .cached_group_directory(fx.record.id.tenant.as_str(), fx.record.id.index.as_str())
+            .is_none(),
+        "self-consistent foreign logical_index proof must be dropped before directory refresh"
     );
 }
