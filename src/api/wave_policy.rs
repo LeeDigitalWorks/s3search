@@ -1357,8 +1357,8 @@ mod tests {
         };
         let total_docs = s3v_index::MIN_RECORDS.max(256);
         let qvec = vec![1.0_f32; schema.dimension];
-        let mut indexes = Vec::with_capacity(10);
-        for idx_num in 0..10usize {
+        let mut indexes = Vec::with_capacity(14);
+        for idx_num in 0..14usize {
             let index = IndexId {
                 tenant: "t-warm-pressure".into(),
                 index: format!("warm-idx-{idx_num}"),

@@ -15656,30 +15656,30 @@ async fn proof_aware_group_directory_bootstrap_and_eligibility_cache_hit() {
         .await
         .unwrap();
 
-    // Expire all resident snapshots past max_staleness_ms=500 while keeping them clean.
+    // Expire all resident snapshots past max_staleness_ms=5_000 while keeping them clean.
     fx.engine
-        .backdate_eventual_snapshot_timestamps(Duration::from_secs(10));
+        .backdate_eventual_snapshot_timestamps(Duration::from_secs(30));
     let proof = api
-        .refresh_index_freshness_proof(&fx.record, 500)
+        .refresh_index_freshness_proof(&fx.record, 5_000)
         .await
         .unwrap();
 
     // Legacy proof-less collector still omits expired snapshots.
     assert!(
         fx.engine
-            .collect_resident_group_directory_members(&fx.shards, 500)
+            .collect_resident_group_directory_members(&fx.shards, 5_000)
             .is_empty()
     );
     // Proof-aware collector admits expired clean snapshots without mutating fetched_at.
     assert_eq!(
         fx.engine
-            .collect_resident_group_directory_members_with_proof(&fx.shards, 500, Some(&proof))
+            .collect_resident_group_directory_members_with_proof(&fx.shards, 5_000, Some(&proof))
             .len(),
         32
     );
     assert!(
         fx.engine
-            .collect_resident_group_directory_members(&fx.shards, 500)
+            .collect_resident_group_directory_members(&fx.shards, 5_000)
             .is_empty(),
         "proof-aware collection must not refresh original fetched_at"
     );
@@ -15706,7 +15706,7 @@ async fn proof_aware_group_directory_bootstrap_and_eligibility_cache_hit() {
     };
     let make_opts = || crate::api::native::NativeQueryOptions {
         consistency: ReadConsistency::Eventual {
-            max_staleness_ms: 500,
+            max_staleness_ms: 5_000,
         },
         explain: true,
         ..crate::api::native::NativeQueryOptions::default()
@@ -15779,7 +15779,7 @@ async fn proof_aware_group_directory_bootstrap_and_eligibility_cache_hit() {
         .expect("published_seq after bootstrap");
     let full_members = fx
         .engine
-        .collect_resident_group_directory_members_with_proof(&fx.shards, 500, Some(&proof));
+        .collect_resident_group_directory_members_with_proof(&fx.shards, 5_000, Some(&proof));
     let binding = Api::group_directory_binding_for_record(&fx.record);
     let (_, rebuilt) = api
         .refresh_group_directory_from_member_summaries(binding, 16, &full_members, 9_999)
