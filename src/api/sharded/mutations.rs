@@ -413,32 +413,50 @@ pub(in crate::api) async fn write_mutations_sharded(
     };
     let total_vectors = mutations.len() as u64;
 
+    let classify_with_prior_commits = |err: Error, has_prior: bool| -> WriteError {
+        if matches!(err, Error::IdempotencyConflict) || !has_prior {
+            engine_err(err)
+        } else {
+            engine_err(Error::UnknownOutcome)
+        }
+    };
     let mut already_committed_keys = HashSet::new();
-    let mut final_receipt_ctx: Option<(String, String)> = None;
+    let mut final_receipt_ctx: Option<(String, String, bool)> = None;
     for retry in 0..=MAX_REBALANCE_FENCE_RETRIES {
         let rebalance_guard = fence.read_owned().await;
         let active_record = api
             .resolve_fenced_record(&fence, record)
             .await
-            .map_err(engine_err)?;
+            .map_err(|err| classify_with_prior_commits(err, !already_committed_keys.is_empty()))?;
         let active = active_record.as_ref();
         let shards = active.effective_shards();
         let min_fence_epoch = (active.write_fence_epoch > 0).then_some(active.write_fence_epoch);
 
+        let has_vpm = active.virtual_partition_map.is_some();
         let mut receipt_ctx: Option<(String, String, u64)> = None;
-        if !fresh_server_id && let Some(map) = &active.virtual_partition_map {
-            let map_version = map.map_version();
+        let mut receipt_exists_at_start = false;
+        if !fresh_server_id {
+            let map_version = active
+                .virtual_partition_map
+                .as_ref()
+                .map_or(0, |map| map.map_version());
             let receipt_key = logical_idempotency_receipt_key(active, write_id);
-            let payload_digest =
-                logical_request_payload_digest(active, upsert, &mutations).map_err(engine_err)?;
+            let payload_digest = logical_request_payload_digest(active, upsert, &mutations)
+                .map_err(|err| {
+                    classify_with_prior_commits(err, !already_committed_keys.is_empty())
+                })?;
             if let Some((raw, _etag)) = api
                 .engine
                 .blob_store()
                 .read_cas_bytes(&receipt_key)
                 .await
-                .map_err(engine_err)?
-            {
-                let receipt = decode_logical_receipt(&raw).map_err(engine_err)?;
+                .map_err(|err| {
+                classify_with_prior_commits(err, !already_committed_keys.is_empty())
+            })? {
+                receipt_exists_at_start = true;
+                let receipt = decode_logical_receipt(&raw).map_err(|err| {
+                    classify_with_prior_commits(err, !already_committed_keys.is_empty())
+                })?;
                 if receipt.digest != payload_digest {
                     return Err(engine_err(Error::IdempotencyConflict));
                 }
@@ -448,7 +466,7 @@ pub(in crate::api) async fn write_mutations_sharded(
                 for attempt in &receipt.attempts {
                     if attempt.map_version <= map_version {
                         for chunk in &attempt.chunks {
-                            if api
+                            match api
                                 .engine
                                 .lookup_request_committed(
                                     &chunk.shard_id,
@@ -456,10 +474,21 @@ pub(in crate::api) async fn write_mutations_sharded(
                                     &chunk.digest,
                                 )
                                 .await
-                                .map_err(engine_err)?
                             {
-                                for key in &chunk.keys {
-                                    already_committed_keys.insert(key.clone());
+                                Ok(true) => {
+                                    for key in &chunk.keys {
+                                        already_committed_keys.insert(key.clone());
+                                    }
+                                }
+                                Ok(false) => {}
+                                Err(Error::IdempotencyConflict) => {
+                                    return Err(engine_err(Error::IdempotencyConflict));
+                                }
+                                Err(err) => {
+                                    if !already_committed_keys.is_empty() {
+                                        return Err(engine_err(Error::UnknownOutcome));
+                                    }
+                                    return Err(engine_err(err));
                                 }
                             }
                         }
@@ -524,7 +553,7 @@ pub(in crate::api) async fn write_mutations_sharded(
                 } else {
                     None
                 };
-                let chunk_write_id = if receipt_ctx.is_some() {
+                let chunk_write_id = if has_vpm {
                     stable_chunk_write_id(write_id, &shard_id, &remaining)
                         .map_err(WriteError::from_error)?
                 } else {
@@ -534,8 +563,9 @@ pub(in crate::api) async fn write_mutations_sharded(
                     .iter()
                     .map(|m| mutation_key(m).to_owned())
                     .collect();
-                if receipt_ctx.is_some() {
-                    let (_, _, chunk_digest) = s3v_ingest::prepare_batch(
+                let mut chunk_digest: Option<String> = None;
+                if has_vpm {
+                    let (_, _, digest) = s3v_ingest::prepare_batch(
                         &shard_id,
                         &active.schema,
                         &chunk_write_id,
@@ -546,11 +576,18 @@ pub(in crate::api) async fn write_mutations_sharded(
                     attempt_chunks.push(LogicalIdempotencyChunk {
                         shard_id: shard_id.clone(),
                         write_id: chunk_write_id.clone(),
-                        digest: chunk_digest,
+                        digest: digest.clone(),
                         keys: chunk_keys.clone(),
                     });
+                    chunk_digest = Some(digest);
                 }
-                planned_chunks.push((chunk_write_id, remaining, effective_bytes, chunk_keys));
+                planned_chunks.push((
+                    chunk_write_id,
+                    remaining,
+                    effective_bytes,
+                    chunk_keys,
+                    chunk_digest,
+                ));
             }
             if !planned_chunks.is_empty() {
                 target_shard_ordinals.push(shard_idx);
@@ -558,15 +595,111 @@ pub(in crate::api) async fn write_mutations_sharded(
             }
         }
 
+        // Preflight only checks planned target shards (O(target), never O(N) across untouched
+        // shards). Remaining upgrade boundary: a pre-1.5.59 legacy write committed on a disjoint
+        // shard with no logical receipt cannot be detected without an O(N) shard scan; all
+        // post-1.5.59 writes and overlapping-shard legacy retries are protected.
+        let total_planned_chunks: usize = plans.iter().map(|(_, _, chunks)| chunks.len()).sum();
+        if !fresh_server_id && total_planned_chunks > 0 {
+            let mut preflight_targets = Vec::with_capacity(total_planned_chunks);
+            for (plan_idx, (_, shard_id, chunks)) in plans.iter().enumerate() {
+                for (chunk_idx, (chunk_write_id, remaining, _, _, maybe_digest)) in
+                    chunks.iter().enumerate()
+                {
+                    let digest = match maybe_digest {
+                        Some(d) => d.clone(),
+                        None => {
+                            s3v_ingest::prepare_batch(
+                                shard_id,
+                                &active.schema,
+                                chunk_write_id,
+                                remaining.clone(),
+                            )
+                            .map_err(|err| engine_err(Error::from(err)))?
+                            .into_parts()
+                            .2
+                        }
+                    };
+                    preflight_targets.push((
+                        plan_idx,
+                        chunk_idx,
+                        shard_id.clone(),
+                        chunk_write_id.clone(),
+                        digest,
+                    ));
+                }
+            }
+            let mut preflight_stream = futures::stream::iter(preflight_targets.into_iter().map(
+                |(plan_idx, chunk_idx, shard_id, chunk_write_id, digest)| async move {
+                    let res = api
+                        .engine
+                        .lookup_request_before_append(&shard_id, &chunk_write_id, &digest)
+                        .await;
+                    (plan_idx, chunk_idx, res)
+                },
+            ))
+            .buffer_unordered(shard_engine_op_fanout(&api.engine));
+            let mut preflight_committed: HashSet<(usize, usize)> = HashSet::new();
+            let mut first_preflight_err: Option<Error> = None;
+            while let Some((plan_idx, chunk_idx, res)) = preflight_stream.next().await {
+                match res {
+                    Ok(true) => {
+                        preflight_committed.insert((plan_idx, chunk_idx));
+                    }
+                    Ok(false) => {}
+                    Err(Error::IdempotencyConflict) => {
+                        return Err(engine_err(Error::IdempotencyConflict));
+                    }
+                    Err(err) => {
+                        if first_preflight_err.is_none() {
+                            first_preflight_err = Some(err);
+                        }
+                    }
+                }
+            }
+            drop(preflight_stream);
+            if let Some(err) = first_preflight_err {
+                if !preflight_committed.is_empty() || !already_committed_keys.is_empty() {
+                    return Err(engine_err(Error::UnknownOutcome));
+                }
+                return Err(engine_err(err));
+            }
+            if !preflight_committed.is_empty() {
+                let mut filtered_plans = Vec::with_capacity(plans.len());
+                let mut filtered_ordinals = Vec::with_capacity(plans.len());
+                for (plan_idx, (shard_idx, shard_id, chunks)) in plans.into_iter().enumerate() {
+                    let mut remaining_chunks = Vec::with_capacity(chunks.len());
+                    for (chunk_idx, chunk_entry) in chunks.into_iter().enumerate() {
+                        if preflight_committed.contains(&(plan_idx, chunk_idx)) {
+                            already_committed_keys.extend(chunk_entry.3);
+                        } else {
+                            remaining_chunks.push(chunk_entry);
+                        }
+                    }
+                    if !remaining_chunks.is_empty() {
+                        filtered_ordinals.push(shard_idx);
+                        filtered_plans.push((shard_idx, shard_id, remaining_chunks));
+                    }
+                }
+                plans = filtered_plans;
+                target_shard_ordinals = filtered_ordinals;
+            }
+        }
+
         if plans.is_empty() {
-            final_receipt_ctx = receipt_ctx.map(|(key, digest, _)| (key, digest));
+            final_receipt_ctx =
+                receipt_ctx.map(|(key, digest, _)| (key, digest, !receipt_exists_at_start));
             break;
         }
+
+        let has_prior_commits = !already_committed_keys.is_empty();
+        let classify_pre_dispatch_err =
+            |err: Error| -> WriteError { classify_with_prior_commits(err, has_prior_commits) };
 
         // Lock order: rebalance_fences (read) -> freshness_write_fences (read).
         let freshness_fence = api
             .freshness_write_fence(&active.id.tenant, &active.bucket, &active.name)
-            .map_err(WriteError::from_error)?;
+            .map_err(classify_pre_dispatch_err)?;
         let freshness_write_guard = Arc::new(freshness_fence.read_owned().await);
 
         let freshness_binding = Api::freshness_binding_for_record(active);
@@ -593,7 +726,7 @@ pub(in crate::api) async fn write_mutations_sharded(
                             api.now_ms(),
                         )
                         .await
-                        .map_err(WriteError::from_error)?;
+                        .map_err(classify_pre_dispatch_err)?;
                         if outcome.should_retry_active_mark() {
                             ensure_shards_marked_active_before_write(
                                 api.engine.blob_store(),
@@ -603,12 +736,12 @@ pub(in crate::api) async fn write_mutations_sharded(
                                 api.now_ms(),
                             )
                             .await
-                            .map_err(WriteError::from_error)?
+                            .map_err(classify_pre_dispatch_err)?
                         } else {
-                            return Err(WriteError::from_error(err));
+                            return Err(classify_pre_dispatch_err(err));
                         }
                     }
-                    Err(err) => return Err(WriteError::from_error(err)),
+                    Err(err) => return Err(classify_pre_dispatch_err(err)),
                 };
                 Ok::<Option<u64>, WriteError>(epoch)
             })
@@ -625,7 +758,7 @@ pub(in crate::api) async fn write_mutations_sharded(
                 ),
             )
             .await
-            .map_err(WriteError::from_error)?
+            .map_err(classify_pre_dispatch_err)?
         };
         #[cfg(test)]
         maybe_pause_after_freshness_mark_for_test().await;
@@ -639,16 +772,20 @@ pub(in crate::api) async fn write_mutations_sharded(
                     .blob_store()
                     .read_cas_bytes(receipt_key)
                     .await
-                    .map_err(WriteError::from_error)?;
+                    .map_err(classify_pre_dispatch_err)?;
                 let (mut receipt, etag) = match current {
                     Some((raw, etag)) => {
                         let parsed =
-                            decode_logical_receipt(&raw).map_err(WriteError::from_error)?;
+                            decode_logical_receipt(&raw).map_err(classify_pre_dispatch_err)?;
                         if parsed.digest != *payload_digest {
-                            return Err(WriteError::from_error(Error::IdempotencyConflict));
+                            return Err(classify_pre_dispatch_err(Error::IdempotencyConflict));
                         }
                         if parsed.completed {
                             return Ok((total_bytes, total_vectors));
+                        }
+                        if !has_vpm {
+                            recorded = true;
+                            break;
                         }
                         (parsed, Some(etag))
                     }
@@ -661,23 +798,26 @@ pub(in crate::api) async fn write_mutations_sharded(
                         None,
                     ),
                 };
-                if let Some(existing) = receipt
-                    .attempts
-                    .iter_mut()
-                    .find(|a| a.map_version == *map_version)
-                {
-                    for chunk in &attempt_chunks {
-                        if !existing.chunks.contains(chunk) {
-                            existing.chunks.push(chunk.clone());
+                if has_vpm {
+                    if let Some(existing) = receipt
+                        .attempts
+                        .iter_mut()
+                        .find(|a| a.map_version == *map_version)
+                    {
+                        for chunk in &attempt_chunks {
+                            if !existing.chunks.contains(chunk) {
+                                existing.chunks.push(chunk.clone());
+                            }
                         }
+                    } else {
+                        receipt.attempts.push(LogicalIdempotencyAttempt {
+                            map_version: *map_version,
+                            chunks: attempt_chunks.clone(),
+                        });
                     }
-                } else {
-                    receipt.attempts.push(LogicalIdempotencyAttempt {
-                        map_version: *map_version,
-                        chunks: attempt_chunks.clone(),
-                    });
                 }
-                let encoded = encode_logical_receipt(&receipt).map_err(WriteError::from_error)?;
+                let encoded =
+                    encode_logical_receipt(&receipt).map_err(classify_pre_dispatch_err)?;
                 let expected_etag = etag.as_ref().and_then(|opt| opt.as_deref());
                 match api
                     .engine
@@ -690,11 +830,11 @@ pub(in crate::api) async fn write_mutations_sharded(
                         break;
                     }
                     Err(Error::GenerationConflict) => continue,
-                    Err(err) => return Err(WriteError::from_error(err)),
+                    Err(err) => return Err(classify_pre_dispatch_err(err)),
                 }
             }
             if !recorded {
-                return Err(WriteError::from_error(Error::GenerationConflict));
+                return Err(classify_pre_dispatch_err(Error::GenerationConflict));
             }
         }
 
@@ -711,7 +851,7 @@ pub(in crate::api) async fn write_mutations_sharded(
                 };
                 async move {
                     let mut committed_keys = Vec::new();
-                    for (chunk_write_id, chunk, bytes, chunk_keys) in chunks {
+                    for (chunk_write_id, chunk, bytes, chunk_keys, _) in chunks {
                         if let Err(err) = Box::pin(api.write_raw_with_freshness_guard(
                             principal,
                             &shard_id,
@@ -736,17 +876,38 @@ pub(in crate::api) async fn write_mutations_sharded(
             .buffer_unordered(shard_engine_op_fanout(&api.engine));
 
         let mut saw_fenced = false;
+        let mut saw_unknown = false;
+        let mut conflict_err: Option<WriteError> = None;
+        let mut first_err: Option<WriteError> = None;
         while let Some((committed_keys, shard_err)) = stream.next().await {
             already_committed_keys.extend(committed_keys);
             if let Some(err) = shard_err {
-                if matches!(err.error.as_ref(), Error::Fenced) {
-                    saw_fenced = true;
-                } else {
-                    return Err(err);
+                match err.error.as_ref() {
+                    Error::Fenced => saw_fenced = true,
+                    Error::IdempotencyConflict => {
+                        if conflict_err.is_none() {
+                            conflict_err = Some(err);
+                        }
+                    }
+                    Error::UnknownOutcome => saw_unknown = true,
+                    _ => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
                 }
             }
         }
         drop(stream);
+        if let Some(err) = conflict_err {
+            return Err(err);
+        }
+        if saw_unknown || (first_err.is_some() && !already_committed_keys.is_empty()) {
+            return Err(engine_err(Error::UnknownOutcome));
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         if saw_fenced {
             if active.virtual_partition_map.is_some() && retry < MAX_REBALANCE_FENCE_RETRIES {
                 // Release in reverse acquisition order before catalog I/O and retry.
@@ -756,9 +917,17 @@ pub(in crate::api) async fn write_mutations_sharded(
                     .catalog
                     .get_index(&active.id.tenant, &active.bucket, &active.name)
                     .await
-                    .map_err(|err| engine_err(crate::api::catalog_error_to_engine_error(err)))?;
+                    .map_err(|err| {
+                        classify_with_prior_commits(
+                            crate::api::catalog_error_to_engine_error(err),
+                            !already_committed_keys.is_empty(),
+                        )
+                    })?;
                 if fresh.id != active.id {
-                    return Err(engine_err(Error::NotFound));
+                    return Err(classify_with_prior_commits(
+                        Error::NotFound,
+                        !already_committed_keys.is_empty(),
+                    ));
                 }
                 if fresh.write_fence_epoch > active.write_fence_epoch
                     || fresh.virtual_partition_map != active.virtual_partition_map
@@ -772,41 +941,55 @@ pub(in crate::api) async fn write_mutations_sharded(
                     continue;
                 }
             }
-            return Err(engine_err(Error::Fenced));
+            return Err(classify_with_prior_commits(
+                Error::Fenced,
+                !already_committed_keys.is_empty(),
+            ));
         }
 
-        final_receipt_ctx = receipt_ctx.map(|(key, digest, _)| (key, digest));
+        final_receipt_ctx = receipt_ctx.map(|(key, digest, _)| (key, digest, false));
         break;
     }
 
-    if let Some((receipt_key, payload_digest)) = final_receipt_ctx {
+    if let Some((receipt_key, payload_digest, allow_create_completed)) = final_receipt_ctx {
+        let classify_post_commit_error = |err: Error| -> WriteError {
+            if matches!(err, Error::IdempotencyConflict) {
+                engine_err(err)
+            } else {
+                engine_err(Error::UnknownOutcome)
+            }
+        };
         const RECEIPT_CAS_ATTEMPTS: usize = 8;
         let mut completed_ok = false;
         for _ in 0..RECEIPT_CAS_ATTEMPTS {
-            let Some((raw, etag)) =
-                (match api.engine.blob_store().read_cas_bytes(&receipt_key).await {
-                    Ok(current) => current,
-                    Err(
-                        Error::Dependency(_) | Error::ObjectStorage { .. } | Error::LeaseExpired,
-                    ) => {
-                        return Err(engine_err(Error::UnknownOutcome));
+            let (mut parsed, etag) =
+                match api.engine.blob_store().read_cas_bytes(&receipt_key).await {
+                    Ok(Some((raw, etag))) => {
+                        let parsed =
+                            decode_logical_receipt(&raw).map_err(classify_post_commit_error)?;
+                        if parsed.digest != payload_digest {
+                            return Err(classify_post_commit_error(Error::IdempotencyConflict));
+                        }
+                        if parsed.completed {
+                            completed_ok = true;
+                            break;
+                        }
+                        (parsed, etag)
                     }
-                    Err(err) => return Err(engine_err(err)),
-                })
-            else {
-                break;
-            };
-            let mut parsed = decode_logical_receipt(&raw).map_err(engine_err)?;
-            if parsed.digest != payload_digest {
-                return Err(engine_err(Error::IdempotencyConflict));
-            }
-            if parsed.completed {
-                completed_ok = true;
-                break;
-            }
+                    Ok(None) if allow_create_completed => (
+                        LogicalIdempotencyReceipt {
+                            digest: payload_digest.clone(),
+                            completed: true,
+                            attempts: Vec::new(),
+                        },
+                        None,
+                    ),
+                    Ok(None) => break,
+                    Err(err) => return Err(classify_post_commit_error(err)),
+                };
             parsed.completed = true;
             parsed.attempts.clear();
-            let encoded = encode_logical_receipt(&parsed).map_err(engine_err)?;
+            let encoded = encode_logical_receipt(&parsed).map_err(classify_post_commit_error)?;
             match api
                 .engine
                 .blob_store()
@@ -818,23 +1001,23 @@ pub(in crate::api) async fn write_mutations_sharded(
                     break;
                 }
                 Err(Error::GenerationConflict) => {
-                    if let Ok(Some((check_raw, _))) =
-                        api.engine.blob_store().read_cas_bytes(&receipt_key).await
-                        && let Ok(check_parsed) = decode_logical_receipt(&check_raw)
-                    {
-                        if check_parsed.digest != payload_digest {
-                            return Err(engine_err(Error::IdempotencyConflict));
+                    match api.engine.blob_store().read_cas_bytes(&receipt_key).await {
+                        Ok(Some((check_raw, _))) => {
+                            let check_parsed = decode_logical_receipt(&check_raw)
+                                .map_err(classify_post_commit_error)?;
+                            if check_parsed.digest != payload_digest {
+                                return Err(classify_post_commit_error(Error::IdempotencyConflict));
+                            }
+                            if check_parsed.completed {
+                                completed_ok = true;
+                                break;
+                            }
                         }
-                        if check_parsed.completed {
-                            completed_ok = true;
-                            break;
-                        }
+                        Ok(None) => {}
+                        Err(err) => return Err(classify_post_commit_error(err)),
                     }
                 }
-                Err(Error::Dependency(_) | Error::ObjectStorage { .. } | Error::LeaseExpired) => {
-                    return Err(engine_err(Error::UnknownOutcome));
-                }
-                Err(err) => return Err(engine_err(err)),
+                Err(err) => return Err(classify_post_commit_error(err)),
             }
         }
         if !completed_ok {

@@ -13,15 +13,59 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use snapshots::{EventualSnapshotCache, EventualSnapshotFlights, LinearizableCoalescer};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    sync::Arc,
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 pub(crate) use text_cache::PinnedIndexEpochGuard;
 use text_cache::TenantEvictionEpochs;
 #[cfg(feature = "lexical-search")]
 use text_cache::{BaseTextIndexCacheKey, TextIndexCache, TextIndexCacheKey};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
+
+const MAX_DIRTY_COMPACTION_SHARDS: usize = 4_096;
+const DEFAULT_DIRTY_COMPACTION_MIN_BATCHES: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReadyDirtyShard {
+    pub(crate) id: IndexId,
+    pub(crate) force_flush: bool,
+    pub(crate) retries: u8,
+}
+
+struct DirtyCompactionEntry {
+    writes: usize,
+    urgent: bool,
+    ready_on_retry: bool,
+    retries: u8,
+    first_dirty_at: tokio::time::Instant,
+    not_before: Option<tokio::time::Instant>,
+}
+
+#[derive(Default)]
+struct DirtyCompactionState {
+    order: VecDeque<IndexId>,
+    entries: HashMap<IndexId, DirtyCompactionEntry>,
+}
+
+struct DirtyCompactionQueue {
+    state: parking_lot::Mutex<DirtyCompactionState>,
+    min_batches: AtomicUsize,
+    notify: Notify,
+}
+
+impl Default for DirtyCompactionQueue {
+    fn default() -> Self {
+        Self {
+            state: parking_lot::Mutex::new(DirtyCompactionState::default()),
+            min_batches: AtomicUsize::new(DEFAULT_DIRTY_COMPACTION_MIN_BATCHES),
+            notify: Notify::new(),
+        }
+    }
+}
 
 mod flat_training;
 mod maintenance;
@@ -225,6 +269,7 @@ pub struct Engine {
     wal_ticket_priority: bool,
     bounded_wal_retirement: bool,
     delegated_maintenance: std::collections::BTreeSet<IndexId>,
+    dirty_compaction: DirtyCompactionQueue,
     checkpoint_cache: Option<query::snapshot::SnapshotCache>,
     eventual_snapshot_cache: Arc<parking_lot::RwLock<EventualSnapshotCache>>,
     eventual_snapshot_flights: EventualSnapshotFlights,
@@ -358,6 +403,7 @@ impl Engine {
             wal_ticket_priority: false,
             bounded_wal_retirement: false,
             delegated_maintenance: Default::default(),
+            dirty_compaction: DirtyCompactionQueue::default(),
             checkpoint_cache: None,
             eventual_snapshot_cache: Arc::new(parking_lot::RwLock::new(
                 EventualSnapshotCache::new(),
@@ -444,6 +490,133 @@ impl Engine {
             fence.verify_write_token(tenant, writer)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn set_dirty_compaction_min_batches(&self, min_batches: usize) {
+        self.dirty_compaction
+            .min_batches
+            .store(min_batches.max(1), Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_dirty_compaction_shard(&self, id: &IndexId, urgent: bool) {
+        if self.delegated_maintenance.contains(id) {
+            return;
+        }
+        let min_batches = self.dirty_compaction.min_batches.load(Ordering::Relaxed);
+        let should_notify = {
+            let mut state = self.dirty_compaction.state.lock();
+            if let Some(entry) = state.entries.get_mut(id) {
+                entry.writes = entry.writes.saturating_add(1);
+                entry.urgent |= urgent;
+                entry.not_before = None;
+                entry.retries = 0;
+                entry.urgent || entry.writes >= min_batches
+            } else if state.entries.len() < MAX_DIRTY_COMPACTION_SHARDS {
+                state.order.push_back(id.clone());
+                state.entries.insert(
+                    id.clone(),
+                    DirtyCompactionEntry {
+                        writes: 1,
+                        urgent,
+                        ready_on_retry: false,
+                        retries: 0,
+                        first_dirty_at: tokio::time::Instant::now(),
+                        not_before: None,
+                    },
+                );
+                urgent || min_batches <= 1
+            } else {
+                false
+            }
+        };
+        if should_notify {
+            self.dirty_compaction.notify.notify_one();
+        }
+    }
+
+    pub(crate) fn requeue_dirty_compaction_shard(
+        &self,
+        id: &IndexId,
+        force_flush: bool,
+        delay: Duration,
+        next_retries: u8,
+    ) {
+        if self.delegated_maintenance.contains(id) {
+            return;
+        }
+        let not_before = (!delay.is_zero()).then(|| tokio::time::Instant::now() + delay);
+        let mut state = self.dirty_compaction.state.lock();
+        if let Some(entry) = state.entries.get_mut(id) {
+            // A concurrent foreground write already re-inserted this shard; keep it
+            // immediately eligible rather than pushing it behind a retry delay.
+            entry.urgent |= force_flush;
+            entry.ready_on_retry = true;
+            entry.not_before = None;
+        } else if state.entries.len() < MAX_DIRTY_COMPACTION_SHARDS {
+            state.order.push_back(id.clone());
+            state.entries.insert(
+                id.clone(),
+                DirtyCompactionEntry {
+                    writes: 1,
+                    urgent: force_flush,
+                    ready_on_retry: true,
+                    retries: next_retries,
+                    first_dirty_at: tokio::time::Instant::now(),
+                    not_before,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn dirty_compaction_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.dirty_compaction.notify.notified()
+    }
+
+    pub(crate) fn take_ready_dirty_compaction_shards(
+        &self,
+        max_items: usize,
+        min_batches: usize,
+        flush_age: Duration,
+        allowed_tenant: impl Fn(&str) -> bool,
+    ) -> Vec<ReadyDirtyShard> {
+        if max_items == 0 {
+            return Vec::new();
+        }
+        let now = tokio::time::Instant::now();
+        let threshold = min_batches.max(1);
+        let mut ready = Vec::new();
+        let mut state = self.dirty_compaction.state.lock();
+        let scan_len = state.order.len();
+        for _ in 0..scan_len {
+            if ready.len() >= max_items {
+                break;
+            }
+            let Some(id) = state.order.pop_front() else {
+                break;
+            };
+            let ready_flush = state.entries.get(&id).and_then(|entry| {
+                let not_delayed = entry.not_before.is_none_or(|t| t <= now);
+                if allowed_tenant(&id.tenant) && not_delayed {
+                    let aged = now.saturating_duration_since(entry.first_dirty_at) >= flush_age;
+                    if entry.urgent || entry.ready_on_retry || entry.writes >= threshold || aged {
+                        return Some(entry.urgent || aged);
+                    }
+                }
+                None
+            });
+            if let Some(force_flush) = ready_flush {
+                if let Some(entry) = state.entries.remove(&id) {
+                    ready.push(ReadyDirtyShard {
+                        id,
+                        force_flush,
+                        retries: entry.retries,
+                    });
+                }
+            } else if state.entries.contains_key(&id) {
+                state.order.push_back(id);
+            }
+        }
+        ready
     }
 
     pub(crate) fn freshness_write_fence(
@@ -1201,6 +1374,19 @@ impl Engine {
             .is_some())
     }
 
+    pub(crate) async fn lookup_request_before_append(
+        &self,
+        id: &IndexId,
+        request_id: &str,
+        digest: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .metadata
+            .lookup_before_append(id, request_id, digest)
+            .await?
+            .is_some())
+    }
+
     pub(crate) fn record_permit_wait(&self, wait: Duration) {
         self.queue_delay_ewma.record_wait(wait);
         if !wait.is_zero() {
@@ -1330,5 +1516,141 @@ mod columnar_rerank_tests {
             build.hierarchical_ivf.unwrap().columnar_rerank,
             Some(s3v_format::VectorStoragePrecision::F16)
         );
+    }
+}
+
+#[cfg(test)]
+mod dirty_compaction_tests {
+    use super::*;
+    use crate::metadata::memory::MemoryMetadata;
+    use crate::storage::ObjectStoreBlob;
+    use object_store::memory::InMemory;
+
+    fn test_engine() -> Engine {
+        Engine::new(
+            Arc::new(MemoryMetadata::default()),
+            Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new()))),
+        )
+    }
+
+    fn shard_id(tenant: &str, index: &str) -> IndexId {
+        IndexId {
+            tenant: tenant.into(),
+            index: index.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn dirty_compaction_queue_thresholds_urgency_age_and_bounds() {
+        tokio::time::pause();
+        let delegated = shard_id("t1", "delegated");
+        let engine = test_engine().with_delegated_maintenance([delegated.clone()].into());
+        engine.set_dirty_compaction_min_batches(4);
+
+        // Delegated shards are ignored.
+        engine.record_dirty_compaction_shard(&delegated, true);
+        assert!(
+            engine
+                .take_ready_dirty_compaction_shards(16, 4, Duration::from_secs(30), |_| true)
+                .is_empty()
+        );
+
+        // Below threshold before flush_age: not ready.
+        let low = shard_id("t1", "low");
+        for _ in 0..3 {
+            engine.record_dirty_compaction_shard(&low, false);
+        }
+        assert!(
+            engine
+                .take_ready_dirty_compaction_shards(16, 4, Duration::from_secs(30), |_| true)
+                .is_empty()
+        );
+
+        // Reaching min_batches makes shard immediately ready (non-urgent).
+        let hot = shard_id("t1", "hot");
+        for _ in 0..4 {
+            engine.record_dirty_compaction_shard(&hot, false);
+        }
+        // Urgent makes shard ready even with 1 write.
+        let urgent = shard_id("t2", "urgent");
+        engine.record_dirty_compaction_shard(&urgent, true);
+
+        // Tenant filter skips t2 while preserving it in queue.
+        let t1_only =
+            engine
+                .take_ready_dirty_compaction_shards(16, 4, Duration::from_secs(30), |t| t == "t1");
+        assert_eq!(
+            t1_only,
+            vec![ReadyDirtyShard {
+                id: hot.clone(),
+                force_flush: false,
+                retries: 0,
+            }]
+        );
+
+        // t2 urgent is still queued and popped next.
+        let t2_ready =
+            engine.take_ready_dirty_compaction_shards(16, 4, Duration::from_secs(30), |_| true);
+        assert_eq!(
+            t2_ready,
+            vec![ReadyDirtyShard {
+                id: urgent.clone(),
+                force_flush: true,
+                retries: 0,
+            }]
+        );
+
+        // Concurrent write recorded after pop creates a fresh entry (no lost wakeup).
+        engine.record_dirty_compaction_shard(&hot, true);
+        let re_queued =
+            engine.take_ready_dirty_compaction_shards(16, 4, Duration::from_secs(30), |_| true);
+        assert_eq!(
+            re_queued,
+            vec![ReadyDirtyShard {
+                id: hot.clone(),
+                force_flush: true,
+                retries: 0,
+            }]
+        );
+
+        // Delayed requeue respects not_before, preserves retries, and stays ready on retry
+        // even when min_batches > 1 and force_flush is false.
+        engine.requeue_dirty_compaction_shard(&hot, false, Duration::from_secs(4), 2);
+        assert!(
+            engine
+                .take_ready_dirty_compaction_shards(16, 4, Duration::from_secs(30), |_| true)
+                .is_empty()
+        );
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let retried =
+            engine.take_ready_dirty_compaction_shards(16, 4, Duration::from_secs(30), |_| true);
+        assert_eq!(
+            retried,
+            vec![ReadyDirtyShard {
+                id: hot,
+                force_flush: false,
+                retries: 2,
+            }]
+        );
+
+        // Advancing time past flush_age makes low-rate dirty shard ready with force_flush=true.
+        tokio::time::advance(Duration::from_secs(26)).await;
+        let aged =
+            engine.take_ready_dirty_compaction_shards(16, 4, Duration::from_secs(30), |_| true);
+        assert_eq!(
+            aged,
+            vec![ReadyDirtyShard {
+                id: low,
+                force_flush: true,
+                retries: 0,
+            }]
+        );
+
+        // Bounded cap MAX_DIRTY_COMPACTION_SHARDS enforced.
+        for i in 0..(MAX_DIRTY_COMPACTION_SHARDS + 64) {
+            engine.record_dirty_compaction_shard(&shard_id("t1", &format!("cap-{i:05}")), true);
+        }
+        let queued = engine.dirty_compaction.state.lock().entries.len();
+        assert_eq!(queued, MAX_DIRTY_COMPACTION_SHARDS);
     }
 }

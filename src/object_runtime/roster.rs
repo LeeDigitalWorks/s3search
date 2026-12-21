@@ -24,6 +24,27 @@ pub(super) enum MaintenanceRoster {
     },
 }
 impl MaintenanceRoster {
+    pub(super) async fn is_tenant_eligible(&self, tenant: &str) -> Result<bool> {
+        match self {
+            Self::Static(allowed) => Ok(allowed.contains(tenant)),
+            Self::Directory { resolver, .. } => {
+                // CachedTenantResolver owns the lookup flight separately from this waiter.
+                let ctx =
+                    tokio::time::timeout(TENANT_LOOKUP_TIMEOUT, resolver.serving_context(tenant))
+                        .await
+                        .map_err(|_| {
+                            Error::Dependency(
+                                "maintenance tenant resolution deadline exceeded".into(),
+                            )
+                        })?
+                        .map_err(|_| {
+                            Error::Dependency("maintenance tenant resolution failed".into())
+                        })?;
+                Ok(ctx.is_some())
+            }
+        }
+    }
+
     pub(super) async fn page(
         &self,
         after: &mut Option<TenantDirectoryCursor>,

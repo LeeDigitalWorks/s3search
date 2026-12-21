@@ -1971,6 +1971,185 @@ async fn maintain_page(
     true
 }
 
+const DIRTY_COMPACTION_BATCH: usize = 16;
+const DIRTY_COMPACTION_CONCURRENCY: usize = 4;
+const DIRTY_COMPACTION_DEBOUNCE: Duration = Duration::from_millis(200);
+const DIRTY_COMPACTION_BACKLOG_COALESCE: Duration = Duration::from_millis(250);
+const DIRTY_COMPACTION_MAX_RETRIES: u8 = 6;
+
+fn dirty_compaction_retry_delay(retries: u8) -> Duration {
+    let secs = 2u64.saturating_mul(1u64 << retries.min(4));
+    Duration::from_secs(secs.min(30))
+}
+
+async fn drain_dirty_compaction_shards(
+    engine: &Engine,
+    tenants: &MaintenanceRoster,
+    writer_owner: &str,
+    cadence: CheckpointCadence,
+    flush_interval: Duration,
+    stopped: &watch::Receiver<bool>,
+) -> (usize, bool) {
+    use futures::{StreamExt, stream};
+    let batch = engine.take_ready_dirty_compaction_shards(
+        DIRTY_COMPACTION_BATCH,
+        cadence.min_batches,
+        flush_interval,
+        |tenant| match tenants {
+            MaintenanceRoster::Static(allowed) => allowed.contains(tenant),
+            MaintenanceRoster::Directory { .. } => true,
+        },
+    );
+    if batch.is_empty() {
+        return (0, false);
+    }
+
+    // Check current tenant eligibility once per distinct tenant before running dirty
+    // maintenance so removed/ineligible Directory tenants never run on stale queue hints.
+    let mut eligibility: std::collections::BTreeMap<String, Result<bool>> =
+        std::collections::BTreeMap::new();
+    let mut eligible_batch = Vec::with_capacity(batch.len());
+    for item in batch {
+        if matches!(tenants, MaintenanceRoster::Directory { .. }) {
+            let status = if let Some(cached) = eligibility.get(&item.id.tenant) {
+                cached.as_ref().copied().map_err(|_| ())
+            } else {
+                let res = tenants.is_tenant_eligible(&item.id.tenant).await;
+                let ok_err = res.as_ref().copied().map_err(|_| ());
+                eligibility.insert(item.id.tenant.clone(), res);
+                ok_err
+            };
+            match status {
+                Ok(true) => eligible_batch.push(item),
+                Ok(false) => continue, // Tenant removed/ineligible (terminal).
+                Err(()) => {
+                    if item.retries < DIRTY_COMPACTION_MAX_RETRIES && !*stopped.borrow() {
+                        engine.requeue_dirty_compaction_shard(
+                            &item.id,
+                            item.force_flush,
+                            dirty_compaction_retry_delay(item.retries),
+                            item.retries.saturating_add(1),
+                        );
+                    }
+                    continue;
+                }
+            }
+        } else {
+            eligible_batch.push(item);
+        }
+    }
+    if eligible_batch.is_empty() {
+        return (0, false);
+    }
+
+    let item_timeout =
+        (engine.indexing_item_timeout() + Duration::from_secs(10)).max(Duration::from_secs(30));
+    let mut processed = 0usize;
+    let mut any_behind = false;
+    enum Outcome {
+        Done,
+        Behind,
+        RetryTransient,
+        Stopped,
+    }
+    let mut work = stream::iter(eligible_batch)
+        .map(|item| async move {
+            if *stopped.borrow() {
+                return (item, Outcome::Stopped);
+            }
+            let Ok(principal) = Principal::local(item.id.tenant.clone()) else {
+                return (item, Outcome::Done);
+            };
+            let shard_cadence = CheckpointCadence {
+                min_batches: cadence.min_batches,
+                flush: cadence.flush || item.force_flush,
+            };
+            let res = tokio::time::timeout(
+                item_timeout,
+                engine.open_worker_cycle_observed(
+                    &principal,
+                    &item.id,
+                    writer_owner,
+                    Some(shard_cadence),
+                ),
+            )
+            .await;
+            match res {
+                Ok(Ok((_, true))) => (item, Outcome::Behind),
+                Ok(Ok((_, false))) => (item, Outcome::Done),
+                Ok(Err(
+                    Error::NotFound | Error::Fenced | Error::Unauthorized | Error::PolicyDenied,
+                )) => (item, Outcome::Done),
+                Ok(Err(
+                    ref error @ (Error::Capacity(_)
+                    | Error::Dependency(_)
+                    | Error::ObjectStorage { .. }
+                    | Error::LeaseExpired
+                    | Error::UnknownOutcome),
+                )) => {
+                    crate::observability::emit_operational_log(
+                        "warn",
+                        "dirty_compaction_transient_error",
+                        error.to_string(),
+                        serde_json::json!({"retries": item.retries}),
+                    );
+                    (item, Outcome::RetryTransient)
+                }
+                Ok(Err(error)) => {
+                    crate::observability::emit_operational_log(
+                        "warn",
+                        "dirty_compaction_error",
+                        error.to_string(),
+                        serde_json::json!({}),
+                    );
+                    (item, Outcome::Done)
+                }
+                Err(_) => {
+                    crate::observability::emit_operational_log(
+                        "warn",
+                        "dirty_compaction_timeout",
+                        "dirty shard compaction deadline exceeded",
+                        serde_json::json!({"retries": item.retries}),
+                    );
+                    (item, Outcome::RetryTransient)
+                }
+            }
+        })
+        .buffer_unordered(DIRTY_COMPACTION_CONCURRENCY);
+    while let Some((item, outcome)) = work.next().await {
+        match outcome {
+            Outcome::Done => processed += 1,
+            Outcome::Behind => {
+                processed += 1;
+                if !*stopped.borrow() {
+                    any_behind = true;
+                    engine.record_dirty_compaction_shard(&item.id, true);
+                }
+            }
+            Outcome::RetryTransient => {
+                processed += 1;
+                if item.retries < DIRTY_COMPACTION_MAX_RETRIES && !*stopped.borrow() {
+                    engine.requeue_dirty_compaction_shard(
+                        &item.id,
+                        item.force_flush,
+                        dirty_compaction_retry_delay(item.retries),
+                        item.retries.saturating_add(1),
+                    );
+                }
+            }
+            Outcome::Stopped => {
+                engine.requeue_dirty_compaction_shard(
+                    &item.id,
+                    item.force_flush,
+                    Duration::ZERO,
+                    item.retries,
+                );
+            }
+        }
+    }
+    (processed, any_behind)
+}
+
 async fn run_indexing(
     engine: &Engine,
     catalog: &ObjectCatalog,
@@ -1979,6 +2158,7 @@ async fn run_indexing(
     min_batches: usize,
     mut stopped: watch::Receiver<bool>,
 ) {
+    engine.set_dirty_compaction_min_batches(min_batches);
     let mut schedulers = std::collections::BTreeMap::new();
     let mut after = None;
     let interval = match tenants {
@@ -1988,40 +2168,73 @@ async fn run_indexing(
     let flush_interval = Duration::from_secs(30);
     let mut next_flush = tokio::time::Instant::now() + flush_interval;
     let mut flushing = false;
+    let mut next_catalog_sweep = tokio::time::Instant::now();
     while !*stopped.borrow() {
-        // Apply a due flush to every page in the sweep, including pages
-        // that happen to contain only foreign directory keys.
-        if after.is_none() && tokio::time::Instant::now() >= next_flush {
-            flushing = true;
-        }
         let cadence = CheckpointCadence {
             min_batches,
             flush: flushing,
         };
-        let scanned = crate::read_trace::maintenance(
-            "indexing",
-            maintain_page(
-                engine,
-                catalog,
-                tenants,
-                &mut schedulers,
-                &mut after,
-                ActiveWork::Index {
-                    writer_owner,
-                    cadence,
-                },
-                None,
-                &stopped,
-            ),
+        let (processed, any_behind) = drain_dirty_compaction_shards(
+            engine,
+            tenants,
+            writer_owner,
+            cadence,
+            flush_interval,
+            &stopped,
         )
         .await;
-        if scanned && after.is_none() && flushing {
-            next_flush = tokio::time::Instant::now() + flush_interval;
-            flushing = false;
+        if *stopped.borrow() {
+            return;
+        }
+        if tokio::time::Instant::now() >= next_catalog_sweep {
+            // Apply a due flush to every page in the sweep, including pages
+            // that happen to contain only foreign directory keys.
+            if after.is_none() && tokio::time::Instant::now() >= next_flush {
+                flushing = true;
+            }
+            let sweep_cadence = CheckpointCadence {
+                min_batches,
+                flush: flushing,
+            };
+            let scanned = crate::read_trace::maintenance(
+                "indexing",
+                maintain_page(
+                    engine,
+                    catalog,
+                    tenants,
+                    &mut schedulers,
+                    &mut after,
+                    ActiveWork::Index {
+                        writer_owner,
+                        cadence: sweep_cadence,
+                    },
+                    None,
+                    &stopped,
+                ),
+            )
+            .await;
+            if scanned && after.is_none() && flushing {
+                next_flush = tokio::time::Instant::now() + flush_interval;
+                flushing = false;
+            }
+            next_catalog_sweep = tokio::time::Instant::now() + interval;
+        }
+        if any_behind || processed == DIRTY_COMPACTION_BATCH {
+            tokio::select! {
+                _ = stopped.changed() => return,
+                _ = tokio::time::sleep(DIRTY_COMPACTION_BACKLOG_COALESCE) => {}
+            }
+            continue;
         }
         tokio::select! {
             _ = stopped.changed() => return,
-            _ = tokio::time::sleep(interval) => {}
+            _ = engine.dirty_compaction_notified() => {
+                tokio::select! {
+                    _ = stopped.changed() => return,
+                    _ = tokio::time::sleep(DIRTY_COMPACTION_DEBOUNCE) => {}
+                }
+            }
+            _ = tokio::time::sleep_until(next_catalog_sweep) => {}
         }
     }
 }
@@ -2264,5 +2477,442 @@ mod tests {
                 "query role must not advertise {cmd}: {query_usage}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn dirty_compaction_drain_compacts_active_shard_without_scanning_idle_shards() {
+        use crate::metadata::Metadata;
+        use crate::metadata::object::ObjectMetadata;
+        use crate::model::{FORMAT_VERSION, IndexId, IndexSchema, Metric};
+        use crate::storage::ObjectStoreBlob;
+        use object_store::ObjectStore;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store.clone()));
+        let metadata = Arc::new(ObjectMetadata::new(store.clone(), "dirty-test", None).unwrap());
+        let engine = Engine::new(metadata.clone(), blobs);
+        engine.set_dirty_compaction_min_batches(2);
+        let principal = Principal::local("tenant-dirty".into()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+
+        let idle_ids: Vec<IndexId> = (0..8)
+            .map(|i| IndexId {
+                tenant: "tenant-dirty".into(),
+                index: format!("idle-{i}"),
+            })
+            .collect();
+        let active_id = IndexId {
+            tenant: "tenant-dirty".into(),
+            index: "active-0".into(),
+        };
+        for id in idle_ids.iter().chain(std::iter::once(&active_id)) {
+            engine.create_index(&principal, id, &schema).await.unwrap();
+        }
+        let writer = engine
+            .claim_writer(&principal, &active_id, "w-dirty")
+            .await
+            .unwrap();
+        for seq in 0..2u32 {
+            let muts = vec![crate::model::Mutation::Upsert {
+                document: crate::model::Document {
+                    key: format!("doc-{seq}"),
+                    vector: vec![1.0, 0.0, 0.0, 0.0],
+                    metadata: Default::default(),
+                    text: None,
+                },
+            }];
+            engine
+                .apply(
+                    &principal,
+                    &active_id,
+                    &writer,
+                    &format!("dirty-req-{seq}"),
+                    muts,
+                )
+                .await
+                .unwrap();
+        }
+
+        let roster = MaintenanceRoster::Static(["tenant-dirty".into()].into_iter().collect());
+        let (_stop, stopped) = watch::channel(false);
+        let (processed, _behind) = drain_dirty_compaction_shards(
+            &engine,
+            &roster,
+            "w-dirty",
+            CheckpointCadence {
+                min_batches: 2,
+                flush: false,
+            },
+            Duration::from_secs(30),
+            &stopped,
+        )
+        .await;
+        assert_eq!(processed, 1, "only active shard should be compacted");
+
+        let active_snap = metadata.snapshot(&active_id).await.unwrap();
+        assert_eq!(
+            active_snap.wal_floor, active_snap.cursor,
+            "active shard WAL should be compacted"
+        );
+        assert!(
+            active_snap.manifest.is_some(),
+            "active shard should have a published checkpoint"
+        );
+        for idle in &idle_ids {
+            let snap = metadata.snapshot(idle).await.unwrap();
+            assert_eq!(snap.cursor, 0);
+            assert!(snap.manifest.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn dirty_compaction_drain_age_forces_flush_for_existing_checkpoint() {
+        use crate::metadata::Metadata;
+        use crate::metadata::object::ObjectMetadata;
+        use crate::model::{FORMAT_VERSION, IndexId, IndexSchema, Metric};
+        use crate::storage::ObjectStoreBlob;
+        use object_store::ObjectStore;
+
+        tokio::time::pause();
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store.clone()));
+        let metadata =
+            Arc::new(ObjectMetadata::new(store.clone(), "age-flush-test", None).unwrap());
+        let engine = Engine::new(metadata.clone(), blobs);
+        engine.set_dirty_compaction_min_batches(4);
+        let principal = Principal::local("tenant-age".into()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let id = IndexId {
+            tenant: "tenant-age".into(),
+            index: "age-0".into(),
+        };
+        engine.create_index(&principal, &id, &schema).await.unwrap();
+        let writer = engine.claim_writer(&principal, &id, "w-age").await.unwrap();
+        let put_one = |seq: u32| {
+            let id = id.clone();
+            let writer = writer.clone();
+            let engine = &engine;
+            let principal = &principal;
+            async move {
+                engine
+                    .apply(
+                        principal,
+                        &id,
+                        &writer,
+                        &format!("age-req-{seq}"),
+                        vec![crate::model::Mutation::Upsert {
+                            document: crate::model::Document {
+                                key: format!("doc-{seq}"),
+                                vector: vec![1.0, 0.0, 0.0, 0.0],
+                                metadata: Default::default(),
+                                text: None,
+                            },
+                        }],
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+
+        // Seed an initial checkpoint.
+        for seq in 0..4u32 {
+            put_one(seq).await;
+        }
+        let roster = MaintenanceRoster::Static(["tenant-age".into()].into_iter().collect());
+        let (_stop, stopped) = watch::channel(false);
+        let (p1, _) = drain_dirty_compaction_shards(
+            &engine,
+            &roster,
+            "w-age",
+            CheckpointCadence {
+                min_batches: 4,
+                flush: false,
+            },
+            Duration::from_secs(30),
+            &stopped,
+        )
+        .await;
+        assert_eq!(p1, 1);
+        let snap1 = metadata.snapshot(&id).await.unwrap();
+        assert_eq!(snap1.wal_floor, snap1.cursor);
+        let first_manifest = snap1.manifest.clone().expect("initial checkpoint");
+
+        // Write 1 below-threshold batch; not ready before flush_age.
+        put_one(100).await;
+        let (p2, _) = drain_dirty_compaction_shards(
+            &engine,
+            &roster,
+            "w-age",
+            CheckpointCadence {
+                min_batches: 4,
+                flush: false,
+            },
+            Duration::from_secs(30),
+            &stopped,
+        )
+        .await;
+        assert_eq!(p2, 0);
+
+        // After flush_age expires, drain must force-flush and publish a newer checkpoint.
+        tokio::time::advance(Duration::from_secs(31)).await;
+        let (p3, _) = drain_dirty_compaction_shards(
+            &engine,
+            &roster,
+            "w-age",
+            CheckpointCadence {
+                min_batches: 4,
+                flush: false,
+            },
+            Duration::from_secs(30),
+            &stopped,
+        )
+        .await;
+        assert_eq!(p3, 1);
+        let snap2 = metadata.snapshot(&id).await.unwrap();
+        assert_eq!(snap2.wal_floor, snap2.cursor);
+        assert_ne!(
+            snap2.manifest.as_ref().map(|m| &m.object.key),
+            Some(&first_manifest.object.key),
+            "age-dequeued shard must publish a forced checkpoint"
+        );
+    }
+
+    #[tokio::test]
+    async fn dirty_compaction_drain_checks_directory_eligibility_and_retries_transient_errors() {
+        use crate::api::{
+            auth::CredentialBinding,
+            directory::{TenantDirectoryCursor, TenantDirectoryPage, TenantRoster},
+            resolver::{LookupError, LookupResult, TenantContext, TenantResolver},
+        };
+        use crate::metadata::Metadata;
+        use crate::metadata::object::ObjectMetadata;
+        use crate::model::{FORMAT_VERSION, IndexId, IndexSchema, Metric};
+        use crate::storage::ObjectStoreBlob;
+        use object_store::ObjectStore;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DummyRoster;
+        #[async_trait::async_trait]
+        impl TenantRoster for DummyRoster {
+            async fn list_tenants(
+                &self,
+                _after: Option<&TenantDirectoryCursor>,
+                _limit: usize,
+            ) -> LookupResult<TenantDirectoryPage> {
+                Ok(TenantDirectoryPage {
+                    tenants: Vec::new(),
+                    next: None,
+                })
+            }
+        }
+
+        struct FlakyResolver {
+            mode: std::sync::Mutex<std::collections::BTreeMap<String, Result<bool>>>,
+            calls: AtomicUsize,
+            api: Arc<crate::api::Api>,
+        }
+        #[async_trait::async_trait]
+        impl TenantResolver for FlakyResolver {
+            async fn credential(&self, _key: &str) -> LookupResult<Option<Arc<CredentialBinding>>> {
+                Ok(None)
+            }
+            async fn serving_context(
+                &self,
+                tenant: &str,
+            ) -> LookupResult<Option<Arc<TenantContext>>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let val = self
+                    .mode
+                    .lock()
+                    .unwrap()
+                    .get(tenant)
+                    .map(|r| r.as_ref().copied().map_err(|_| ()));
+                match val {
+                    Some(Ok(true)) => Ok(Some(Arc::new(TenantContext::new(
+                        tenant.to_owned(),
+                        self.api.clone(),
+                    )))),
+                    Some(Ok(false)) | None => Ok(None),
+                    Some(Err(())) => Err(LookupError::Unavailable),
+                }
+            }
+        }
+
+        tokio::time::pause();
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let blobs = Arc::new(ObjectStoreBlob::new(store.clone()));
+        let metadata = Arc::new(ObjectMetadata::new(store.clone(), "dir-elig-test", None).unwrap());
+        let engine = Engine::with_limits(
+            metadata.clone(),
+            blobs,
+            crate::engine::EngineLimits {
+                operations: 1,
+                cpu_tasks: 2,
+                background_operations: 1,
+            },
+        )
+        .unwrap();
+        engine.set_dirty_compaction_min_batches(4);
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let t_removed = "tenant-removed";
+        let t_flaky = "tenant-flaky";
+        let p_flaky = Principal::local(t_flaky.into()).unwrap();
+        let removed_id = IndexId {
+            tenant: t_removed.into(),
+            index: "rem-0".into(),
+        };
+        let flaky_id = IndexId {
+            tenant: t_flaky.into(),
+            index: "flaky-0".into(),
+        };
+        engine
+            .create_index(&p_flaky, &flaky_id, &schema)
+            .await
+            .unwrap();
+        let w = engine
+            .claim_writer(&p_flaky, &flaky_id, "w-flaky")
+            .await
+            .unwrap();
+        for seq in 0..4u32 {
+            engine
+                .apply(
+                    &p_flaky,
+                    &flaky_id,
+                    &w,
+                    &format!("flaky-req-{seq}"),
+                    vec![crate::model::Mutation::Upsert {
+                        document: crate::model::Document {
+                            key: format!("doc-{seq}"),
+                            vector: vec![1.0, 0.0, 0.0, 0.0],
+                            metadata: Default::default(),
+                            text: None,
+                        },
+                    }],
+                )
+                .await
+                .unwrap();
+        }
+        engine.record_dirty_compaction_shard(&removed_id, true);
+
+        let dummy_meta = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let dummy_api = Arc::new(
+            crate::api::Api::new(
+                Arc::new(Engine::new(
+                    dummy_meta.clone(),
+                    Arc::new(ObjectStoreBlob::new(store.clone())),
+                )),
+                Arc::new(crate::catalog::MemoryCatalog::new(dummy_meta)),
+                crate::api::ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "w-dummy".into(),
+                },
+            )
+            .unwrap(),
+        );
+        let resolver = Arc::new(FlakyResolver {
+            mode: std::sync::Mutex::new(
+                [
+                    (t_removed.to_owned(), Ok(false)),
+                    (
+                        t_flaky.to_owned(),
+                        Err(Error::Dependency("transient".into())),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            calls: AtomicUsize::new(0),
+            api: dummy_api,
+        });
+        let roster = MaintenanceRoster::Directory {
+            index_slice_items: 1,
+            retry_index_on_storage_pressure: true,
+            index_interval: Duration::from_secs(5),
+            source: Arc::new(DummyRoster),
+            resolver: resolver.clone(),
+            control: store.clone(),
+            prefix: "dir-elig".into(),
+        };
+        let (_stop, stopped) = watch::channel(false);
+
+        // 1. Removed tenant is dropped; flaky resolver tenant is requeued with backoff.
+        let (p1, _) = drain_dirty_compaction_shards(
+            &engine,
+            &roster,
+            "w-flaky",
+            CheckpointCadence {
+                min_batches: 4,
+                flush: false,
+            },
+            Duration::from_secs(30),
+            &stopped,
+        )
+        .await;
+        assert_eq!(p1, 0);
+        // Removed tenant must not remain queued; flaky tenant is delayed by backoff.
+        assert!(
+            engine
+                .take_ready_dirty_compaction_shards(16, 4, Duration::from_secs(30), |_| true)
+                .is_empty()
+        );
+
+        // 2. Resolver recovers; advance past 2s backoff. Saturate Engine::admit() to trigger
+        //    transient Capacity error -> must requeue with 4s backoff without losing dirty shard.
+        resolver
+            .mode
+            .lock()
+            .unwrap()
+            .insert(t_flaky.to_owned(), Ok(true));
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let held_permit = engine.admit().unwrap();
+        let (p2, _) = drain_dirty_compaction_shards(
+            &engine,
+            &roster,
+            "w-flaky",
+            CheckpointCadence {
+                min_batches: 4,
+                flush: false,
+            },
+            Duration::from_secs(30),
+            &stopped,
+        )
+        .await;
+        assert_eq!(p2, 1);
+        drop(held_permit);
+        let snap_mid = metadata.snapshot(&flaky_id).await.unwrap();
+        assert!(snap_mid.manifest.is_none());
+
+        // 3. Advance past 4s backoff; drain compacts flaky_id with zero new foreground writes
+        //    and without waiting for the 30s flush_age (ready_on_retry preserved).
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let (p3, _) = drain_dirty_compaction_shards(
+            &engine,
+            &roster,
+            "w-flaky",
+            CheckpointCadence {
+                min_batches: 4,
+                flush: false,
+            },
+            Duration::from_secs(30),
+            &stopped,
+        )
+        .await;
+        assert_eq!(p3, 1);
+        let snap_final = metadata.snapshot(&flaky_id).await.unwrap();
+        assert_eq!(snap_final.wal_floor, snap_final.cursor);
+        assert!(snap_final.manifest.is_some());
     }
 }

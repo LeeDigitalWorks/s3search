@@ -622,7 +622,7 @@ impl Engine {
             cell_placement: self.cell_placement.as_deref(),
         };
         // Timeout/cancellation cannot establish whether a metadata commit happened.
-        tokio::time::timeout(
+        let result: Result<CommitToken> = tokio::time::timeout(
             Duration::from_secs(30),
             Box::pin(async {
                 match mode {
@@ -660,7 +660,19 @@ impl Engine {
         )
         .await
         .map_err(|_| Error::UnknownOutcome)?
-        .map_err(Into::into)
+        .map_err(Into::into);
+        match &result {
+            Ok(_) => self.record_dirty_compaction_shard(id, false),
+            Err(Error::Capacity(reason))
+                if reason == crate::metadata::WAL_BATCH_CAPACITY
+                    || reason == crate::metadata::WAL_BYTE_CAPACITY
+                    || reason == s3v_commit::CUT_MEMBER_CAPACITY =>
+            {
+                self.record_dirty_compaction_shard(id, true);
+            }
+            Err(_) => {}
+        }
+        result
     }
 }
 
