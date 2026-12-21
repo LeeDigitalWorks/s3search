@@ -3,7 +3,7 @@ use super::{
     lifecycle::{RuntimeProtocol, RuntimeRole, run_with_role_and_protocol_args},
     required,
     tenant_storage::BucketStoreOpener,
-    watched_encryption_profile_with_budgets,
+    watched_encryption_profile_with_budgets_and_decrypt,
 };
 use crate::{
     api::{directory::TenantRoster, resolver::TenantResolver, writer_routes::PlacementSource},
@@ -165,13 +165,15 @@ pub(super) async fn resolve_encryption(
     directory_mode: bool,
     tenants: &BTreeSet<String>,
     cpu: Arc<Semaphore>,
+    decrypt_cpu: Arc<Semaphore>,
     encryption_cpu_wait: Duration,
     crypto_operations: usize,
 ) -> Result<ResolvedEncryption> {
     if let Some(provider) = &hooks.tenant_key_provider {
-        let codec = KeyProfile::codec_for_provider(
+        let codec = KeyProfile::codec_for_provider_with_decrypt(
             Arc::clone(provider),
             Some(cpu),
+            Some(decrypt_cpu),
             encryption_cpu_wait,
             crypto_operations,
         );
@@ -182,9 +184,10 @@ pub(super) async fn resolve_encryption(
         });
     }
     if let Some(km) = &hooks.key_manager {
-        let codec = KeyProfile::codec_for_cpu(
+        let codec = KeyProfile::codec_for_cpu_with_decrypt(
             Arc::clone(km),
             Some(cpu),
+            Some(decrypt_cpu),
             encryption_cpu_wait,
             crypto_operations,
         );
@@ -195,9 +198,10 @@ pub(super) async fn resolve_encryption(
         });
     }
     if directory_mode {
-        let (codec, keys) = KeyProfile::directory_codec(
+        let (codec, keys) = KeyProfile::directory_codec_with_decrypt(
             Path::new(&required("S3SEARCH_TENANT_KEY_ROOT")?),
             Some(cpu),
+            Some(decrypt_cpu),
             encryption_cpu_wait,
             crypto_operations,
         )?;
@@ -208,9 +212,10 @@ pub(super) async fn resolve_encryption(
             key_provider: Some(provider),
         });
     }
-    match watched_encryption_profile_with_budgets(
+    match watched_encryption_profile_with_budgets_and_decrypt(
         tenants,
         Some(cpu),
+        Some(decrypt_cpu),
         encryption_cpu_wait,
         crypto_operations,
     )

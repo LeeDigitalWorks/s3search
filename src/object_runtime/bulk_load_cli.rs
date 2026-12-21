@@ -682,6 +682,12 @@ pub(super) async fn execute_bulk_load(action: BulkLoadAction) -> Result<String> 
         ..BulkLoadConfig::default()
     };
 
+    let global_tree_wal_budget = if cmd.build_global_tree {
+        Some(super::builder_cli::configured_global_tree_wal_budget()?)
+    } else {
+        None
+    };
+
     let mut report = bulk_load_shards(
         &store,
         metadata.as_ref(),
@@ -736,7 +742,10 @@ pub(super) async fn execute_bulk_load(action: BulkLoadAction) -> Result<String> 
             )
             .await?
         } else {
-            crate::checkpoint::build_and_publish_global_read_tree_with_partition_map(
+            let wal_budget = global_tree_wal_budget
+                .as_ref()
+                .expect("validated before bulk_load_shards when build_global_tree is true");
+            crate::checkpoint::build_and_publish_global_read_tree_with_partition_map_and_budget(
                 &store,
                 metadata.as_ref(),
                 &record.id.tenant,
@@ -746,6 +755,7 @@ pub(super) async fn execute_bulk_load(action: BulkLoadAction) -> Result<String> 
                 cmd.global_tree_l0_clusters,
                 cmd.global_tree_multi_assign,
                 record.virtual_partition_map.as_ref(),
+                Some(wal_budget),
             )
             .await?
         };

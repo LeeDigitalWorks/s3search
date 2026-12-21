@@ -8,8 +8,8 @@ use super::{
     SelectedRerankCandidate, SelectedRerankRequest, SharedCentroidPageScratchBudget,
     SharedCompactWorkspaceBudget, SharedWalBatchBudget, Snapshot, SnapshotCache, SnapshotRead,
     SnapshotReadRef, TrackedArc, VerifiedRerankRow, active_prepared_query, bounded_read_cpu_permit,
-    centroid_page_budget, compact_workspace, materialize_reranked_hits, read_cpu_permit,
-    replay_cache, route_plan,
+    bounded_read_cpu_permit_with_observer, centroid_page_budget, compact_workspace,
+    materialize_reranked_hits, read_cpu_permit, replay_cache, route_plan,
 };
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use s3v_proto::{IndexSchema, ObjectRef, VersionedDocument};
@@ -21,7 +21,20 @@ use std::{
 use tokio::sync::{Notify, Semaphore};
 
 const DEFAULT_GLOBAL_RERANK_QUORUM_GRACE: Duration = Duration::from_millis(5);
+const DEFAULT_FILTERED_GLOBAL_RERANK_QUORUM_GRACE: Duration = Duration::from_millis(25);
 const COMPACT_PIPELINE_MIN_BATCH: usize = 4;
+
+#[inline]
+fn adaptive_fetch_window(base_window: usize, pressure: super::ColdHydrationPressure) -> usize {
+    let base = base_window.max(1);
+    if pressure.active_waiters > 0 || pressure.leader_headroom <= pressure.leader_limit / 4 {
+        base.clamp(1, 4)
+    } else if pressure.leader_headroom <= pressure.leader_limit / 2 {
+        base.clamp(1, 8)
+    } else {
+        base
+    }
+}
 
 pub(super) static EMPTY_RECORDS: std::sync::LazyLock<Arc<Records>> =
     std::sync::LazyLock::new(|| Arc::new(Records::new()));
@@ -421,7 +434,7 @@ impl GlobalRerankCoordinator {
         Self::with_quorum_grace_cutoff_and_ties(
             expected_shards,
             global_budget,
-            DEFAULT_GLOBAL_RERANK_QUORUM_GRACE,
+            DEFAULT_FILTERED_GLOBAL_RERANK_QUORUM_GRACE,
             cutoff,
             true,
         )
@@ -4499,7 +4512,8 @@ async fn search_compact_pages_core(
                 && (!scratch.batch_items.is_empty()
                     || scratch.misses.len() > COMPACT_PIPELINE_MIN_BATCH)
         };
-        let fetch_window = cache.centroid_read_window.max(1);
+        let fetch_window =
+            adaptive_fetch_window(cache.centroid_read_window, cache.cold_hydration_pressure());
         let decode_budget = crate::snapshot::CandidateDecodeBudget {
             shared: Arc::clone(&cache.candidate_decode),
             wait: cpu_wait,
@@ -4550,12 +4564,13 @@ async fn search_compact_pages_core(
                 ready_batches.extend(items);
             }
             if !ready_batches.is_empty() {
-                let permit = bounded_read_cpu_permit(
+                let permit = bounded_read_cpu_permit_with_observer(
                     cpu.clone(),
                     timing.as_deref_mut(),
                     "bundle_scoring",
                     cpu_wait,
                     bundle_wait.as_mut(),
+                    Some(cache.metrics.as_ref()),
                 )
                 .await?;
                 let _score = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.scoring));
@@ -4701,12 +4716,13 @@ async fn search_compact_pages_core(
                     break;
                 }
                 scored_any_microbatch = true;
-                let permit = bounded_read_cpu_permit(
+                let permit = bounded_read_cpu_permit_with_observer(
                     cpu.clone(),
                     timing.as_deref_mut(),
                     "bundle_scoring",
                     cpu_wait,
                     bundle_wait.as_mut(),
+                    Some(cache.metrics.as_ref()),
                 )
                 .await?;
                 let _score = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.scoring));
@@ -5377,7 +5393,7 @@ async fn search_compact_pages_core(
                                 .await?
                         } else {
                             let _read = cache
-                                .centroid_reads
+                                .sparse_rerank_reads
                                 .acquire()
                                 .await
                                 .expect("cache owns semaphore");
@@ -5392,7 +5408,7 @@ async fn search_compact_pages_core(
                         }
                     } else {
                         let _read = cache
-                            .centroid_reads
+                            .sparse_rerank_reads
                             .acquire()
                             .await
                             .expect("cache owns semaphore");
@@ -5513,7 +5529,10 @@ async fn search_compact_pages_core(
                     Ok(entries)
                 }
             })
-            .buffer_unordered(cache.centroid_read_window);
+            .buffer_unordered(adaptive_fetch_window(
+                cache.centroid_read_window,
+                cache.cold_hydration_pressure(),
+            ));
         let fetch = PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.checkpoint_load));
         while let Some(page) = pages.try_next().await? {
             for entry in page {
@@ -16532,6 +16551,303 @@ mod deferred_materialization_tests {
         assert!(
             entries.iter().all(|(_, seq, _)| *seq != 111),
             "losing primary candidate seq=111 must never appear in shared_cutoff: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn adaptive_fetch_window_scales_down_under_pressure() {
+        let mk = |headroom, limit, waiters| super::super::ColdHydrationPressure {
+            leader_headroom: headroom,
+            leader_limit: limit,
+            metadata_headroom: 32,
+            metadata_limit: 32,
+            non_metadata_bytes_used: 0,
+            non_metadata_bytes_limit: 1024,
+            total_bytes_used: 0,
+            total_bytes_limit: 1024,
+            active_waiters: waiters,
+        };
+        let cases = [
+            ("idle_32", 32, mk(64, 64, 0), 32),
+            ("half_headroom", 32, mk(32, 64, 0), 8),
+            ("quarter_headroom", 32, mk(16, 64, 0), 4),
+            ("active_waiter_forces_4", 32, mk(64, 64, 1), 4),
+            ("small_base_preserved", 2, mk(0, 64, 3), 2),
+            ("zero_base_clamped_1", 0, mk(64, 64, 0), 1),
+        ];
+        for (name, base, pressure, expected) in cases {
+            assert_eq!(
+                adaptive_fetch_window(base, pressure),
+                expected,
+                "case={name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn asymmetric_three_shard_wave_waits_for_15ms_winner_and_releases_100ms_straggler() {
+        let proven = |scores: Vec<(f64, u64, usize)>| -> Vec<GlobalRerankCandidate> {
+            scores
+                .into_iter()
+                .map(|(distance, sequence, local_idx)| GlobalRerankCandidate {
+                    distance,
+                    sequence,
+                    local_idx,
+                    proven_match: true,
+                })
+                .collect()
+        };
+        tokio::time::pause();
+        let coord = Arc::new(GlobalRerankCoordinator::new_filtered_with_cutoff(
+            3, 2, None,
+        ));
+        let c0 = Arc::clone(&coord);
+        let c1 = Arc::clone(&coord);
+        let c2 = Arc::clone(&coord);
+
+        let (r0, r1, r2) = tokio::join!(
+            async move {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                c0.submit_and_wait(
+                    0,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    proven(vec![(0.05, 1, 0), (0.06, 2, 1)]),
+                )
+                .await
+            },
+            async move {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                c1.submit_and_wait(
+                    1,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    proven(vec![(5.0, 3, 0), (6.0, 4, 1)]),
+                )
+                .await
+            },
+            async move {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                c2.submit_and_wait(
+                    2,
+                    s3v_index::Encoding::ExRaBitQ4,
+                    proven(vec![(7.0, 5, 0), (8.0, 6, 1)]),
+                )
+                .await
+            }
+        );
+        assert_eq!(r0.unwrap().keep, vec![0, 1]);
+        assert!(
+            r1.unwrap().keep.is_empty(),
+            "distant shard 1 must be pruned"
+        );
+        assert!(
+            r2.unwrap().keep.is_empty(),
+            "distant shard 2 must be pruned"
+        );
+
+        // A 100ms straggler must still release the fast quorum after the 25ms default grace.
+        let coord_s = Arc::new(GlobalRerankCoordinator::new_filtered_with_cutoff(
+            3, 2, None,
+        ));
+        let s0 = Arc::clone(&coord_s);
+        let s1 = Arc::clone(&coord_s);
+        let s2 = Arc::clone(&coord_s);
+        let t0 = tokio::time::Instant::now();
+        let (tx_done, rx_done) = tokio::sync::oneshot::channel();
+        let fast = tokio::spawn(async move {
+            let (a, b) = tokio::join!(
+                s1.submit_and_wait(1, s3v_index::Encoding::ExRaBitQ4, proven(vec![(5.0, 3, 0)])),
+                s2.submit_and_wait(2, s3v_index::Encoding::ExRaBitQ4, proven(vec![(6.0, 4, 0)])),
+            );
+            let elapsed = t0.elapsed();
+            let _ = tx_done.send((a, b, elapsed));
+        });
+        let slow = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            s0.submit_and_wait(
+                0,
+                s3v_index::Encoding::ExRaBitQ4,
+                proven(vec![(0.05, 1, 0)]),
+            )
+            .await
+        });
+        let (a, b, elapsed) = rx_done.await.unwrap();
+        assert_eq!(a.unwrap().keep, vec![0]);
+        assert_eq!(b.unwrap().keep, vec![0]);
+        assert!(
+            elapsed >= Duration::from_millis(25) && elapsed < Duration::from_millis(50),
+            "quorum must release near 25ms default grace, got {elapsed:?}"
+        );
+        fast.await.unwrap();
+        assert_eq!(slow.await.unwrap().unwrap().keep, vec![0]);
+    }
+
+    #[tokio::test]
+    async fn sparse_rerank_semaphore_does_not_block_cold_hydration_centroid_reads() {
+        struct NoopFactory;
+        #[async_trait::async_trait]
+        impl super::super::ProtectedCheckpointFactory for NoopFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &s3v_proto::ManifestRef,
+            ) -> Result<(Records, Option<super::super::TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &s3v_proto::ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &s3v_proto::ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &s3v_proto::ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &IndexSchema,
+                _: &s3v_proto::ManifestRef,
+            ) -> Result<super::super::ProtectedView> {
+                unreachable!()
+            }
+        }
+        let cache = SnapshotCache::new(
+            16 * 1024 * 1024,
+            Arc::new(NoopFactory),
+            Arc::new(super::super::ports::UnitObserver),
+        )
+        .with_protected_ann_reads(1);
+        let _sparse_held = cache.sparse_rerank_reads.acquire().await.unwrap();
+        assert_eq!(cache.sparse_rerank_reads.available_permits(), 0);
+        let leader = cache.cold_hydration.acquire_leader(1024).await.unwrap();
+        let centroid =
+            tokio::time::timeout(Duration::from_millis(100), cache.centroid_reads.acquire())
+                .await
+                .expect("centroid_reads must not wait on sparse_rerank_reads")
+                .unwrap();
+        drop(centroid);
+        drop(leader);
+    }
+
+    #[tokio::test]
+    async fn bounded_read_cpu_permit_with_observer_records_all_outcomes() {
+        tokio::time::pause();
+        struct RecordingObserver(Arc<Mutex<Vec<(&'static str, &'static str)>>>);
+        impl super::super::SnapshotObserver for RecordingObserver {
+            fn observe_checkpoint_load(&self, _: &'static str) {}
+            fn observe_centroid_page_lookup(&self, _: bool) {}
+            fn observe_centroid_page_read(&self, _: usize) {}
+            fn observe_compact_page_read(&self, _: &'static str) {}
+            fn observe_filtered_page_lookup(&self, _: bool) {}
+            fn observe_centroid_query_route(&self, _: &'static str) {}
+            fn observe_cpu_permit_event(&self, stage: &'static str, outcome: &'static str) {
+                self.0.lock().unwrap().push((stage, outcome));
+            }
+        }
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let obs = RecordingObserver(Arc::clone(&events));
+
+        let cpu = Arc::new(Semaphore::new(1));
+        let p = bounded_read_cpu_permit_with_observer(
+            Arc::clone(&cpu),
+            None,
+            "bundle_scoring",
+            Duration::from_millis(50),
+            None,
+            Some(&obs),
+        )
+        .await
+        .unwrap();
+        assert!(
+            bounded_read_cpu_permit_with_observer(
+                Arc::clone(&cpu),
+                None,
+                "bundle_scoring",
+                Duration::ZERO,
+                None,
+                Some(&obs),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            bounded_read_cpu_permit_with_observer(
+                Arc::clone(&cpu),
+                None,
+                "bundle_scoring",
+                Duration::from_millis(5),
+                None,
+                Some(&obs),
+            )
+            .await
+            .is_err()
+        );
+        let cpu_wait = Arc::clone(&cpu);
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            drop(p);
+        });
+        let _p2 = bounded_read_cpu_permit_with_observer(
+            cpu_wait,
+            None,
+            "bundle_scoring",
+            Duration::from_millis(200),
+            None,
+            Some(&obs),
+        )
+        .await
+        .unwrap();
+        releaser.await.unwrap();
+        let closed_cpu = Arc::new(Semaphore::new(1));
+        closed_cpu.close();
+        assert!(
+            bounded_read_cpu_permit_with_observer(
+                closed_cpu,
+                None,
+                "bundle_scoring",
+                Duration::from_millis(50),
+                None,
+                Some(&obs),
+            )
+            .await
+            .is_err()
+        );
+
+        let got = events.lock().unwrap().clone();
+        assert_eq!(
+            got,
+            vec![
+                ("posting_scoring", "immediate"),
+                ("posting_scoring", "zero_wait_rejected"),
+                ("posting_scoring", "timeout"),
+                ("posting_scoring", "waited"),
+                ("posting_scoring", "closed"),
+            ]
         );
     }
 }

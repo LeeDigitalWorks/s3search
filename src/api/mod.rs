@@ -2670,23 +2670,43 @@ fn verified_view_needs_directory_upgrade(
     unmergeable: &[UnmergeableGroupCut],
     last_hint_upgrade_token: s3v_query::snapshot::ShardHintUpgradeToken,
 ) -> bool {
-    let hint_upgraded =
-        engine.shard_hint_upgraded_since(&view.binding.tenant, shards, last_hint_upgrade_token);
+    let summary = &view.upgrade_summary;
+    if summary.groups_len_mismatch || summary.has_unverified_complete_groups {
+        return true;
+    }
+    if summary.is_fully_upgraded_and_verified() {
+        return false;
+    }
     let groups = view.directory.groups();
-    groups.len() != view.group_certs.len()
-        || groups.iter().zip(view.group_certs.iter()).any(|(g, c)| {
-            if g.has_delta_overlay {
-                return !engine.group_member_cuts_unchanged(shards, g);
-            }
-            if g.complete {
-                return !c.verified
-                    || (g.merged_hints.is_none()
-                        && !is_recorded_unmergeable_group(unmergeable, g)
-                        && hint_upgraded);
-            }
-            !(is_recorded_unmergeable_group(unmergeable, g)
-                && engine.group_member_cuts_unchanged(shards, g))
-        })
+    if !summary.hintless_complete_group_indices.is_empty() {
+        let has_unrecorded_hintless = summary.hintless_complete_group_indices.iter().any(|&idx| {
+            groups
+                .get(idx)
+                .is_some_and(|g| !is_recorded_unmergeable_group(unmergeable, g))
+        });
+        if has_unrecorded_hintless
+            && engine.shard_hint_upgraded_since(
+                &view.binding.tenant,
+                shards,
+                last_hint_upgrade_token,
+            )
+        {
+            return true;
+        }
+    }
+    if !summary.has_delta_groups && !summary.has_incomplete_groups {
+        return false;
+    }
+    groups.iter().any(|g| {
+        if g.has_delta_overlay {
+            return !engine.group_member_cuts_unchanged(shards, g);
+        }
+        if !g.complete {
+            return !(is_recorded_unmergeable_group(unmergeable, g)
+                && engine.group_member_cuts_unchanged(shards, g));
+        }
+        false
+    })
 }
 
 impl Api {
@@ -3338,6 +3358,13 @@ impl Api {
             .verify_group_directory_member_cuts_with_epoch(shards, &dir, max_staleness_ms);
         oldest_verified_at?;
 
+        let group_certs: Arc<[crate::checkpoint::group_directory::GroupFreshnessCert]> =
+            Arc::from(certs.into_boxed_slice());
+        let upgrade_summary =
+            crate::checkpoint::group_directory::GroupDirectoryUpgradeSummary::from_view(
+                &dir,
+                &group_certs,
+            );
         let view = Arc::new(
             crate::checkpoint::group_directory::VerifiedGroupDirectoryView {
                 binding: expected_binding,
@@ -3345,8 +3372,9 @@ impl Api {
                 content_epoch: verified_content_epoch,
                 eviction_epoch,
                 directory: dir,
-                group_certs: Arc::from(certs.into_boxed_slice()),
+                group_certs,
                 oldest_verified_at,
+                upgrade_summary,
             },
         );
         // Lock order: group_directory_cache -> group_directory_publish_order
@@ -3591,6 +3619,13 @@ impl Api {
         let Some(oldest_verified_at) = oldest_verified_at else {
             return (None, Some("no_verified_groups"));
         };
+        let group_certs: Arc<[crate::checkpoint::group_directory::GroupFreshnessCert]> =
+            Arc::from(certs.into_boxed_slice());
+        let upgrade_summary =
+            crate::checkpoint::group_directory::GroupDirectoryUpgradeSummary::from_view(
+                &dir,
+                &group_certs,
+            );
         let view = Arc::new(
             crate::checkpoint::group_directory::VerifiedGroupDirectoryView {
                 binding: expected_binding,
@@ -3598,8 +3633,9 @@ impl Api {
                 content_epoch: verified_content_epoch,
                 eviction_epoch,
                 directory: dir,
-                group_certs: Arc::from(certs.into_boxed_slice()),
+                group_certs,
                 oldest_verified_at: Some(oldest_verified_at),
+                upgrade_summary,
             },
         );
         {
@@ -3739,20 +3775,25 @@ impl Api {
         if !has_seq {
             return true;
         }
-        let hint_upgraded = self.engine.shard_hint_upgraded_since(
-            record.id.tenant.as_str(),
-            shards,
-            last_hint_token,
-        );
+        let mut hint_upgraded: Option<bool> = None;
         dir.groups().iter().any(|g| {
             let unmergeable_cut = is_recorded_unmergeable_group(&unmergeable, g);
-            (!g.has_delta_overlay && !g.complete && !unmergeable_cut)
-                || (!g.has_delta_overlay
-                    && g.complete
-                    && g.merged_hints.is_none()
-                    && !unmergeable_cut
-                    && hint_upgraded)
-                || !self.engine.group_member_cuts_unchanged(shards, g)
+            if !g.has_delta_overlay && !g.complete && !unmergeable_cut {
+                return true;
+            }
+            if !g.has_delta_overlay && g.complete && g.merged_hints.is_none() && !unmergeable_cut {
+                let upgraded = *hint_upgraded.get_or_insert_with(|| {
+                    self.engine.shard_hint_upgraded_since(
+                        record.id.tenant.as_str(),
+                        shards,
+                        last_hint_token,
+                    )
+                });
+                if upgraded {
+                    return true;
+                }
+            }
+            !self.engine.group_member_cuts_unchanged(shards, g)
         })
     }
 
@@ -17758,6 +17799,15 @@ mod tests {
         ];
         engine.seed_cached_eventual_snapshot_for_test(&shards_d[0], make_snap(1, 1));
         engine.seed_cached_eventual_snapshot_for_test(&shards_d[1], make_snap(1, 1));
+        let group_certs: Arc<[crate::checkpoint::group_directory::GroupFreshnessCert]> = Arc::from(
+            vec![crate::checkpoint::group_directory::GroupFreshnessCert::UNVERIFIED]
+                .into_boxed_slice(),
+        );
+        let upgrade_summary =
+            crate::checkpoint::group_directory::GroupDirectoryUpgradeSummary::from_view(
+                &delta_dir,
+                &group_certs,
+            );
         let view = crate::checkpoint::group_directory::VerifiedGroupDirectoryView {
             binding: crate::checkpoint::GroupDirectoryBinding::new(
                 "t-delta", "idx-d", 2, None, None,
@@ -17766,11 +17816,9 @@ mod tests {
             content_epoch: 1,
             eviction_epoch: 0,
             directory: delta_dir,
-            group_certs: Arc::from(
-                vec![crate::checkpoint::group_directory::GroupFreshnessCert::UNVERIFIED]
-                    .into_boxed_slice(),
-            ),
+            group_certs,
             oldest_verified_at: Some(std::time::Instant::now()),
+            upgrade_summary,
         };
         assert!(
             !verified_view_needs_directory_upgrade(
@@ -17906,20 +17954,28 @@ mod tests {
         engine.seed_cached_eventual_snapshot_for_test(&shards_u[0], make_snap(1, 1));
         engine.seed_cached_eventual_snapshot_for_test(&shards_u[1], make_snap(1, 1));
         let verified_now = std::time::Instant::now();
+        let group_certs_u: Arc<[crate::checkpoint::group_directory::GroupFreshnessCert]> =
+            Arc::from(
+                vec![crate::checkpoint::group_directory::GroupFreshnessCert {
+                    verified: true,
+                    oldest_fetched_at: Some(verified_now),
+                }]
+                .into_boxed_slice(),
+            );
+        let upgrade_summary_u =
+            crate::checkpoint::group_directory::GroupDirectoryUpgradeSummary::from_view(
+                &unmerge_dir,
+                &group_certs_u,
+            );
         let view_u = crate::checkpoint::group_directory::VerifiedGroupDirectoryView {
             binding: binding_u.clone(),
             publish_seq: seq_first,
             content_epoch: 1,
             eviction_epoch: 0,
             directory: Arc::clone(&unmerge_dir),
-            group_certs: Arc::from(
-                vec![crate::checkpoint::group_directory::GroupFreshnessCert {
-                    verified: true,
-                    oldest_fetched_at: Some(verified_now),
-                }]
-                .into_boxed_slice(),
-            ),
+            group_certs: group_certs_u,
             oldest_verified_at: Some(verified_now),
+            upgrade_summary: upgrade_summary_u,
         };
         assert!(
             !verified_view_needs_directory_upgrade(
@@ -17961,17 +18017,25 @@ mod tests {
 
         // When a member cut advances and fails freshness verification, upgrade MUST retry.
         engine.seed_cached_eventual_snapshot_for_test(&shards_u[0], make_snap(2, 2));
+        let group_certs_unv: Arc<[crate::checkpoint::group_directory::GroupFreshnessCert]> =
+            Arc::from(
+                vec![crate::checkpoint::group_directory::GroupFreshnessCert::UNVERIFIED]
+                    .into_boxed_slice(),
+            );
+        let upgrade_summary_unv =
+            crate::checkpoint::group_directory::GroupDirectoryUpgradeSummary::from_view(
+                &unmerge_dir,
+                &group_certs_unv,
+            );
         let view_u_unverified = crate::checkpoint::group_directory::VerifiedGroupDirectoryView {
             binding: binding_u.clone(),
             publish_seq: seq_first,
             content_epoch: 1,
             eviction_epoch: 0,
             directory: unmerge_dir,
-            group_certs: Arc::from(
-                vec![crate::checkpoint::group_directory::GroupFreshnessCert::UNVERIFIED]
-                    .into_boxed_slice(),
-            ),
+            group_certs: group_certs_unv,
             oldest_verified_at: Some(verified_now),
+            upgrade_summary: upgrade_summary_unv,
         };
         assert!(
             verified_view_needs_directory_upgrade(
@@ -18027,6 +18091,179 @@ mod tests {
                 .lock()
                 .unmergeable_groups_of(&key_u)
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn verified_view_upgrade_check_short_circuits_when_all_groups_have_merged_hints() {
+        let meta = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let blobs = Arc::new(
+            crate::storage::ObjectStoreBlob::with_limits(
+                Arc::new(object_store::memory::InMemory::new()),
+                8,
+                Duration::from_secs(5),
+            )
+            .unwrap(),
+        );
+        let engine = Engine::new(meta, blobs).with_checkpoint_cache(4 * 1024 * 1024);
+
+        let shards = vec![
+            IndexId {
+                tenant: "t-fast".into(),
+                index: "s0".into(),
+            },
+            IndexId {
+                tenant: "t-fast".into(),
+                index: "s1".into(),
+            },
+        ];
+        let snap = |generation: u64| crate::model::Snapshot {
+            schema: crate::model::IndexSchema {
+                version: 1,
+                dimension: 2,
+                metric: crate::model::Metric::Cosine,
+            },
+            cursor: generation,
+            wal_floor: 0,
+            manifest: Some(crate::model::ManifestRef {
+                format_version: 1,
+                generation,
+                indexed_through: generation,
+                object: crate::model::ObjectRef {
+                    key: format!("cp/{generation}"),
+                    bytes: 64,
+                    sha256: "a".repeat(64),
+                },
+            }),
+            slot_cut: None,
+            wal: Vec::new(),
+        };
+        engine.seed_cached_eventual_snapshot_for_test(&shards[0], snap(1));
+        engine.seed_cached_eventual_snapshot_for_test(&shards[1], snap(1));
+
+        let binding = crate::checkpoint::GroupDirectoryBinding::new("t-fast", "idx", 2, None, None);
+        let build_dir = |hints: Option<s3v_index::centroid_blocks::ClusterFilterHints>| {
+            let members = [0u16, 1u16]
+                .into_iter()
+                .map(|shard| crate::checkpoint::MemberShardSummaryInput {
+                    shard,
+                    generation: 1,
+                    covered_wal_position: 1,
+                    has_delta_overlay: false,
+                    page_filter: Some(s3v_format::checkpoint::PageFilter::default()),
+                    filter_hints: hints.clone(),
+                })
+                .collect::<Vec<_>>();
+            let cache_lock =
+                std::sync::RwLock::new(crate::checkpoint::GroupDirectoryCache::new(1024 * 1024));
+            let order = parking_lot::Mutex::new(GroupDirectoryPublishOrder::new(16));
+            let (dir, _, _, _) = refresh_group_directory_with_epoch_detailed(
+                &cache_lock,
+                &order,
+                binding.clone(),
+                2,
+                &members,
+                1_000,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            dir
+        };
+
+        let now = std::time::Instant::now();
+        let verified_certs: Arc<[crate::checkpoint::group_directory::GroupFreshnessCert]> =
+            Arc::from(
+                vec![crate::checkpoint::group_directory::GroupFreshnessCert {
+                    verified: true,
+                    oldest_fetched_at: Some(now),
+                }]
+                .into_boxed_slice(),
+            );
+        let merged_dir = build_dir(Some(
+            s3v_index::centroid_blocks::ClusterFilterHints::default(),
+        ));
+        let merged_summary =
+            crate::checkpoint::group_directory::GroupDirectoryUpgradeSummary::from_view(
+                &merged_dir,
+                &verified_certs,
+            );
+        assert!(merged_summary.is_fully_upgraded_and_verified());
+        let merged_view = crate::checkpoint::group_directory::VerifiedGroupDirectoryView {
+            binding: binding.clone(),
+            publish_seq: 1,
+            content_epoch: 1,
+            eviction_epoch: 0,
+            directory: merged_dir,
+            group_certs: Arc::clone(&verified_certs),
+            oldest_verified_at: Some(now),
+            upgrade_summary: merged_summary,
+        };
+        let last_token = engine.shard_hint_upgrade_token("t-fast", &shards);
+        // Simulate unrelated hint upgrade in same tenant.
+        let other = IndexId {
+            tenant: "t-fast".into(),
+            index: "other-idx-s0".into(),
+        };
+        let other_snap = snap(1);
+        engine.seed_cached_eventual_snapshot_for_test(&other, other_snap.clone());
+        engine.override_shard_filter_summary_for_test(
+            &other,
+            &other_snap,
+            Some(s3v_format::checkpoint::PageFilter::default()),
+            Some(s3v_index::centroid_blocks::ClusterFilterHints::default()),
+            true,
+        );
+        assert!(
+            !verified_view_needs_directory_upgrade(&engine, &shards, &merged_view, &[], last_token),
+            "fully merged & verified view must short-circuit without upgrade checks"
+        );
+
+        // Now verify a hintless complete group DOES detect a hint upgrade on its own shard.
+        let hintless_dir = build_dir(None);
+        let hintless_summary =
+            crate::checkpoint::group_directory::GroupDirectoryUpgradeSummary::from_view(
+                &hintless_dir,
+                &verified_certs,
+            );
+        assert_eq!(hintless_summary.hintless_complete_group_indices.len(), 1);
+        let hintless_view = crate::checkpoint::group_directory::VerifiedGroupDirectoryView {
+            binding,
+            publish_seq: 1,
+            content_epoch: 1,
+            eviction_epoch: 0,
+            directory: hintless_dir,
+            group_certs: verified_certs,
+            oldest_verified_at: Some(now),
+            upgrade_summary: hintless_summary,
+        };
+        assert!(
+            !verified_view_needs_directory_upgrade(
+                &engine,
+                &shards,
+                &hintless_view,
+                &[],
+                last_token
+            ),
+            "unrelated tenant shard upgrade must not trigger hintless group upgrade"
+        );
+        engine.override_shard_filter_summary_for_test(
+            &shards[0],
+            &snap(1),
+            Some(s3v_format::checkpoint::PageFilter::default()),
+            Some(s3v_index::centroid_blocks::ClusterFilterHints::default()),
+            true,
+        );
+        assert!(
+            verified_view_needs_directory_upgrade(
+                &engine,
+                &shards,
+                &hintless_view,
+                &[],
+                last_token
+            ),
+            "hint upgrade on member shard of hintless complete group must trigger upgrade"
         );
     }
 }

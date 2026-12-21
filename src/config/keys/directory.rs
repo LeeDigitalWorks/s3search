@@ -317,11 +317,18 @@ impl TenantKeyProvider for DirectoryKeys {
 pub(super) fn codec(
     root: &Path,
     cpu: Option<Arc<Semaphore>>,
+    decrypt_cpu: Option<Arc<Semaphore>>,
     encryption_cpu_wait: Duration,
     operations: usize,
 ) -> Result<(Arc<EnvelopeCodec>, Arc<DirectoryKeys>)> {
     let manager = Arc::new(DirectoryKeys::open(root)?);
-    let codec = KeyProfile::codec_for_cpu(manager.clone(), cpu, encryption_cpu_wait, operations);
+    let codec = KeyProfile::codec_for_cpu_with_decrypt(
+        manager.clone(),
+        cpu,
+        decrypt_cpu,
+        encryption_cpu_wait,
+        operations,
+    );
     Ok((codec, manager))
 }
 

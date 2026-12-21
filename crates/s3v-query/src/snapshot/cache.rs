@@ -31,16 +31,17 @@ const FILTERED_CACHE_BYTES_PER_ENTRY: usize = 16 * 1024;
 const MAX_FILTERED_CACHE_ENTRIES: usize = 16 * s3v_format::layout::MAX_PACKED_RECORD_PAGES;
 const FILTERED_PAGE_READS: usize = 8;
 const COMPACT_CACHE_BYTES_PER_ENTRY: usize = 16 * 1024;
+const DIRECTORY_CACHE_BYTES_PER_ENTRY: usize = 4 * 1024;
 const MAX_SCALED_CACHE_ENTRIES: usize = 65_536;
-const MAX_DIRECTORY_CACHE_ENTRIES: usize = 4_096;
+const MAX_DIRECTORY_CACHE_ENTRIES: usize = 16_384;
 const WAL_CACHE_MAX_ENTRIES: usize = 1024;
 const MAX_POINT_RECORD_CACHE_KEYS: usize = 8;
 const POINT_RECORD_CACHE_BYTES_PER_ENTRY: usize = 4 * 1024;
 const MAX_RERANK_PROMOTION_ENTRIES: usize = 16_384;
-const MAX_COLUMNAR_RERANK_INDEX_CACHE_ENTRIES: usize = 4_096;
+const MAX_COLUMNAR_RERANK_INDEX_CACHE_ENTRIES: usize = 16_384;
 const MAX_COMPACT_WAVE_SCRATCH_POOL: usize = 64;
 const COMPACT_WAVE_SCRATCH_BUDGET_BYTES: usize = 32 * 1024 * 1024;
-const DEFAULT_COLD_HYDRATION_WAIT: Duration = Duration::from_secs(2);
+const DEFAULT_COLD_HYDRATION_WAIT: Duration = Duration::from_secs(6);
 const MAX_POOLED_SCRATCH_F32_CAP: usize = 8192;
 const MAX_POOLED_SCRATCH_TARGETS_CAP: usize = 1024;
 const MAX_POOLED_SCRATCH_RANKED_CAP: usize = 16_384;
@@ -356,7 +357,7 @@ pub(super) struct ColdHydrationBudget {
 impl ColdHydrationBudget {
     pub(super) fn new(cache_budget: usize, centroid_reads_limit: usize) -> Self {
         let encoded_limit = (cache_budget / 8).clamp(32 * 1024 * 1024, 256 * 1024 * 1024);
-        let metadata_limit = centroid_reads_limit.clamp(4, 16);
+        let metadata_limit = centroid_reads_limit.clamp(4, 32);
         let leader_limit = centroid_reads_limit.max(1);
         Self {
             metadata_reserve: Arc::new(Semaphore::new(metadata_limit)),
@@ -370,7 +371,7 @@ impl ColdHydrationBudget {
     }
 
     pub(super) fn with_centroid_reads_limit(&self, centroid_reads_limit: usize) -> Self {
-        let metadata_limit = centroid_reads_limit.clamp(4, 16);
+        let metadata_limit = centroid_reads_limit.clamp(4, 32);
         let leader_limit = centroid_reads_limit.max(1);
         Self {
             metadata_reserve: Arc::new(Semaphore::new(metadata_limit)),
@@ -1345,9 +1346,19 @@ impl ColumnarRerankIndexCache {
         byte_budget: usize,
         pool: &Arc<super::read_cache::SharedSnapshotBytePool>,
     ) -> Self {
+        let entry_cap = if byte_budget == 0 {
+            1
+        } else {
+            scaled_cache_entries(
+                byte_budget,
+                COMPACT_CACHE_BYTES_PER_ENTRY,
+                64,
+                MAX_COLUMNAR_RERANK_INDEX_CACHE_ENTRIES,
+            )
+        };
         let inner = Arc::new(parking_lot::Mutex::new(ColumnarRerankIndexCacheInner {
             entries: lru::LruCache::new(
-                NonZeroUsize::new(MAX_COLUMNAR_RERANK_INDEX_CACHE_ENTRIES)
+                NonZeroUsize::new(entry_cap)
                     .expect("non-zero columnar rerank index cache capacity"),
             ),
             bytes: 0,
@@ -3109,7 +3120,7 @@ impl SnapshotCache {
             packed_manifest_budget,
             scaled_cache_entries(
                 packed_manifest_budget,
-                COMPACT_CACHE_BYTES_PER_ENTRY,
+                DIRECTORY_CACHE_BYTES_PER_ENTRY,
                 512,
                 MAX_DIRECTORY_CACHE_ENTRIES,
             ),
@@ -3118,7 +3129,7 @@ impl SnapshotCache {
             packed_manifest_budget,
             scaled_cache_entries(
                 packed_manifest_budget,
-                COMPACT_CACHE_BYTES_PER_ENTRY,
+                DIRECTORY_CACHE_BYTES_PER_ENTRY,
                 512,
                 MAX_DIRECTORY_CACHE_ENTRIES,
             ),
@@ -3148,7 +3159,7 @@ impl SnapshotCache {
             centroid_dir_budget,
             scaled_cache_entries(
                 centroid_dir_budget,
-                COMPACT_CACHE_BYTES_PER_ENTRY,
+                DIRECTORY_CACHE_BYTES_PER_ENTRY,
                 512,
                 MAX_DIRECTORY_CACHE_ENTRIES,
             ),
@@ -3157,9 +3168,9 @@ impl SnapshotCache {
             (0, 1)
         } else {
             let sb = (budget / 128)
-                .clamp(64 * 1024, 16 * 1024 * 1024)
+                .clamp(64 * 1024, 32 * 1024 * 1024)
                 .min(budget);
-            let se = (sb / 128).clamp(64, 16_384);
+            let se = (sb / 128).clamp(64, 32_768);
             (sb, se)
         };
         let mut shard_filter_summaries = ReadCache::with_capacity(summary_budget, summary_entries);
@@ -3211,7 +3222,7 @@ impl SnapshotCache {
             posting_filters_budget,
             scaled_cache_entries(
                 posting_filters_budget,
-                COMPACT_CACHE_BYTES_PER_ENTRY,
+                DIRECTORY_CACHE_BYTES_PER_ENTRY,
                 1024,
                 MAX_SCALED_CACHE_ENTRIES,
             ),
@@ -3382,6 +3393,7 @@ impl SnapshotCache {
             centroid_scoring_cpu_wait: Duration::ZERO,
             posting_cpu_wait_budget: None,
             centroid_reads: Semaphore::new(initial_centroid_reads),
+            sparse_rerank_reads: Semaphore::new(initial_centroid_reads.max(1)),
             centroid_read_window: 4,
             cold_hydration: ColdHydrationBudget::new(budget, initial_centroid_reads),
             backend_capacity_classifier: None,
@@ -3421,6 +3433,7 @@ impl SnapshotCache {
     pub fn with_centroid_read_window(mut self, window: usize) -> Self {
         self.centroid_read_window = window.max(1);
         self.centroid_reads = Semaphore::new(self.centroid_read_window);
+        self.sparse_rerank_reads = Semaphore::new(self.centroid_read_window);
         self.cold_hydration = self
             .cold_hydration
             .with_centroid_reads_limit(self.centroid_read_window);
@@ -3431,6 +3444,7 @@ impl SnapshotCache {
         let permits = permits.max(1);
         self.centroid_read_window = permits.clamp(4, 32);
         self.centroid_reads = Semaphore::new(permits);
+        self.sparse_rerank_reads = Semaphore::new(permits);
         self.cold_hydration = self.cold_hydration.with_centroid_reads_limit(permits);
         self
     }

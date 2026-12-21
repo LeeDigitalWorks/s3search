@@ -657,14 +657,23 @@ impl ShardFilterEligibility {
                     }
                 }
             }
+            let dir_arc = Arc::new(dir.clone());
+            let group_certs: Arc<[crate::checkpoint::group_directory::GroupFreshnessCert]> =
+                Arc::from(certs.into_boxed_slice());
+            let upgrade_summary =
+                crate::checkpoint::group_directory::GroupDirectoryUpgradeSummary::from_view(
+                    &dir_arc,
+                    &group_certs,
+                );
             let local_view = crate::checkpoint::group_directory::VerifiedGroupDirectoryView {
                 binding: binding.clone(),
                 publish_seq: 0,
                 content_epoch,
                 eviction_epoch: 0,
-                directory: Arc::new(dir.clone()),
-                group_certs: Arc::from(certs.into_boxed_slice()),
+                directory: dir_arc,
+                group_certs,
                 oldest_verified_at,
+                upgrade_summary,
             };
             crate::checkpoint::group_directory::evaluate_group_eligibility_with_certs(
                 &local_view,

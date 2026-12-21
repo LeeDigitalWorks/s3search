@@ -899,6 +899,63 @@ impl GroupFreshnessCert {
     }
 }
 
+/// Precomputed immutable flags summarizing whether a
+/// [`VerifiedGroupDirectoryView`] can ever need a background upgrade check.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupDirectoryUpgradeSummary {
+    pub groups_len_mismatch: bool,
+    pub has_delta_groups: bool,
+    pub has_unverified_complete_groups: bool,
+    pub has_incomplete_groups: bool,
+    pub hintless_complete_group_indices: Arc<[usize]>,
+}
+
+impl GroupDirectoryUpgradeSummary {
+    /// Computes upgrade-check summary flags once from validated directory groups
+    /// and their corresponding freshness certificates.
+    pub fn from_view(directory: &GroupDirectory, group_certs: &[GroupFreshnessCert]) -> Self {
+        let groups = directory.groups();
+        let groups_len_mismatch = groups.len() != group_certs.len();
+        let mut has_delta_groups = false;
+        let mut has_unverified_complete_groups = false;
+        let mut has_incomplete_groups = false;
+        let mut hintless_complete = Vec::new();
+        for (idx, g) in groups.iter().enumerate() {
+            if g.has_delta_overlay {
+                has_delta_groups = true;
+                continue;
+            }
+            if g.complete {
+                let verified = group_certs.get(idx).is_some_and(|c| c.verified);
+                if !verified {
+                    has_unverified_complete_groups = true;
+                }
+                if g.merged_hints.is_none() {
+                    hintless_complete.push(idx);
+                }
+            } else {
+                has_incomplete_groups = true;
+            }
+        }
+        Self {
+            groups_len_mismatch,
+            has_delta_groups,
+            has_unverified_complete_groups,
+            has_incomplete_groups,
+            hintless_complete_group_indices: Arc::from(hintless_complete.into_boxed_slice()),
+        }
+    }
+
+    #[inline]
+    pub fn is_fully_upgraded_and_verified(&self) -> bool {
+        !self.groups_len_mismatch
+            && !self.has_delta_groups
+            && !self.has_unverified_complete_groups
+            && !self.has_incomplete_groups
+            && self.hintless_complete_group_indices.is_empty()
+    }
+}
+
 /// Immutable snapshot of a validated [`GroupDirectory`] paired with its
 /// publication/content/eviction fences and per-group freshness certificates.
 #[derive(Clone, Debug)]
@@ -910,6 +967,7 @@ pub struct VerifiedGroupDirectoryView {
     pub directory: Arc<GroupDirectory>,
     pub group_certs: Arc<[GroupFreshnessCert]>,
     pub oldest_verified_at: Option<std::time::Instant>,
+    pub upgrade_summary: GroupDirectoryUpgradeSummary,
 }
 
 /// Validated immutable group directory held behind `Arc` in caches and readers.
@@ -2813,14 +2871,17 @@ mod tests {
             ]
             .into_boxed_slice(),
         );
+        let dir_arc = Arc::new(decoded.clone());
+        let upgrade_summary = GroupDirectoryUpgradeSummary::from_view(&dir_arc, &certs);
         let view = VerifiedGroupDirectoryView {
             binding: binding.clone(),
             publish_seq: 1,
             content_epoch: 1,
             eviction_epoch: 0,
-            directory: Arc::new(decoded.clone()),
+            directory: dir_arc,
             group_certs: certs,
             oldest_verified_at: Some(now),
+            upgrade_summary,
         };
 
         let filters: Vec<(&str, Filter)> = vec![
@@ -3983,19 +4044,22 @@ mod tests {
             verified: true,
             oldest_fetched_at: None,
         };
+        let group_certs: Arc<[GroupFreshnessCert]> = Arc::from(vec![
+            fresh,
+            expired,
+            GroupFreshnessCert::UNVERIFIED,
+            missing_ts,
+        ]);
+        let upgrade_summary = GroupDirectoryUpgradeSummary::from_view(&dir, &group_certs);
         let view = VerifiedGroupDirectoryView {
             binding: binding.clone(),
             publish_seq: 1,
             content_epoch: 1,
             eviction_epoch: 0,
             directory: dir,
-            group_certs: Arc::from(vec![
-                fresh,
-                expired,
-                GroupFreshnessCert::UNVERIFIED,
-                missing_ts,
-            ]),
+            group_certs,
             oldest_verified_at: expired.oldest_fetched_at,
+            upgrade_summary,
         };
         let no_match_filter = Filter::Eq {
             field: "tag".into(),

@@ -1702,6 +1702,7 @@ pub struct EnvelopeCodec {
     range_cipher_buffer_units: Arc<Semaphore>,
     range_cipher_buffer_unit_limit: usize,
     cpu: Arc<Semaphore>,
+    decrypt_cpu: Arc<Semaphore>,
     encryption_cpu_wait: Duration,
     checkpoint_encryption_cpu_wait: Option<Duration>,
     dek_cache: Arc<DekCache>,
@@ -1724,6 +1725,7 @@ impl EnvelopeCodec {
                 DEFAULT_MAX_IN_FLIGHT_RANGE_CIPHER_UNITS,
             )),
             range_cipher_buffer_unit_limit: DEFAULT_MAX_IN_FLIGHT_RANGE_CIPHER_UNITS,
+            decrypt_cpu: Arc::clone(&cpu),
             cpu,
             encryption_cpu_wait: Duration::ZERO,
             checkpoint_encryption_cpu_wait: None,
@@ -1737,6 +1739,13 @@ impl EnvelopeCodec {
             #[cfg(test)]
             post_decrypt_before_cache_gate: None,
         }
+    }
+
+    /// Isolate decryption CPU concurrency onto a dedicated semaphore so heavy
+    /// cold-read decryption bursts cannot starve query scoring on `self.cpu`.
+    pub fn with_decrypt_cpu_budget(mut self, decrypt_cpu: Arc<Semaphore>) -> Self {
+        self.decrypt_cpu = decrypt_cpu;
+        self
     }
 
     pub fn with_physical_read_policy(mut self, policy: PhysicalReadPolicy) -> Self {
@@ -1920,12 +1929,12 @@ impl EnvelopeCodec {
         deadline: tokio::time::Instant,
     ) -> Result<s3v_query::snapshot::checkpoint_cpu_trace::Permit> {
         if deadline <= tokio::time::Instant::now() {
-            if self.cpu.available_permits() == 0 {
+            if self.decrypt_cpu.available_permits() == 0 {
                 return Err(Error::Capacity("decryption CPU tasks".into()));
             }
             return Err(Error::Dependency("decryption deadline exceeded".into()));
         }
-        let raw = match self.cpu.clone().try_acquire_owned() {
+        let raw = match self.decrypt_cpu.clone().try_acquire_owned() {
             Ok(permit) => {
                 s3v_query::snapshot::record_active_cpu_queue_wait(Duration::ZERO);
                 permit
@@ -1938,7 +1947,7 @@ impl EnvelopeCodec {
                 let res = tokio::time::timeout_at(
                     deadline,
                     s3v_query::snapshot::checkpoint_cpu_trace::acquire(
-                        self.cpu.clone(),
+                        self.decrypt_cpu.clone(),
                         "decrypt",
                         s3v_objstore::cpu_owner_label,
                     ),
@@ -13195,5 +13204,40 @@ mod tests {
             ),
             "chunk AES-GCM tamper must classify as CiphertextCorrupt, got {tamper_err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn dedicated_decrypt_cpu_budget_decrypts_while_shared_cpu_is_saturated() {
+        let keys = Arc::new(
+            LocalKeyManager::new("tenant-iso".into(), "key-1".into(), SecretKey::new([7; 32]))
+                .unwrap(),
+        );
+        let engine_cpu = Arc::new(Semaphore::new(1));
+        let decrypt_cpu = Arc::new(Semaphore::new(1));
+        let codec = EnvelopeCodec::with_cpu_budget(keys, Arc::clone(&engine_cpu))
+            .with_decrypt_cpu_budget(decrypt_cpu);
+        let ctx = KeyContext {
+            index: IndexId {
+                tenant: "tenant-iso".into(),
+                index: "idx-iso".into(),
+            },
+            object_key:
+                "v1/tenants/tenant-iso/indexes/idx-iso/wal/22222222-2222-4222-8222-222222222222"
+                    .into(),
+        };
+        let encoded = codec
+            .encrypt(&ctx, b"isolated-decrypt-payload")
+            .await
+            .unwrap();
+        // Saturate engine_cpu completely — scoring holds all permits.
+        let _held = engine_cpu.acquire_owned().await.unwrap();
+        let decrypted = tokio::time::timeout(
+            Duration::from_millis(500),
+            codec.decrypt_bytes(&ctx, encoded),
+        )
+        .await
+        .expect("decrypt must not block on saturated engine_cpu")
+        .unwrap();
+        assert_eq!(decrypted.as_ref(), b"isolated-decrypt-payload");
     }
 }

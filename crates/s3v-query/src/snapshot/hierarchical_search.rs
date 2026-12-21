@@ -566,7 +566,13 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
             s3v_index::Encoding::ExRaBitQ4 => 16,
         };
         let override_rerank = COMPACT_RERANK_OVERRIDE.try_with(|v| *v).ok();
-        let base_rerank = override_rerank.or(compact_rerank);
+        let base_rerank = resolve_base_rerank(
+            override_rerank,
+            compact_rerank,
+            default_rerank,
+            request.top_k,
+            request.filter.is_some(),
+        );
         let default_budget = base_rerank
             .unwrap_or(default_rerank)
             .min(max_candidates)
@@ -1080,6 +1086,22 @@ fn selection_proven_and_exact(
             )
         });
     (false, all_selection_exact)
+}
+
+#[inline]
+fn resolve_base_rerank(
+    override_rerank: Option<usize>,
+    compact_rerank: Option<usize>,
+    default_rerank: usize,
+    top_k: usize,
+    filtered: bool,
+) -> Option<usize> {
+    match (override_rerank, compact_rerank) {
+        (Some(ov), None) if filtered => Some(ov.min(default_rerank).max(top_k)),
+        (Some(ov), None) => Some(ov),
+        (Some(ov), Some(_)) => Some(ov),
+        (None, explicit) => explicit,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10667,5 +10689,73 @@ mod deferred_hierarchical_tests {
         assert_eq!(view.l1_loads.load(Ordering::SeqCst), 2);
         assert_eq!(cond_cache.stats().hits, 1);
         assert_eq!(cond_cache.stats().bypasses_wal_dirty, 1);
+    }
+
+    #[test]
+    fn resolve_base_rerank_caps_implicit_override_at_encoding_default() {
+        let cases = [
+            (
+                "filtered_exrabitq4_capped",
+                Some(85),
+                None,
+                16,
+                10,
+                true,
+                Some(16),
+            ),
+            (
+                "filtered_exrabitq4_respects_topk",
+                Some(85),
+                None,
+                16,
+                24,
+                true,
+                Some(24),
+            ),
+            (
+                "unfiltered_exrabitq4_unchanged",
+                Some(48),
+                None,
+                16,
+                10,
+                false,
+                Some(48),
+            ),
+            (
+                "filtered_rabitq_keeps_lower_override",
+                Some(85),
+                None,
+                128,
+                10,
+                true,
+                Some(85),
+            ),
+            (
+                "explicit_compact_uses_override",
+                Some(40),
+                Some(24),
+                16,
+                10,
+                true,
+                Some(40),
+            ),
+            (
+                "no_override_preserves_explicit",
+                None,
+                Some(24),
+                16,
+                10,
+                true,
+                Some(24),
+            ),
+            ("no_override_no_explicit", None, None, 16, 10, true, None),
+        ];
+        for (name, ov, compact, default_r, top_k, filtered, expected) in cases {
+            assert_eq!(
+                resolve_base_rerank(ov, compact, default_r, top_k, filtered),
+                expected,
+                "case={name}"
+            );
+        }
     }
 }

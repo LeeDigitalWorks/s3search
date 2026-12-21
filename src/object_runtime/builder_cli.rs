@@ -19,6 +19,36 @@ use s3v_objstore::ConditionalOperationBudget;
 use std::{ffi::OsString, path::Path, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
+const DEFAULT_GLOBAL_TREE_DECODED_VALUE_MIB: usize = 512;
+
+fn resolve_global_tree_decoded_value_mib(raw: Option<&str>) -> Result<usize> {
+    let max_mib = crate::query::snapshot::MAX_WAL_BATCH_BUDGET_BYTES / 1024 / 1024;
+    let Some(raw) = raw.filter(|v| !v.is_empty()) else {
+        return Ok(DEFAULT_GLOBAL_TREE_DECODED_VALUE_MIB);
+    };
+    let parsed = raw.parse::<usize>().map_err(|_| {
+        Error::Invalid(format!(
+            "S3SEARCH_DECODED_VALUE_MEMORY_MIB must be 1..={max_mib}"
+        ))
+    })?;
+    if !(1..=max_mib).contains(&parsed) {
+        return Err(Error::Invalid(format!(
+            "S3SEARCH_DECODED_VALUE_MEMORY_MIB must be 1..={max_mib}"
+        )));
+    }
+    Ok(parsed)
+}
+
+pub(super) fn configured_global_tree_wal_budget()
+-> Result<crate::query::snapshot::SharedWalBatchBudget> {
+    let raw = optional("S3SEARCH_DECODED_VALUE_MEMORY_MIB")?;
+    let mib = resolve_global_tree_decoded_value_mib(raw.as_deref())?;
+    crate::query::snapshot::decoded_wal_batch_budget(
+        (mib as u64) * 1024 * 1024,
+        Arc::new(crate::metrics::Metrics::default()),
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BuildGlobalTreeArgs {
     pub(super) tenant: String,
@@ -190,7 +220,8 @@ pub(super) async fn execute_build_global_tree(cmd: BuildGlobalTreeArgs) -> Resul
         .get_index(&cmd.tenant, &cmd.bucket, &cmd.index)
         .await
         .map_err(|err| Error::Invalid(format!("global tree target index lookup failed: {err}")))?;
-    let head = crate::checkpoint::build_and_publish_global_read_tree_with_partition_map(
+    let wal_budget = configured_global_tree_wal_budget()?;
+    let head = crate::checkpoint::build_and_publish_global_read_tree_with_partition_map_and_budget(
         &store,
         metadata.as_ref(),
         &record.id.tenant,
@@ -200,6 +231,7 @@ pub(super) async fn execute_build_global_tree(cmd: BuildGlobalTreeArgs) -> Resul
         cmd.l0_clusters,
         cmd.multi_assign,
         record.virtual_partition_map.as_ref(),
+        Some(&wal_budget),
     )
     .await?;
     Ok(serde_json::to_string_pretty(&head)?)
@@ -233,5 +265,29 @@ mod tests {
         assert_eq!(parsed.index, "docs");
         assert_eq!(parsed.l0_clusters, 128);
         assert_eq!(parsed.multi_assign, 3);
+    }
+
+    #[test]
+    fn resolve_global_tree_decoded_value_mib_validates_bounds_and_defaults() {
+        let cases = [
+            ("unset", None, Some(512)),
+            ("empty", Some(""), Some(512)),
+            ("min", Some("1"), Some(1)),
+            ("custom", Some("1024"), Some(1024)),
+            ("max", Some("4096"), Some(4096)),
+            ("zero", Some("0"), None),
+            ("above_max", Some("4097"), None),
+            ("non_numeric", Some("abc"), None),
+        ];
+        for (name, raw, expected) in cases {
+            let got = resolve_global_tree_decoded_value_mib(raw);
+            match expected {
+                Some(mib) => assert_eq!(got.unwrap(), mib, "case={name}"),
+                None => assert!(
+                    matches!(got, Err(Error::Invalid(_))),
+                    "case={name}: expected Invalid, got {got:?}"
+                ),
+            }
+        }
     }
 }

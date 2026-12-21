@@ -633,12 +633,34 @@ pub(super) async fn watched_encryption_profile_with_budgets(
     encryption_cpu_wait: Duration,
     crypto_operations: usize,
 ) -> Result<Option<WatchedEncryptionConfig>> {
+    watched_encryption_profile_with_budgets_and_decrypt(
+        tenants,
+        cpu,
+        None,
+        encryption_cpu_wait,
+        crypto_operations,
+    )
+    .await
+}
+
+pub(super) async fn watched_encryption_profile_with_budgets_and_decrypt(
+    tenants: &BTreeSet<String>,
+    cpu: Option<Arc<Semaphore>>,
+    decrypt_cpu: Option<Arc<Semaphore>>,
+    encryption_cpu_wait: Duration,
+    crypto_operations: usize,
+) -> Result<Option<WatchedEncryptionConfig>> {
     if let Some(raw_path) = optional("S3SEARCH_ENCRYPTION_CONFIG_FILE")? {
         let path = std::path::PathBuf::from(raw_path);
         let bytes = KeyProfile::read_file(&path)?;
-        let profile =
-            KeyProfile::from_json_with_cpu(&bytes, cpu, encryption_cpu_wait, crypto_operations)
-                .await?;
+        let profile = KeyProfile::from_json_with_cpu_and_decrypt(
+            &bytes,
+            cpu,
+            decrypt_cpu,
+            encryption_cpu_wait,
+            crypto_operations,
+        )
+        .await?;
         profile.validate_tenants(tenants.iter().cloned())?;
         let keys = profile.keys();
         return Ok(Some((profile.codec, (path, bytes, keys))));

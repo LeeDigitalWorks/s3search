@@ -715,6 +715,7 @@ pub(super) async fn run_with_role_and_protocol_args(
         ));
     }
     let (cpu_tasks, cpu) = configured_cpu_with_resolver(&resolver)?;
+    let decrypt_cpu = Arc::new(Semaphore::new((cpu_tasks / 2).clamp(1, 16)));
     let default_crypto_operations = cfg
         .engine
         .max_crypto_operations
@@ -734,6 +735,7 @@ pub(super) async fn run_with_role_and_protocol_args(
         directory_prefix.is_some(),
         &tenants,
         cpu.clone(),
+        decrypt_cpu,
         encryption_cpu_wait,
         crypto_operations,
     )

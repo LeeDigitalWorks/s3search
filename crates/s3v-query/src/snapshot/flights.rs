@@ -59,7 +59,7 @@ impl SharedFlightError {
 // Size for multi-shard query fanout + concurrent clients (shards x L0/rerank fanout)
 // while underlying `centroid_reads` and `ImmutableIoBudget` enforce storage backpressure.
 const DEFAULT_FLIGHT_PARTICIPANTS: usize = 4_096;
-const DEFAULT_FLIGHT_WAITER_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_FLIGHT_WAITER_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

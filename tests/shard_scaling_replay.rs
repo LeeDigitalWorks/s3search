@@ -683,6 +683,31 @@ async fn run_live_engine_replay_for_shards(shard_count: usize, simulated_get_ms:
     for state in ["cold", "warm", "expired_ttl"] {
         if state == "cold" {
             reader_api.evict_tenant_cache(principal.tenant());
+        } else if state == "warm" {
+            reader_api.evict_tenant_cache(principal.tenant());
+            store.set_simulated_get_latency(Duration::ZERO);
+            for (_, filter) in &cases {
+                let _ = native
+                    .query_with_options(
+                        &principal,
+                        NativeQueryRequest {
+                            namespace: ns.clone(),
+                            mode: NativeQueryMode::Vector,
+                            vector: Some(qvec.clone()),
+                            text_query: None,
+                            top_k: 10,
+                            filter: filter.clone(),
+                            fusion: Default::default(),
+                            include_vector: false,
+                            include_metadata: false,
+                            include_text: false,
+                        },
+                        ev_opts.clone(),
+                    )
+                    .await
+                    .expect("warmup query ok");
+            }
+            store.set_simulated_get_latency(Duration::from_millis(simulated_get_ms));
         } else if state == "expired_ttl" {
             reader_engine.backdate_eventual_snapshot_timestamps(Duration::from_secs(3));
         }

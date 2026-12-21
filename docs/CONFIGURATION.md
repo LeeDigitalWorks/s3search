@@ -144,7 +144,7 @@ Controls [`s3search-native-api`](openapi/native-v1.yaml) only; does not alter S3
 | Field | Default | Valid Range | Env Override | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `max_operations` | `32` | `1..=1024` | `S3SEARCH_MAX_OPERATIONS` | Concurrent engine operations allowed inside a node. |
-| `max_cpu_tasks` | `16` | `1..=256` | `S3SEARCH_MAX_CPU_TASKS` | Foreground compute permit budget (scoring, query execution, WAL decoding). Eager candidate batch decoding uses a separate bounded semaphore derived from `clamp(max_cpu_tasks / 2, 1, 16)`, giving a combined foreground compute ceiling of `max_cpu_tasks + clamp(max_cpu_tasks / 2, 1, 16)`. |
+| `max_cpu_tasks` | `16` | `1..=256` | `S3SEARCH_MAX_CPU_TASKS` | Foreground compute permit budget (scoring, query execution, WAL decoding). Eager candidate batch decoding and envelope decryption each use a separate bounded semaphore derived from `clamp(max_cpu_tasks / 2, 1, 16)`, giving a combined foreground compute ceiling of `max_cpu_tasks + 2 * clamp(max_cpu_tasks / 2, 1, 16)`. |
 | `max_background_operations` | `4` | `1..=256` | `S3SEARCH_MAX_BACKGROUND_OPERATIONS` | Concurrent background checkpoint/compaction workers. When `max_cpu_tasks >= 2`, compaction CPU gets an isolated budget (`max(1, cpu_tasks / 4)`). |
 | `max_immutable_io` | `16` | `1..=1024` | `S3SEARCH_MAX_IMMUTABLE_IO` | Concurrent immutable object GET/PUT permits against object storage. |
 | `max_conditional_operations` | `64` | `2..=1024` | `S3SEARCH_MAX_CONDITIONAL_OPERATIONS` | Concurrent conditional CAS (`If-Match` / `If-None-Match`) metadata/root operations. |
@@ -155,7 +155,7 @@ Controls [`s3search-native-api`](openapi/native-v1.yaml) only; does not alter S3
 | Field | Default | Valid Range | Env Override | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `ann_query_workspace_mib` | `null` | `1..=2048` | `S3SEARCH_ANN_QUERY_WORKSPACE_MEMORY_MIB` | Unified shared cap across compact ANN & centroid scoring scratch workspaces (replaces legacy type-specific ANN workspace flags). |
-| `decoded_value_mib` | `null` | `1..=2048` | `S3SEARCH_DECODED_VALUE_MEMORY_MIB` | Unified shared cap across decoded WAL batches and centroid pages (replaces legacy type-specific decode flags). |
+| `decoded_value_mib` | `null` | `1..=4096` | `S3SEARCH_DECODED_VALUE_MEMORY_MIB` | Unified shared cap across decoded WAL batches and centroid pages (replaces legacy type-specific decode flags). Standalone `build-global-tree` and `bulk-load --build-global-tree` default to `512` MiB when unset. |
 | `build_page_mib` | `1024` | `1..=1024` | `S3SEARCH_BUILD_PAGE_MEMORY_MIB` | Memory cap while assembling checkpoint record pages during compaction. |
 | `build_centroid_training_mib` | `8` | `1..=1024` | `S3SEARCH_BUILD_CENTROID_TRAINING_MEMORY_MIB` | Memory cap during k-means centroid training / posting assignment. |
 

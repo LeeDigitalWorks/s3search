@@ -276,9 +276,29 @@ pub(super) async fn bounded_read_cpu_permit(
     wait: Duration,
     remaining: Option<&mut Duration>,
 ) -> Result<ReadCpuPermit> {
+    bounded_read_cpu_permit_with_observer(cpu, timing, stage, wait, remaining, None).await
+}
+
+pub(super) async fn bounded_read_cpu_permit_with_observer(
+    cpu: Arc<Semaphore>,
+    timing: Option<&mut MaterializationTiming>,
+    stage: &'static str,
+    wait: Duration,
+    remaining: Option<&mut Duration>,
+    observer: Option<&dyn super::SnapshotObserver>,
+) -> Result<ReadCpuPermit> {
     let attempt = read_cpu_trace::Attempt::current(&cpu, stage);
-    let result = raw_bounded_read_cpu_permit(cpu, timing, stage, wait, remaining).await;
+    let result = raw_bounded_read_cpu_permit(cpu, timing, stage, wait, remaining, observer).await;
     read_cpu_trace::Attempt::finish(attempt, result, stage)
+}
+
+#[inline]
+fn observer_cpu_permit_stage(stage: &'static str) -> &'static str {
+    if stage == "bundle_scoring" {
+        "posting_scoring"
+    } else {
+        stage
+    }
 }
 
 async fn raw_bounded_read_cpu_permit(
@@ -287,13 +307,29 @@ async fn raw_bounded_read_cpu_permit(
     stage: &'static str,
     wait: Duration,
     remaining: Option<&mut Duration>,
+    observer: Option<&dyn super::SnapshotObserver>,
 ) -> Result<tokio::sync::OwnedSemaphorePermit> {
     let wait = remaining.as_deref().copied().unwrap_or(wait);
+    let metric_stage = observer_cpu_permit_stage(stage);
     if wait.is_zero() {
-        return raw_read_cpu_permit(cpu, timing, stage);
+        let res = raw_read_cpu_permit(cpu, timing, stage);
+        if let Some(obs) = observer {
+            obs.observe_cpu_permit_event(
+                metric_stage,
+                if res.is_ok() {
+                    "immediate"
+                } else {
+                    "zero_wait_rejected"
+                },
+            );
+        }
+        return res;
     }
     if let Ok(permit) = cpu.clone().try_acquire_owned() {
         record_active_cpu_queue_wait(Duration::ZERO);
+        if let Some(obs) = observer {
+            obs.observe_cpu_permit_event(metric_stage, "immediate");
+        }
         return Ok(permit);
     }
     let track_queue_wait = CPU_QUEUE_DELAY_EWMA.try_with(|_| ()).is_ok();
@@ -328,8 +364,23 @@ async fn raw_bounded_read_cpu_permit(
             }
         }
     }
-    if let Ok(Ok(permit)) = permit {
-        return Ok(permit);
+    match permit {
+        Ok(Ok(permit)) => {
+            if let Some(obs) = observer {
+                obs.observe_cpu_permit_event(metric_stage, "waited");
+            }
+            return Ok(permit);
+        }
+        Ok(Err(_)) => {
+            if let Some(obs) = observer {
+                obs.observe_cpu_permit_event(metric_stage, "closed");
+            }
+        }
+        Err(_) => {
+            if let Some(obs) = observer {
+                obs.observe_cpu_permit_event(metric_stage, "timeout");
+            }
+        }
     }
     Err(Error::Capacity("CPU operations".into()))
 }

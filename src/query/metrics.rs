@@ -81,4 +81,48 @@ impl SnapshotObserver for QueryMetrics {
     fn observe_centroid_query_route(&self, route: &'static str) {
         self.0.observe_centroid_query_route(route);
     }
+
+    fn observe_cpu_permit_event(&self, stage: &'static str, outcome: &'static str) {
+        self.0.observe_cpu_permit_event(stage, outcome);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_metrics_exports_posting_scoring_cpu_permit_stage_not_other() {
+        let metrics = Arc::new(Metrics::default());
+        let observer = QueryMetrics(Arc::clone(&metrics));
+        observer.observe_cpu_permit_event("posting_scoring", "immediate");
+        observer.observe_cpu_permit_event("posting_scoring", "timeout");
+        let rendered = metrics.render_prometheus_text().expect("render metrics");
+        assert!(
+            rendered.contains(
+                "s3search_cpu_permit_events_total{outcome=\"immediate\",stage=\"posting_scoring\"} 1"
+            ) || rendered.contains(
+                "s3search_cpu_permit_events_total{stage=\"posting_scoring\",outcome=\"immediate\"} 1"
+            ),
+            "expected posting_scoring immediate counter in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "s3search_cpu_permit_events_total{outcome=\"timeout\",stage=\"posting_scoring\"} 1"
+            ) || rendered.contains(
+                "s3search_cpu_permit_events_total{stage=\"posting_scoring\",outcome=\"timeout\"} 1"
+            ),
+            "expected posting_scoring timeout counter in:\n{rendered}"
+        );
+        for line in rendered.lines() {
+            if line.starts_with("s3search_cpu_permit_events_total{")
+                && line.contains("stage=\"other\"")
+            {
+                assert!(
+                    line.ends_with(" 0"),
+                    "posting_scoring must not increment stage=\"other\": {line}"
+                );
+            }
+        }
+    }
 }

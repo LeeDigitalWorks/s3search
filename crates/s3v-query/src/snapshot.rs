@@ -133,8 +133,8 @@ pub use wal_batch_budget::{
 };
 use wal_key_summary::WalKeySummary;
 pub(in crate::snapshot) use wal_replay::{
-    MATERIALIZED_READ_CPU_WAIT, PhaseTimer, bounded_read_cpu_permit, load_wal, load_wal_refs,
-    read_cpu_permit,
+    MATERIALIZED_READ_CPU_WAIT, PhaseTimer, bounded_read_cpu_permit,
+    bounded_read_cpu_permit_with_observer, load_wal, load_wal_refs, read_cpu_permit,
 };
 pub use wal_replay::{
     MaterializationTiming, MaterializedVectorPage, QueueDelayEwma, ReplayWorkerTiming,
@@ -220,6 +220,7 @@ pub struct SnapshotCache {
     centroid_page_scratch: SharedCentroidPageScratchBudget,
     decoded_centroid_pages: SharedDecodedCentroidPageBudget,
     centroid_reads: Semaphore,
+    sparse_rerank_reads: Semaphore,
     centroid_read_window: usize,
     cold_hydration: cache::ColdHydrationBudget,
     backend_capacity_classifier:

@@ -634,10 +634,23 @@ impl KeyProfile {
         encryption_cpu_wait: Duration,
         operations: usize,
     ) -> Arc<EnvelopeCodec> {
-        let codec = match cpu {
+        Self::codec_for_cpu_with_decrypt(keys, cpu, None, encryption_cpu_wait, operations)
+    }
+
+    pub fn codec_for_cpu_with_decrypt(
+        keys: Arc<dyn KeyManager>,
+        cpu: Option<Arc<tokio::sync::Semaphore>>,
+        decrypt_cpu: Option<Arc<tokio::sync::Semaphore>>,
+        encryption_cpu_wait: Duration,
+        operations: usize,
+    ) -> Arc<EnvelopeCodec> {
+        let mut codec = match cpu {
             Some(cpu) => EnvelopeCodec::with_cpu_budget(keys, cpu),
             None => EnvelopeCodec::new(keys),
         };
+        if let Some(decrypt_cpu) = decrypt_cpu {
+            codec = codec.with_decrypt_cpu_budget(decrypt_cpu);
+        }
         Arc::new(
             codec
                 .with_encryption_cpu_wait(encryption_cpu_wait)
@@ -652,6 +665,22 @@ impl KeyProfile {
         operations: usize,
     ) -> Arc<EnvelopeCodec> {
         Self::codec_for_cpu(provider, cpu, encryption_cpu_wait, operations)
+    }
+
+    pub fn codec_for_provider_with_decrypt(
+        provider: Arc<dyn TenantKeyProvider>,
+        cpu: Option<Arc<tokio::sync::Semaphore>>,
+        decrypt_cpu: Option<Arc<tokio::sync::Semaphore>>,
+        encryption_cpu_wait: Duration,
+        operations: usize,
+    ) -> Arc<EnvelopeCodec> {
+        Self::codec_for_cpu_with_decrypt(
+            provider,
+            cpu,
+            decrypt_cpu,
+            encryption_cpu_wait,
+            operations,
+        )
     }
 
     fn from_kms(
@@ -753,11 +782,28 @@ impl KeyProfile {
         encryption_cpu_wait: Duration,
         operations: usize,
     ) -> Result<Self> {
+        Self::from_json_with_cpu_and_decrypt(bytes, cpu, None, encryption_cpu_wait, operations)
+            .await
+    }
+
+    pub(crate) async fn from_json_with_cpu_and_decrypt(
+        bytes: &[u8],
+        cpu: Option<Arc<tokio::sync::Semaphore>>,
+        decrypt_cpu: Option<Arc<tokio::sync::Semaphore>>,
+        encryption_cpu_wait: Duration,
+        operations: usize,
+    ) -> Result<Self> {
         let initial = Self::from_key_file(bytes, None).await?;
         let tenants: BTreeSet<String> = initial.tenants.keys().cloned().collect();
         let keys = Arc::new(ReloadableKeyManager::new(initial, tenants.clone())?);
         Ok(Self {
-            codec: Self::codec_for_cpu(keys.clone(), cpu, encryption_cpu_wait, operations),
+            codec: Self::codec_for_cpu_with_decrypt(
+                keys.clone(),
+                cpu,
+                decrypt_cpu,
+                encryption_cpu_wait,
+                operations,
+            ),
             keys,
             tenants,
         })
@@ -793,7 +839,17 @@ impl KeyProfile {
         encryption_cpu_wait: Duration,
         operations: usize,
     ) -> Result<(Arc<EnvelopeCodec>, Arc<DirectoryKeys>)> {
-        directory::codec(root, cpu, encryption_cpu_wait, operations)
+        directory::codec(root, cpu, None, encryption_cpu_wait, operations)
+    }
+
+    pub(crate) fn directory_codec_with_decrypt(
+        root: &std::path::Path,
+        cpu: Option<Arc<tokio::sync::Semaphore>>,
+        decrypt_cpu: Option<Arc<tokio::sync::Semaphore>>,
+        encryption_cpu_wait: Duration,
+        operations: usize,
+    ) -> Result<(Arc<EnvelopeCodec>, Arc<DirectoryKeys>)> {
+        directory::codec(root, cpu, decrypt_cpu, encryption_cpu_wait, operations)
     }
 
     async fn from_key_file(bytes: &[u8], exact_tenant: Option<&str>) -> Result<ScopedKeys> {
