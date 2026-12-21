@@ -50,7 +50,10 @@ use std::{
     fs::File,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use tokio::sync::Semaphore;
 use zeroize::{Zeroize, Zeroizing};
@@ -66,6 +69,7 @@ const MAX_CENTROID_TABLE_BYTES: usize = 64 * 1024 * 1024;
 const MERGE_FAN_IN: usize = 64;
 const PAGE_UPLOAD_WIDTH: usize = 4;
 const L1_UPLOAD_WIDTH: usize = 4;
+const L1_PIPELINE_CONCURRENCY: usize = 4;
 const MAX_JSONL_LINE_BYTES: usize = 2 * MAX_BATCH_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,13 +382,85 @@ impl ReservoirSampler {
         }
     }
 
+    /// Return the exact stream indices that [`Self::observe`] would retain for `count` items.
+    fn sample_indices(cap: usize, seed: u64, count: usize) -> Vec<usize> {
+        let cap = cap.max(1);
+        let mut prng = SplitMix64::from_seed(seed ^ 0x517c_c1b7_2722_0a95);
+        let mut indices = Vec::with_capacity(cap.min(count));
+        for idx in 0..count {
+            let seen = idx + 1;
+            if indices.len() < cap {
+                indices.push(idx);
+            } else {
+                let slot = prng.gen_range(seen);
+                if slot < cap {
+                    indices[slot] = idx;
+                }
+            }
+        }
+        indices
+    }
+
     fn finish(self) -> Vec<Vec<f32>> {
         self.samples
     }
 }
 
+fn estimate_json_value_bytes(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
+        serde_json::Value::Number(_) => 24,
+        // Worst-case JSON string escaping (\u00xx) is 6 bytes per UTF-8 byte.
+        serde_json::Value::String(s) => s.len().saturating_mul(6).saturating_add(2),
+        serde_json::Value::Array(items) => items.iter().fold(2usize, |acc, item| {
+            acc.saturating_add(estimate_json_value_bytes(item))
+                .saturating_add(1)
+        }),
+        serde_json::Value::Object(map) => map.iter().fold(2usize, |acc, (k, v)| {
+            acc.saturating_add(k.len().saturating_mul(6))
+                .saturating_add(estimate_json_value_bytes(v))
+                .saturating_add(6)
+        }),
+    }
+}
+
+/// Conservative encoded payload estimate covering posting + rerank payloads,
+/// Int8 per-dimension scale table overhead, and fixed page/header framing.
+fn estimate_l1_cluster_payload_bytes(
+    bucket: &[VersionedDocument],
+    dimension: usize,
+    encoding: Option<CompactEncoding>,
+) -> usize {
+    const L1_CLUSTER_FIXED_OVERHEAD_BYTES: usize = 16 * 1024;
+    let doc_bytes = bucket
+        .iter()
+        .map(|d| estimate_doc_bytes(&d.document))
+        .fold(0usize, usize::saturating_add)
+        .saturating_mul(2);
+    let int8_scale_bytes = if matches!(encoding, Some(CompactEncoding::Int8)) {
+        // Int8 stores min/max f64 (or two f32/scale tables) per coordinate: 8 bytes/dim.
+        dimension.saturating_mul(size_of::<f64>())
+    } else {
+        0
+    };
+    doc_bytes
+        .saturating_add(int8_scale_bytes)
+        .saturating_add(L1_CLUSTER_FIXED_OVERHEAD_BYTES)
+}
+
 fn estimate_doc_bytes(doc: &Document) -> usize {
-    let meta_est = doc.metadata.len().saturating_mul(64);
+    let meta_est = doc.metadata.iter().fold(0usize, |acc, (k, v)| {
+        acc.saturating_add(k.len().saturating_mul(6))
+            .saturating_add(estimate_json_value_bytes(v))
+            .saturating_add(16)
+    });
     64usize
         .saturating_add(doc.key.len())
         .saturating_add(doc.vector.len().saturating_mul(size_of::<f32>()))
@@ -528,6 +604,18 @@ impl Drop for EncryptedStreamReader {
     }
 }
 
+enum SortedSource {
+    InMem(BTreeMap<String, VersionedDocument>),
+    MergedSpill(EncryptedSpillMeta),
+    SyntheticClustered {
+        seed: u64,
+        shard_count: usize,
+        shard: usize,
+        local_count: usize,
+        centers: Vec<Vec<f32>>,
+    },
+}
+
 struct RunAccumulator {
     guard_dir: PathBuf,
     cipher: Arc<Aes256Gcm>,
@@ -536,6 +624,9 @@ struct RunAccumulator {
     in_mem: BTreeMap<String, VersionedDocument>,
     in_mem_bytes: usize,
     runs: Vec<EncryptedSpillMeta>,
+    strictly_sorted: bool,
+    last_pushed_key: Option<String>,
+    sorted_writer: Option<EncryptedStreamWriter>,
     arrival_seq: u64,
     approx_canonical_bytes: u64,
 }
@@ -558,6 +649,9 @@ impl RunAccumulator {
             in_mem: BTreeMap::new(),
             in_mem_bytes: 0,
             runs: Vec::new(),
+            strictly_sorted: true,
+            last_pushed_key: None,
+            sorted_writer: None,
             arrival_seq: 0,
             approx_canonical_bytes: 0,
         }
@@ -582,6 +676,45 @@ impl RunAccumulator {
             sequence: self.arrival_seq,
             document: doc,
         };
+        if self.strictly_sorted {
+            let is_strictly_greater = self
+                .last_pushed_key
+                .as_deref()
+                .is_none_or(|prev| versioned.document.key.as_str() > prev);
+            if is_strictly_greater {
+                self.last_pushed_key = Some(versioned.document.key.clone());
+                self.approx_canonical_bytes =
+                    self.approx_canonical_bytes.saturating_add(doc_bytes as u64);
+                if let Some(writer) = self.sorted_writer.as_mut() {
+                    writer.push(&versioned)?;
+                    return Ok(());
+                }
+                self.in_mem
+                    .insert(versioned.document.key.clone(), versioned);
+                self.in_mem_bytes = self.in_mem_bytes.saturating_add(doc_bytes);
+                if self.in_mem_bytes >= self.sort_run_bytes {
+                    let stream_id = self.alloc_stream_id(next_stream_id)?;
+                    let path = self.guard_dir.join(format!("sorted_{stream_id}.spill"));
+                    let mut writer =
+                        EncryptedStreamWriter::new(path, stream_id, Arc::clone(&self.cipher));
+                    let map = std::mem::take(&mut self.in_mem);
+                    self.in_mem_bytes = 0;
+                    for (_, item) in map {
+                        writer.push(&item)?;
+                    }
+                    self.sorted_writer = Some(writer);
+                }
+                return Ok(());
+            }
+
+            // Transition cleanly to general external merge sort; the sorted prefix has strictly
+            // older arrival_seq values so HeapCursor::Ord preserves last-write-wins dedup.
+            self.strictly_sorted = false;
+            if let Some(writer) = self.sorted_writer.take() {
+                self.runs.push(writer.finish()?);
+            }
+        }
+
         if let Some(prev) = self
             .in_mem
             .insert(versioned.document.key.clone(), versioned)
@@ -615,6 +748,38 @@ impl RunAccumulator {
         }
         self.runs.push(writer.finish()?);
         Ok(())
+    }
+
+    fn into_sorted_source(
+        mut self,
+        guard_dir: &Path,
+        cipher: Arc<Aes256Gcm>,
+        next_stream_id: &mut u32,
+    ) -> Result<(SortedSource, usize, u64, bool)> {
+        let approx = self.approx_canonical_bytes;
+        if self.strictly_sorted {
+            if let Some(writer) = self.sorted_writer.take() {
+                let meta = writer.finish()?;
+                let len = meta.record_count;
+                return Ok((SortedSource::MergedSpill(meta), len, approx, false));
+            }
+            let len = self.in_mem.len();
+            return Ok((SortedSource::InMem(self.in_mem), len, approx, false));
+        }
+
+        if let Some(writer) = self.sorted_writer.take() {
+            self.runs.push(writer.finish()?);
+        }
+        if self.runs.is_empty() {
+            let len = self.in_mem.len();
+            return Ok((SortedSource::InMem(self.in_mem), len, approx, false));
+        }
+        self.flush_run(next_stream_id)?;
+        let spilled_runs = std::mem::take(&mut self.runs);
+        let merged_meta =
+            kway_merge_to_single_stream(guard_dir, cipher, spilled_runs, next_stream_id)?;
+        let len = merged_meta.record_count;
+        Ok((SortedSource::MergedSpill(merged_meta), len, approx, true))
     }
 }
 
@@ -1126,6 +1291,44 @@ struct JsonlInputRecord {
     text: Option<String>,
 }
 
+fn build_clustered_synthetic_doc(
+    schema: &IndexSchema,
+    seed: u64,
+    shard_count: usize,
+    shard: usize,
+    local_i: usize,
+    centers: &[Vec<f32>],
+) -> Result<Document> {
+    let key = if shard_count > 1 {
+        format!("s{shard}__bulk-{seed:016x}-{local_i:012}")
+    } else {
+        format!("bulk-{seed:016x}-{local_i:012}")
+    };
+    let center = &centers[local_i % SYNTHETIC_CLUSTERS_PER_SHARD];
+    let vector = generate_clustered_synthetic_vector(
+        seed,
+        shard,
+        local_i,
+        center,
+        schema.dimension,
+        schema.metric,
+    );
+    let mut metadata = BTreeMap::new();
+    metadata.insert(
+        "cluster".into(),
+        serde_json::json!(local_i % SYNTHETIC_CLUSTERS_PER_SHARD),
+    );
+    metadata.insert("shard".into(), serde_json::json!(shard));
+    let doc = Document {
+        key,
+        vector,
+        metadata,
+        text: None,
+    };
+    s3v_format::validate_document(schema, &doc)?;
+    Ok(doc)
+}
+
 /// Stream records from `input` matching `shard_start..shard_end`, invoking `on_doc(shard, doc)`.
 #[allow(clippy::too_many_arguments)]
 fn stream_input_records(
@@ -1185,33 +1388,14 @@ fn stream_input_records(
                         schema.metric,
                     );
                     for local_i in 0..local_count {
-                        let key = if shard_count > 1 {
-                            format!("s{shard}__bulk-{seed:016x}-{local_i:012}")
-                        } else {
-                            format!("bulk-{seed:016x}-{local_i:012}")
-                        };
-                        let center = &centers[local_i % SYNTHETIC_CLUSTERS_PER_SHARD];
-                        let vector = generate_clustered_synthetic_vector(
+                        let doc = build_clustered_synthetic_doc(
+                            schema,
                             seed,
+                            shard_count,
                             shard,
                             local_i,
-                            center,
-                            schema.dimension,
-                            schema.metric,
-                        );
-                        let mut metadata = BTreeMap::new();
-                        metadata.insert(
-                            "cluster".into(),
-                            serde_json::json!(local_i % SYNTHETIC_CLUSTERS_PER_SHARD),
-                        );
-                        metadata.insert("shard".into(), serde_json::json!(shard));
-                        let doc = Document {
-                            key,
-                            vector,
-                            metadata,
-                            text: None,
-                        };
-                        s3v_format::validate_document(schema, &doc)?;
+                            &centers,
+                        )?;
                         on_doc(shard as u16, doc)?;
                     }
                 }
@@ -1521,16 +1705,182 @@ pub async fn bulk_load_shards(
         }
     }
 
-    let guard = SpillDirGuard::new(config.spill_dir.as_deref())?;
-    let (_key, cipher) = new_ephemeral_cipher()?;
-    let cipher = Arc::new(cipher);
-    let mut next_stream_id = 0u32;
-
     let res_cap = compute_reservoir_cap(
         config.reservoir_cap,
         config.hierarchical_options,
         schema.dimension,
     );
+
+    // Preflight conservative packed-page capacity bound for Synthetic + ClusterAffinity
+    // BEFORE fast-path selection so counts above the 12-digit guard also fail fast.
+    if let BulkInputSource::Synthetic { count } = input
+        && config.placement == BulkPlacement::ClusterAffinity
+    {
+        let base_per_shard = *count / shard_count;
+        let extra = *count % shard_count;
+        let min_doc_bytes =
+            (schema.dimension.saturating_mul(size_of::<f32>()) as u128).saturating_add(16);
+        let max_packed_bytes_bound =
+            (MAX_TREE_PACKED_RECORD_PAGES as u128).saturating_mul(MAX_BATCH_BYTES as u128);
+        for (idx, pre) in pre_states.iter().enumerate() {
+            if matches!(pre, PreExistingState::Empty) {
+                let shard_usize = (shard_start as usize) + idx;
+                let local_count = base_per_shard + usize::from(shard_usize < extra);
+                if (local_count as u128).saturating_mul(min_doc_bytes) > max_packed_bytes_bound {
+                    return Err(Error::Capacity(
+                        "synthetic shard record count exceeds packed page capacity bound".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Zero-spill direct streaming path for pre-sorted Synthetic + ClusterAffinity.
+    if let BulkInputSource::Synthetic { count } = input
+        && config.placement == BulkPlacement::ClusterAffinity
+        && (*count / shard_count).saturating_add(usize::from(*count % shard_count > 0))
+            <= 1_000_000_000_000
+    {
+        let base_per_shard = *count / shard_count;
+        let extra = *count % shard_count;
+        let budget = BuildPageBudget::new(config.page_budget_bytes, metrics)?;
+        let (_key, cipher) = new_ephemeral_cipher()?;
+        let cipher = Arc::new(cipher);
+        let mut results = Vec::with_capacity(assigned_count);
+        let mut total_records_loaded = 0u64;
+
+        for (idx, pre) in pre_states.into_iter().enumerate() {
+            let shard_ord = shard_start + idx as u16;
+            let shard_usize = shard_ord as usize;
+            let shard_id = &shards[shard_usize];
+            let local_count = base_per_shard + usize::from(shard_usize < extra);
+            match pre {
+                PreExistingState::AlreadySeededGen1(manifest) => {
+                    if local_count as u64 != manifest.indexed_through {
+                        return Err(Error::GenerationConflict);
+                    }
+                    total_records_loaded += local_count as u64;
+                    results.push(BulkShardSeedResult {
+                        shard_ordinal: shard_ord,
+                        shard_id: shard_id.clone(),
+                        records_loaded: local_count as u64,
+                        pages_written: 0,
+                        l0_clusters: 0,
+                        already_seeded: true,
+                        skipped_empty: false,
+                        manifest: Some(manifest),
+                        l0_centers: None,
+                    });
+                }
+                PreExistingState::Empty if local_count == 0 => {
+                    results.push(BulkShardSeedResult {
+                        shard_ordinal: shard_ord,
+                        shard_id: shard_id.clone(),
+                        records_loaded: 0,
+                        pages_written: 0,
+                        l0_clusters: 0,
+                        already_seeded: false,
+                        skipped_empty: true,
+                        manifest: None,
+                        l0_centers: None,
+                    });
+                }
+                PreExistingState::Empty => {
+                    let centers = generate_shard_cluster_centers(
+                        config.seed,
+                        shard_usize,
+                        schema.dimension,
+                        schema.metric,
+                    );
+                    let doc0 = build_clustered_synthetic_doc(
+                        schema,
+                        config.seed,
+                        shard_count,
+                        shard_usize,
+                        0,
+                        &centers,
+                    )?;
+                    let approx_canonical_bytes =
+                        (estimate_doc_bytes(&doc0) as u64).saturating_mul(local_count as u64);
+                    // Always admit reservoir sampling through CPU budget and off the async worker.
+                    let sample_seed = config.seed;
+                    let sample_dim = schema.dimension;
+                    let sample_metric = schema.metric;
+                    let sample_centers = centers.clone();
+                    let permit = cpu
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| Error::Dependency("CPU semaphore closed".into()))?;
+                    let samples = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        let sample_indices = ReservoirSampler::sample_indices(
+                            res_cap,
+                            sample_seed ^ shard_ord as u64,
+                            local_count,
+                        );
+                        let mut out = Vec::with_capacity(sample_indices.len());
+                        for local_i in sample_indices {
+                            let center = &sample_centers[local_i % SYNTHETIC_CLUSTERS_PER_SHARD];
+                            out.push(generate_clustered_synthetic_vector(
+                                sample_seed,
+                                shard_usize,
+                                local_i,
+                                center,
+                                sample_dim,
+                                sample_metric,
+                            ));
+                        }
+                        out
+                    })
+                    .await
+                    .map_err(|_| Error::Dependency("synthetic reservoir sampling failed".into()))?;
+                    let source = SortedSource::SyntheticClustered {
+                        seed: config.seed,
+                        shard_count,
+                        shard: shard_usize,
+                        local_count,
+                        centers,
+                    };
+                    let res = seed_single_shard(
+                        store,
+                        metadata,
+                        shard_ord,
+                        shard_id,
+                        schema,
+                        config,
+                        &budget,
+                        &cpu,
+                        Arc::clone(&cipher),
+                        source,
+                        local_count,
+                        approx_canonical_bytes,
+                        samples,
+                    )
+                    .await?;
+                    total_records_loaded += res.records_loaded;
+                    results.push(res);
+                }
+            }
+        }
+
+        return Ok(BulkLoadReport {
+            tenant: record.id.tenant.clone(),
+            bucket: record.bucket.clone(),
+            index: record.name.clone(),
+            shard_start,
+            shard_end,
+            total_shards: shard_count,
+            total_records_loaded,
+            shards: results,
+            global_read_tree: None,
+        });
+    }
+
+    let guard = SpillDirGuard::new(config.spill_dir.as_deref())?;
+    let (_key, cipher) = new_ephemeral_cipher()?;
+    let cipher = Arc::new(cipher);
+    let mut next_stream_id = 0u32;
 
     let mut sinks: Vec<ShardIngestSink> = Vec::with_capacity(assigned_count);
     for (idx, pre) in pre_states.into_iter().enumerate() {
@@ -1620,6 +1970,11 @@ pub async fn bulk_load_shards(
                 });
             }
             ShardIngestSink::Direct { runs, reservoir } => {
+                let (source, unique_count, approx_canonical_bytes, _) = runs.into_sorted_source(
+                    guard.path(),
+                    Arc::clone(&cipher),
+                    &mut next_stream_id,
+                )?;
                 let res = seed_single_shard(
                     store,
                     metadata,
@@ -1629,11 +1984,11 @@ pub async fn bulk_load_shards(
                     config,
                     &budget,
                     &cpu,
-                    guard.path(),
                     Arc::clone(&cipher),
-                    &mut next_stream_id,
-                    runs,
-                    reservoir,
+                    source,
+                    unique_count,
+                    approx_canonical_bytes,
+                    reservoir.finish(),
                 )
                 .await?;
                 total_records_loaded += res.records_loaded;
@@ -1658,6 +2013,11 @@ pub async fn bulk_load_shards(
                 }
                 drop(reader);
 
+                let (source, unique_count, approx_canonical_bytes, _) = runs.into_sorted_source(
+                    guard.path(),
+                    Arc::clone(&cipher),
+                    &mut next_stream_id,
+                )?;
                 let res = seed_single_shard(
                     store,
                     metadata,
@@ -1667,11 +2027,11 @@ pub async fn bulk_load_shards(
                     config,
                     &budget,
                     &cpu,
-                    guard.path(),
                     Arc::clone(&cipher),
-                    &mut next_stream_id,
-                    runs,
-                    reservoir,
+                    source,
+                    unique_count,
+                    approx_canonical_bytes,
+                    reservoir.finish(),
                 )
                 .await?;
                 total_records_loaded += res.records_loaded;
@@ -1703,35 +2063,12 @@ async fn seed_single_shard(
     config: &BulkLoadConfig,
     budget: &BuildPageBudget,
     cpu: &Arc<Semaphore>,
-    guard_dir: &Path,
     cipher: Arc<Aes256Gcm>,
-    next_stream_id: &mut u32,
-    mut runs: RunAccumulator,
-    reservoir: ReservoirSampler,
+    source: SortedSource,
+    unique_count: usize,
+    approx_canonical_bytes: u64,
+    samples: Vec<Vec<f32>>,
 ) -> Result<BulkShardSeedResult> {
-    enum SortedSource {
-        InMem(BTreeMap<String, VersionedDocument>),
-        MergedSpill(EncryptedSpillMeta),
-    }
-
-    let approx_canonical_bytes = runs.approx_canonical_bytes;
-    let (source, unique_count) = if runs.runs.is_empty() {
-        let map = std::mem::take(&mut runs.in_mem);
-        let len = map.len();
-        (SortedSource::InMem(map), len)
-    } else {
-        runs.flush_run(next_stream_id)?;
-        let spilled_runs = std::mem::take(&mut runs.runs);
-        let merged_meta = kway_merge_to_single_stream(
-            guard_dir,
-            Arc::clone(&cipher),
-            spilled_runs,
-            next_stream_id,
-        )?;
-        let len = merged_meta.record_count;
-        (SortedSource::MergedSpill(merged_meta), len)
-    };
-
     if unique_count == 0 {
         return Ok(BulkShardSeedResult {
             shard_ordinal,
@@ -1747,7 +2084,6 @@ async fn seed_single_shard(
     }
 
     let cursor = unique_count as u64;
-    let samples = reservoir.finish();
     let train_options = bound_hierarchical_options_for_ram(
         config.hierarchical_options,
         approx_canonical_bytes.max(1),
@@ -1803,6 +2139,34 @@ async fn seed_single_shard(
                 }
             }
         }
+        SortedSource::SyntheticClustered {
+            seed,
+            shard_count,
+            shard,
+            local_count,
+            centers,
+        } => {
+            for local_i in 0..local_count {
+                let document = build_clustered_synthetic_doc(
+                    schema,
+                    seed,
+                    shard_count,
+                    shard,
+                    local_i,
+                    &centers,
+                )?;
+                let doc = VersionedDocument {
+                    sequence: next_seq,
+                    document,
+                };
+                next_seq += 1;
+                page_streamer.push(&doc).await?;
+                batch.push(doc);
+                if batch.len() >= config.batch_size {
+                    assign_and_spill_batch(&centroids, cpu, &mut spill_writer, &mut batch).await?;
+                }
+            }
+        }
     }
     if !batch.is_empty() {
         assign_and_spill_batch(&centroids, cpu, &mut spill_writer, &mut batch).await?;
@@ -1836,6 +2200,15 @@ async fn seed_single_shard(
             Vec::new()
         };
     let mut total_leaf_pages: usize = 0;
+    let canonical_shared: Option<Arc<[RecordPageRange]>> = if effective_local_rerank {
+        None
+    } else {
+        Some(Arc::from(record_page_ranges.as_slice()))
+    };
+    let upload_sem = Arc::new(Semaphore::new(L1_UPLOAD_WIDTH));
+    let payload_budget_cap = budget.capacity_bytes().min(u32::MAX as u64) as usize;
+    let payload_budget = Arc::new(Semaphore::new(payload_budget_cap));
+    let reserved_leaf_pages = Arc::new(AtomicUsize::new(0));
 
     for raw_l0 in 0..raw_l0_count {
         let entries = spill_reader.take_partition(raw_l0)?;
@@ -1869,11 +2242,6 @@ async fn seed_single_shard(
             ));
         }
 
-        let canonical_owned = if effective_local_rerank {
-            None
-        } else {
-            Some(record_page_ranges.clone())
-        };
         let emit_posting_filters = compact_encoding.is_some()
             && effective_local_rerank
             && effective_columnar_rerank.is_some();
@@ -1884,96 +2252,179 @@ async fn seed_single_shard(
             Vec::new()
         };
 
-        // Encode and upload one L1 cluster at a time to keep RAM strictly bounded.
+        let l1_count = active_buckets.len();
+        struct CompletedL1Cluster {
+            cluster: centroid_blocks::Cluster,
+            filter_rows: Option<Vec<VersionedDocument>>,
+        }
+        let mut completed: Vec<Option<CompletedL1Cluster>> = (0..l1_count).map(|_| None).collect();
+        let mut l1_tasks = FuturesUnordered::new();
+        let prefix_ref = prefix.as_str();
+        reserved_leaf_pages.store(total_leaf_pages, Ordering::Release);
+
         for (packed_l1, (bucket, center)) in active_buckets
             .into_iter()
             .zip(active_l1_centers.iter())
             .enumerate()
         {
+            // If a single cluster exceeds payload_budget_cap, drain all in-flight tasks first
+            // so it runs strictly isolated without overlapping RAM.
+            let est_payload_bytes =
+                estimate_l1_cluster_payload_bytes(&bucket, schema.dimension, compact_encoding);
+            let oversized = est_payload_bytes > payload_budget_cap;
+            if oversized {
+                while let Some(res) = l1_tasks.next().await {
+                    let (done_l1, done) = res?;
+                    completed[done_l1] = Some(done);
+                }
+            } else if l1_tasks.len() >= L1_PIPELINE_CONCURRENCY {
+                let (done_l1, done) = l1_tasks.next().await.expect("non-empty L1 pipeline")?;
+                completed[done_l1] = Some(done);
+            }
             let enc_id = shard_id.clone();
             let enc_schema = schema.clone();
             let enc_center = center.clone();
-            let enc_ranges = canonical_owned.clone();
-            let enc_permit = cpu
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| Error::Dependency("CPU semaphore closed".into()))?;
+            let enc_ranges = canonical_shared.clone();
+            let cpu = Arc::clone(cpu);
+            let upload_sem = Arc::clone(&upload_sem);
+            let payload_budget = Arc::clone(&payload_budget);
+            let reserved_leaf_pages = Arc::clone(&reserved_leaf_pages);
             let colocated_max_bytes = train_options.colocated_max_bytes;
-            let prepared = tokio::task::spawn_blocking(move || {
-                let _permit = enc_permit;
-                let ctx = hierarchical_ivf::L1EncodeContext {
-                    id: &enc_id,
-                    schema: &enc_schema,
-                    cursor,
-                    encoding: compact_encoding,
-                    local_rerank: effective_local_rerank,
-                    columnar_rerank: effective_columnar_rerank,
-                    colocated_max_bytes,
-                    canonical_ranges: enc_ranges.as_deref(),
+
+            let task_fut = async move {
+                // Non-oversized clusters reserve their exact conservative estimate before encoding.
+                let _payload_guard = if !oversized && est_payload_bytes > 0 {
+                    let reserve_n =
+                        u32::try_from(est_payload_bytes).expect("bounded by payload_budget_cap");
+                    Some(
+                        payload_budget
+                            .acquire_many_owned(reserve_n)
+                            .await
+                            .map_err(|_| {
+                                Error::Dependency("L1 payload budget semaphore closed".into())
+                            })?,
+                    )
+                } else {
+                    None
                 };
-                hierarchical_ivf::encode_l1_cluster_pages(&ctx, &enc_center, bucket)
-            })
-            .await
-            .map_err(|_| Error::Dependency("bulk hierarchical L1 encoding failed".into()))??;
 
-            let posting_count = prepared.posting_pages.len();
-            let rerank_count = prepared.rerank_pages.len();
-            total_leaf_pages = total_leaf_pages
-                .checked_add(posting_count + rerank_count)
-                .ok_or_else(|| Error::Capacity("hierarchical total page count overflow".into()))?;
-            if total_leaf_pages > MAX_HIERARCHICAL_TOTAL_PAGES {
-                return Err(Error::Capacity(
-                    "hierarchical total page count exceeds tree manifest limit".into(),
-                ));
-            }
-            if emit_posting_filters {
-                cluster_filter_rows.push(
-                    prepared
-                        .filter_rows
-                        .ok_or_else(|| corrupt("missing cluster rows for posting filter build"))?,
-                );
-            }
+                let enc_permit = cpu
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Error::Dependency("CPU semaphore closed".into()))?;
+                let prepared = tokio::task::spawn_blocking(move || {
+                    let _permit = enc_permit;
+                    let ctx = hierarchical_ivf::L1EncodeContext {
+                        id: &enc_id,
+                        schema: &enc_schema,
+                        cursor,
+                        encoding: compact_encoding,
+                        local_rerank: effective_local_rerank,
+                        columnar_rerank: effective_columnar_rerank,
+                        colocated_max_bytes,
+                        canonical_ranges: enc_ranges.as_deref(),
+                    };
+                    hierarchical_ivf::encode_l1_cluster_pages(&ctx, &enc_center, bucket)
+                })
+                .await
+                .map_err(|_| Error::Dependency("bulk hierarchical L1 encoding failed".into()))??;
 
-            enum Slot {
-                Posting(usize),
-                Rerank(usize),
-            }
-            let mut posting_slots = vec![None; posting_count];
-            let mut rerank_slots = vec![None; rerank_count];
-            let mut rerank_desc_slots: Vec<Option<s3v_format::EnvelopeRangeDescriptor>> =
-                vec![None; rerank_count];
-            let mut in_flight = FuturesUnordered::new();
+                let posting_count = prepared.posting_pages.len();
+                let rerank_count = prepared.rerank_pages.len();
+                let leaf_pages = posting_count.checked_add(rerank_count).ok_or_else(|| {
+                    Error::Capacity("hierarchical total page count overflow".into())
+                })?;
+                // Reserve leaf pages atomically before starting any upload for this cluster.
+                reserved_leaf_pages
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        cur.checked_add(leaf_pages)
+                            .filter(|&next| next <= MAX_HIERARCHICAL_TOTAL_PAGES)
+                    })
+                    .map_err(|_| {
+                        Error::Capacity(
+                            "hierarchical total page count exceeds tree manifest limit".into(),
+                        )
+                    })?;
+                let filter_rows =
+                    if emit_posting_filters {
+                        Some(prepared.filter_rows.ok_or_else(|| {
+                            corrupt("missing cluster rows for posting filter build")
+                        })?)
+                    } else {
+                        None
+                    };
 
-            let colocated_rerank = prepared.colocated_rerank;
-            let columnar_rerank_meta = prepared.columnar_rerank_meta;
-            let mut uploads = Vec::with_capacity(posting_count + rerank_count);
-            for (ord, bytes) in prepared.posting_pages.into_iter().enumerate() {
-                uploads.push((
-                    Slot::Posting(ord),
-                    format!("{prefix}/l1-postings/{packed_l0}/{packed_l1}/{ord}"),
-                    bytes,
-                    false,
-                ));
-            }
-            for (ord, bytes) in prepared.rerank_pages.into_iter().enumerate() {
-                let capture_descriptor = !colocated_rerank
-                    && columnar_rerank_meta.get(ord).is_some_and(|meta| {
-                        meta.total_plaintext_bytes
-                            > centroid_blocks::DIRECT_ORDINAL_FULL_GET_THRESHOLD
+                enum Slot {
+                    Posting(usize),
+                    Rerank(usize),
+                }
+                let mut posting_slots = vec![None; posting_count];
+                let mut rerank_slots = vec![None; rerank_count];
+                let mut rerank_desc_slots: Vec<Option<s3v_format::EnvelopeRangeDescriptor>> =
+                    vec![None; rerank_count];
+                let mut in_flight = FuturesUnordered::new();
+
+                let colocated_rerank = prepared.colocated_rerank;
+                let columnar_rerank_meta = prepared.columnar_rerank_meta;
+                let mut uploads = Vec::with_capacity(posting_count + rerank_count);
+                for (ord, bytes) in prepared.posting_pages.into_iter().enumerate() {
+                    uploads.push((
+                        Slot::Posting(ord),
+                        format!("{prefix_ref}/l1-postings/{packed_l0}/{packed_l1}/{ord}"),
+                        bytes,
+                        false,
+                    ));
+                }
+                for (ord, bytes) in prepared.rerank_pages.into_iter().enumerate() {
+                    let capture_descriptor = !colocated_rerank
+                        && columnar_rerank_meta.get(ord).is_some_and(|meta| {
+                            meta.total_plaintext_bytes
+                                > centroid_blocks::DIRECT_ORDINAL_FULL_GET_THRESHOLD
+                        });
+                    uploads.push((
+                        Slot::Rerank(ord),
+                        format!("{prefix_ref}/l1-rerank/{packed_l0}/{packed_l1}/{ord}"),
+                        bytes,
+                        capture_descriptor,
+                    ));
+                }
+
+                for (slot, key, payload, capture_descriptor) in uploads {
+                    if in_flight.len() >= L1_UPLOAD_WIDTH {
+                        let (done_slot, reference, descriptor) =
+                            in_flight.next().await.expect("non-empty L1 upload queue")?;
+                        match done_slot {
+                            Slot::Posting(ord) => posting_slots[ord] = Some(reference),
+                            Slot::Rerank(ord) => {
+                                rerank_slots[ord] = Some(reference);
+                                rerank_desc_slots[ord] = descriptor;
+                            }
+                        }
+                    }
+                    let upload_sem = Arc::clone(&upload_sem);
+                    in_flight.push(async move {
+                        let _upload_permit = upload_sem
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| Error::Dependency("L1 upload semaphore closed".into()))?;
+                        if capture_descriptor {
+                            let uploaded = store.put_with_range_descriptor(&key, payload).await?;
+                            checked_reference(&uploaded.reference, &key)?;
+                            if let Some(desc) = uploaded.range_descriptor.as_ref() {
+                                desc.validate_structure().map_err(|_| {
+                                    corrupt("uploaded rerank range descriptor invalid")
+                                })?;
+                            }
+                            Ok::<_, Error>((slot, uploaded.reference, uploaded.range_descriptor))
+                        } else {
+                            let reference = store.put(&key, payload).await?;
+                            checked_reference(&reference, &key)?;
+                            Ok::<_, Error>((slot, reference, None))
+                        }
                     });
-                uploads.push((
-                    Slot::Rerank(ord),
-                    format!("{prefix}/l1-rerank/{packed_l0}/{packed_l1}/{ord}"),
-                    bytes,
-                    capture_descriptor,
-                ));
-            }
-
-            for (slot, key, payload, capture_descriptor) in uploads {
-                if in_flight.len() >= L1_UPLOAD_WIDTH {
-                    let (done_slot, reference, descriptor) =
-                        in_flight.next().await.expect("non-empty L1 upload queue")?;
+                }
+                while let Some(done) = in_flight.next().await {
+                    let (done_slot, reference, descriptor) = done?;
                     match done_slot {
                         Slot::Posting(ord) => posting_slots[ord] = Some(reference),
                         Slot::Rerank(ord) => {
@@ -1982,63 +2433,68 @@ async fn seed_single_shard(
                         }
                     }
                 }
-                in_flight.push(async move {
-                    if capture_descriptor {
-                        let uploaded = store.put_with_range_descriptor(&key, payload).await?;
-                        checked_reference(&uploaded.reference, &key)?;
-                        if let Some(desc) = uploaded.range_descriptor.as_ref() {
-                            desc.validate_structure()
-                                .map_err(|_| corrupt("uploaded rerank range descriptor invalid"))?;
-                        }
-                        Ok::<_, Error>((slot, uploaded.reference, uploaded.range_descriptor))
-                    } else {
-                        let reference = store.put(&key, payload).await?;
-                        checked_reference(&reference, &key)?;
-                        Ok::<_, Error>((slot, reference, None))
-                    }
-                });
-            }
-            while let Some(done) = in_flight.next().await {
-                let (done_slot, reference, descriptor) = done?;
-                match done_slot {
-                    Slot::Posting(ord) => posting_slots[ord] = Some(reference),
-                    Slot::Rerank(ord) => {
-                        rerank_slots[ord] = Some(reference);
-                        rerank_desc_slots[ord] = descriptor;
-                    }
-                }
-            }
 
-            let pages = posting_slots
-                .into_iter()
-                .map(|s| s.ok_or_else(|| Error::Dependency("missing L1 posting upload".into())))
-                .collect::<Result<Vec<_>>>()?;
-            let rerank_pages = if colocated_rerank {
-                pages.clone()
-            } else {
-                rerank_slots
+                let pages = posting_slots
                     .into_iter()
-                    .map(|s| s.ok_or_else(|| Error::Dependency("missing L1 rerank upload".into())))
-                    .collect::<Result<Vec<_>>>()?
-            };
-            let rerank_range_descriptors =
-                if colocated_rerank || rerank_desc_slots.iter().all(Option::is_none) {
-                    Vec::new()
+                    .map(|s| s.ok_or_else(|| Error::Dependency("missing L1 posting upload".into())))
+                    .collect::<Result<Vec<_>>>()?;
+                let rerank_pages = if colocated_rerank {
+                    pages.clone()
                 } else {
-                    rerank_desc_slots
+                    rerank_slots
+                        .into_iter()
+                        .map(|s| {
+                            s.ok_or_else(|| Error::Dependency("missing L1 rerank upload".into()))
+                        })
+                        .collect::<Result<Vec<_>>>()?
                 };
-            clusters.push(centroid_blocks::Cluster {
-                center: Vec::new(),
-                pages,
-                encoding: compact_encoding,
-                rerank_pages,
-                filter_terms: prepared.filter_terms,
-                filter_hints: Some(prepared.filter_hints),
-                colocated_rerank,
-                columnar_rerank_meta,
-                posting_row_offsets: prepared.posting_row_offsets,
-                rerank_range_descriptors,
-            });
+                let rerank_range_descriptors =
+                    if colocated_rerank || rerank_desc_slots.iter().all(Option::is_none) {
+                        Vec::new()
+                    } else {
+                        rerank_desc_slots
+                    };
+
+                Ok::<_, Error>((
+                    packed_l1,
+                    CompletedL1Cluster {
+                        cluster: centroid_blocks::Cluster {
+                            center: Vec::new(),
+                            pages,
+                            encoding: compact_encoding,
+                            rerank_pages,
+                            filter_terms: prepared.filter_terms,
+                            filter_hints: Some(prepared.filter_hints),
+                            colocated_rerank,
+                            columnar_rerank_meta,
+                            posting_row_offsets: prepared.posting_row_offsets,
+                            rerank_range_descriptors,
+                        },
+                        filter_rows,
+                    },
+                ))
+            };
+            if oversized {
+                let (done_l1, done) = task_fut.await?;
+                completed[done_l1] = Some(done);
+            } else {
+                l1_tasks.push(task_fut);
+            }
+        }
+        while let Some(res) = l1_tasks.next().await {
+            let (done_l1, done) = res?;
+            completed[done_l1] = Some(done);
+        }
+        total_leaf_pages = reserved_leaf_pages.load(Ordering::Acquire);
+
+        // Assemble in deterministic packed_l1 order.
+        for slot in completed {
+            let done =
+                slot.ok_or_else(|| Error::Dependency("missing completed L1 cluster".into()))?;
+            if let Some(rows) = done.filter_rows {
+                cluster_filter_rows.push(rows);
+            }
+            clusters.push(done.cluster);
         }
 
         let posting_filters = if emit_posting_filters {
@@ -2577,5 +3033,1031 @@ mod tests {
 
         cfg.writer_owner = "cf99__loader".into();
         assert!(matches!(cfg.validate(&schema), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn reservoir_sample_indices_matches_observe_bit_for_bit() {
+        for (cap, seed, count) in [
+            (8, 42, 0),
+            (8, 42, 5),
+            (8, 42, 8),
+            (8, 42, 100),
+            (17, 2026, 250),
+        ] {
+            let mut sampler = ReservoirSampler::new(cap, seed);
+            for i in 0..count {
+                sampler.observe(&[i as f32, (i * 3) as f32]);
+            }
+            let obs = sampler.finish();
+            let idxs = ReservoirSampler::sample_indices(cap, seed, count);
+            let got: Vec<Vec<f32>> = idxs
+                .into_iter()
+                .map(|i| vec![i as f32, (i * 3) as f32])
+                .collect();
+            assert_eq!(got, obs, "cap={cap} seed={seed} count={count}");
+        }
+    }
+
+    #[test]
+    fn run_accumulator_strictly_sorted_bypasses_merge_and_handles_fallback_and_duplicates() {
+        let make_doc = |key: &str, rev: u64| Document {
+            key: key.to_owned(),
+            vector: vec![rev as f32; 8],
+            metadata: BTreeMap::from([("rev".into(), serde_json::json!(rev))]),
+            text: None,
+        };
+        let doc_sz = estimate_doc_bytes(&make_doc("k-01", 1));
+        let drain = |src: SortedSource, cipher: Arc<Aes256Gcm>| -> Vec<(String, u64)> {
+            match src {
+                SortedSource::InMem(m) => m
+                    .into_iter()
+                    .map(|(k, v)| (k, v.document.metadata["rev"].as_u64().unwrap()))
+                    .collect(),
+                SortedSource::MergedSpill(meta) => {
+                    let mut r = EncryptedStreamReader::open(meta, cipher).unwrap();
+                    let mut buf = Vec::new();
+                    let mut out = Vec::new();
+                    while r.next_frame(&mut buf).unwrap() {
+                        for d in buf.drain(..) {
+                            out.push((
+                                d.document.key,
+                                d.document.metadata["rev"].as_u64().unwrap(),
+                            ));
+                        }
+                    }
+                    out
+                }
+                SortedSource::SyntheticClustered { .. } => unreachable!(),
+            }
+        };
+
+        let cases = [
+            (
+                "small_in_mem",
+                64 * 1024,
+                vec![("k-01", 1), ("k-02", 2)],
+                false,
+                vec![("k-01", 1), ("k-02", 2)],
+            ),
+            (
+                "exact_threshold_equality_spills_sorted_without_merge",
+                doc_sz,
+                vec![("k-01", 1), ("k-02", 2), ("k-03", 3)],
+                false,
+                vec![("k-01", 1), ("k-02", 2), ("k-03", 3)],
+            ),
+            (
+                "dup_before_spill_replaces_in_mem",
+                64 * 1024,
+                vec![("k-01", 1), ("k-01", 7), ("k-02", 2)],
+                false,
+                vec![("k-01", 7), ("k-02", 2)],
+            ),
+            (
+                "dup_at_spill_boundary_falls_back_preserving_newest",
+                doc_sz,
+                vec![
+                    ("k-01", 1),
+                    ("k-02", 2),
+                    ("k-03", 3),
+                    ("k-03", 9),
+                    ("k-04", 4),
+                ],
+                true,
+                vec![("k-01", 1), ("k-02", 2), ("k-03", 9), ("k-04", 4)],
+            ),
+            (
+                "out_of_order_after_spill_falls_back_and_dedups",
+                doc_sz,
+                vec![
+                    ("k-01", 1),
+                    ("k-02", 2),
+                    ("k-04", 4),
+                    ("k-02", 8),
+                    ("k-03", 3),
+                ],
+                true,
+                vec![("k-01", 1), ("k-02", 8), ("k-03", 3), ("k-04", 4)],
+            ),
+        ];
+
+        for (name, run_bytes, items, expect_merge, expected) in cases {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let (_key, cipher) = new_ephemeral_cipher().unwrap();
+            let cipher = Arc::new(cipher);
+            let mut next_id = 0u32;
+            let mut acc = RunAccumulator::new(
+                tmp.path().to_path_buf(),
+                Arc::clone(&cipher),
+                &mut next_id,
+                run_bytes,
+            );
+            for (k, rev) in items {
+                acc.push(make_doc(k, rev), &mut next_id).unwrap();
+            }
+            let (src, count, approx, used_merge) = acc
+                .into_sorted_source(tmp.path(), Arc::clone(&cipher), &mut next_id)
+                .unwrap();
+            assert_eq!(used_merge, expect_merge, "case={name}");
+            assert!(approx >= (expected.len() * doc_sz) as u64, "case={name}");
+            let got = drain(src, cipher);
+            assert_eq!(count, expected.len(), "case={name}");
+            let exp: Vec<(String, u64)> = expected
+                .into_iter()
+                .map(|(k, r)| (k.to_owned(), r))
+                .collect();
+            assert_eq!(got, exp, "case={name}");
+            assert_eq!(
+                std::fs::read_dir(tmp.path()).unwrap().count(),
+                0,
+                "case={name}"
+            );
+        }
+
+        // Exercise multi-frame encrypted sorted spill (> SPILL_FLUSH_TARGET_BYTES) without merge.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (_key, cipher) = new_ephemeral_cipher().unwrap();
+        let cipher = Arc::new(cipher);
+        let mut next_id = 0u32;
+        let mut acc = RunAccumulator::new(
+            tmp.path().to_path_buf(),
+            Arc::clone(&cipher),
+            &mut next_id,
+            1024,
+        );
+        let many = 1_500usize;
+        for i in 0..many {
+            acc.push(make_doc(&format!("m-{i:05}"), i as u64 + 1), &mut next_id)
+                .unwrap();
+        }
+        let (src, count, _, used_merge) = acc
+            .into_sorted_source(tmp.path(), Arc::clone(&cipher), &mut next_id)
+            .unwrap();
+        assert!(!used_merge);
+        assert_eq!(count, many);
+        match &src {
+            SortedSource::MergedSpill(meta) => assert!(meta.frame_count >= 2),
+            _ => panic!("expected multi-frame sorted spill"),
+        }
+        assert_eq!(drain(src, Arc::clone(&cipher)).len(), many);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+
+        // Exercise > MERGE_FAN_IN runs with duplicate overwrite across the sorted prefix.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut next_id = 0u32;
+        let mut acc = RunAccumulator::new(
+            tmp.path().to_path_buf(),
+            Arc::clone(&cipher),
+            &mut next_id,
+            doc_sz,
+        );
+        for i in 0..3usize {
+            acc.push(make_doc(&format!("k-{i:03}"), 1), &mut next_id)
+                .unwrap();
+        }
+        for i in (0..(MERGE_FAN_IN + 10)).rev() {
+            acc.push(make_doc(&format!("k-{i:03}"), 50 + i as u64), &mut next_id)
+                .unwrap();
+        }
+        let (src, count, _, used_merge) = acc
+            .into_sorted_source(tmp.path(), Arc::clone(&cipher), &mut next_id)
+            .unwrap();
+        assert!(used_merge);
+        assert_eq!(count, MERGE_FAN_IN + 10);
+        let got = drain(src, cipher);
+        for (i, (k, rev)) in got.into_iter().enumerate() {
+            assert_eq!(k, format!("k-{i:03}"));
+            assert_eq!(rev, 50 + i as u64);
+        }
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn synthetic_cluster_affinity_zero_spill_matches_reference_and_already_seeded() {
+        let backend = Arc::new(InMemory::new());
+        let store = Arc::new(ObjectStoreBlob::new(backend.clone()).with_conditional_blobs());
+        let metadata =
+            Arc::new(ObjectMetadata::new(backend.clone(), "bulk-zero-spill-unit", None).unwrap());
+        let catalog = MemoryCatalog::new(metadata.clone());
+        catalog
+            .create_bucket("tenant-zero", "bucket-zero")
+            .await
+            .unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 16,
+            metric: Metric::Cosine,
+        };
+        let record = catalog
+            .create_sharded_index_with_routing(
+                "tenant-zero",
+                "bucket-zero",
+                "idx-zero",
+                &schema,
+                vec![],
+                4,
+                ShardRouting::HashTag,
+            )
+            .await
+            .unwrap();
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let spill_root = tmp.path().join("spill");
+        let cfg = BulkLoadConfig {
+            encoding: BulkEncoding::ExRaBitQ4,
+            local_rerank: true,
+            columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+            placement: BulkPlacement::ClusterAffinity,
+            seed: 42,
+            batch_size: 16,
+            spill_dir: Some(spill_root.clone()),
+            ..BulkLoadConfig::default()
+        };
+
+        // Load shard 0..1 (assigned_count == 1) and verify zero run/sorted spill dir created.
+        let r1 = bulk_load_shards(
+            store.as_ref(),
+            metadata.as_ref(),
+            &record,
+            0,
+            1,
+            &BulkInputSource::Synthetic { count: 40 },
+            &cfg,
+            Arc::new(Semaphore::new(2)),
+            Arc::new(Metrics::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1.total_records_loaded, 10);
+        assert!(
+            !spill_root.exists() || std::fs::read_dir(&spill_root).unwrap().count() == 0,
+            "zero-spill path should leave no spill files behind"
+        );
+
+        // Verify idempotent already_seeded resume and multi-shard load (1..3).
+        let r2 = bulk_load_shards(
+            store.as_ref(),
+            metadata.as_ref(),
+            &record,
+            0,
+            3,
+            &BulkInputSource::Synthetic { count: 40 },
+            &cfg,
+            Arc::new(Semaphore::new(2)),
+            Arc::new(Metrics::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2.total_records_loaded, 30);
+        assert!(r2.shards[0].already_seeded);
+        assert!(!r2.shards[1].already_seeded);
+        assert!(!r2.shards[2].already_seeded);
+
+        // Verify exact reference document parity and contiguous sequences on shard 0.
+        let s0_id = &record.effective_shards()[0];
+        let m0 = r1.shards[0].manifest.as_ref().unwrap();
+        let (docs, _) = super::super::load_checkpoint(
+            store.as_ref(),
+            s0_id,
+            &schema,
+            m0.indexed_through,
+            &m0.object,
+        )
+        .await
+        .unwrap();
+        let centers = generate_shard_cluster_centers(42, 0, 16, Metric::Cosine);
+        let mut seqs: Vec<u64> = Vec::with_capacity(10);
+        for local_i in 0..10 {
+            let exp = build_clustered_synthetic_doc(&schema, 42, 4, 0, local_i, &centers).unwrap();
+            let got = &docs[&exp.key];
+            assert_eq!(got.document.vector, exp.vector);
+            assert_eq!(got.document.metadata, exp.metadata);
+            seqs.push(got.sequence);
+        }
+        seqs.sort();
+        assert_eq!(seqs, (1..=10).collect::<Vec<_>>());
+
+        // Mismatched count on already_seeded shard 0 must return GenerationConflict.
+        let mismatch_err = bulk_load_shards(
+            store.as_ref(),
+            metadata.as_ref(),
+            &record,
+            0,
+            1,
+            &BulkInputSource::Synthetic { count: 44 },
+            &cfg,
+            Arc::new(Semaphore::new(2)),
+            Arc::new(Metrics::default()),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(mismatch_err, Error::GenerationConflict));
+
+        // Uneven distribution (43 across 4 -> 11, 11, 11, 10) and nonzero shard_start (1..4).
+        let uneven_rec = catalog
+            .create_sharded_index_with_routing(
+                "tenant-zero",
+                "bucket-zero",
+                "idx-uneven",
+                &schema,
+                vec![],
+                4,
+                ShardRouting::HashTag,
+            )
+            .await
+            .unwrap();
+        let uneven = bulk_load_shards(
+            store.as_ref(),
+            metadata.as_ref(),
+            &uneven_rec,
+            1,
+            4,
+            &BulkInputSource::Synthetic { count: 43 },
+            &cfg,
+            Arc::new(Semaphore::new(2)),
+            Arc::new(Metrics::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            uneven
+                .shards
+                .iter()
+                .map(|s| (s.shard_ordinal, s.records_loaded))
+                .collect::<Vec<_>>(),
+            vec![(1, 11), (2, 11), (3, 10)]
+        );
+
+        // Zero-record shards (count=2 across 4 shards -> shards 2..4 skipped_empty).
+        let sparse_rec = catalog
+            .create_sharded_index_with_routing(
+                "tenant-zero",
+                "bucket-zero",
+                "idx-sparse",
+                &schema,
+                vec![],
+                4,
+                ShardRouting::HashTag,
+            )
+            .await
+            .unwrap();
+        let sparse = bulk_load_shards(
+            store.as_ref(),
+            metadata.as_ref(),
+            &sparse_rec,
+            0,
+            4,
+            &BulkInputSource::Synthetic { count: 2 },
+            &cfg,
+            Arc::new(Semaphore::new(2)),
+            Arc::new(Metrics::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sparse.total_records_loaded, 2);
+        assert!(!sparse.shards[0].skipped_empty && !sparse.shards[1].skipped_empty);
+        assert!(sparse.shards[2].skipped_empty && sparse.shards[3].skipped_empty);
+    }
+
+    struct ControlledPutStore {
+        inner: Arc<ObjectStoreBlob>,
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        start_barrier_keys: Option<(String, String)>,
+        start_barrier: Arc<tokio::sync::Barrier>,
+        barrier_0_seen: Arc<AtomicUsize>,
+        barrier_1_seen: Arc<AtomicUsize>,
+        delay_key_contains: Option<String>,
+        peer_done_key_contains: Option<String>,
+        peer_done_tx: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+        peer_done_rx: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+        completion_order: Arc<std::sync::Mutex<Vec<String>>>,
+        fail_key_contains: Option<String>,
+        seen_delayed: Arc<AtomicUsize>,
+        per_key_delay_ms: Option<(String, u64)>,
+        other_active_on_key: Arc<AtomicUsize>,
+        target_overlap_key: Option<String>,
+        observed_overlap_on_target: Arc<AtomicUsize>,
+        active_l1_set: Arc<std::sync::Mutex<std::collections::BTreeMap<String, usize>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for ControlledPutStore {
+        async fn put(&self, key: &str, bytes: Bytes) -> Result<ObjectRef> {
+            if self
+                .fail_key_contains
+                .as_deref()
+                .is_some_and(|pat| key.contains(pat))
+            {
+                return Err(Error::Dependency("injected upload failure".into()));
+            }
+            let cur = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+            self.max_in_flight.fetch_max(cur, Ordering::AcqRel);
+            let l1_id = key
+                .split("/l1-postings/0/")
+                .nth(1)
+                .and_then(|rest| rest.split('/').next())
+                .map(str::to_owned);
+            if let Some(ref lid) = l1_id {
+                let mut map = self.active_l1_set.lock().expect("active_l1_set lock");
+                *map.entry(lid.clone()).or_insert(0) += 1;
+                if self.target_overlap_key.is_some() && map.len() > 1 {
+                    self.observed_overlap_on_target
+                        .fetch_add(1, Ordering::AcqRel);
+                }
+                if self.target_overlap_key.is_some() {
+                    self.completion_order
+                        .lock()
+                        .expect("completion_order lock")
+                        .push(format!("ENTER:{key}"));
+                }
+            }
+            if let Some((ref k0, ref k1)) = self.start_barrier_keys {
+                if key.contains(k0) && self.barrier_0_seen.fetch_add(1, Ordering::AcqRel) == 0 {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        self.start_barrier.wait(),
+                    )
+                    .await
+                    .expect("timed out at reciprocal start barrier (key0)");
+                } else if key.contains(k1)
+                    && self.barrier_1_seen.fetch_add(1, Ordering::AcqRel) == 0
+                {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        self.start_barrier.wait(),
+                    )
+                    .await
+                    .expect("timed out at reciprocal start barrier (key1)");
+                }
+            }
+            if self.target_overlap_key.is_some()
+                && key.contains("/l1-postings/0/")
+                && bytes.len() < 16 * 1024
+                && self.barrier_0_seen.fetch_add(1, Ordering::AcqRel) < 2
+            {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    self.start_barrier.wait(),
+                )
+                .await
+                .expect("timed out at ordinary L1 overlap barrier");
+            }
+            if let Some((ref pat, ms)) = self.per_key_delay_ms
+                && key.contains(pat)
+            {
+                self.other_active_on_key.fetch_add(1, Ordering::AcqRel);
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                self.other_active_on_key.fetch_sub(1, Ordering::AcqRel);
+            }
+            if self
+                .delay_key_contains
+                .as_deref()
+                .is_some_and(|pat| key.contains(pat))
+                && self.seen_delayed.fetch_add(1, Ordering::AcqRel) == 0
+            {
+                let rx = self.peer_done_rx.lock().await.take();
+                if let Some(rx) = rx {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+                        .await
+                        .expect("timed out waiting for peer L1 upload completion")
+                        .expect("peer completion sender dropped");
+                }
+            }
+            let res = self.inner.put(key, bytes).await;
+            if let Some(ref lid) = l1_id {
+                let mut map = self.active_l1_set.lock().expect("active_l1_set lock");
+                if let Some(cnt) = map.get_mut(lid) {
+                    *cnt -= 1;
+                    if *cnt == 0 {
+                        map.remove(lid);
+                    }
+                }
+            }
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            self.completion_order
+                .lock()
+                .expect("completion_order lock")
+                .push(key.to_owned());
+            if self
+                .peer_done_key_contains
+                .as_deref()
+                .is_some_and(|pat| key.contains(pat))
+                && let Some(tx) = self.peer_done_tx.lock().expect("peer_done_tx lock").take()
+            {
+                let _ = tx.send(());
+            }
+            res
+        }
+
+        async fn put_with_range_descriptor(
+            &self,
+            key: &str,
+            bytes: Bytes,
+        ) -> Result<crate::storage::UploadedObject> {
+            if self
+                .fail_key_contains
+                .as_deref()
+                .is_some_and(|pat| key.contains(pat))
+            {
+                return Err(Error::Dependency("injected upload failure".into()));
+            }
+            let cur = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+            self.max_in_flight.fetch_max(cur, Ordering::AcqRel);
+            let l1_id = key
+                .split("/l1-postings/0/")
+                .nth(1)
+                .and_then(|rest| rest.split('/').next())
+                .map(str::to_owned);
+            if let Some(ref lid) = l1_id {
+                let mut map = self.active_l1_set.lock().expect("active_l1_set lock");
+                *map.entry(lid.clone()).or_insert(0) += 1;
+                if self.target_overlap_key.is_some() && map.len() > 1 {
+                    self.observed_overlap_on_target
+                        .fetch_add(1, Ordering::AcqRel);
+                }
+                if self.target_overlap_key.is_some() {
+                    self.completion_order
+                        .lock()
+                        .expect("completion_order lock")
+                        .push(format!("ENTER:{key}"));
+                }
+            }
+            let res = self.inner.put_with_range_descriptor(key, bytes).await;
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            self.completion_order
+                .lock()
+                .expect("completion_order lock")
+                .push(key.to_owned());
+            res
+        }
+
+        async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
+            self.inner.get(reference).await
+        }
+
+        async fn get_plaintext_ranges(
+            &self,
+            reference: &ObjectRef,
+            ranges: &[std::ops::Range<u64>],
+        ) -> Result<Vec<Bytes>> {
+            self.inner.get_plaintext_ranges(reference, ranges).await
+        }
+    }
+
+    #[test]
+    fn estimate_doc_bytes_accounts_for_worst_case_json_escaping() {
+        let doc = Document {
+            key: "k-esc".into(),
+            vector: vec![0.0; 4],
+            metadata: BTreeMap::from([("blob".into(), serde_json::json!("\0".repeat(2048)))]),
+            text: None,
+        };
+        let encoded_len = serde_json::to_vec(&doc.metadata).unwrap().len();
+        assert!(encoded_len >= 12 * 1024, "encoded_len={encoded_len}");
+        assert!(
+            estimate_doc_bytes(&doc) >= encoded_len,
+            "estimate={} < encoded={encoded_len}",
+            estimate_doc_bytes(&doc)
+        );
+    }
+
+    #[test]
+    fn estimate_l1_cluster_payload_bytes_covers_int8_max_dim_singleton() {
+        let dim = s3v_format::MAX_DIMENSION;
+        let doc = VersionedDocument {
+            sequence: 1,
+            document: Document {
+                key: "k-max".into(),
+                vector: vec![0.25_f32; dim],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        };
+        // 32,768 B Int8 scale table + 4,096 B codes + 16,384 B F32 rerank + header allowance.
+        let min_required = dim * size_of::<f64>() + dim + dim * size_of::<f32>() + 1024;
+        let est = estimate_l1_cluster_payload_bytes(&[doc], dim, Some(CompactEncoding::Int8));
+        assert!(
+            est >= min_required,
+            "est={est} < min_required={min_required}"
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_l1_encode_and_upload_preserves_deterministic_order_and_limits() {
+        let backend = Arc::new(InMemory::new());
+        let raw_store = Arc::new(ObjectStoreBlob::new(backend.clone()).with_conditional_blobs());
+        let metadata =
+            Arc::new(ObjectMetadata::new(backend.clone(), "bulk-par-l1-unit", None).unwrap());
+        let catalog = MemoryCatalog::new(metadata.clone());
+        catalog
+            .create_bucket("tenant-par", "bucket-par")
+            .await
+            .unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 32,
+            metric: Metric::Cosine,
+        };
+        let record = catalog
+            .create_sharded_index_with_routing(
+                "tenant-par",
+                "bucket-par",
+                "idx-par",
+                &schema,
+                vec![],
+                2,
+                ShardRouting::HashTag,
+            )
+            .await
+            .unwrap();
+        let cfg = BulkLoadConfig {
+            encoding: BulkEncoding::ExRaBitQ4,
+            local_rerank: true,
+            columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+            placement: BulkPlacement::ClusterAffinity,
+            seed: 99,
+            batch_size: 32,
+            hierarchical_options: HierarchicalTrainingOptions {
+                l0_clusters: 2,
+                l1_per_l0: 8,
+                samples_per_centroid: 4,
+                target_posting_bytes: 1024,
+                ..HierarchicalTrainingOptions::default()
+            },
+            ..BulkLoadConfig::default()
+        };
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let completion_order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (peer_tx, peer_rx) = tokio::sync::oneshot::channel();
+        let controlled = ControlledPutStore {
+            inner: Arc::clone(&raw_store),
+            in_flight: Arc::clone(&in_flight),
+            max_in_flight: Arc::clone(&max_in_flight),
+            start_barrier_keys: Some(("/l1-postings/0/0/".into(), "/l1-postings/0/1/".into())),
+            start_barrier: Arc::new(tokio::sync::Barrier::new(2)),
+            barrier_0_seen: Arc::new(AtomicUsize::new(0)),
+            barrier_1_seen: Arc::new(AtomicUsize::new(0)),
+            delay_key_contains: Some("/l1-postings/0/0/".into()),
+            peer_done_key_contains: Some("/l1-postings/0/1/".into()),
+            peer_done_tx: Arc::new(std::sync::Mutex::new(Some(peer_tx))),
+            peer_done_rx: Arc::new(tokio::sync::Mutex::new(Some(peer_rx))),
+            completion_order: Arc::clone(&completion_order),
+            fail_key_contains: None,
+            seen_delayed: Arc::new(AtomicUsize::new(0)),
+            per_key_delay_ms: None,
+            other_active_on_key: Arc::new(AtomicUsize::new(0)),
+            target_overlap_key: None,
+            observed_overlap_on_target: Arc::new(AtomicUsize::new(0)),
+            active_l1_set: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+        };
+
+        let report = bulk_load_shards(
+            &controlled,
+            metadata.as_ref(),
+            &record,
+            0,
+            1,
+            &BulkInputSource::Synthetic { count: 2048 },
+            &cfg,
+            Arc::new(Semaphore::new(4)),
+            Arc::new(Metrics::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.total_records_loaded, 1024);
+        let peak = max_in_flight.load(Ordering::Acquire);
+        assert!(
+            (2..=L1_UPLOAD_WIDTH).contains(&peak),
+            "expected real overlap bounded by L1_UPLOAD_WIDTH={L1_UPLOAD_WIDTH}, got peak={peak}"
+        );
+        // Assert reverse completion actually occurred (L1 1 finished before L1 0).
+        let order = completion_order.lock().unwrap().clone();
+        let pos_0 = order
+            .iter()
+            .position(|k| k.contains("/l1-postings/0/0/"))
+            .expect("missing L1 0 completion");
+        let pos_1 = order
+            .iter()
+            .position(|k| k.contains("/l1-postings/0/1/"))
+            .expect("missing L1 1 completion");
+        assert!(
+            pos_1 < pos_0,
+            "expected L1 1 to complete before L1 0 (pos_1={pos_1}, pos_0={pos_0})"
+        );
+        let s0_id = &record.effective_shards()[0];
+        let m0 = report.shards[0].manifest.as_ref().unwrap();
+        let refs = super::super::checkpoint_references(
+            raw_store.as_ref(),
+            s0_id,
+            &schema,
+            m0.indexed_through,
+            &m0.object,
+        )
+        .await
+        .unwrap();
+        let distinct_l1_count = refs
+            .iter()
+            .filter_map(|r| r.key.split("/l1-postings/0/").nth(1))
+            .filter_map(|rest| rest.split('/').next())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        assert!(
+            distinct_l1_count >= 2,
+            "expected multiple active L1 clusters in L0 0, got {distinct_l1_count}"
+        );
+        // Verify deterministic packed_l1 ordering in the published L1 directory despite reverse completion.
+        let dir_ref = refs
+            .iter()
+            .find(|r| r.key.ends_with("/l1-dir/0"))
+            .expect("missing l1-dir/0");
+        let dir_bytes = raw_store.get(dir_ref).await.unwrap();
+        let dir_str = String::from_utf8_lossy(&dir_bytes);
+        let d0 = dir_str
+            .find("/l1-postings/0/0/")
+            .expect("missing l1-postings/0/0/ in l1-dir/0");
+        let d1 = dir_str
+            .find("/l1-postings/0/1/")
+            .expect("missing l1-postings/0/1/ in l1-dir/0");
+        assert!(d0 < d1, "l1-dir/0 must list L1 0 before L1 1");
+        assert!(refs.iter().any(|r| r.key.contains("/l1-filters/")));
+
+        let query_store = crate::storage::query::RootQueryStore::new(raw_store.as_ref());
+        let view = super::super::protected_view::RootCheckpointFactory::default()
+            .open_view(&query_store, s0_id, &schema, m0)
+            .await
+            .unwrap();
+        assert_eq!(
+            view.compact_encoding(),
+            Some(s3v_index::Encoding::ExRaBitQ4)
+        );
+
+        // Verify oversized cluster drains all in-flight ordinary clusters and executes isolated.
+        let big_schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 512,
+            metric: Metric::Cosine,
+        };
+        let big_rec = catalog
+            .create_sharded_index_with_routing(
+                "tenant-par",
+                "bucket-par",
+                "idx-par-oversized-drain",
+                &big_schema,
+                vec![],
+                1,
+                ShardRouting::HashTag,
+            )
+            .await
+            .unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let jsonl_path = tmp.path().join("mixed_clusters.jsonl");
+        let mut lines = String::new();
+        // Four small clusters near axes 0, 20, 40, 60 (10 docs each ≈ 42 KiB, ordinary).
+        for c in 0..4usize {
+            for i in 0..10usize {
+                let mut v = vec![0.0_f32; 512];
+                v[c * 20] = 1.0;
+                v[c * 20 + 1] = (i as f32) * 0.001;
+                normalize_synthetic_vector(Metric::Cosine, 512, &mut v);
+                lines.push_str(&format!(
+                    "{{\"key\":\"a{c}-{i:04}\",\"vector\":{}}}\n",
+                    serde_json::to_string(&v).unwrap()
+                ));
+            }
+        }
+        // Oversized cluster near axis 200 (300 docs * 2 * ~2.1 KiB + 16 KiB ≈ 1.29 MiB > 1 MiB budget).
+        for i in 0..300usize {
+            let mut v = vec![0.0_f32; 512];
+            v[200] = 1.0;
+            v[201] = (i as f32) * 0.0001;
+            normalize_synthetic_vector(Metric::Cosine, 512, &mut v);
+            lines.push_str(&format!(
+                "{{\"key\":\"b-{i:04}\",\"vector\":{}}}\n",
+                serde_json::to_string(&v).unwrap()
+            ));
+        }
+        std::fs::write(&jsonl_path, lines).unwrap();
+        let big_cfg = BulkLoadConfig {
+            encoding: BulkEncoding::ExRaBitQ4,
+            local_rerank: true,
+            columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+            placement: BulkPlacement::KeyHash,
+            page_budget_bytes: 1024 * 1024,
+            seed: 7,
+            batch_size: 32,
+            hierarchical_options: HierarchicalTrainingOptions {
+                l0_clusters: 1,
+                l1_per_l0: 5,
+                samples_per_centroid: 4,
+                target_posting_bytes: 1024,
+                ..HierarchicalTrainingOptions::default()
+            },
+            ..BulkLoadConfig::default()
+        };
+        let (unused_tx0, unused_rx0) = tokio::sync::oneshot::channel();
+        let ov_in_flight = Arc::new(AtomicUsize::new(0));
+        let ov_max_in_flight = Arc::new(AtomicUsize::new(0));
+        let ov_overlap_0 = Arc::new(AtomicUsize::new(0));
+        let drain_order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let drain_store = ControlledPutStore {
+            inner: Arc::clone(&raw_store),
+            in_flight: Arc::clone(&ov_in_flight),
+            max_in_flight: Arc::clone(&ov_max_in_flight),
+            start_barrier_keys: None,
+            start_barrier: Arc::new(tokio::sync::Barrier::new(2)),
+            barrier_0_seen: Arc::new(AtomicUsize::new(0)),
+            barrier_1_seen: Arc::new(AtomicUsize::new(0)),
+            delay_key_contains: None,
+            peer_done_key_contains: None,
+            peer_done_tx: Arc::new(std::sync::Mutex::new(Some(unused_tx0))),
+            peer_done_rx: Arc::new(tokio::sync::Mutex::new(Some(unused_rx0))),
+            completion_order: Arc::clone(&drain_order),
+            fail_key_contains: None,
+            seen_delayed: Arc::new(AtomicUsize::new(0)),
+            per_key_delay_ms: None,
+            other_active_on_key: Arc::new(AtomicUsize::new(0)),
+            target_overlap_key: Some("/l1-postings/0/".into()),
+            observed_overlap_on_target: Arc::clone(&ov_overlap_0),
+            active_l1_set: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+        };
+        let big_report = bulk_load_shards(
+            &drain_store,
+            metadata.as_ref(),
+            &big_rec,
+            0,
+            1,
+            &BulkInputSource::Jsonl {
+                path: jsonl_path,
+                max_records: None,
+            },
+            &big_cfg,
+            Arc::new(Semaphore::new(4)),
+            Arc::new(Metrics::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(big_report.total_records_loaded, 340);
+        let big_m = big_report.shards[0].manifest.as_ref().unwrap();
+        let big_refs = super::super::checkpoint_references(
+            raw_store.as_ref(),
+            &big_rec.effective_shards()[0],
+            &big_schema,
+            big_m.indexed_through,
+            &big_m.object,
+        )
+        .await
+        .unwrap();
+        let mut bytes_by_l1: std::collections::BTreeMap<String, u64> =
+            std::collections::BTreeMap::new();
+        for r in &big_refs {
+            if let Some(lid) = r
+                .key
+                .split("/l1-postings/0/")
+                .nth(1)
+                .and_then(|rest| rest.split('/').next())
+            {
+                *bytes_by_l1.entry(lid.to_owned()).or_insert(0) += r.bytes;
+            }
+        }
+        assert!(
+            bytes_by_l1.len() >= 2,
+            "expected multiple L1 clusters (small + oversized), got {}",
+            bytes_by_l1.len()
+        );
+        // Oversized cluster has the largest posting payload; verify it never overlaps any ordinary cluster.
+        let (ov_lid, ov_bytes) = bytes_by_l1
+            .iter()
+            .max_by_key(|(_, b)| **b)
+            .expect("missing oversized L1");
+        let min_other_bytes = bytes_by_l1
+            .iter()
+            .filter(|(lid, _)| *lid != ov_lid)
+            .map(|(_, b)| *b)
+            .min()
+            .expect("missing ordinary L1");
+        assert!(
+            *ov_bytes > min_other_bytes * 5,
+            "expected oversized posting bytes ({ov_bytes}) >> ordinary ({min_other_bytes})"
+        );
+        let drain_events = drain_order.lock().unwrap().clone();
+        let mut active: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let mut ov_first_enter: Option<usize> = None;
+        let mut ov_last_exit: Option<usize> = None;
+        let mut ordinary_exited_before_ov = false;
+        let mut saw_ov_overlap = false;
+        for (idx, ev) in drain_events.iter().enumerate() {
+            let (is_enter, key) = if let Some(k) = ev.strip_prefix("ENTER:") {
+                (true, k)
+            } else {
+                (false, ev.as_str())
+            };
+            let Some(lid) = key
+                .split("/l1-postings/0/")
+                .nth(1)
+                .and_then(|rest| rest.split('/').next())
+            else {
+                continue;
+            };
+            if is_enter {
+                *active.entry(lid.to_owned()).or_insert(0) += 1;
+                if lid == ov_lid {
+                    ov_first_enter.get_or_insert(idx);
+                }
+                if active.contains_key(ov_lid) && active.len() > 1 {
+                    saw_ov_overlap = true;
+                }
+            } else {
+                if lid != ov_lid && ov_first_enter.is_none() {
+                    ordinary_exited_before_ov = true;
+                }
+                if lid == ov_lid {
+                    ov_last_exit = Some(idx);
+                }
+                if let Some(cnt) = active.get_mut(lid) {
+                    *cnt -= 1;
+                    if *cnt == 0 {
+                        active.remove(lid);
+                    }
+                }
+            }
+        }
+        assert_ne!(
+            ov_lid, "0",
+            "expected at least one ordinary cluster before oversized cluster"
+        );
+        assert!(
+            ov_first_enter.is_some() && ov_last_exit.is_some(),
+            "missing enter/exit trace for oversized cluster {ov_lid}"
+        );
+        assert!(
+            ordinary_exited_before_ov,
+            "expected at least one ordinary cluster to finish before oversized cluster {ov_lid} entered"
+        );
+        assert!(
+            !saw_ov_overlap,
+            "oversized L1 cluster {ov_lid} overlapped uploads with an ordinary L1 cluster"
+        );
+        assert!(
+            ov_overlap_0.load(Ordering::Acquire) >= 1,
+            "expected ordinary L1 clusters to overlap each other in the pipeline"
+        );
+
+        // Verify upload failure propagates cleanly without publishing a manifest.
+        let fail_rec = catalog
+            .create_sharded_index_with_routing(
+                "tenant-par",
+                "bucket-par",
+                "idx-par-fail",
+                &schema,
+                vec![],
+                2,
+                ShardRouting::HashTag,
+            )
+            .await
+            .unwrap();
+        let (unused_tx, unused_rx) = tokio::sync::oneshot::channel();
+        let failing = ControlledPutStore {
+            inner: Arc::clone(&raw_store),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            max_in_flight: Arc::new(AtomicUsize::new(0)),
+            start_barrier_keys: None,
+            start_barrier: Arc::new(tokio::sync::Barrier::new(1)),
+            barrier_0_seen: Arc::new(AtomicUsize::new(0)),
+            barrier_1_seen: Arc::new(AtomicUsize::new(0)),
+            delay_key_contains: None,
+            peer_done_key_contains: None,
+            peer_done_tx: Arc::new(std::sync::Mutex::new(Some(unused_tx))),
+            peer_done_rx: Arc::new(tokio::sync::Mutex::new(Some(unused_rx))),
+            completion_order: Arc::new(std::sync::Mutex::new(Vec::new())),
+            fail_key_contains: Some("/l1-postings/0/1/".into()),
+            seen_delayed: Arc::new(AtomicUsize::new(0)),
+            per_key_delay_ms: None,
+            other_active_on_key: Arc::new(AtomicUsize::new(0)),
+            target_overlap_key: None,
+            observed_overlap_on_target: Arc::new(AtomicUsize::new(0)),
+            active_l1_set: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+        };
+        let err = bulk_load_shards(
+            &failing,
+            metadata.as_ref(),
+            &fail_rec,
+            0,
+            1,
+            &BulkInputSource::Synthetic { count: 2048 },
+            &cfg,
+            Arc::new(Semaphore::new(4)),
+            Arc::new(Metrics::default()),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Dependency(_)));
+        let fail_snap = metadata
+            .snapshot(&fail_rec.effective_shards()[0])
+            .await
+            .unwrap();
+        assert!(fail_snap.manifest.is_none());
     }
 }
