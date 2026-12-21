@@ -2602,7 +2602,7 @@ fn verified_view_needs_directory_upgrade(
     groups.len() != view.group_certs.len()
         || groups.iter().zip(view.group_certs.iter()).any(|(g, c)| {
             if g.has_delta_overlay {
-                return false;
+                return !engine.group_member_cuts_unchanged(shards, g);
             }
             if g.complete {
                 return !c.verified;
@@ -3650,10 +3650,7 @@ impl Api {
             return true;
         }
         dir.groups().iter().any(|g| {
-            if g.has_delta_overlay {
-                return false;
-            }
-            (!g.complete && !is_recorded_unmergeable_group(&unmergeable, g))
+            (!g.has_delta_overlay && !g.complete && !is_recorded_unmergeable_group(&unmergeable, g))
                 || !self.engine.group_member_cuts_unchanged(shards, g)
         })
     }
@@ -17604,7 +17601,7 @@ mod tests {
         let (delta_dir, _, _, _) = refresh_group_directory_with_epoch_detailed(
             &cache_lock,
             &publish_order,
-            binding_d,
+            binding_d.clone(),
             2,
             &delta_members,
             1_000,
@@ -17623,6 +17620,27 @@ mod tests {
             .unwrap(),
         );
         let engine = Engine::new(meta, blobs);
+        let make_snap = |generation: u64, cursor: u64| crate::model::Snapshot {
+            schema: crate::model::IndexSchema {
+                version: 1,
+                dimension: 2,
+                metric: crate::model::Metric::Cosine,
+            },
+            cursor,
+            wal_floor: 0,
+            manifest: Some(crate::model::ManifestRef {
+                format_version: 1,
+                generation,
+                indexed_through: cursor,
+                object: crate::model::ObjectRef {
+                    key: "m".into(),
+                    sha256: "a".repeat(64),
+                    bytes: 16,
+                },
+            }),
+            slot_cut: None,
+            wal: Vec::new(),
+        };
         let shards_d = vec![
             IndexId {
                 tenant: "t-delta".into(),
@@ -17633,6 +17651,8 @@ mod tests {
                 index: "s1".into(),
             },
         ];
+        engine.seed_cached_eventual_snapshot_for_test(&shards_d[0], make_snap(1, 1));
+        engine.seed_cached_eventual_snapshot_for_test(&shards_d[1], make_snap(1, 1));
         let view = crate::checkpoint::group_directory::VerifiedGroupDirectoryView {
             binding: crate::checkpoint::GroupDirectoryBinding::new(
                 "t-delta", "idx-d", 2, None, None,
@@ -17649,8 +17669,48 @@ mod tests {
         };
         assert!(
             !verified_view_needs_directory_upgrade(&engine, &shards_d, &view, &[]),
-            "permanently delta-bearing group must not trigger continuous upgrade churn"
+            "unchanged delta-bearing group must not trigger continuous upgrade churn"
         );
+        // Advancing a delta-bearing shard's cut (e.g., compaction removing deltas) must re-enable refresh.
+        engine.seed_cached_eventual_snapshot_for_test(&shards_d[0], make_snap(2, 2));
+        assert!(
+            verified_view_needs_directory_upgrade(&engine, &shards_d, &view, &[]),
+            "changed member cut on delta-bearing group must trigger upgrade"
+        );
+        let clean_after_delta = vec![
+            crate::checkpoint::MemberShardSummaryInput {
+                shard: 0,
+                generation: 2,
+                covered_wal_position: 2,
+                has_delta_overlay: false,
+                page_filter: Some(s3v_format::checkpoint::PageFilter::default()),
+                filter_hints: Some(s3v_index::centroid_blocks::ClusterFilterHints::default()),
+            },
+            crate::checkpoint::MemberShardSummaryInput {
+                shard: 1,
+                generation: 1,
+                covered_wal_position: 1,
+                has_delta_overlay: false,
+                page_filter: Some(s3v_format::checkpoint::PageFilter::default()),
+                filter_hints: Some(s3v_index::centroid_blocks::ClusterFilterHints::default()),
+            },
+        ];
+        let (clean_dir, clean_rebuilt, clean_pub, _) = refresh_group_directory_with_epoch_detailed(
+            &cache_lock,
+            &publish_order,
+            binding_d,
+            2,
+            &clean_after_delta,
+            2_000,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(clean_pub);
+        assert_eq!(clean_rebuilt, 1);
+        assert!(!clean_dir.groups()[0].has_delta_overlay);
+        assert!(clean_dir.groups()[0].complete);
 
         // Two individually valid hints whose union exceeds 64 fields remain incomplete,
         // so repeated refreshes must skip full rebuilds and preserve content_seq until
@@ -17723,27 +17783,6 @@ mod tests {
                 index: "s1".into(),
             },
         ];
-        let make_snap = |generation: u64, cursor: u64| crate::model::Snapshot {
-            schema: crate::model::IndexSchema {
-                version: 1,
-                dimension: 2,
-                metric: crate::model::Metric::Cosine,
-            },
-            cursor,
-            wal_floor: 0,
-            manifest: Some(crate::model::ManifestRef {
-                format_version: 1,
-                generation,
-                indexed_through: cursor,
-                object: crate::model::ObjectRef {
-                    key: "m".into(),
-                    sha256: "a".repeat(64),
-                    bytes: 16,
-                },
-            }),
-            slot_cut: None,
-            wal: Vec::new(),
-        };
         engine.seed_cached_eventual_snapshot_for_test(&shards_u[0], make_snap(1, 1));
         engine.seed_cached_eventual_snapshot_for_test(&shards_u[1], make_snap(1, 1));
         let view_u = crate::checkpoint::group_directory::VerifiedGroupDirectoryView {
