@@ -1238,6 +1238,40 @@ impl Engine {
         }
         members
     }
+
+    /// Returns `true` when every shard in `group` is still resident in
+    /// `eventual_snapshot_cache` with the exact `(generation, covered_wal_position)`
+    /// recorded by `group`. Used only to skip redundant background upgrade retries
+    /// on groups already known to be unmergeable for those exact cuts.
+    pub(crate) fn group_member_cuts_unchanged(
+        &self,
+        shards: &[IndexId],
+        group: &crate::checkpoint::GroupSummary,
+    ) -> bool {
+        if group.shards.len() != group.shard_generations.len()
+            || group.shards.len() != group.covered_wal_positions.len()
+        {
+            return false;
+        }
+        let cache = self.eventual_snapshot_cache.read();
+        for (pos, &ord) in group.shards.iter().enumerate() {
+            let Some(id) = shards.get(usize::from(ord)) else {
+                return false;
+            };
+            let Some((_, snapshot)) = cache.peek(id) else {
+                return false;
+            };
+            let cut = super::snapshots::snapshot_member_cut(&snapshot.0);
+            if !crate::checkpoint::check_member_cut(
+                cut,
+                group.shard_generations[pos],
+                group.covered_wal_positions[pos],
+            ) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 #[cfg(test)]
