@@ -5644,3 +5644,361 @@ async fn dirty_compaction_inline_drains_pending_retirement_tickets() {
         "young tickets whose grace has not elapsed must remain pending"
     );
 }
+
+#[derive(Debug)]
+struct CountingGetObjectStore {
+    inner: Arc<dyn object_store::ObjectStore>,
+    get_calls: AtomicU64,
+}
+
+impl CountingGetObjectStore {
+    fn new(inner: Arc<dyn object_store::ObjectStore>) -> Self {
+        Self {
+            inner,
+            get_calls: AtomicU64::new(0),
+        }
+    }
+
+    fn take_gets(&self) -> u64 {
+        self.get_calls.swap(0, Ordering::SeqCst)
+    }
+}
+
+impl std::fmt::Display for CountingGetObjectStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CountingGetObjectStore")
+    }
+}
+
+#[async_trait]
+impl object_store::ObjectStore for CountingGetObjectStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        let is_head = opts.head;
+        let res = self.inner.get_opts(location, opts).await?;
+        if !is_head {
+            self.get_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(res)
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &object_store::path::Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        self.get_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        opts: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}
+
+/// Accelerated regression test reproducing the 8-hour `1.5.61` soak retirement-ticket
+/// backlog in seconds via `ManualClock` and verifying that `1.5.62` keeps pending
+/// tickets, retained manifests, lifecycle jobs, and query GET counts strictly bounded
+/// both during sustained dirty compaction and after recovering from a deep backlog.
+#[tokio::test]
+async fn accelerated_dirty_compaction_prevents_and_recovers_retirement_ticket_backlog() {
+    let cadence = CheckpointCadence {
+        min_batches: 1,
+        flush: false,
+    };
+    let s = schema();
+
+    // Part A: 40 accelerated dirty-compaction cycles with grace deadlines elapsed.
+    let fixture = Fixture::new("accel-ticket-backlog-steady").await;
+    let counted = Arc::new(CountingGetObjectStore::new(fixture.store.clone()));
+    let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+    let blobs = Arc::new(ObjectStoreBlob::new(counted.clone()));
+    let metadata = Arc::new(
+        ObjectMetadata::new(counted.clone(), &fixture.namespace, None)
+            .unwrap()
+            .with_clock(clock.clone())
+            .with_prompt_retirement_grace(true)
+            .with_checkpoint_retention_store(blobs.clone()),
+    );
+    let id = fixture.id.clone();
+    let principal = Principal::local(id.tenant.clone()).unwrap();
+    let engine = Engine::new(metadata.clone(), blobs.clone()).with_vector_only_checkpoints(true);
+    engine.create_index(&principal, &id, &s).await.unwrap();
+    let writer = engine
+        .claim_writer(&principal, &id, "accel-steady-writer")
+        .await
+        .unwrap();
+
+    let mut max_pending = 0usize;
+    let mut max_retained_manifests = 0usize;
+    let mut max_jobs = 0usize;
+    let mut query_gets = Vec::with_capacity(40);
+    for step in 0..40u64 {
+        engine
+            .apply(
+                &principal,
+                &id,
+                &writer,
+                &format!("accel-steady-write-{step}"),
+                vec![Mutation::Upsert {
+                    document: crate::model::Document {
+                        key: format!("doc-{step}"),
+                        vector: vec![1.0, (step as f32) * 0.01],
+                        metadata: Default::default(),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        let existing = metadata.lifecycle_view(&id).await.unwrap();
+        for ticket in &existing.pending_tickets {
+            let deadline = metadata
+                .retirement_grace(&id, &ticket.ticket_id)
+                .await
+                .unwrap();
+            clock.0.fetch_max(deadline, Ordering::SeqCst);
+        }
+        let (tick, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.open_worker_cycle_observed(
+                &principal,
+                &id,
+                "accel-steady-writer",
+                Some(cadence),
+            ),
+        )
+        .await
+        .expect("accelerated steady dirty compaction timed out")
+        .unwrap();
+        assert!(tick.unwrap().manifest.is_some());
+
+        let view = metadata.lifecycle_view(&id).await.unwrap();
+        max_pending = max_pending.max(view.pending_tickets.len());
+        max_retained_manifests = max_retained_manifests.max(view.retained_manifests.len());
+        max_jobs = max_jobs.max(view.jobs.len());
+        assert!(
+            view.pending_tickets.len() <= 8,
+            "step {step}: pending_tickets grew to {} (expected <= 8)",
+            view.pending_tickets.len()
+        );
+
+        let _ = counted.take_gets();
+        let res = engine
+            .search(&principal, &id, &[1.0, (step as f32) * 0.01], 1, None)
+            .await
+            .unwrap();
+        assert!(
+            !res.hits.is_empty(),
+            "step {step}: expected committed document in search results"
+        );
+        query_gets.push(counted.take_gets());
+    }
+    assert!(
+        max_retained_manifests < 24,
+        "retained_manifests drifted unboundedly: max={max_retained_manifests}"
+    );
+    assert!(
+        max_jobs < 24,
+        "lifecycle jobs drifted unboundedly: max={max_jobs}"
+    );
+    let early_avg: u64 = query_gets[4..10].iter().sum::<u64>() / 6;
+    let late_avg: u64 = query_gets[34..40].iter().sum::<u64>() / 6;
+    assert!(
+        late_avg <= early_avg + 2,
+        "query GET count drifted with churn: early_avg={early_avg} late_avg={late_avg}"
+    );
+    let final_view = metadata.lifecycle_view(&id).await.unwrap();
+    assert!(
+        final_view.pending_tickets.len() < 8,
+        "final pending_tickets={}",
+        final_view.pending_tickets.len()
+    );
+
+    // Part B: Intentionally build a deep backlog with frozen clock, then advance grace
+    // and verify dirty-shard compactions recover promptly in <= 4 cycles.
+    let rec_fixture = Fixture::new("accel-ticket-backlog-recovery").await;
+    let rec_clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+    let rec_blobs = Arc::new(ObjectStoreBlob::new(rec_fixture.store.clone()));
+    let rec_metadata = Arc::new(
+        ObjectMetadata::new(rec_fixture.store.clone(), &rec_fixture.namespace, None)
+            .unwrap()
+            .with_clock(rec_clock.clone())
+            .with_prompt_retirement_grace(true)
+            .with_checkpoint_retention_store(rec_blobs.clone()),
+    );
+    let rec_id = rec_fixture.id.clone();
+    let rec_engine =
+        Engine::new(rec_metadata.clone(), rec_blobs.clone()).with_vector_only_checkpoints(true);
+    rec_engine
+        .create_index(&principal, &rec_id, &s)
+        .await
+        .unwrap();
+    let rec_writer = rec_engine
+        .claim_writer(&principal, &rec_id, "accel-recovery-writer")
+        .await
+        .unwrap();
+    for step in 0..24u64 {
+        rec_engine
+            .apply(
+                &principal,
+                &rec_id,
+                &rec_writer,
+                &format!("accel-backlog-write-{step}"),
+                vec![Mutation::Upsert {
+                    document: crate::model::Document {
+                        key: format!("backlog-doc-{step}"),
+                        vector: vec![1.0, (step as f32) * 0.01],
+                        metadata: Default::default(),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        let (tick, _) = tokio::time::timeout(
+            Duration::from_secs(3),
+            rec_engine.open_worker_cycle_observed(
+                &principal,
+                &rec_id,
+                "accel-recovery-writer",
+                Some(cadence),
+            ),
+        )
+        .await
+        .expect("frozen-clock dirty compaction must not block on young tickets")
+        .unwrap();
+        assert!(tick.unwrap().manifest.is_some());
+    }
+    let before_recovery = rec_metadata.lifecycle_view(&rec_id).await.unwrap();
+    assert!(
+        before_recovery.pending_tickets.len() >= 16,
+        "expected deep frozen-clock backlog >= 16 tickets, saw {}",
+        before_recovery.pending_tickets.len()
+    );
+
+    // Advance clock past every pending ticket's grace deadline.
+    for ticket in &before_recovery.pending_tickets {
+        let deadline = rec_metadata
+            .retirement_grace(&rec_id, &ticket.ticket_id)
+            .await
+            .unwrap();
+        rec_clock.0.fetch_max(deadline, Ordering::SeqCst);
+    }
+    let before_ids: std::collections::HashSet<String> = before_recovery
+        .pending_tickets
+        .iter()
+        .map(|t| t.ticket_id.clone())
+        .collect();
+    for step in 24..28u64 {
+        rec_engine
+            .apply(
+                &principal,
+                &rec_id,
+                &rec_writer,
+                &format!("accel-recover-write-{step}"),
+                vec![Mutation::Upsert {
+                    document: crate::model::Document {
+                        key: format!("recover-doc-{step}"),
+                        vector: vec![1.0, (step as f32) * 0.01],
+                        metadata: Default::default(),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        let (tick, _) = tokio::time::timeout(
+            Duration::from_secs(3),
+            rec_engine.open_worker_cycle_observed(
+                &principal,
+                &rec_id,
+                "accel-recovery-writer",
+                Some(cadence),
+            ),
+        )
+        .await
+        .expect("backlog recovery dirty compaction timed out")
+        .unwrap();
+        assert!(tick.unwrap().manifest.is_some());
+    }
+    let after_recovery = rec_metadata.lifecycle_view(&rec_id).await.unwrap();
+    let stale_remaining = after_recovery
+        .pending_tickets
+        .iter()
+        .filter(|t| before_ids.contains(&t.ticket_id))
+        .count();
+    assert_eq!(
+        stale_remaining,
+        0,
+        "all {} pre-existing expired tickets must drain within 4 cycles, {} remained",
+        before_ids.len(),
+        stale_remaining
+    );
+    assert!(
+        after_recovery.pending_tickets.len() <= 8,
+        "deep backlog must recover to <= 8 pending tickets (newly minted young tickets only) in <= 4 cycles, saw {} (before={})",
+        after_recovery.pending_tickets.len(),
+        before_recovery.pending_tickets.len()
+    );
+    assert!(
+        after_recovery.retained_manifests.len() <= before_recovery.retained_manifests.len(),
+        "retained_manifests grew during recovery: before={} after={}",
+        before_recovery.retained_manifests.len(),
+        after_recovery.retained_manifests.len()
+    );
+    let rec_res = rec_engine
+        .search(&principal, &rec_id, &[1.0, 0.27], 1, None)
+        .await
+        .unwrap();
+    assert!(!rec_res.hits.is_empty());
+}

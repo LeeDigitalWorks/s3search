@@ -1798,3 +1798,133 @@ async fn sharded_write_single_chunk_conflict_does_not_poison_legacy_receipt() {
             .contains("\"completed\":true")
     );
 }
+
+#[tokio::test]
+async fn post_commit_receipt_generation_conflict_reuses_conflict_read_etag() {
+    use crate::catalog::MemoryCatalog;
+    use crate::model::{Document, FORMAT_VERSION, IndexSchema, Metric};
+    use crate::storage::{BlobStore, ObjectStoreBlob};
+    use bytes::Bytes;
+    use s3v_catalog::Catalog;
+    use s3v_format::sharding::{ShardRouting, VirtualPartitionMap};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct ConflictCountBlobStore {
+        inner: Arc<ObjectStoreBlob>,
+        receipt_reads_during_complete: AtomicUsize,
+        counting: AtomicBool,
+        conflict_once: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for ConflictCountBlobStore {
+        async fn put(&self, key: &str, bytes: Bytes) -> Result<crate::model::ObjectRef> {
+            self.inner.put(key, bytes).await
+        }
+        async fn get(&self, reference: &crate::model::ObjectRef) -> Result<Bytes> {
+            self.inner.get(reference).await
+        }
+        async fn read_cas_bytes(&self, key: &str) -> Result<Option<(Bytes, Option<String>)>> {
+            if key.contains("/rebalance-idempotency/") && self.counting.load(Ordering::SeqCst) {
+                self.receipt_reads_during_complete
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.read_cas_bytes(key).await
+        }
+        async fn cas_put_bytes(
+            &self,
+            key: &str,
+            bytes: Bytes,
+            expected_etag: Option<&str>,
+        ) -> Result<()> {
+            if key.contains("/rebalance-idempotency/")
+                && bytes
+                    .windows(b"\"completed\":true".len())
+                    .any(|w| w == b"\"completed\":true")
+                && self.conflict_once.swap(false, Ordering::SeqCst)
+            {
+                // Simulate a peer updating the still-incomplete receipt right before our CAS.
+                let cur = self.inner.read_cas_bytes(key).await?.unwrap();
+                self.inner
+                    .cas_put_bytes(key, cur.0, cur.1.as_deref())
+                    .await?;
+                self.counting.store(true, Ordering::SeqCst);
+                return Err(Error::GenerationConflict);
+            }
+            self.inner.cas_put_bytes(key, bytes, expected_etag).await
+        }
+    }
+
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let raw_blobs = Arc::new(ObjectStoreBlob::new(store));
+    let counting_blobs = Arc::new(ConflictCountBlobStore {
+        inner: raw_blobs.clone(),
+        receipt_reads_during_complete: AtomicUsize::new(0),
+        counting: AtomicBool::new(false),
+        conflict_once: AtomicBool::new(true),
+    });
+    let blobs: Arc<dyn BlobStore> = counting_blobs.clone();
+    let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+    let catalog_store = Arc::new(MemoryCatalog::new(metadata.clone()));
+    let principal = Principal::local("tenant-conflict-reuse".into()).unwrap();
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 4,
+        metric: Metric::Cosine,
+    };
+    catalog_store
+        .create_bucket(principal.tenant(), "bucket")
+        .await
+        .unwrap();
+    let mut record = catalog_store
+        .create_sharded_index(principal.tenant(), "bucket", "idx", &schema, Vec::new(), 4)
+        .await
+        .unwrap();
+    record.virtual_partition_map =
+        Some(VirtualPartitionMap::uniform(4, 16, ShardRouting::HashTag).unwrap());
+    let engine = Arc::new(Engine::new(metadata.clone(), blobs.clone()));
+    let api = Arc::new(
+        Api::new(
+            engine,
+            catalog_store,
+            crate::api::ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "w-conflict-reuse".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let key0 = "s0__receipt-k0".to_owned();
+    let key1 = "s1__receipt-k1".to_owned();
+    assert_ne!(record.shard_for_key(&key0), record.shard_for_key(&key1));
+    let muts = vec![
+        Mutation::Upsert {
+            document: Document {
+                key: key0,
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                metadata: Default::default(),
+                text: None,
+            },
+        },
+        Mutation::Upsert {
+            document: Document {
+                key: key1,
+                vector: vec![0.0, 1.0, 0.0, 0.0],
+                metadata: Default::default(),
+                text: None,
+            },
+        },
+    ];
+    let write_id = "req-conflict-reuse-1";
+    super::write_mutations_sharded(&api, &principal, &record, write_id, muts, false, true)
+        .await
+        .expect("completion CAS retry must succeed by reusing the conflict-read ETag");
+    assert_eq!(
+        counting_blobs
+            .receipt_reads_during_complete
+            .load(Ordering::SeqCst),
+        1,
+        "after GenerationConflict, retry must reuse the conflict read instead of issuing a second back-to-back GET"
+    );
+}

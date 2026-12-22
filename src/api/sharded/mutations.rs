@@ -396,21 +396,7 @@ pub(in crate::api) async fn write_mutations_sharded(
     const MAX_REBALANCE_FENCE_RETRIES: usize = 3;
     let engine_err = |err| WriteError::from_engine(&api.engine, "sharded_write", err);
     let fence = api.rebalance_fence(&record.id.tenant, &record.bucket, &record.name);
-    let initial_record = {
-        let _guard = fence.read_owned().await;
-        api.resolve_fenced_record(&fence, record)
-            .await
-            .map_err(engine_err)?
-    };
-
-    let total_bytes = if upsert {
-        plan_mutation_chunks(&initial_record.schema, &mutations)
-            .map_err(engine_err)?
-            .into_iter()
-            .fold(0u64, |acc, (_, bytes)| acc.saturating_add(bytes as u64))
-    } else {
-        0
-    };
+    let mut total_bytes: Option<u64> = None;
     let total_vectors = mutations.len() as u64;
 
     let classify_with_prior_commits = |err: Error, has_prior: bool| -> WriteError {
@@ -429,6 +415,22 @@ pub(in crate::api) async fn write_mutations_sharded(
             .await
             .map_err(|err| classify_with_prior_commits(err, !already_committed_keys.is_empty()))?;
         let active = active_record.as_ref();
+        let total_bytes = match total_bytes {
+            Some(bytes) => bytes,
+            None => {
+                let bytes = if upsert {
+                    plan_mutation_chunks(&active.schema, &mutations)
+                        .map_err(engine_err)?
+                        .into_iter()
+                        .fold(0u64, |acc, (_, bytes)| acc.saturating_add(bytes as u64))
+                } else {
+                    0
+                };
+                total_bytes = Some(bytes);
+                bytes
+            }
+        };
+        let _ = total_bytes;
         let shards = active.effective_shards();
         let min_fence_epoch = (active.write_fence_epoch > 0).then_some(active.write_fence_epoch);
 
@@ -961,32 +963,36 @@ pub(in crate::api) async fn write_mutations_sharded(
         };
         const RECEIPT_CAS_ATTEMPTS: usize = 8;
         let mut completed_ok = false;
+        let mut prefetched_receipt: Option<Option<(bytes::Bytes, Option<String>)>> = None;
         for _ in 0..RECEIPT_CAS_ATTEMPTS {
-            let (mut parsed, etag) =
-                match api.engine.blob_store().read_cas_bytes(&receipt_key).await {
-                    Ok(Some((raw, etag))) => {
-                        let parsed =
-                            decode_logical_receipt(&raw).map_err(classify_post_commit_error)?;
-                        if parsed.digest != payload_digest {
-                            return Err(classify_post_commit_error(Error::IdempotencyConflict));
-                        }
-                        if parsed.completed {
-                            completed_ok = true;
-                            break;
-                        }
-                        (parsed, etag)
+            let read_result = match prefetched_receipt.take() {
+                Some(cached) => Ok(cached),
+                None => api.engine.blob_store().read_cas_bytes(&receipt_key).await,
+            };
+            let (mut parsed, etag) = match read_result {
+                Ok(Some((raw, etag))) => {
+                    let parsed =
+                        decode_logical_receipt(&raw).map_err(classify_post_commit_error)?;
+                    if parsed.digest != payload_digest {
+                        return Err(classify_post_commit_error(Error::IdempotencyConflict));
                     }
-                    Ok(None) if allow_create_completed => (
-                        LogicalIdempotencyReceipt {
-                            digest: payload_digest.clone(),
-                            completed: true,
-                            attempts: Vec::new(),
-                        },
-                        None,
-                    ),
-                    Ok(None) => break,
-                    Err(err) => return Err(classify_post_commit_error(err)),
-                };
+                    if parsed.completed {
+                        completed_ok = true;
+                        break;
+                    }
+                    (parsed, etag)
+                }
+                Ok(None) if allow_create_completed => (
+                    LogicalIdempotencyReceipt {
+                        digest: payload_digest.clone(),
+                        completed: true,
+                        attempts: Vec::new(),
+                    },
+                    None,
+                ),
+                Ok(None) => return Err(engine_err(Error::UnknownOutcome)),
+                Err(err) => return Err(classify_post_commit_error(err)),
+            };
             parsed.completed = true;
             parsed.attempts.clear();
             let encoded = encode_logical_receipt(&parsed).map_err(classify_post_commit_error)?;
@@ -1002,7 +1008,7 @@ pub(in crate::api) async fn write_mutations_sharded(
                 }
                 Err(Error::GenerationConflict) => {
                     match api.engine.blob_store().read_cas_bytes(&receipt_key).await {
-                        Ok(Some((check_raw, _))) => {
+                        Ok(Some((check_raw, check_etag))) => {
                             let check_parsed = decode_logical_receipt(&check_raw)
                                 .map_err(classify_post_commit_error)?;
                             if check_parsed.digest != payload_digest {
@@ -1012,8 +1018,11 @@ pub(in crate::api) async fn write_mutations_sharded(
                                 completed_ok = true;
                                 break;
                             }
+                            prefetched_receipt = Some(Some((check_raw, check_etag)));
                         }
-                        Ok(None) => {}
+                        Ok(None) => {
+                            prefetched_receipt = Some(None);
+                        }
                         Err(err) => return Err(classify_post_commit_error(err)),
                     }
                 }
@@ -1025,7 +1034,7 @@ pub(in crate::api) async fn write_mutations_sharded(
         }
     }
 
-    Ok((total_bytes, total_vectors))
+    Ok((total_bytes.unwrap_or(0), total_vectors))
 }
 
 /// Stateless merged lexicographical pagination across all `K` shards using `after_key`,

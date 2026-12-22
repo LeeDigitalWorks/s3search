@@ -1202,6 +1202,9 @@ fn configured_engine_resolved<E: EnvLookup>(
         metrics,
     )?
     .with_shared_cpu(cpu);
+    if let Some(worker_threads) = resolve_worker_threads_with_resolver(resolver)? {
+        engine = engine.with_cpu_soft_parallelism(worker_threads);
+    }
     if cpu_tasks >= 2 {
         engine = engine.with_background_cpu_budget(Arc::new(Semaphore::new(1.max(cpu_tasks / 4))));
     }

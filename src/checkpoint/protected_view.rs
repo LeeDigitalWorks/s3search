@@ -1740,6 +1740,20 @@ macro_rules! impl_protected_view {
                 encoding: s3v_index::Encoding,
                 cpu: Option<s3v_query::snapshot::CandidateDecodeBudget>,
             ) -> QueryResult<Arc<dyn ProtectedCandidateBatch>> {
+                self.read_candidate_batch_with_cpu_and_read_permit(
+                    store, reference, encoding, cpu, None,
+                )
+                .await
+            }
+
+            async fn read_candidate_batch_with_cpu_and_read_permit(
+                &self,
+                store: SnapshotReadRef<'_>,
+                reference: &ObjectRef,
+                encoding: s3v_index::Encoding,
+                cpu: Option<s3v_query::snapshot::CandidateDecodeBudget>,
+                read_permit: Option<tokio::sync::SemaphorePermit<'_>>,
+            ) -> QueryResult<Arc<dyn ProtectedCandidateBatch>> {
                 let checkpoint = &self.checkpoint;
                 require_centroid_reference(checkpoint, reference, false)?;
                 if checkpoint.compact_encoding() != Some(encoding) {
@@ -1750,6 +1764,8 @@ macro_rules! impl_protected_view {
                 let payload = crate::storage::BlobStore::get(&store_adapter, reference)
                     .await
                     .map_err(QueryError::backend)?;
+                // Release the storage read concurrency permit before waiting on CPU decode.
+                drop(read_permit);
                 let full_len = payload.len();
                 let (payload, colocated_rerank, colocated_backing_bytes) =
                     if !bundled && payload.starts_with(s3v_format::COLOCATED_BLOCK_MAGIC) {
@@ -4800,5 +4816,35 @@ mod tests {
         assert!(rendered.contains(
             "s3search_cpu_permit_events_total{outcome=\"zero_wait_rejected\",stage=\"candidate_decode\"} 1\n"
         ));
+
+        // Prove `read_permit` is released BEFORE waiting on a saturated `candidate_decode` CPU permit.
+        let read_sem = tokio::sync::Semaphore::new(1);
+        let held_cpu = Arc::clone(&cpu).try_acquire_owned().unwrap();
+        let read_permit = read_sem.acquire().await.unwrap();
+        let mut fut = std::pin::pin!(view.read_candidate_batch_with_cpu_and_read_permit(
+            read_ref,
+            &postings_ref,
+            s3v_index::Encoding::ExRaBitQ4,
+            Some(s3v_query::snapshot::CandidateDecodeBudget {
+                shared: Arc::clone(&cpu),
+                wait: std::time::Duration::from_secs(2),
+                query_gate: None,
+            }),
+            Some(read_permit),
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut fut,)
+                .await
+                .is_err(),
+            "decode should still be waiting on saturated CPU permit"
+        );
+        assert_eq!(
+            read_sem.available_permits(),
+            1,
+            "centroid_reads permit must be released before waiting on candidate_decode CPU permit"
+        );
+        drop(held_cpu);
+        let batch_after = fut.await.unwrap();
+        assert_eq!(batch_after.frames(0).unwrap().len(), 1);
     }
 }

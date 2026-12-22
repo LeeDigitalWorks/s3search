@@ -2185,11 +2185,14 @@ impl NativeApi {
                                 freshness_proof = self
                                     .api
                                     .peek_fresh_index_freshness_proof(record, max_staleness_ms);
-                                if let Some(warm_res) = self.api.resolve_warm_filter_eligibility(
-                                    record,
-                                    max_staleness_ms,
-                                    active_filter,
-                                ) {
+                                if let Some(warm_res) =
+                                    self.api.resolve_warm_filter_eligibility_with_peeked_proof(
+                                        record,
+                                        max_staleness_ms,
+                                        active_filter,
+                                        freshness_proof.as_deref(),
+                                    )
+                                {
                                     s3v_query::snapshot::explain::record_eligibility_source(
                                         "warm_view",
                                     );
@@ -2207,23 +2210,19 @@ impl NativeApi {
                                             || (warm_res.needs_refresh
                                                 && !self.api.freshness_authority_enabled()))
                                     {
-                                        let validated_proof_arc =
-                                            freshness_proof.as_ref().and_then(|p| {
-                                                (p.binding
-                                                    == super::Api::freshness_binding_for_record(
+                                        debug_assert!(freshness_proof.as_ref().is_none_or(|p| {
+                                            p.binding
+                                                == super::Api::freshness_binding_for_record(record)
+                                                && p.incarnation
+                                                    == super::Api::freshness_incarnation_for_record(
                                                         record,
                                                     )
-                                                    && p.incarnation
-                                                        == super::Api::freshness_incarnation_for_record(
-                                                            record,
-                                                        ))
-                                                .then(|| Arc::clone(p))
-                                            });
+                                        }));
                                         self.api
                                             .maybe_refresh_group_directory_from_resident_cache_with_proof(
                                                 record,
                                                 max_staleness_ms,
-                                                validated_proof_arc,
+                                                freshness_proof.clone(),
                                             );
                                     }
                                     Some(warm_res.eligibility)
@@ -2255,16 +2254,15 @@ impl NativeApi {
                                     } else {
                                         (None, None)
                                     };
-                                    let validated_proof_arc =
-                                        freshness_proof.as_ref().and_then(|p| {
-                                            (p.binding
-                                                == super::Api::freshness_binding_for_record(record)
-                                                && p.incarnation
-                                                    == super::Api::freshness_incarnation_for_record(
-                                                        record,
-                                                    ))
-                                            .then(|| Arc::clone(p))
-                                        });
+                                    debug_assert!(freshness_proof.as_ref().is_none_or(|p| {
+                                        p.binding
+                                            == super::Api::freshness_binding_for_record(record)
+                                            && p.incarnation
+                                                == super::Api::freshness_incarnation_for_record(
+                                                    record,
+                                                )
+                                    }));
+                                    let validated_proof_arc = freshness_proof.clone();
                                     if let Some(res) = proof_res {
                                         s3v_query::snapshot::explain::record_eligibility_source(
                                             "proof_view",

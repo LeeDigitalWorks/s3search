@@ -863,6 +863,24 @@ pub trait ProtectedCheckpointView: Send + Sync {
         let _ = cpu;
         self.read_candidate_batch(store, reference, encoding).await
     }
+
+    /// Reads and prepares a candidate batch while allowing implementations to release
+    /// `read_permit` immediately after storage I/O finishes and before acquiring CPU
+    /// decode permits.
+    async fn read_candidate_batch_with_cpu_and_read_permit(
+        &self,
+        store: SnapshotReadRef<'_>,
+        reference: &ObjectRef,
+        encoding: Encoding,
+        cpu: Option<CandidateDecodeBudget>,
+        read_permit: Option<tokio::sync::SemaphorePermit<'_>>,
+    ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+        let batch = self
+            .read_candidate_batch_with_cpu(store, reference, encoding, cpu)
+            .await;
+        drop(read_permit);
+        batch
+    }
 }
 
 pub type ProtectedView = Arc<dyn ProtectedCheckpointView>;

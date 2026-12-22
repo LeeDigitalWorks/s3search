@@ -2916,11 +2916,25 @@ fn compact_cluster_partial_selection_matches_full_sort_with_ties_and_expansion()
             "prefix mismatch for partial_probes={partial_probes:?}"
         );
 
-        // Simulate empty-cluster expansion past `sorted_prefix`.
-        let expand_end = (sorted_prefix + 1).min(ranked.len());
-        if expand_end > sorted_prefix {
-            ranked[sorted_prefix..].sort_by(cmp_ranked_cluster);
-            sorted_prefix = ranked.len();
+        // Simulate repeated single-cluster expansion past `sorted_prefix`.
+        let mut expand_end = sorted_prefix;
+        while expand_end < ranked.len() {
+            let next_end = (expand_end + 1).min(ranked.len());
+            sorted_prefix = extend_ranked_clusters(&mut ranked, sorted_prefix, next_end);
+            assert!(
+                sorted_prefix >= next_end,
+                "extend_ranked_clusters must cover requested end for partial_probes={partial_probes:?}"
+            );
+            let expanded_pairs: Vec<(usize, u64)> = ranked[..sorted_prefix]
+                .iter()
+                .map(|(i, d)| (*i, d.to_bits()))
+                .collect();
+            assert_eq!(
+                expanded_pairs,
+                expected_pairs[..sorted_prefix],
+                "expanded prefix mismatch for partial_probes={partial_probes:?}"
+            );
+            expand_end = next_end;
         }
         assert_eq!(sorted_prefix, ranked.len());
         let full_pairs: Vec<(usize, u64)> = ranked.iter().map(|(i, d)| (*i, d.to_bits())).collect();
@@ -2929,4 +2943,25 @@ fn compact_cluster_partial_selection_matches_full_sort_with_ties_and_expansion()
             "expanded full order mismatch for partial_probes={partial_probes:?}"
         );
     }
+
+    // Exercise multiple doubling rounds (initial 1 -> 16 -> 32 -> 64 -> 80) with ties.
+    let mut ranked_big: Vec<(usize, f64)> = (0..80)
+        .map(|i| (i, ((i * 37) % 13) as f64 * 0.125))
+        .collect();
+    let mut expected_big = ranked_big.clone();
+    expected_big.sort_by(cmp_ranked_cluster);
+    let mut sorted_big = prepare_ranked_clusters(&mut ranked_big, Some(1));
+    assert_eq!(sorted_big, 1);
+    let mut seen_prefixes = vec![sorted_big];
+    while sorted_big < ranked_big.len() {
+        let next_end = sorted_big + 1;
+        sorted_big = extend_ranked_clusters(&mut ranked_big, sorted_big, next_end);
+        seen_prefixes.push(sorted_big);
+        assert_eq!(
+            &ranked_big[..sorted_big],
+            &expected_big[..sorted_big],
+            "multi-round doubling prefix mismatch at {sorted_big}"
+        );
+    }
+    assert_eq!(seen_prefixes, vec![1, 16, 32, 64, 80]);
 }

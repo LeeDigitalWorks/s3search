@@ -95,28 +95,28 @@ async fn resolve_progressive_remaining_shards_with_distances(
         });
         let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
         let max_age = std::time::Duration::from_millis(max_staleness_ms);
-        let now = std::time::Instant::now();
-        remaining.retain(|&(idx, _)| {
-            match api
-                .engine
-                .shard_filter_definitely_empty_cached_eventual_compiled_with_proof(
-                    &shards[idx],
-                    idx,
-                    max_staleness_ms,
-                    &compiled,
-                    active_filter,
-                    verified_proof,
-                ) {
-                Some(effective_verified_at) => {
-                    let elapsed = now.saturating_duration_since(effective_verified_at);
-                    if elapsed > max_age {
-                        return true;
-                    }
-                    *snapshot_age_ms = (*snapshot_age_ms).max(elapsed.as_millis() as u64);
-                    false
+        let indices: Vec<usize> = remaining.iter().map(|&(idx, _)| idx).collect();
+        let (_, now, verified) = api
+            .engine
+            .shards_filter_definitely_empty_cached_eventual_batch_with_proof(
+                shards,
+                &indices,
+                max_staleness_ms,
+                &compiled,
+                active_filter,
+                verified_proof,
+            );
+        let mut cursor = verified.into_iter();
+        remaining.retain(|_| match cursor.next().flatten() {
+            Some(effective_verified_at) => {
+                let elapsed = now.saturating_duration_since(effective_verified_at);
+                if elapsed > max_age {
+                    return true;
                 }
-                None => true,
+                *snapshot_age_ms = (*snapshot_age_ms).max(elapsed.as_millis() as u64);
+                false
             }
+            None => true,
         });
     }
     Ok(remaining)
@@ -381,8 +381,7 @@ impl ShardFilterEligibility {
         let mut bits = s3v_format::ShardBitSet::new(shards.len());
         let mut sparse = Vec::new();
         let mut oldest_excluded: Option<std::time::Instant> = None;
-        let mut member_peeks = 0u64;
-
+        let mut fallback_indices = Vec::new();
         for ((group, verdict), cert) in dir
             .groups()
             .iter()
@@ -391,7 +390,7 @@ impl ShardFilterEligibility {
         {
             if *verdict == crate::checkpoint::GroupEligibilityVerdict::ProvenEmpty {
                 let Some(group_oldest) = cert.oldest_fetched_at else {
-                    cache.record_miss(group_checks, member_peeks);
+                    cache.record_miss(group_checks, 0);
                     return None;
                 };
                 oldest_excluded = Some(match oldest_excluded {
@@ -399,40 +398,46 @@ impl ShardFilterEligibility {
                     None => group_oldest,
                 });
             } else {
-                for &shard_ord in &group.shards {
-                    let idx = usize::from(shard_ord);
-                    member_peeks = member_peeks.saturating_add(1);
-                    if let Some(fetched_at) = engine
-                        .shard_filter_definitely_empty_cached_eventual_compiled_with_proof(
-                            &shards[idx],
-                            idx,
-                            max_staleness_ms,
-                            &compiled,
-                            filter,
-                            freshness_proof,
-                        )
-                    {
-                        oldest_excluded = Some(match oldest_excluded {
-                            Some(existing) => existing.min(fetched_at),
-                            None => fetched_at,
-                        });
-                    } else {
-                        bits.insert(idx);
-                        sparse.push(idx);
-                    }
-                }
+                fallback_indices
+                    .extend(group.shards.iter().map(|&shard_ord| usize::from(shard_ord)));
             }
         }
+        let member_peeks = fallback_indices.len() as u64;
+        let (locked_content_epoch, eval_now, fallback_verified) = if fallback_indices.is_empty() {
+            (view.content_epoch, now, Vec::new())
+        } else {
+            engine.shards_filter_definitely_empty_cached_eventual_batch_with_proof(
+                shards,
+                &fallback_indices,
+                max_staleness_ms,
+                &compiled,
+                filter,
+                freshness_proof,
+            )
+        };
         cache.record_miss(group_checks, member_peeks);
 
-        // Fail closed if the snapshot cache changed while inspecting surviving groups.
-        if engine.eventual_snapshot_content_epoch() != view.content_epoch {
+        // Fail closed if the snapshot cache changed before or during fallback evaluation.
+        if locked_content_epoch != view.content_epoch
+            || engine.eventual_snapshot_content_epoch() != view.content_epoch
+        {
             return None;
+        }
+        for (idx, maybe_fetched_at) in fallback_indices.into_iter().zip(fallback_verified) {
+            if let Some(fetched_at) = maybe_fetched_at {
+                oldest_excluded = Some(match oldest_excluded {
+                    Some(existing) => existing.min(fetched_at),
+                    None => fetched_at,
+                });
+            } else {
+                bits.insert(idx);
+                sparse.push(idx);
+            }
         }
         let eligible_count = sparse.len();
         let skipped_max_age_ms = if eligible_count < shards.len() {
             let oldest = oldest_excluded?;
-            let elapsed = now.saturating_duration_since(oldest);
+            let elapsed = eval_now.saturating_duration_since(oldest);
             if elapsed > max_age {
                 return None;
             }
@@ -487,17 +492,18 @@ impl ShardFilterEligibility {
         let active_filter = filter?;
         let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(active_filter);
         let max_age = std::time::Duration::from_millis(max_staleness_ms);
-        let now = std::time::Instant::now();
+        let indices: Vec<usize> = (0..shards.len()).collect();
+        let (_, now, verified) = engine
+            .shards_filter_definitely_empty_cached_eventual_batch_with_proof(
+                shards,
+                &indices,
+                max_staleness_ms,
+                &compiled,
+                active_filter,
+                freshness_proof,
+            );
         Some(Self::from_predicate(shards.len(), |idx| {
-            let effective_verified_at = engine
-                .shard_filter_definitely_empty_cached_eventual_compiled_with_proof(
-                    &shards[idx],
-                    idx,
-                    max_staleness_ms,
-                    &compiled,
-                    active_filter,
-                    freshness_proof,
-                )?;
+            let effective_verified_at = verified[idx]?;
             let elapsed = now.saturating_duration_since(effective_verified_at);
             (elapsed <= max_age).then_some(elapsed.as_millis() as u64)
         }))
@@ -735,34 +741,38 @@ impl ShardFilterEligibility {
         let mut bits = s3v_format::ShardBitSet::new(shards.len());
         let mut sparse = Vec::new();
         let mut skipped_max_age_ms = 0u64;
+        let mut fallback_indices = Vec::new();
         for (group, verdict) in dir.groups().iter().zip(group_result.verdicts.iter()) {
             if *verdict == crate::checkpoint::GroupEligibilityVerdict::ProvenEmpty {
                 for &shard in &group.shards {
                     skipped_max_age_ms = skipped_max_age_ms.max(shard_age_ms[usize::from(shard)]);
                 }
             } else {
-                for &shard in &group.shards {
-                    let idx = usize::from(shard);
-                    let skipped_age = engine
-                        .shard_filter_definitely_empty_cached_eventual_compiled_with_proof(
-                            &shards[idx],
-                            idx,
-                            max_staleness_ms,
-                            &compiled,
-                            active_filter,
-                            freshness_proof,
-                        )
-                        .and_then(|effective_verified_at| {
-                            let elapsed = now.saturating_duration_since(effective_verified_at);
-                            (elapsed <= max_age).then_some(elapsed.as_millis() as u64)
-                        });
-                    if let Some(skipped_age) = skipped_age {
-                        skipped_max_age_ms = skipped_max_age_ms.max(skipped_age);
-                    } else {
-                        bits.insert(idx);
-                        sparse.push(idx);
-                    }
-                }
+                fallback_indices.extend(group.shards.iter().map(|&shard| usize::from(shard)));
+            }
+        }
+        let (_, fallback_now, fallback_verified) = if fallback_indices.is_empty() {
+            (0, now, Vec::new())
+        } else {
+            engine.shards_filter_definitely_empty_cached_eventual_batch_with_proof(
+                shards,
+                &fallback_indices,
+                max_staleness_ms,
+                &compiled,
+                active_filter,
+                freshness_proof,
+            )
+        };
+        for (idx, maybe_verified_at) in fallback_indices.into_iter().zip(fallback_verified) {
+            let skipped_age = maybe_verified_at.and_then(|effective_verified_at| {
+                let elapsed = fallback_now.saturating_duration_since(effective_verified_at);
+                (elapsed <= max_age).then_some(elapsed.as_millis() as u64)
+            });
+            if let Some(skipped_age) = skipped_age {
+                skipped_max_age_ms = skipped_max_age_ms.max(skipped_age);
+            } else {
+                bits.insert(idx);
+                sparse.push(idx);
             }
         }
         let eligible_count = sparse.len();

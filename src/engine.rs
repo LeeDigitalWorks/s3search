@@ -254,6 +254,7 @@ pub struct Engine {
     background: Arc<Semaphore>,
     cpu: Arc<Semaphore>,
     _cpu_fairness: s3v_query::snapshot::CpuFairnessRegistration,
+    cpu_soft_parallelism: Option<usize>,
     background_cpu: Arc<Semaphore>,
     cpu_tasks: usize,
     page_budget: checkpoint::BuildPageBudget,
@@ -380,6 +381,7 @@ impl Engine {
             background_cpu: cpu.clone(),
             cpu,
             _cpu_fairness: cpu_fairness,
+            cpu_soft_parallelism: None,
             cpu_tasks: limits.cpu_tasks,
             page_budget: checkpoint::BuildPageBudget::new(
                 checkpoint::DEFAULT_PAGE_BUDGET_BYTES,
@@ -648,13 +650,33 @@ impl Engine {
         if Arc::ptr_eq(&self.background_cpu, &self.cpu) {
             self.background_cpu = cpu.clone();
         }
-        let soft_parallelism = std::thread::available_parallelism()
-            .map(usize::from)
+        let soft_parallelism = self
+            .cpu_soft_parallelism
+            .or_else(|| std::thread::available_parallelism().ok().map(usize::from))
             .unwrap_or(self.cpu_tasks)
-            .min(self.cpu_tasks);
+            .clamp(1, self.cpu_tasks.max(1));
         self._cpu_fairness =
             s3v_query::snapshot::register_cpu_fairness(&cpu, self.cpu_tasks, soft_parallelism);
+        if let Some(explicit) = self.cpu_soft_parallelism
+            && let Some(fairness) = s3v_query::snapshot::lookup_cpu_fairness(&cpu)
+        {
+            fairness.set_soft_parallelism(explicit);
+        }
         self.cpu = cpu;
+        self
+    }
+
+    /// Cap the CPU-fairness `soft_parallelism` hint (for example to `S3SEARCH_WORKER_THREADS`
+    /// when a pod runs fewer worker threads than host vCPUs).
+    pub fn with_cpu_soft_parallelism(mut self, soft_parallelism: usize) -> Self {
+        let clamped = soft_parallelism.clamp(1, self.cpu_tasks.max(1));
+        self.cpu_soft_parallelism = Some(clamped);
+        if let Some(fairness) = s3v_query::snapshot::lookup_cpu_fairness(&self.cpu) {
+            fairness.set_soft_parallelism(clamped);
+        } else {
+            self._cpu_fairness =
+                s3v_query::snapshot::register_cpu_fairness(&self.cpu, self.cpu_tasks, clamped);
+        }
         self
     }
 
@@ -1666,5 +1688,92 @@ mod dirty_compaction_tests {
         }
         let queued = engine.dirty_compaction.state.lock().entries.len();
         assert_eq!(queued, MAX_DIRTY_COMPACTION_SHARDS);
+    }
+
+    #[test]
+    fn engine_cpu_soft_parallelism_clamps_and_persists_across_shared_cpu() {
+        let metadata = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+        let blobs = Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let engine = Engine::with_limits_and_metrics(
+            metadata,
+            blobs,
+            EngineLimits {
+                operations: 16,
+                cpu_tasks: 16,
+                background_operations: 2,
+            },
+            Arc::new(Metrics::default()),
+        )
+        .unwrap()
+        .with_cpu_soft_parallelism(8);
+        assert_eq!(
+            s3v_query::snapshot::lookup_cpu_fairness(engine.cpu_owner())
+                .unwrap()
+                .soft_parallelism(),
+            8
+        );
+        // Clamp below 1 and above cpu_tasks.
+        let engine = engine.with_cpu_soft_parallelism(0);
+        assert_eq!(
+            s3v_query::snapshot::lookup_cpu_fairness(engine.cpu_owner())
+                .unwrap()
+                .soft_parallelism(),
+            1
+        );
+        let engine = engine.with_cpu_soft_parallelism(64);
+        assert_eq!(
+            s3v_query::snapshot::lookup_cpu_fairness(engine.cpu_owner())
+                .unwrap()
+                .soft_parallelism(),
+            16
+        );
+        // Explicit cap persists when attaching a fresh shared CPU semaphore.
+        let shared = Arc::new(Semaphore::new(16));
+        let engine = engine
+            .with_cpu_soft_parallelism(6)
+            .with_shared_cpu(shared.clone());
+        assert_eq!(
+            s3v_query::snapshot::lookup_cpu_fairness(&shared)
+                .unwrap()
+                .soft_parallelism(),
+            6
+        );
+        // Explicit cap also overrides an already-registered shared CPU semaphore in both orders.
+        let pre_registered = Arc::new(Semaphore::new(16));
+        let _existing_reg = s3v_query::snapshot::register_cpu_fairness(&pre_registered, 16, 16);
+        let engine_override_before = Engine::with_limits_and_metrics(
+            Arc::new(crate::metadata::memory::MemoryMetadata::default()),
+            Arc::new(crate::storage::ObjectStoreBlob::new(Arc::new(
+                object_store::memory::InMemory::new(),
+            ))),
+            EngineLimits {
+                operations: 16,
+                cpu_tasks: 16,
+                background_operations: 2,
+            },
+            Arc::new(Metrics::default()),
+        )
+        .unwrap()
+        .with_cpu_soft_parallelism(7)
+        .with_shared_cpu(pre_registered.clone());
+        assert_eq!(
+            s3v_query::snapshot::lookup_cpu_fairness(&pre_registered)
+                .unwrap()
+                .soft_parallelism(),
+            7
+        );
+        let engine_override_after = engine_override_before
+            .with_shared_cpu(pre_registered.clone())
+            .with_cpu_soft_parallelism(5);
+        assert_eq!(
+            s3v_query::snapshot::lookup_cpu_fairness(&pre_registered)
+                .unwrap()
+                .soft_parallelism(),
+            5
+        );
+        drop(engine_override_after);
+        drop(engine);
     }
 }

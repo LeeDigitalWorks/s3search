@@ -2811,7 +2811,10 @@ impl Api {
             reconcile_guard.estimated_units(),
             body,
         );
-        reconcile_guard.finish(actual_units);
+        reconcile_guard.finish_with_downstream_outcome(
+            actual_units,
+            crate::admission::DownstreamOutcome::from_http_status(response.status),
+        );
         response
     }
 
@@ -2864,7 +2867,10 @@ impl Api {
                 }),
             )
             .await;
-            reconcile_guard.finish(actual_units.unwrap_or(1));
+            reconcile_guard.finish_with_downstream_outcome(
+                actual_units.unwrap_or(1),
+                crate::admission::DownstreamOutcome::from_http_status(wire_resp.status),
+            );
             return wire_resp;
         }
         let run = self.dispatch_wire_inner(
@@ -3752,14 +3758,14 @@ impl Api {
         )
     }
 
-    pub(in crate::api) fn resolve_warm_filter_eligibility(
+    pub(in crate::api) fn resolve_warm_filter_eligibility_with_peeked_proof(
         &self,
         record: &IndexRecord,
         max_staleness_ms: u64,
         filter: &crate::query::Filter,
+        proof: Option<&crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof>,
     ) -> Option<WarmFilterEligibilityResolution> {
         let view = self.get_or_build_verified_group_directory_view(record, max_staleness_ms)?;
-        let proof = self.peek_fresh_index_freshness_proof(record, max_staleness_ms);
         let (elig, oldest_excluded) =
             sharded::ShardFilterEligibility::from_verified_view_and_cache_with_freshness_proof(
                 &self.engine,
@@ -3768,7 +3774,7 @@ impl Api {
                 filter,
                 &view,
                 &self.filter_eligibility_cache,
-                proof.as_deref(),
+                proof,
             )?;
         let max_age = Duration::from_millis(max_staleness_ms);
         let now = std::time::Instant::now();

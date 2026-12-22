@@ -297,6 +297,84 @@ struct Tenant {
     excess_rate_waiting: bool,
     local_static_managed: bool,
     pending_retirement: bool,
+    downstream_cap: Option<u32>,
+    downstream_cap_expires_at: Option<Duration>,
+    downstream_cap_last_step_at: Option<Duration>,
+}
+
+/// Post-execution downstream outcome feeding per-tenant AIMD concurrency clamping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownstreamOutcome {
+    None,
+    Success,
+    Capacity,
+}
+
+impl DownstreamOutcome {
+    pub const fn from_http_status(status: u16) -> Self {
+        if status == 429 {
+            Self::Capacity
+        } else if status < 400 {
+            Self::Success
+        } else {
+            Self::None
+        }
+    }
+}
+
+impl Tenant {
+    fn clear_downstream_cap(&mut self) {
+        self.downstream_cap = None;
+        self.downstream_cap_expires_at = None;
+        self.downstream_cap_last_step_at = None;
+    }
+
+    fn apply_downstream_feedback(
+        &mut self,
+        outcome: DownstreamOutcome,
+        now: Duration,
+        hold: Duration,
+        default_reserved: u32,
+    ) {
+        let tenant_reserved = self.reserved_concurrency.unwrap_or(default_reserved).max(1);
+        match outcome {
+            DownstreamOutcome::None => {}
+            DownstreamOutcome::Capacity => {
+                // Keep expiry strictly beyond one additive recovery step even for long reclaim_hold.
+                let ttl = hold.saturating_mul(4).max(Duration::from_millis(500));
+                let active: u32 = self.active[..4].iter().sum();
+                let floor = tenant_reserved.clamp(1, 4);
+                let prev_or_active = match self.downstream_cap {
+                    Some(prev) if self.downstream_cap_expires_at.is_some_and(|exp| now < exp) => {
+                        prev
+                    }
+                    _ => active.max(1),
+                };
+                let next_cap = (prev_or_active / 2).min(tenant_reserved).max(floor);
+                self.downstream_cap = Some(next_cap);
+                self.downstream_cap_expires_at = Some(now.saturating_add(ttl));
+                self.downstream_cap_last_step_at = Some(now);
+            }
+            DownstreamOutcome::Success => {
+                let Some(cap) = self.downstream_cap else {
+                    return;
+                };
+                if self.downstream_cap_expires_at.is_some_and(|exp| now >= exp) {
+                    self.clear_downstream_cap();
+                } else if self
+                    .downstream_cap_last_step_at
+                    .is_none_or(|ts| now >= ts.saturating_add(hold))
+                {
+                    if cap >= tenant_reserved {
+                        self.clear_downstream_cap();
+                    } else {
+                        self.downstream_cap = Some(cap.saturating_add(1));
+                        self.downstream_cap_last_step_at = Some(now);
+                    }
+                }
+            }
+        }
+    }
 }
 struct Class {
     lease: Option<LocalLease>,
@@ -429,6 +507,16 @@ impl AdmissionPermit {
     /// - Debits bounded overrun (`actual > estimated`) without failing an already-completed request.
     /// - Idempotent: subsequent calls after the first return immediately with no additional mutation.
     pub fn reconcile_actual(&self, actual_units: u64) -> ReconcileSummary {
+        self.reconcile_actual_with_downstream_outcome(actual_units, DownstreamOutcome::None)
+    }
+
+    /// Reconciles actual work units and updates the tenant's downstream-capacity AIMD clamp
+    /// on foreground completions (`Success` or `Capacity`). Cancelled drops never call this.
+    pub fn reconcile_actual_with_downstream_outcome(
+        &self,
+        actual_units: u64,
+        downstream_outcome: DownstreamOutcome,
+    ) -> ReconcileSummary {
         if self.reconciled.swap(true, Ordering::AcqRel) {
             return ReconcileSummary {
                 estimated_units: self.estimated_units,
@@ -451,6 +539,29 @@ impl AdmissionPermit {
             let now = self.inner.clock.now().max(state.last_now);
             state.last_now = now;
             let budget_idx = self.budget.index();
+            let fg_ceiling = self.inner.config.tenant_foreground_concurrency;
+            if self.budget != BudgetClass::Maintenance
+                && downstream_outcome != DownstreamOutcome::None
+            {
+                let hold = state
+                    .wfq
+                    .as_ref()
+                    .map(|w| w.config.reclaim_hold)
+                    .unwrap_or(Duration::from_millis(50));
+                let default_reserved = state
+                    .wfq
+                    .as_ref()
+                    .map(|w| w.config.default_reserved_concurrency)
+                    .unwrap_or(fg_ceiling);
+                if let Some(tenant) = state.tenants.get_mut(&self.tenant) {
+                    tenant.apply_downstream_feedback(
+                        downstream_outcome,
+                        now,
+                        hold,
+                        default_reserved,
+                    );
+                }
+            }
             let lease_meta = state.tenants.get(&self.tenant).map(|t| {
                 let policy_rev = t.policy.as_ref().map(|p| p.revision);
                 let lease_info = t.classes[budget_idx].lease.as_ref().map(|lease| {
@@ -623,6 +734,12 @@ impl Tenant {
         let Some(policy) = self.policy.as_ref() else {
             return (active, false);
         };
+        let effective_fg_ceiling = match self.downstream_cap {
+            Some(cap) if self.downstream_cap_expires_at.is_some_and(|exp| now < exp) => {
+                fg_ceiling_cfg.min(cap)
+            }
+            _ => fg_ceiling_cfg,
+        };
         let mut entries = [(0u32, 0u64); 4];
         let mut len = 0usize;
         for &cls_budget in &CLASSES[..4] {
@@ -646,7 +763,7 @@ impl Tenant {
             if effective_remaining == 0 || limit.burst == 0 || limit.max_grant_units == 0 {
                 continue;
             }
-            let cls_cap = fg_ceiling_cfg.min(lease.wire.concurrency);
+            let cls_cap = effective_fg_ceiling.min(lease.wire.concurrency);
             if cls_cap > active {
                 entries[len] = (cls_cap, effective_remaining);
                 len += 1;
@@ -767,6 +884,9 @@ impl LocalAdmission {
                     excess_rate_waiting: false,
                     local_static_managed: false,
                     pending_retirement: false,
+                    downstream_cap: None,
+                    downstream_cap_expires_at: None,
+                    downstream_cap_last_step_at: None,
                 },
             );
         }
@@ -1003,6 +1123,9 @@ impl LocalAdmission {
                         excess_rate_waiting: false,
                         local_static_managed: true,
                         pending_retirement: false,
+                        downstream_cap: None,
+                        downstream_cap_expires_at: None,
+                        downstream_cap_last_step_at: None,
                     },
                 );
             }
@@ -1180,6 +1303,20 @@ impl LocalAdmission {
             if active >= ceiling.min(lease.wire.concurrency) {
                 return Err(AdmissionError::TenantConcurrency);
             }
+            let lease_epoch = lease.wire.epoch;
+            let lease_policy_revision = lease.wire.policy_revision;
+            if budget != BudgetClass::Maintenance {
+                if tenant_state
+                    .downstream_cap_expires_at
+                    .is_some_and(|exp| now >= exp)
+                {
+                    tenant_state.clear_downstream_cap();
+                } else if let Some(cap) = tenant_state.downstream_cap
+                    && active >= cap
+                {
+                    return Err(AdmissionError::TenantConcurrency);
+                }
+            }
             if budget != BudgetClass::Maintenance
                 && let (Some(cred_limit), Some(cred)) = (cred_ceiling, credential)
             {
@@ -1192,7 +1329,7 @@ impl LocalAdmission {
                     return Err(AdmissionError::CredentialConcurrency);
                 }
             }
-            (active, lease.wire.epoch, lease.wire.policy_revision)
+            (active, lease_epoch, lease_policy_revision)
         };
 
         let mut used_borrowed_slot = false;
@@ -4403,5 +4540,225 @@ mod retry_tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn downstream_capacity_aimd_clamps_noisy_tenant_recovers_and_ignores_cancels() {
+        let clock = Arc::new(Clock::default());
+        clock.0.store(1_000, Ordering::Relaxed);
+        let admission = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "atl1".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["noisy".into(), "quiet".into()],
+                tenant_foreground_concurrency: 24,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 1,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            clock.clone(),
+        )
+        .unwrap()
+        .with_wfq(WfqConfig {
+            shared_foreground_concurrency: 32,
+            default_reserved_concurrency: 12,
+            reclaim_hold: Duration::from_millis(50),
+            ..WfqConfig::default()
+        })
+        .unwrap();
+        let local_cfg = LocalStaticPolicyConfig {
+            tenant_foreground_concurrency: 24,
+            default_reserved_concurrency: 12,
+            query_units_per_window: 1_000,
+            query_burst: 1_000,
+            ..LocalStaticPolicyConfig::default()
+        };
+        admission
+            .mark_tenants_local_static(&["noisy".into(), "quiet".into()])
+            .unwrap();
+        admission
+            .sync_tenants_with_local_policy(["noisy".into(), "quiet".into()], &local_cfg)
+            .unwrap();
+
+        // Uncontended: no clamp active, full concurrency works.
+        let mut noisy_permits = Vec::new();
+        for _ in 0..20 {
+            noisy_permits.push(
+                admission
+                    .admit_estimated("noisy", Some("k1"), BudgetClass::Query, 1)
+                    .unwrap(),
+            );
+        }
+        // Cancelled drop must NOT activate clamp.
+        drop(noisy_permits.pop().unwrap());
+        {
+            let st = admission.inner.state.lock().unwrap();
+            assert_eq!(st.tenants["noisy"].downstream_cap, None);
+        }
+
+        // First downstream 429 clamps to min(active/2, reserved).max(4) = min(9, 12) = 9.
+        noisy_permits
+            .pop()
+            .unwrap()
+            .reconcile_actual_with_downstream_outcome(1, DownstreamOutcome::Capacity);
+        {
+            let st = admission.inner.state.lock().unwrap();
+            assert_eq!(st.tenants["noisy"].downstream_cap, Some(9));
+            assert_eq!(st.tenants["quiet"].downstream_cap, None);
+        }
+        // Repeat 429s halve down to floor = min(12, 4) = 4.
+        for expected in [4, 4] {
+            noisy_permits
+                .pop()
+                .unwrap()
+                .reconcile_actual_with_downstream_outcome(1, DownstreamOutcome::Capacity);
+            let st = admission.inner.state.lock().unwrap();
+            assert_eq!(st.tenants["noisy"].downstream_cap, Some(expected));
+        }
+
+        // Drop down to 4 active; 5th noisy request rejected fast, quiet is unaffected.
+        noisy_permits.truncate(4);
+        assert_eq!(
+            admission
+                .admit_estimated("noisy", Some("k1"), BudgetClass::Query, 1)
+                .err(),
+            Some(AdmissionError::TenantConcurrency)
+        );
+        let quiet_permits: Vec<_> = (0..12)
+            .map(|_| {
+                admission
+                    .admit_estimated("quiet", Some("q1"), BudgetClass::Query, 1)
+                    .expect("quiet tenant must stay unaffected by noisy downstream clamp")
+            })
+            .collect();
+        drop(quiet_permits);
+
+        // Additive recovery: advance past reclaim_hold, success bumps cap 4 -> 5.
+        clock.0.fetch_add(60, Ordering::Relaxed);
+        noisy_permits
+            .pop()
+            .unwrap()
+            .reconcile_actual_with_downstream_outcome(1, DownstreamOutcome::Success);
+        {
+            let st = admission.inner.state.lock().unwrap();
+            assert_eq!(st.tenants["noisy"].downstream_cap, Some(5));
+        }
+        let p4 = admission
+            .admit_estimated("noisy", Some("k1"), BudgetClass::Query, 1)
+            .unwrap();
+        let p5 = admission
+            .admit_estimated("noisy", Some("k1"), BudgetClass::Query, 1)
+            .unwrap();
+        assert_eq!(
+            admission
+                .admit_estimated("noisy", Some("k1"), BudgetClass::Query, 1)
+                .err(),
+            Some(AdmissionError::TenantConcurrency)
+        );
+        drop(p4);
+        drop(p5);
+        drop(noisy_permits);
+
+        // Expiry clears clamp completely even without more successes.
+        clock.0.fetch_add(500, Ordering::Relaxed);
+        let p_after = admission
+            .admit_estimated("noisy", Some("k1"), BudgetClass::Query, 1)
+            .unwrap();
+        {
+            let st = admission.inner.state.lock().unwrap();
+            assert_eq!(st.tenants["noisy"].downstream_cap, None);
+        }
+        drop(p_after);
+
+        // Long reclaim_hold (600ms) still performs additive recovery before expiry (2400ms),
+        // and a clamped tenant drops out of WFQ excess contention so peers can borrow.
+        let long_clock = Arc::new(Clock::default());
+        long_clock.0.store(1_000, Ordering::Relaxed);
+        let long_adm = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "atl1".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["noisy".into(), "quiet".into()],
+                tenant_foreground_concurrency: 24,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 1,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            long_clock.clone(),
+        )
+        .unwrap()
+        .with_wfq(WfqConfig {
+            shared_foreground_concurrency: 28,
+            default_reserved_concurrency: 8,
+            reclaim_hold: Duration::from_millis(600),
+            ..WfqConfig::default()
+        })
+        .unwrap();
+        let long_local_cfg = LocalStaticPolicyConfig {
+            tenant_foreground_concurrency: 24,
+            default_reserved_concurrency: 8,
+            query_units_per_window: 1_000,
+            query_burst: 1_000,
+            ..LocalStaticPolicyConfig::default()
+        };
+        long_adm
+            .mark_tenants_local_static(&["noisy".into(), "quiet".into()])
+            .unwrap();
+        long_adm
+            .sync_tenants_with_local_policy(["noisy".into(), "quiet".into()], &long_local_cfg)
+            .unwrap();
+        let mut np: Vec<_> = (0..14)
+            .map(|_| {
+                long_adm
+                    .admit_estimated("noisy", Some("k1"), BudgetClass::Query, 1)
+                    .unwrap()
+            })
+            .collect();
+        np.pop()
+            .unwrap()
+            .reconcile_actual_with_downstream_outcome(1, DownstreamOutcome::Capacity);
+        {
+            let st = long_adm.inner.state.lock().unwrap();
+            assert_eq!(st.tenants["noisy"].downstream_cap, Some(7));
+        }
+        np.pop()
+            .unwrap()
+            .reconcile_actual_with_downstream_outcome(1, DownstreamOutcome::Capacity);
+        {
+            let st = long_adm.inner.state.lock().unwrap();
+            assert_eq!(st.tenants["noisy"].downstream_cap, Some(4));
+            assert_eq!(
+                st.tenants["noisy"].eligible_foreground_headroom(long_clock.now(), 24),
+                (12, false)
+            );
+        }
+        // Quiet tenant can borrow 8 excess (12 + 16 = 28 == shared_cap) while noisy is clamped at 4.
+        let qp: Vec<_> = (0..16)
+            .map(|_| {
+                long_adm
+                    .admit_estimated("quiet", Some("q1"), BudgetClass::Query, 1)
+                    .expect("clamped noisy tenant must not block quiet excess borrowing")
+            })
+            .collect();
+        drop(qp);
+        long_clock.0.fetch_add(600, Ordering::Relaxed);
+        np.pop()
+            .unwrap()
+            .reconcile_actual_with_downstream_outcome(1, DownstreamOutcome::Success);
+        {
+            let st = long_adm.inner.state.lock().unwrap();
+            assert_eq!(st.tenants["noisy"].downstream_cap, Some(5));
+        }
+        long_clock.0.fetch_add(2_000, Ordering::Relaxed);
+        drop(
+            long_adm
+                .admit_estimated("noisy", Some("k1"), BudgetClass::Query, 1)
+                .unwrap(),
+        );
+        {
+            let st = long_adm.inner.state.lock().unwrap();
+            assert_eq!(st.tenants["noisy"].downstream_cap, None);
+        }
+        drop(np);
     }
 }

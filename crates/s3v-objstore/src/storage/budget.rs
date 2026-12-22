@@ -217,10 +217,9 @@ impl TenantIoFairness {
 
     fn resolve_key(state: &mut TenantIoState, tenant: &Arc<str>) -> TenantKey {
         let named = TenantKey::Named(Arc::clone(tenant));
-        let overflow_active = state
-            .tenants
-            .get(&TenantKey::Overflow)
-            .is_some_and(|e| !e.is_idle());
+        let overflow_entry = state.tenants.get(&TenantKey::Overflow);
+        let has_overflow = overflow_entry.is_some();
+        let overflow_active = overflow_entry.is_some_and(|e| !e.is_idle());
         if !overflow_active && (!state.overflow_members.is_empty() || state.overflow_saturated) {
             state.overflow_members.clear();
             state.overflow_saturated = false;
@@ -236,11 +235,8 @@ impl TenantIoFairness {
         if overflow_active && state.overflow_saturated {
             return TenantKey::Overflow;
         }
-        let named_count = state
-            .tenants
-            .keys()
-            .filter(|k| matches!(k, TenantKey::Named(_)))
-            .count();
+        // TenantKey has only Named and Overflow variants.
+        let named_count = state.tenants.len() - usize::from(has_overflow);
         if named_count < MAX_FAIRNESS_TENANTS {
             named
         } else {

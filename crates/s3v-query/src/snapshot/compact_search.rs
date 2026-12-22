@@ -2175,6 +2175,31 @@ fn prepare_ranked_clusters(ranked: &mut [RankedCluster], partial_probes: Option<
     }
 }
 
+/// Extends an already sorted, partitioned prefix `ranked[..sorted_prefix]` to at
+/// least `needed_end` entries using doubling batch partial selection so sparse
+/// expansion avoids sorting the entire remaining suffix.
+fn extend_ranked_clusters(
+    ranked: &mut [RankedCluster],
+    sorted_prefix: usize,
+    needed_end: usize,
+) -> usize {
+    if needed_end <= sorted_prefix || sorted_prefix >= ranked.len() {
+        return sorted_prefix.min(ranked.len());
+    }
+    let doubled = sorted_prefix.saturating_mul(2).max(16);
+    let target_end = needed_end.max(doubled).min(ranked.len());
+    let rel_k = target_end - sorted_prefix;
+    let tail = &mut ranked[sorted_prefix..];
+    if rel_k >= tail.len() {
+        tail.sort_by(cmp_ranked_cluster);
+        ranked.len()
+    } else {
+        tail.select_nth_unstable_by(rel_k - 1, cmp_ranked_cluster);
+        tail[..rel_k].sort_by(cmp_ranked_cluster);
+        target_end
+    }
+}
+
 enum ClusterCenter {
     None,
     Shared(Arc<[f64]>),
@@ -3959,13 +3984,19 @@ async fn load_or_fetch_candidate_batch(
                     .acquire_leader(reference.bytes as usize)
                     .await?;
                 let batch = {
-                    let _read = cache
+                    let read_permit = cache
                         .centroid_reads
                         .acquire()
                         .await
                         .expect("cache owns semaphore");
                     checkpoint
-                        .read_candidate_batch_with_cpu(blobs, &reference, encoding, cpu)
+                        .read_candidate_batch_with_cpu_and_read_permit(
+                            blobs,
+                            &reference,
+                            encoding,
+                            cpu,
+                            Some(read_permit),
+                        )
                         .await?
                 };
                 cache.metrics.observe_compact_page_read("candidate");
@@ -4375,8 +4406,7 @@ async fn search_compact_pages_core(
                 .as_mut()
                 .expect("compact scratch present");
             if end > sorted_prefix {
-                scratch.ranked[sorted_prefix..].sort_by(cmp_ranked_cluster);
-                sorted_prefix = total_ranked;
+                sorted_prefix = extend_ranked_clusters(&mut scratch.ranked, sorted_prefix, end);
             }
             refs.clear();
             scratch.cluster_batch_pairs.clear();
@@ -4693,7 +4723,12 @@ async fn search_compact_pages_core(
                 if ready_batches.is_empty() {
                     let fetch =
                         PhaseTimer::start(timing.as_deref_mut().map(|t| &mut t.checkpoint_load));
-                    while ready_batches.len() < COMPACT_PIPELINE_MIN_BATCH {
+                    let min_batch = if is_first_microbatch {
+                        1
+                    } else {
+                        COMPACT_PIPELINE_MIN_BATCH
+                    };
+                    while ready_batches.len() < min_batch {
                         match fetched.try_next().await {
                             Ok(Some(item)) => ready_batches.push(item),
                             Ok(None) => {

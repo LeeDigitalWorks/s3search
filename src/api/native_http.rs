@@ -557,7 +557,10 @@ async fn dispatch_inner(
                 content_type,
                 &body,
             );
-            reconcile_guard.finish(actual_units);
+            reconcile_guard.finish_with_downstream_outcome(
+                actual_units,
+                crate::admission::DownstreamOutcome::from_http_status(wire_res.status),
+            );
             wire_res
         } else {
             if !route.is_read_only()

@@ -52,8 +52,21 @@ impl AdmissionReconcileGuard {
         self.permit.used_borrowed_slot()
     }
 
-    pub(in crate::api) fn finish(mut self, actual_units: u64) {
-        let summary = self.permit.reconcile_actual(actual_units);
+    pub(in crate::api) fn finish(self, actual_units: u64) {
+        self.finish_with_downstream_outcome(
+            actual_units,
+            crate::admission::DownstreamOutcome::None,
+        );
+    }
+
+    pub(in crate::api) fn finish_with_downstream_outcome(
+        mut self,
+        actual_units: u64,
+        downstream_outcome: crate::admission::DownstreamOutcome,
+    ) {
+        let summary = self
+            .permit
+            .reconcile_actual_with_downstream_outcome(actual_units, downstream_outcome);
         self.metrics.observe_admission_reconcile(&summary);
         self.reconciled = true;
     }

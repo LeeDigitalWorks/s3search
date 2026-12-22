@@ -1571,6 +1571,7 @@ impl Engine {
             let max_age = Duration::from_millis(max_staleness_ms);
             let proof_elapsed = proof.verified_at.elapsed();
             if proof_elapsed <= max_age {
+                let mut fresh_hit: Option<(Duration, CachedSnapshot, (u64, u64), bool)> = None;
                 let mut observed_verdict: Option<
                     crate::checkpoint::snapshot_freshness::FreshnessVerdict,
                 > = None;
@@ -1578,7 +1579,18 @@ impl Engine {
                 let verified_snapshot = {
                     let cache = self.eventual_snapshot_cache.read();
                     cache.peek(id).and_then(|(fetched_at, snapshot)| {
-                        let is_expired = fetched_at.elapsed() > max_age;
+                        let elapsed = fetched_at.elapsed();
+                        if elapsed <= max_age {
+                            let needs_promote =
+                                cache.len().saturating_mul(4) > cache.cap().saturating_mul(3);
+                            fresh_hit = Some((
+                                elapsed,
+                                snapshot.clone(),
+                                self.eviction_epochs.epoch_of_index(id),
+                                needs_promote,
+                            ));
+                            return None;
+                        }
                         let cut = snapshot_member_cut(&snapshot.0)?;
                         let verdict = proof.bitmap.verify_member_unchanged(
                             &proof.binding,
@@ -1586,19 +1598,26 @@ impl Engine {
                             shard_ordinal,
                             Some(cut),
                         );
-                        if is_expired {
-                            observed_verdict = Some(verdict);
-                            if verdict
-                                == crate::checkpoint::snapshot_freshness::FreshnessVerdict::VerifiedUnchanged
-                            {
-                                verified_expired = true;
-                            }
+                        observed_verdict = Some(verdict);
+                        if verdict
+                            == crate::checkpoint::snapshot_freshness::FreshnessVerdict::VerifiedUnchanged
+                        {
+                            verified_expired = true;
+                            Some(snapshot.clone())
+                        } else {
+                            None
                         }
-                        (verdict
-                            == crate::checkpoint::snapshot_freshness::FreshnessVerdict::VerifiedUnchanged)
-                            .then(|| snapshot.clone())
                     })
                 };
+                if let Some((elapsed, snapshot, hit_epoch, needs_promote)) = fresh_hit {
+                    if needs_promote
+                        && let Some(mut cache) = self.eventual_snapshot_cache.try_write()
+                    {
+                        let _ = cache.get(id);
+                    }
+                    self.maybe_schedule_eventual_bg_refresh(id, elapsed, max_age, hit_epoch);
+                    return Ok((snapshot.into_snapshot(), elapsed.as_millis() as u64, false));
+                }
                 if let Some(verdict) = observed_verdict {
                     observe_freshness_verdict(&self.metrics, verdict);
                 }
@@ -1981,69 +2000,95 @@ impl Engine {
         self.eventual_snapshot_cache.read().content_epoch()
     }
 
-    /// Checks whether a single shard's cached eventual snapshot proves `filter`
-    /// empty within `max_staleness_ms`, returning its `fetched_at` instant
-    /// without scheduling per-shard background refreshes.
-    pub(crate) fn shard_filter_definitely_empty_cached_eventual_compiled_with_proof(
+    /// Checks whether each shard in `shard_indices` has a cached eventual snapshot
+    /// proving `filter` empty within `max_staleness_ms`, acquiring
+    /// `eventual_snapshot_cache.read()` once and evaluating filter summaries after
+    /// releasing the lock.
+    ///
+    /// Returns `(content_epoch, now, results)` in `shard_indices` order, with
+    /// `Some(effective_verified_at)` for each fresh proven-empty shard.
+    pub(crate) fn shards_filter_definitely_empty_cached_eventual_batch_with_proof(
         &self,
-        id: &IndexId,
-        shard_ordinal: usize,
+        shards: &[IndexId],
+        shard_indices: &[usize],
         max_staleness_ms: u64,
         compiled: &s3v_format::checkpoint::CompiledPageFilter,
         filter: &crate::query::Filter,
         freshness_proof: Option<
             &crate::checkpoint::snapshot_freshness::VerifiedIndexFreshnessProof,
         >,
-    ) -> Option<std::time::Instant> {
-        if !self.ram_cache_enabled {
-            return None;
+    ) -> (u64, std::time::Instant, Vec<Option<std::time::Instant>>) {
+        if !self.ram_cache_enabled || shard_indices.is_empty() {
+            return (
+                self.eventual_snapshot_content_epoch(),
+                std::time::Instant::now(),
+                vec![None; shard_indices.len()],
+            );
         }
         let max_age = Duration::from_millis(max_staleness_ms);
-        let hit = {
+        let (content_epoch, now, hits) = {
             let cache = self.eventual_snapshot_cache.read();
+            let content_epoch = cache.content_epoch();
             let now = std::time::Instant::now();
-            cache.peek(id).and_then(|(fetched_at, snapshot)| {
-                let (effective_verified_at, used_proof) =
-                    if now.saturating_duration_since(*fetched_at) <= max_age {
-                        (*fetched_at, false)
-                    } else if let Some(proof) = freshness_proof
-                        && now.saturating_duration_since(proof.verified_at) <= max_age
-                        && proof.binding.tenant == id.tenant
-                        && shard_ordinal < proof.binding.shard_count
-                    {
-                        let cut = snapshot_member_cut(&snapshot.0)?;
-                        let verdict = proof.bitmap.verify_member_unchanged(
-                            &proof.binding,
-                            proof.epoch,
-                            shard_ordinal,
-                            Some(cut),
-                        );
-                        if verdict
-                            != crate::checkpoint::snapshot_freshness::FreshnessVerdict::VerifiedUnchanged
+            let proof_fresh =
+                freshness_proof.filter(|p| now.saturating_duration_since(p.verified_at) <= max_age);
+            let mut hits = Vec::with_capacity(shard_indices.len());
+            for &shard_ordinal in shard_indices {
+                let id = &shards[shard_ordinal];
+                let hit = cache.peek(id).and_then(|(fetched_at, snapshot)| {
+                    let (effective_verified_at, used_proof) =
+                        if now.saturating_duration_since(*fetched_at) <= max_age {
+                            (*fetched_at, false)
+                        } else if let Some(proof) = proof_fresh
+                            && proof.binding.tenant == id.tenant
+                            && shard_ordinal < proof.binding.shard_count
                         {
+                            let cut = snapshot_member_cut(&snapshot.0)?;
+                            let verdict = proof.bitmap.verify_member_unchanged(
+                                &proof.binding,
+                                proof.epoch,
+                                shard_ordinal,
+                                Some(cut),
+                            );
+                            if verdict
+                                != crate::checkpoint::snapshot_freshness::FreshnessVerdict::VerifiedUnchanged
+                            {
+                                return None;
+                            }
+                            (proof.verified_at, true)
+                        } else {
                             return None;
-                        }
-                        (proof.verified_at, true)
-                    } else {
-                        return None;
-                    };
-                Some((effective_verified_at, used_proof, Arc::clone(&snapshot.0)))
-            })
-        };
-        if let Some((effective_verified_at, used_proof, snapshot)) = hit
-            && self.shard_filter_definitely_empty_on_snapshot_compiled(
-                id,
-                snapshot.as_ref(),
-                compiled,
-                filter,
-            )
-        {
-            if used_proof {
-                self.metrics.observe_index_freshness_shards_verified(1);
+                        };
+                    Some((effective_verified_at, used_proof, Arc::clone(&snapshot.0)))
+                });
+                hits.push(hit);
             }
-            return Some(effective_verified_at);
+            (content_epoch, now, hits)
+        };
+        let mut verified_proof_count = 0u64;
+        let mut results = Vec::with_capacity(shard_indices.len());
+        for (&shard_ordinal, hit) in shard_indices.iter().zip(hits) {
+            if let Some((effective_verified_at, used_proof, snapshot)) = hit
+                && self.shard_filter_definitely_empty_on_snapshot_compiled(
+                    &shards[shard_ordinal],
+                    snapshot.as_ref(),
+                    compiled,
+                    filter,
+                )
+            {
+                if used_proof {
+                    verified_proof_count = verified_proof_count.saturating_add(1);
+                }
+                results.push(Some(effective_verified_at));
+            } else {
+                results.push(None);
+            }
         }
-        None
+        if verified_proof_count > 0 {
+            self.metrics
+                .observe_index_freshness_shards_verified(verified_proof_count);
+        }
+        (content_epoch, now, results)
     }
 
     /// Verifies per-group member cut freshness for `dir` under one short read
@@ -4112,5 +4157,327 @@ mod tests {
             rendered.contains("s3search_index_freshness_shards_total{outcome=\"verified\"} 1\n"),
             "only the expired member should be counted as proof-verified, got:\n{rendered}"
         );
+    }
+
+    #[tokio::test]
+    async fn fresh_cached_snapshot_skips_mismatched_proof_without_observing_verdict() {
+        use crate::checkpoint::snapshot_freshness::{
+            ChangedShardBitmap, FreshnessBinding, VerifiedIndexFreshnessProof,
+        };
+        use crate::metadata::Metadata;
+        use crate::model::{ManifestRef, Metric};
+        use s3v_format::ShardBitSet;
+
+        let metadata = Arc::new(MemoryMetadata::default());
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let engine = Engine::with_limits_and_metrics(
+            metadata.clone(),
+            blobs,
+            EngineLimits::default(),
+            metrics.clone(),
+        )
+        .unwrap()
+        .with_checkpoint_cache(4 * 1024 * 1024);
+        let principal = Principal::local("tenant-fresh".into()).unwrap();
+        let schema = crate::model::IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Cosine,
+        };
+        let shard = IndexId {
+            tenant: "tenant-fresh".into(),
+            index: "s0".into(),
+        };
+        metadata.create_index(&shard, &schema).await.unwrap();
+        let snap = Snapshot {
+            wal_floor: 0,
+            schema,
+            manifest: Some(ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 1,
+                object: crate::model::ObjectRef {
+                    key: "v1/m/1".into(),
+                    bytes: 16,
+                    sha256: "0".repeat(64),
+                },
+            }),
+            cursor: 2,
+            wal: Vec::new(),
+            slot_cut: None,
+        };
+        let now = std::time::Instant::now();
+        engine
+            .eventual_snapshot_cache
+            .write()
+            .put(shard.clone(), (now, CachedSnapshot(Arc::new(snap))));
+        let binding = FreshnessBinding::new("tenant-fresh", "logical", 1, None, None);
+        // Mark shard 0 active in the proof (mismatched / dirty proof) while cache entry is fresh.
+        let mut active = ShardBitSet::new(1);
+        active.insert(0);
+        let bitmap = Arc::new(
+            ChangedShardBitmap::new(binding.clone(), 1, active, vec![9], vec![9]).unwrap(),
+        );
+        let proof = VerifiedIndexFreshnessProof {
+            verified_at: now,
+            binding,
+            incarnation: "logical:1".into(),
+            epoch: 1,
+            bitmap_ref: crate::model::ObjectRef {
+                key: format!(
+                    "v1/tenants/tenant-fresh/indexes/logical/snapshot-freshness/bitmaps/{:020}/{}",
+                    1u64,
+                    uuid::Uuid::new_v4()
+                ),
+                bytes: 64,
+                sha256: "a".repeat(64),
+            },
+            bitmap,
+        };
+        let (selected, _age_ms, verified_expired) = engine
+            .select_query_snapshot_admitted_with_freshness_proof_detailed(
+                &principal,
+                &shard,
+                0,
+                ReadConsistency::Eventual {
+                    max_staleness_ms: 1_000,
+                },
+                Some(&proof),
+            )
+            .await
+            .unwrap();
+        assert_eq!(selected.cursor, 2);
+        assert!(
+            !verified_expired,
+            "fresh cache hit must not report verified_expired"
+        );
+        let rendered = metrics.render_prometheus_text().unwrap();
+        let nonzero: Vec<&str> = rendered
+            .lines()
+            .filter(|l| {
+                l.starts_with("s3search_index_freshness_shards_total{") && !l.ends_with(" 0")
+            })
+            .collect();
+        assert!(
+            nonzero.is_empty(),
+            "fresh cache hit must skip proof verification and emit 0 freshness shard observations, got: {nonzero:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shards_filter_definitely_empty_cached_eventual_batch_covers_fresh_proof_dirty_and_nonempty()
+     {
+        use crate::checkpoint::snapshot_freshness::{
+            ChangedShardBitmap, FreshnessBinding, VerifiedIndexFreshnessProof,
+        };
+        use crate::model::{Document, Metric, Mutation};
+        use crate::query::Filter;
+        use s3v_format::ShardBitSet;
+        use std::collections::BTreeMap;
+
+        let metadata = Arc::new(MemoryMetadata::default());
+        let blobs = Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new())));
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let hier_opts = s3v_index::HierarchicalTrainingOptions {
+            target_posting_bytes: 4_096,
+            l0_clusters: 1,
+            l1_per_l0: 1,
+            samples_per_centroid: 16,
+            seed: 42,
+            ..Default::default()
+        };
+        let engine = Engine::with_limits_and_metrics(
+            metadata,
+            blobs,
+            EngineLimits::default(),
+            metrics.clone(),
+        )
+        .unwrap()
+        .with_checkpoint_cache(16 * 1024 * 1024)
+        .with_shared_checkpoint_loads(true)
+        .with_hierarchical_ivf(hier_opts)
+        .unwrap()
+        .with_centroid_probes(64)
+        .with_exrabitq4_compact_candidates(Some(64), true);
+
+        let principal = Principal::local("tenant-batch-filter".into()).unwrap();
+        let schema = crate::model::IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let shards: Vec<IndexId> = (0..4)
+            .map(|i| IndexId {
+                tenant: principal.tenant().to_owned(),
+                index: format!("bf-s{i}"),
+            })
+            .collect();
+        let mut snaps = Vec::with_capacity(4);
+        let mut cuts = Vec::with_capacity(4);
+        for (idx, shard_id) in shards.iter().enumerate() {
+            engine
+                .create_index(&principal, shard_id, &schema)
+                .await
+                .unwrap();
+            let writer = engine
+                .claim_writer(&principal, shard_id, "w")
+                .await
+                .unwrap();
+            let mut mutations = Vec::with_capacity(s3v_index::MIN_RECORDS);
+            for i in 0..s3v_index::MIN_RECORDS {
+                let tag = if idx == 0 && i < 8 { "alpha" } else { "beta" };
+                let vector = if idx == 0 && i < 8 {
+                    vec![1.0, (i as f32) * 0.001, 0.0, 0.0]
+                } else {
+                    vec![0.0, 1.0, (i % 7) as f32 * 0.01, (i % 5) as f32 * 0.01]
+                };
+                mutations.push(Mutation::Upsert {
+                    document: Document {
+                        key: format!("s{idx}-doc-{i:04}"),
+                        vector,
+                        metadata: BTreeMap::from([("tag".into(), serde_json::json!(tag))]),
+                        text: None,
+                    },
+                });
+            }
+            for (chunk_idx, chunk) in mutations.chunks(256).enumerate() {
+                engine
+                    .apply(
+                        &principal,
+                        shard_id,
+                        &writer,
+                        &format!("seed-{idx}-{chunk_idx}"),
+                        chunk.to_vec(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            engine
+                .checkpoint(&principal, shard_id, &writer, 0)
+                .await
+                .unwrap();
+            // Warm centroid/directory cache via an initial search.
+            let snap = engine.metadata.snapshot(shard_id).await.unwrap();
+            let mut stage = crate::engine::VectorReadStage::default();
+            let _ = engine
+                .query_vector_documents_on_snapshot(
+                    shard_id,
+                    snap.clone(),
+                    &[1.0, 0.0, 0.0, 0.0],
+                    4,
+                    None,
+                    &mut stage,
+                )
+                .await
+                .unwrap();
+            cuts.push(snapshot_member_cut(&snap).expect("checkpointed shard has cut"));
+            snaps.push(snap);
+        }
+
+        let now = std::time::Instant::now();
+        let stale_at = now - Duration::from_secs(5);
+        {
+            let mut cache = engine.eventual_snapshot_cache.write();
+            for (idx, (shard_id, snap)) in shards.iter().zip(snaps).enumerate() {
+                let ts = if idx >= 2 { stale_at } else { now };
+                cache.put(shard_id.clone(), (ts, CachedSnapshot(Arc::new(snap))));
+            }
+        }
+        let expected_epoch = engine.eventual_snapshot_content_epoch();
+        let binding = FreshnessBinding::new("tenant-batch-filter", "logical", 4, None, None);
+        // Mark shard 3 active (dirty) in the proof; shards 0..=2 are unchanged.
+        let mut active = ShardBitSet::new(4);
+        active.insert(3);
+        let gens: Vec<u64> = cuts.iter().map(|c| c.generation).collect();
+        let wals: Vec<u64> = cuts.iter().map(|c| c.cursor).collect();
+        let bitmap =
+            Arc::new(ChangedShardBitmap::new(binding.clone(), 1, active, gens, wals).unwrap());
+        let proof = VerifiedIndexFreshnessProof {
+            verified_at: now,
+            binding,
+            incarnation: "logical:1".into(),
+            epoch: 1,
+            bitmap_ref: crate::model::ObjectRef {
+                key: format!(
+                    "v1/tenants/tenant-batch-filter/indexes/logical/snapshot-freshness/bitmaps/{:020}/{}",
+                    1u64,
+                    uuid::Uuid::new_v4()
+                ),
+                bytes: 64,
+                sha256: "b".repeat(64),
+            },
+            bitmap,
+        };
+        let alpha_filter = Filter::Eq {
+            field: "tag".into(),
+            value: serde_json::json!("alpha"),
+        };
+        let compiled = s3v_format::checkpoint::CompiledPageFilter::compile(&alpha_filter);
+
+        // Empty shard_indices returns empty results and current epoch.
+        let (empty_epoch, _, empty_res) = engine
+            .shards_filter_definitely_empty_cached_eventual_batch_with_proof(
+                &shards,
+                &[],
+                1_000,
+                &compiled,
+                &alpha_filter,
+                Some(&proof),
+            );
+        assert_eq!(empty_epoch, expected_epoch);
+        assert!(empty_res.is_empty());
+
+        // Batch check over [0, 1, 2, 3]:
+        //  0: fresh non-empty -> None
+        //  1: fresh proven-empty -> Some(now)
+        //  2: stale proven-empty, unchanged in proof -> Some(proof.verified_at)
+        //  3: stale proven-empty, active in proof -> None
+        let (batch_epoch, _, res) = engine
+            .shards_filter_definitely_empty_cached_eventual_batch_with_proof(
+                &shards,
+                &[0, 1, 2, 3],
+                1_000,
+                &compiled,
+                &alpha_filter,
+                Some(&proof),
+            );
+        assert_eq!(batch_epoch, expected_epoch);
+        assert_eq!(res[0], None, "non-empty shard must not be excluded");
+        assert_eq!(res[1], Some(now), "fresh proven-empty shard must hit");
+        assert_eq!(
+            res[2],
+            Some(proof.verified_at),
+            "stale unchanged shard must revalidate via proof"
+        );
+        assert_eq!(
+            res[3], None,
+            "stale shard marked active in proof must fail closed"
+        );
+
+        let rendered = metrics.render_prometheus_text().unwrap();
+        assert!(
+            rendered.contains("s3search_index_freshness_shards_total{outcome=\"verified\"} 1"),
+            "expected exactly 1 proof-verified shard observation, got:\n{}",
+            rendered
+                .lines()
+                .filter(|l| l.starts_with("s3search_index_freshness_shards_total"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+
+        // With ram_cache_enabled = false, returns all None.
+        let mut disabled = engine;
+        disabled.ram_cache_enabled = false;
+        let (_, _, disabled_res) = disabled
+            .shards_filter_definitely_empty_cached_eventual_batch_with_proof(
+                &shards,
+                &[0, 1, 2, 3],
+                1_000,
+                &compiled,
+                &alpha_filter,
+                Some(&proof),
+            );
+        assert_eq!(disabled_res, vec![None, None, None, None]);
     }
 }

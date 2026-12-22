@@ -96,7 +96,7 @@ struct TenantCpuState {
 /// Process-local fair scheduler attached to one shared `Arc<Semaphore>`.
 pub struct TenantCpuFairness {
     capacity: usize,
-    soft_parallelism: usize,
+    soft_parallelism: std::sync::atomic::AtomicUsize,
     max_waiters_per_tenant: usize,
     max_total_waiters: usize,
     state: Mutex<TenantCpuState>,
@@ -108,7 +108,7 @@ impl std::fmt::Debug for TenantCpuFairness {
         let total_waiters: usize = state.tenants.values().map(|e| e.waiters.len()).sum();
         f.debug_struct("TenantCpuFairness")
             .field("capacity", &self.capacity)
-            .field("soft_parallelism", &self.soft_parallelism)
+            .field("soft_parallelism", &self.soft_parallelism())
             .field("tenant_count", &state.tenants.len())
             .field("total_waiters", &total_waiters)
             .finish()
@@ -122,7 +122,7 @@ impl TenantCpuFairness {
         let soft = soft_parallelism.max(1).min(capacity.max(1));
         Self {
             capacity,
-            soft_parallelism: soft,
+            soft_parallelism: std::sync::atomic::AtomicUsize::new(soft),
             max_waiters_per_tenant: (capacity * 32).max(256),
             max_total_waiters: (capacity * 64).max(512),
             state: Mutex::new(TenantCpuState::default()),
@@ -135,6 +135,13 @@ impl TenantCpuFairness {
 
     pub fn soft_parallelism(&self) -> usize {
         self.soft_parallelism
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_soft_parallelism(&self, soft_parallelism: usize) {
+        let soft = soft_parallelism.max(1).min(self.capacity.max(1));
+        self.soft_parallelism
+            .store(soft, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Maximum concurrent slots a single uncontended tenant may hold under this scheduler.
@@ -160,16 +167,15 @@ impl TenantCpuFairness {
     fn pools(&self) -> (usize, usize) {
         let arrival_reserve = self.arrival_reserve();
         let uncontended_pool = self.capacity.saturating_sub(arrival_reserve).max(1);
-        let contended_pool = uncontended_pool.min(self.soft_parallelism.max(4));
+        let contended_pool = uncontended_pool.min(self.soft_parallelism().max(4));
         (uncontended_pool, contended_pool)
     }
 
     fn resolve_key(state: &mut TenantCpuState, tenant: &Arc<str>) -> TenantKey {
         let named = TenantKey::Named(Arc::clone(tenant));
-        let overflow_active = state
-            .tenants
-            .get(&TenantKey::Overflow)
-            .is_some_and(|e| !e.is_idle());
+        let overflow_entry = state.tenants.get(&TenantKey::Overflow);
+        let has_overflow = overflow_entry.is_some();
+        let overflow_active = overflow_entry.is_some_and(|e| !e.is_idle());
         if !overflow_active && (!state.overflow_members.is_empty() || state.overflow_saturated) {
             state.overflow_members.clear();
             state.overflow_saturated = false;
@@ -183,11 +189,8 @@ impl TenantCpuFairness {
         if overflow_active && state.overflow_saturated {
             return TenantKey::Overflow;
         }
-        let named_count = state
-            .tenants
-            .keys()
-            .filter(|k| matches!(k, TenantKey::Named(_)))
-            .count();
+        // TenantKey has only Named and Overflow variants.
+        let named_count = state.tenants.len() - usize::from(has_overflow);
         if named_count < MAX_FAIRNESS_TENANTS {
             named
         } else {
