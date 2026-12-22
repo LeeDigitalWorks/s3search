@@ -644,7 +644,10 @@ async fn late_cache_observer_receives_existing_index() {
 #[tokio::test(start_paused = true)]
 async fn prepare_encoded_rejects_expired_absolute_deadline() {
     let store = ObjectStoreBlob::new(Arc::new(InMemory::new()));
-    let active = store.permits.acquire().await.unwrap();
+    let active = store
+        .acquire_active_at(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
     let key = "v1/tenants/synthetic/indexes/index/wal/progress";
     let key_lock = store.writes.acquire(Path::from(key).as_ref());
     let write = key_lock.mutex().lock().await;
@@ -2037,6 +2040,7 @@ fn ambient_outer_io_context(fenced: bool) -> IoContext {
         wal_retirement: Some((synthetic_io_index("outer-wal"), true)),
         retirement_visit_id: Some(33),
         fenced_retirement_release: fenced,
+        tenant_io_key: Some(Arc::from("outer-tenant")),
     }
 }
 
@@ -2049,6 +2053,7 @@ fn full_inner_io_context() -> IoContext {
         wal_retirement: Some((synthetic_io_index("inner-wal"), false)),
         retirement_visit_id: Some(303),
         fenced_retirement_release: true,
+        tenant_io_key: Some(Arc::from("inner-tenant")),
     }
 }
 
@@ -5960,4 +5965,489 @@ async fn disk_cache_saturated_writes_do_not_starve_foreground_reads() {
     assert_eq!(read_busy, 0);
     assert_eq!(disk_reads, 1);
     drop(write_permits);
+}
+
+#[tokio::test]
+async fn tenant_io_fairness_isolates_quiet_tenant_pending_and_active_from_noisy_neighbor() {
+    use super::budget::{ActiveAcquireError, TenantIoFairness};
+
+    let budget = ImmutableIoBudget::with_concurrency(16).unwrap();
+    let noisy: Arc<str> = Arc::from("iso-noisy");
+    let atl1: Arc<str> = Arc::from("atl1");
+    let quiet: Arc<str> = Arc::from("iso-quiet");
+
+    // 1. H1: staggered 3-tenant arrival preserves reserve even if B attempts to drain it.
+    //    concurrency=16 -> active_reserve=2 (pool=14), pending_capacity=32 -> pending_reserve=4 (pool=28).
+    let mut noisy_pending = Vec::new();
+    for _ in 0..28 {
+        noisy_pending.push(
+            with_io_tenant(noisy.clone(), async { budget.try_owned_pending().unwrap() }).await,
+        );
+    }
+    let overflow = with_io_tenant(noisy.clone(), async { budget.try_owned_pending() }).await;
+    assert!(matches!(
+        overflow,
+        Err(Error::Capacity(ref msg)) if msg == "storage pending operation limit"
+    ));
+
+    // Second tenant arrives and gets 1 foothold slot from the reserve, but cannot drain the rest.
+    let atl1_pending =
+        with_io_tenant(atl1.clone(), async { budget.try_owned_pending().unwrap() }).await;
+    let atl1_second = with_io_tenant(atl1.clone(), async { budget.try_owned_pending() }).await;
+    assert!(matches!(
+        atl1_second,
+        Err(Error::Capacity(ref msg)) if msg == "storage pending operation limit"
+    ));
+    // Third tenant still gets immediate foothold slot even with noisy at 28 and atl1 at 1.
+    let quiet_pending =
+        with_io_tenant(quiet.clone(), async { budget.try_owned_pending().unwrap() }).await;
+    assert!(budget.available_pending() >= 2);
+
+    // 2. Active gate under 3-tenant contention: pool=14 / 3 = 4 each; reserve still untouched.
+    let mut noisy_active = Vec::new();
+    for _ in 0..4 {
+        noisy_active.push(
+            with_io_tenant(
+                noisy.clone(),
+                budget.acquire_owned_active_at(Some(tokio::time::Instant::now())),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    // H2: Tenant-gate timeout returns TenantCapacity -> Error::Capacity, not Deadline/UnknownOutcome.
+    let timeout_err = with_io_tenant(
+        noisy.clone(),
+        budget.acquire_owned_active_at(Some(tokio::time::Instant::now())),
+    )
+    .await
+    .err()
+    .expect("5th noisy active slot must fail with TenantCapacity");
+    assert!(matches!(timeout_err, ActiveAcquireError::TenantCapacity));
+    assert!(matches!(
+        timeout_err.into_error(|| Error::UnknownOutcome),
+        Error::Capacity(_)
+    ));
+
+    // M3: Noisy's 5th waiter parks in FIFO queue; a newly arriving noisy caller cannot jump ahead.
+    let mut blocked_noisy = Box::pin(with_io_tenant(
+        noisy.clone(),
+        budget.acquire_owned_active_at(None),
+    ));
+    assert!(futures::poll!(&mut blocked_noisy).is_pending());
+    assert!(matches!(
+        with_io_tenant(
+            noisy.clone(),
+            budget.acquire_owned_active_at(Some(tokio::time::Instant::now())),
+        )
+        .await,
+        Err(ActiveAcquireError::TenantCapacity)
+    ));
+
+    // Quiet tenant acquires active permits immediately despite noisy being parked.
+    let quiet_active = with_io_tenant(
+        quiet.clone(),
+        budget.acquire_owned_active_at(Some(tokio::time::Instant::now())),
+    )
+    .await
+    .unwrap();
+
+    // 3. Background maintenance lane bypasses tenant fairness even while noisy is saturated.
+    let bg_active = with_io_tenant(
+        noisy.clone(),
+        with_io_owner(
+            IoOwner::CheckpointBuild,
+            budget.acquire_owned_active_at(Some(tokio::time::Instant::now())),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // 4. Unscoped calls bypass tenant fairness.
+    let unscoped_active = budget
+        .acquire_owned_active_at(Some(tokio::time::Instant::now()))
+        .await
+        .unwrap();
+
+    // 5. Cancellation after tenant pending/active acquisition and while parked leaks zero permits.
+    drop(blocked_noisy);
+    let fairness: &TenantIoFairness = budget.tenant_fairness.as_ref().unwrap();
+    assert_eq!(fairness.active_waiters(), 0);
+    let mut retry_noisy = Box::pin(with_io_tenant(
+        noisy.clone(),
+        budget.acquire_owned_active_at(None),
+    ));
+    assert!(futures::poll!(&mut retry_noisy).is_pending());
+    assert_eq!(fairness.active_waiters(), 1);
+    drop(noisy_active.pop());
+    let granted = tokio::time::timeout(Duration::from_secs(1), retry_noisy)
+        .await
+        .expect("releasing one noisy active slot must wake parked noisy waiter")
+        .unwrap();
+    drop((
+        granted,
+        noisy_active,
+        quiet_active,
+        bg_active,
+        unscoped_active,
+        noisy_pending,
+        atl1_pending,
+        quiet_pending,
+    ));
+    assert_eq!(budget.active_owner().available_permits(), 16);
+    assert_eq!(budget.available_pending(), 32);
+    assert_eq!(fairness.active_waiters(), 0);
+}
+
+#[tokio::test]
+async fn tenant_io_fairness_respects_query_lane_reserve_for_hot_and_quiet_queries() {
+    let budget = ImmutableIoBudget::with_concurrency(16).unwrap();
+    let hot: Arc<str> = Arc::from("iso-noisy");
+    let quiet: Arc<str> = Arc::from("iso-quiet");
+
+    // Query lane capacity = 16 -> q_reserve = 2, q_pool = 14 -> sole HotQuery caps at 14.
+    let mut hot_permits = Vec::new();
+    for _ in 0..14 {
+        hot_permits.push(
+            with_io_tenant(
+                hot.clone(),
+                with_io_owner(IoOwner::HotQuery, async {
+                    budget.try_owned_pending().unwrap()
+                }),
+            )
+            .await,
+        );
+    }
+    let refused = with_io_tenant(
+        hot.clone(),
+        with_io_owner(IoOwner::HotQuery, async { budget.try_owned_pending() }),
+    )
+    .await;
+    assert!(matches!(
+        refused,
+        Err(Error::Capacity(ref msg)) if msg == "storage pending operation limit"
+    ));
+
+    // Arriving QuietQuery succeeds immediately from the query-lane arrival reserve.
+    let quiet_permit = with_io_tenant(
+        quiet.clone(),
+        with_io_owner(IoOwner::QuietQuery, async {
+            budget.try_owned_pending().unwrap()
+        }),
+    )
+    .await;
+    drop((quiet_permit, hot_permits));
+    assert_eq!(budget.available_pending(), 32);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tenant_io_fairness_wakes_waiter_when_neighbor_hold_expires() {
+    let budget = ImmutableIoBudget::with_concurrency(16).unwrap();
+    let a: Arc<str> = Arc::from("tenant-a");
+    let b: Arc<str> = Arc::from("tenant-b");
+
+    // B touches the fairness gate briefly then goes idle (enters 2s hold window).
+    let b_p = with_io_tenant(b.clone(), async { budget.try_owned_pending().unwrap() }).await;
+    drop(b_p);
+
+    // Under B's hold (n=2), A caps at 14 / 2 = 7 active permits.
+    let mut a_active = Vec::new();
+    for _ in 0..7 {
+        a_active.push(
+            with_io_tenant(
+                a.clone(),
+                budget.acquire_owned_active_at(Some(tokio::time::Instant::now())),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+
+    let mut waiting = Box::pin(with_io_tenant(
+        a.clone(),
+        budget.acquire_owned_active_at(None),
+    ));
+    assert!(futures::poll!(&mut waiting).is_pending());
+
+    // Advancing past the 2s hold wakes A's waiter and grants the 8th slot without A releasing any.
+    tokio::time::advance(Duration::from_secs(2) + Duration::from_millis(1)).await;
+    let granted = tokio::time::timeout(Duration::from_millis(50), waiting)
+        .await
+        .expect("hold expiry must wake parked waiter")
+        .unwrap();
+    drop((granted, a_active));
+    assert_eq!(budget.active_owner().available_permits(), 16);
+}
+
+#[tokio::test]
+async fn tenant_io_fairness_enforces_fifo_no_jump_and_head_cancel() {
+    let budget = ImmutableIoBudget::with_concurrency(16).unwrap();
+    let t: Arc<str> = Arc::from("fifo-tenant");
+
+    // Sole tenant pool = 14 active slots.
+    let mut held = Vec::new();
+    for _ in 0..14 {
+        held.push(
+            with_io_tenant(
+                t.clone(),
+                budget.acquire_owned_active_at(Some(tokio::time::Instant::now())),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+
+    // Park waiter A at front of FIFO queue.
+    let mut waiter_a = Box::pin(with_io_tenant(
+        t.clone(),
+        budget.acquire_owned_active_at(None),
+    ));
+    assert!(futures::poll!(&mut waiter_a).is_pending());
+
+    // Release 1 active slot WITHOUT polling A: newcomer B MUST NOT jump ahead of A.
+    drop(held.pop());
+    let mut newcomer_b = Box::pin(with_io_tenant(
+        t.clone(),
+        budget.acquire_owned_active_at(None),
+    ));
+    assert!(futures::poll!(&mut newcomer_b).is_pending());
+
+    // Polling A grants A first while B stays pending.
+    let grant_a = tokio::time::timeout(Duration::from_secs(1), waiter_a)
+        .await
+        .expect("head waiter A must acquire first")
+        .unwrap();
+    assert!(futures::poll!(&mut newcomer_b).is_pending());
+
+    // Park waiter C behind B; release A FIRST leaving B unpolled, then cancel B:
+    // C MUST wake purely from B's cancellation wakeup with zero additional releases.
+    let mut waiter_c = Box::pin(with_io_tenant(
+        t.clone(),
+        budget.acquire_owned_active_at(None),
+    ));
+    assert!(futures::poll!(&mut waiter_c).is_pending());
+    drop(grant_a);
+    // B is now notified as head but intentionally unpolled; dropping B must promote C.
+    drop(newcomer_b);
+    let grant_c = tokio::time::timeout(Duration::from_secs(1), waiter_c)
+        .await
+        .expect("cancelling notified head waiter B must promote waiter C")
+        .unwrap();
+    drop((grant_c, held));
+    assert_eq!(budget.active_owner().available_permits(), 16);
+    assert_eq!(budget.tenant_fairness.as_ref().unwrap().active_waiters(), 0);
+}
+
+#[tokio::test]
+async fn tenant_io_fairness_paces_cold_query_fanout_at_concurrency_8() {
+    #[derive(Debug)]
+    struct GateStore {
+        inner: Arc<InMemory>,
+        in_flight: std::sync::atomic::AtomicUsize,
+        six_entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        gate_enabled: std::sync::atomic::AtomicBool,
+    }
+    impl std::fmt::Display for GateStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("GateStore")
+        }
+    }
+    #[async_trait::async_trait]
+    impl ObjectStore for GateStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if self.gate_enabled.load(std::sync::atomic::Ordering::SeqCst) {
+                let n = self
+                    .in_flight
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                if n == 6 {
+                    self.six_entered.notify_waiters();
+                }
+                let mut wait = Box::pin(self.release.notified());
+                wait.as_mut().enable();
+                if self.gate_enabled.load(std::sync::atomic::Ordering::SeqCst) {
+                    wait.await;
+                }
+            }
+            self.inner.get_opts(location, options).await
+        }
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            opts: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+    }
+
+    let backend = Arc::new(GateStore {
+        inner: Arc::new(InMemory::new()),
+        in_flight: 0.into(),
+        six_entered: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+        gate_enabled: false.into(),
+    });
+    let store = ObjectStoreBlob::with_limits(backend.clone(), 8, Duration::from_secs(5)).unwrap();
+    let payload = Bytes::from_static(b"cold-fanout-payload");
+    let mut refs = Vec::new();
+    for i in 0..8 {
+        refs.push(
+            store
+                .put(
+                    &format!("v1/tenants/t/indexes/i/pages/{i}"),
+                    payload.clone(),
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    backend
+        .gate_enabled
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let tenant: Arc<str> = Arc::from("sole-fanout-tenant");
+    let fairness = store.io_budget().tenant_fairness.unwrap();
+    let mut six_wait = Box::pin(backend.six_entered.notified());
+    six_wait.as_mut().enable();
+
+    let mut set = tokio::task::JoinSet::new();
+    for r in refs {
+        let store = store.for_inventory();
+        let tenant = tenant.clone();
+        set.spawn(async move {
+            with_io_tenant(tenant, with_io_owner(IoOwner::HotQuery, store.get(&r))).await
+        });
+    }
+    tokio::time::timeout(Duration::from_secs(1), six_wait)
+        .await
+        .expect("first 6 GETs must enter backend concurrently");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while fairness.pending_waiters() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("remaining 2 GETs must queue in pending_waiters");
+
+    // H1: Priority write admission MUST still succeed while Query waiters are parked.
+    let priority_write_permit = with_io_tenant(tenant.clone(), async {
+        store.io_budget().try_owned_pending().unwrap()
+    })
+    .await;
+    drop(priority_write_permit);
+
+    // Release backend gate: all 8 overlapping cold GETs must complete cleanly.
+    backend
+        .gate_enabled
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    backend.release.notify_waiters();
+    while let Some(res) = set.join_next().await {
+        assert_eq!(res.unwrap().unwrap(), payload);
+    }
+    assert_eq!(store.io_budget().active_owner().available_permits(), 8);
+    assert_eq!(store.io_budget().available_pending(), 16);
+    assert_eq!(fairness.pending_waiters(), 0);
+    assert_eq!(fairness.active_waiters(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tenant_io_fairness_cancelling_final_pending_waiter_wakes_other_tenant_active_waiter() {
+    let budget = ImmutableIoBudget::with_concurrency(8).unwrap();
+    let a: Arc<str> = Arc::from("tenant-a");
+    let b: Arc<str> = Arc::from("tenant-b");
+
+    // B holds 6 Query pending permits (its sole cap at concurrency=8) and parks a 7th Query waiter.
+    let mut b_pending = Vec::new();
+    for _ in 0..6 {
+        b_pending.push(
+            with_io_tenant(
+                b.clone(),
+                with_io_owner(IoOwner::HotQuery, async {
+                    budget.try_owned_pending().unwrap()
+                }),
+            )
+            .await,
+        );
+    }
+    let fairness = budget.tenant_fairness.as_ref().unwrap().clone();
+    let b_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut b_waiter = Box::pin(with_io_tenant(
+        b.clone(),
+        with_io_owner(IoOwner::HotQuery, fairness.acquire_pending_at(b_deadline)),
+    ));
+    assert!(futures::poll!(&mut b_waiter).is_pending());
+    assert_eq!(fairness.pending_waiters(), 1);
+
+    // While B is busy, A caps at (8 - 2) / 2 = 3 active permits and parks a 4th active waiter.
+    let mut a_active = Vec::new();
+    for _ in 0..3 {
+        a_active.push(
+            with_io_tenant(
+                a.clone(),
+                budget.acquire_owned_active_at(Some(tokio::time::Instant::now())),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let mut a_waiter = Box::pin(with_io_tenant(
+        a.clone(),
+        budget.acquire_owned_active_at(None),
+    ));
+    assert!(futures::poll!(&mut a_waiter).is_pending());
+
+    // B releases all permits while its final pending waiter stays registered, then cancels it.
+    drop(b_pending);
+    drop(b_waiter);
+    assert_eq!(fairness.pending_waiters(), 0);
+
+    // A MUST be woken to schedule B's 2s hold expiry and acquire its 4th slot after 2s elapse.
+    tokio::time::advance(Duration::from_secs(2) + Duration::from_millis(1)).await;
+    let granted = tokio::time::timeout(Duration::from_millis(50), a_waiter)
+        .await
+        .expect("cancelling B's final pending waiter must wake A to schedule hold expiry")
+        .unwrap();
+    drop((granted, a_active));
+    assert_eq!(budget.active_owner().available_permits(), 8);
+    assert_eq!(budget.available_pending(), 16);
+    assert_eq!(fairness.active_waiters(), 0);
 }

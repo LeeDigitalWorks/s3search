@@ -503,6 +503,13 @@ async fn dispatch_inner(
             .and_then(|value| value.to_str().ok());
         let shard_hint = resolve_shard_hint(&parts.headers, &principal, &route);
         let native = NativeApi::new(serving.shared_api()).with_limits(state.native_limits);
+        let io_tenant: std::sync::Arc<str> = std::sync::Arc::from(principal.tenant());
+        let is_query_route = matches!(
+            route,
+            NativeRoute::QueryNamespace(_)
+                | NativeRoute::QueryBatchNamespace(_)
+                | NativeRoute::RecallMemories(_)
+        );
         let result = if let Some((reconcile_guard, workload, work_kind)) = admission_context {
             if !route.is_read_only()
                 && let Err(err) = serving.api().check_write_cell_placement(principal.tenant())
@@ -510,23 +517,34 @@ async fn dispatch_inner(
                 reconcile_guard.finish(1);
                 return wire_response(super::Api::error_response(request_id.clone(), err).into());
             }
-            let wire_res = super::ACTIVE_WORK_ACCOUNTING
-                .scope(
-                    reconcile_guard.work_handle(),
-                    Box::pin(execute_route(
-                        native,
-                        principal,
-                        authenticated.scope.as_ref(),
-                        route,
-                        RoutePayload {
-                            body: &body,
-                            content_type,
-                            idempotency_key,
-                        },
-                        request_id.clone(),
-                    )),
-                )
-                .await;
+            let io_owner = if reconcile_guard.used_borrowed_slot() {
+                s3v_objstore::IoOwner::HotQuery
+            } else {
+                s3v_objstore::IoOwner::QuietQuery
+            };
+            let run = super::ACTIVE_WORK_ACCOUNTING.scope(
+                reconcile_guard.work_handle(),
+                Box::pin(execute_route(
+                    native,
+                    principal,
+                    authenticated.scope.as_ref(),
+                    route,
+                    RoutePayload {
+                        body: &body,
+                        content_type,
+                        idempotency_key,
+                    },
+                    request_id.clone(),
+                )),
+            );
+            let wire_res = s3v_objstore::with_io_tenant(io_tenant, async {
+                if is_query_route {
+                    s3v_objstore::with_io_owner(io_owner, run).await
+                } else {
+                    run.await
+                }
+            })
+            .await;
             let actual_units = actual_native_work_units(
                 work_kind,
                 wire_res.status,
@@ -544,7 +562,7 @@ async fn dispatch_inner(
             {
                 return wire_response(super::Api::error_response(request_id.clone(), err).into());
             }
-            Box::pin(execute_route(
+            let run = Box::pin(execute_route(
                 native,
                 principal,
                 authenticated.scope.as_ref(),
@@ -555,7 +573,14 @@ async fn dispatch_inner(
                     idempotency_key,
                 },
                 request_id.clone(),
-            ))
+            ));
+            s3v_objstore::with_io_tenant(io_tenant, async {
+                if is_query_route {
+                    s3v_objstore::with_io_owner(s3v_objstore::IoOwner::HotQuery, run).await
+                } else {
+                    run.await
+                }
+            })
             .await
         };
         let mut response = wire_response(result);

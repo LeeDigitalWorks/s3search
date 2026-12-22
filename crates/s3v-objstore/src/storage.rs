@@ -17,8 +17,8 @@ pub use admission_trace::{
 };
 mod budget;
 use budget::{
-    ActiveAcquireError, ActiveIoWait, AdmittedRawReadList, CheckpointWalReserve,
-    ImmutableIoWaitObservation, KeyLocks, PendingPermit,
+    ActiveAcquireError, ActiveIoWait, ActivePermit, AdmittedRawReadList, CheckpointWalReserve,
+    ImmutableIoWaitObservation, KeyLocks, OwnedActivePermit, PendingPermit, TenantIoFairness,
 };
 pub use budget::{ImmutableIoBudget, ImmutableIoWaitOutcome};
 mod ciphertext_cache;
@@ -252,6 +252,25 @@ pub fn fenced_retirement_release() -> bool {
 ///
 /// Prevents silent drops of ambient storage deadlines, owner tags, or checkpoint and
 /// retirement admission hints when work crosses `tokio::spawn` boundaries.
+/// Returns the explicit ambient tenant key set via [`with_io_tenant`], if any.
+pub fn current_io_tenant() -> Option<Arc<str>> {
+    with_active_io_context(|ctx| ctx.tenant_io_key.clone()).flatten()
+}
+
+/// Scopes foreground immutable I/O operations to `tenant` for per-tenant fairness.
+pub fn with_io_tenant<T>(
+    tenant: Arc<str>,
+    future: impl Future<Output = T>,
+) -> impl Future<Output = T> {
+    scope_io_context(
+        IoContext {
+            tenant_io_key: Some(tenant),
+            ..Default::default()
+        },
+        future,
+    )
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IoContext {
     pub owner: Option<IoOwner>,
@@ -261,6 +280,7 @@ pub struct IoContext {
     pub wal_retirement: Option<(IndexId, bool)>,
     pub retirement_visit_id: Option<u64>,
     pub fenced_retirement_release: bool,
+    pub tenant_io_key: Option<Arc<str>>,
 }
 
 impl IoContext {
@@ -272,6 +292,7 @@ impl IoContext {
             && self.wal_retirement.is_none()
             && self.retirement_visit_id.is_none()
             && !self.fenced_retirement_release
+            && self.tenant_io_key.is_none()
     }
 
     fn swap_overrides_into(&mut self, target: &mut IoContext) -> u8 {
@@ -313,6 +334,10 @@ impl IoContext {
             );
             mask |= 1 << 6;
         }
+        if self.tenant_io_key.is_some() {
+            std::mem::swap(&mut target.tenant_io_key, &mut self.tenant_io_key);
+            mask |= 1 << 7;
+        }
         mask
     }
 
@@ -346,6 +371,9 @@ impl IoContext {
                 &mut target.fenced_retirement_release,
                 &mut saved.fenced_retirement_release,
             );
+        }
+        if mask & (1 << 7) != 0 {
+            std::mem::swap(&mut target.tenant_io_key, &mut saved.tenant_io_key);
         }
     }
 
@@ -729,6 +757,7 @@ pub struct ObjectStoreBlob {
     admission: Arc<Semaphore>,
     background_pending: Option<Arc<Semaphore>>,
     query_pending: Option<Arc<Semaphore>>,
+    tenant_fairness: Option<Arc<TenantIoFairness>>,
     checkpoint_pending: Option<Arc<CheckpointWalReserve>>,
     snapshot_waiters: Arc<Semaphore>,
     checkpoint_waiter: Option<Arc<Semaphore>>,
@@ -892,13 +921,31 @@ impl ObjectStoreBlob {
     async fn acquire_active_at(
         &self,
         deadline: tokio::time::Instant,
-    ) -> std::result::Result<Tracked<tokio::sync::SemaphorePermit<'_>>, ActiveAcquireError> {
+    ) -> std::result::Result<ActivePermit<'_>, ActiveAcquireError> {
         let acquiring = self.admission_trace.acquiring_active();
         let wait = ActiveIoWait::new(&self.wait_observation);
+        let tenant_guard = match &self.tenant_fairness {
+            Some(fairness) => match fairness.acquire_active_at(Some(deadline)).await {
+                Ok(guard) => guard,
+                Err(error) => {
+                    wait.finish(match error {
+                        ActiveAcquireError::Deadline | ActiveAcquireError::TenantCapacity => {
+                            ImmutableIoWaitOutcome::Deadline
+                        }
+                        ActiveAcquireError::Closed => ImmutableIoWaitOutcome::Closed,
+                    });
+                    return Err(error);
+                }
+            },
+            None => None,
+        };
         match tokio::time::timeout_at(deadline, self.permits.acquire()).await {
             Ok(Ok(permit)) => {
                 wait.finish(ImmutableIoWaitOutcome::Acquired);
-                Ok(AdmissionTrace::acquired(permit, acquiring))
+                Ok(ActivePermit {
+                    _global: AdmissionTrace::acquired(permit, acquiring),
+                    _tenant: tenant_guard,
+                })
             }
             Ok(Err(_)) => {
                 wait.finish(ImmutableIoWaitOutcome::Closed);
@@ -916,7 +963,7 @@ impl ObjectStoreBlob {
     async fn acquire_raw_active_at(
         &self,
         deadline: Option<tokio::time::Instant>,
-    ) -> std::result::Result<Tracked<tokio::sync::OwnedSemaphorePermit>, ActiveAcquireError> {
+    ) -> std::result::Result<OwnedActivePermit, ActiveAcquireError> {
         self.io_budget().acquire_owned_active_at(deadline).await
     }
 
@@ -932,6 +979,7 @@ impl ObjectStoreBlob {
             admission: io_budget.pending_owner(),
             background_pending: io_budget.background_pending.clone(),
             query_pending: io_budget.query_pending.clone(),
+            tenant_fairness: io_budget.tenant_fairness.clone(),
             checkpoint_pending: io_budget.checkpoint_pending.clone(),
             snapshot_waiters: io_budget.snapshot_waiters.clone(),
             checkpoint_waiter: io_budget.checkpoint_waiter.clone(),
@@ -979,6 +1027,7 @@ impl ObjectStoreBlob {
             admission: io_budget.pending_owner(),
             background_pending: io_budget.background_pending.clone(),
             query_pending: io_budget.query_pending.clone(),
+            tenant_fairness: io_budget.tenant_fairness.clone(),
             checkpoint_pending: io_budget.checkpoint_pending.clone(),
             snapshot_waiters: io_budget.snapshot_waiters.clone(),
             checkpoint_waiter: io_budget.checkpoint_waiter.clone(),
@@ -1007,6 +1056,7 @@ impl ObjectStoreBlob {
             pending: self.admission.clone(),
             background_pending: self.background_pending.clone(),
             query_pending: self.query_pending.clone(),
+            tenant_fairness: self.tenant_fairness.clone(),
             checkpoint_pending: self.checkpoint_pending.clone(),
             snapshot_waiters: self.snapshot_waiters.clone(),
             checkpoint_waiter: self.checkpoint_waiter.clone(),
@@ -1025,6 +1075,7 @@ impl ObjectStoreBlob {
         self.admission = budget.pending_owner();
         self.background_pending = budget.background_pending.clone();
         self.query_pending = budget.query_pending.clone();
+        self.tenant_fairness = budget.tenant_fairness.clone();
         self.checkpoint_pending = budget.checkpoint_pending.clone();
         self.snapshot_waiters = budget.snapshot_waiters.clone();
         self.checkpoint_waiter = budget.checkpoint_waiter.clone();
@@ -1125,6 +1176,7 @@ impl ObjectStoreBlob {
             admission: self.admission.clone(),
             background_pending: self.background_pending.clone(),
             query_pending: self.query_pending.clone(),
+            tenant_fairness: self.tenant_fairness.clone(),
             checkpoint_pending: self.checkpoint_pending.clone(),
             snapshot_waiters: self.snapshot_waiters.clone(),
             checkpoint_waiter: self.checkpoint_waiter.clone(),

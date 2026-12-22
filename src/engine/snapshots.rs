@@ -1834,11 +1834,14 @@ impl Engine {
                 counts: Arc::clone(&io_counts),
                 metrics: metrics.clone(),
             };
-            let result = s3v_objstore::with_physical_io_observer(
-                io_counts,
-                s3v_objstore::with_snapshot_pending_wait(
-                    snapshot_pending_wait,
-                    metadata.snapshot(&id),
+            let result = s3v_objstore::with_io_tenant(
+                Arc::<str>::from(id.tenant.as_str()),
+                s3v_objstore::with_physical_io_observer(
+                    io_counts,
+                    s3v_objstore::with_snapshot_pending_wait(
+                        snapshot_pending_wait,
+                        metadata.snapshot(&id),
+                    ),
                 ),
             )
             .await;

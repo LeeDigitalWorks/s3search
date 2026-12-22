@@ -513,4 +513,17 @@ mod deadline_tests {
         assert_eq!(observed.0, Some(deadline));
         assert_eq!(observed.1, Some(s3v_objstore::IoOwner::HotQuery));
     }
+
+    #[tokio::test]
+    async fn read_context_propagates_io_tenant_across_spawn() {
+        let tenant: std::sync::Arc<str> = std::sync::Arc::from("iso-quiet");
+        let observed = s3v_objstore::with_io_tenant(tenant.clone(), async {
+            let ctx = ReadContext::capture();
+            tokio::spawn(ctx.scope(async { s3v_objstore::current_io_tenant() }))
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(observed.as_deref(), Some("iso-quiet"));
+    }
 }

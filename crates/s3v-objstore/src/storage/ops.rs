@@ -625,12 +625,26 @@ impl ObjectStoreBlob {
             self.observe_hedge(HedgeOutcome::SuppressedPermit);
             return primary.await;
         }
+        let tenant_hedge_guard = match &self.tenant_fairness {
+            Some(fairness) => match fairness.try_acquire_active() {
+                Ok(guard) => guard,
+                Err(()) => {
+                    self.hedge_policy.refund_hedge();
+                    self.observe_hedge(HedgeOutcome::SuppressedPermit);
+                    return primary.await;
+                }
+            },
+            None => None,
+        };
         let Ok(hedge_permit) = self.permits.clone().try_acquire_owned() else {
+            drop(tenant_hedge_guard);
             self.hedge_policy.refund_hedge();
             self.observe_hedge(HedgeOutcome::SuppressedPermit);
             return primary.await;
         };
         let hedge = async move {
+            // Drop global semaphore permit before releasing the per-tenant active guard.
+            let _tenant = tenant_hedge_guard;
             let _permit = hedge_permit;
             self.read_encoded_once_on(backend, path).await
         };
@@ -918,7 +932,7 @@ impl ObjectStoreBlob {
 
     pub(super) async fn prepare_encoded_locked(
         &self,
-        _: &tokio::sync::SemaphorePermit<'_>,
+        _: &super::budget::ActivePermit<'_>,
         _: &tokio::sync::MutexGuard<'_, ()>,
         key: &str,
         path: &Path,
@@ -1191,7 +1205,7 @@ impl ObjectStoreBlob {
 
     async fn publish_prepared_locked(
         &self,
-        _: &tokio::sync::SemaphorePermit<'_>,
+        _: &super::budget::ActivePermit<'_>,
         _: &tokio::sync::MutexGuard<'_, ()>,
         prepared: &PreparedBlob,
         path: &Path,
@@ -1790,11 +1804,16 @@ impl ObjectStoreBlob {
     }
 
     fn try_pending_no_refusal(&self) -> std::result::Result<Tracked<PendingPermit>, ()> {
+        let tenant_pending = match &self.tenant_fairness {
+            Some(fairness) => fairness.try_acquire_pending()?,
+            None => None,
+        };
         let lane = try_lane_pending(&self.background_pending, &self.query_pending)?;
         let pending = self.admission.clone().try_acquire_owned().map_err(|_| ())?;
         Ok(self.admission_trace.pending(PendingPermit {
             _pending: pending,
             _lane: lane,
+            _tenant_pending: tenant_pending,
         }))
     }
 
@@ -1869,6 +1888,12 @@ impl ObjectStoreBlob {
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<Tracked<PendingPermit>> {
+        let tenant_pending = match &self.tenant_fairness {
+            Some(fairness) => fairness
+                .try_acquire_pending()
+                .map_err(|()| self.pending_capacity_error())?,
+            None => None,
+        };
         let lane = self
             .acquire_lane_at(deadline, None, || Error::UnknownOutcome)
             .await?;
@@ -1886,6 +1911,7 @@ impl ObjectStoreBlob {
         Ok(self.admission_trace.pending(PendingPermit {
             _pending: pending,
             _lane: lane,
+            _tenant_pending: tenant_pending,
         }))
     }
 
@@ -1905,6 +1931,12 @@ impl ObjectStoreBlob {
         deadline: tokio::time::Instant,
         key: &str,
     ) -> Result<Tracked<PendingPermit>> {
+        let tenant_pending = match &self.tenant_fairness {
+            Some(fairness) => fairness
+                .try_acquire_pending()
+                .map_err(|()| self.pending_capacity_error())?,
+            None => None,
+        };
         let query_wait_until = current_snapshot_pending_wait()
             .filter(|w| !w.is_zero())
             .map(|w| deadline.min(tokio::time::Instant::now() + w));
@@ -1948,6 +1980,7 @@ impl ObjectStoreBlob {
         Ok(self.admission_trace.pending(PendingPermit {
             _pending: pending,
             _lane: lane,
+            _tenant_pending: tenant_pending,
         }))
     }
 
@@ -1972,6 +2005,18 @@ impl ObjectStoreBlob {
         let query_wait_until = query_wait
             .filter(|w| !w.is_zero())
             .map(|w| deadline.min(tokio::time::Instant::now() + w));
+        let tenant_wait_until = query_wait_until.unwrap_or_else(|| {
+            deadline.min(tokio::time::Instant::now() + Duration::from_millis(250))
+        });
+        let tenant_pending = match &self.tenant_fairness {
+            // Only Query operations park in `pending_waiters`; Priority GETs never queue behind Query fan-out.
+            Some(fairness) if current_pending_lane() == PendingLane::Query => fairness
+                .acquire_pending_at(tenant_wait_until)
+                .await
+                .map_err(|()| capacity())?,
+            Some(fairness) => fairness.try_acquire_pending().map_err(|()| capacity())?,
+            None => None,
+        };
         let lane = self
             .acquire_lane_at(deadline, query_wait_until, capacity)
             .await?;
@@ -1992,6 +2037,7 @@ impl ObjectStoreBlob {
             return Ok(self.admission_trace.pending(PendingPermit {
                 _pending: permit,
                 _lane: lane,
+                _tenant_pending: tenant_pending,
             }));
         }
         match self.admission.clone().try_acquire_owned() {
@@ -1999,6 +2045,7 @@ impl ObjectStoreBlob {
                 return Ok(self.admission_trace.pending(PendingPermit {
                     _pending: permit,
                     _lane: lane,
+                    _tenant_pending: tenant_pending,
                 }));
             }
             Err(tokio::sync::TryAcquireError::Closed) => return Err(capacity()),
@@ -2013,6 +2060,7 @@ impl ObjectStoreBlob {
             return Ok(self.admission_trace.pending(PendingPermit {
                 _pending: permit,
                 _lane: lane,
+                _tenant_pending: tenant_pending,
             }));
         }
         if lane.is_some() {
@@ -2027,6 +2075,7 @@ impl ObjectStoreBlob {
             return Ok(self.admission_trace.pending(PendingPermit {
                 _pending: permit,
                 _lane: lane,
+                _tenant_pending: tenant_pending,
             }));
         }
         if let Some(operation) = self.checkpoint_pressure_operation(key, false)
@@ -2038,6 +2087,7 @@ impl ObjectStoreBlob {
             return Ok(self.admission_trace.pending(PendingPermit {
                 _pending: permit,
                 _lane: lane,
+                _tenant_pending: tenant_pending,
             }));
         }
         let wait = query_wait.ok_or_else(capacity)?;
@@ -2051,6 +2101,7 @@ impl ObjectStoreBlob {
         Ok(self.admission_trace.pending(PendingPermit {
             _pending: permit,
             _lane: lane,
+            _tenant_pending: tenant_pending,
         }))
     }
 

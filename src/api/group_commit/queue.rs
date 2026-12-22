@@ -239,7 +239,10 @@ impl GroupQueue {
                 id: id.clone(),
             };
             let limits = self.limits;
-            tokio::spawn(async move { publisher.run(lane, limits).await });
+            let io_tenant: Arc<str> = Arc::from(publisher.id.tenant.as_str());
+            tokio::spawn(s3v_objstore::with_io_tenant(io_tenant, async move {
+                publisher.run(lane, limits).await
+            }));
         }
         let result = ticket.wait(&api.engine).await;
         if let (Some((request_id, started)), Err(err)) = (trace, &result)

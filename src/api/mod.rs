@@ -2752,32 +2752,51 @@ impl Api {
             Err(error) => return admission_response(error, request_id),
         };
         fifo_put_trace::mark("api_admitted");
+        let io_tenant: Arc<str> = Arc::from(principal.tenant());
+        let is_query = operation.trim_start_matches('/') == "QueryVectors";
         let Some(permit) = permit else {
-            return self
-                .dispatch_with_id(
-                    principal,
-                    operation,
-                    body,
-                    guard,
-                    idempotency_key,
-                    request_id,
-                )
-                .await;
+            let run = self.dispatch_with_id(
+                principal,
+                operation,
+                body,
+                guard,
+                idempotency_key,
+                request_id,
+            );
+            return s3v_objstore::with_io_tenant(io_tenant, async {
+                if is_query && s3v_objstore::current_io_owner().is_none() {
+                    s3v_objstore::with_io_owner(s3v_objstore::IoOwner::HotQuery, run).await
+                } else {
+                    run.await
+                }
+            })
+            .await;
         };
         let reconcile_guard = AdmissionReconcileGuard::new(permit, self.metrics());
-        let response = ACTIVE_WORK_ACCOUNTING
-            .scope(
-                reconcile_guard.work_handle(),
-                self.dispatch_with_id(
-                    principal,
-                    operation,
-                    body,
-                    guard,
-                    idempotency_key,
-                    request_id,
-                ),
-            )
-            .await;
+        let io_owner = if reconcile_guard.used_borrowed_slot() {
+            s3v_objstore::IoOwner::HotQuery
+        } else {
+            s3v_objstore::IoOwner::QuietQuery
+        };
+        let run = ACTIVE_WORK_ACCOUNTING.scope(
+            reconcile_guard.work_handle(),
+            self.dispatch_with_id(
+                principal,
+                operation,
+                body,
+                guard,
+                idempotency_key,
+                request_id,
+            ),
+        );
+        let response = s3v_objstore::with_io_tenant(io_tenant, async {
+            if is_query && s3v_objstore::current_io_owner().is_none() {
+                s3v_objstore::with_io_owner(io_owner, run).await
+            } else {
+                run.await
+            }
+        })
+        .await;
         let actual_units = actual_s3v_work_units(
             operation,
             response.status,
@@ -2806,26 +2825,39 @@ impl Api {
         };
         fifo_put_trace::mark("api_admitted");
         let operation = operation.strip_prefix('/').unwrap_or(operation);
+        let io_tenant: Arc<str> = Arc::from(principal.tenant());
+        let is_query = operation == "QueryVectors";
         if let Some(permit) = permit {
             let reconcile_guard = AdmissionReconcileGuard::new(permit, self.metrics());
-            let (wire_resp, actual_units) = ACTIVE_WORK_ACCOUNTING
-                .scope(
-                    reconcile_guard.work_handle(),
-                    self.dispatch_wire_inner(
-                        principal,
-                        operation,
-                        body,
-                        guard,
-                        idempotency_key,
-                        request_id,
-                        Some(reconcile_guard.estimated_units()),
-                    ),
-                )
-                .await;
+            let io_owner = if reconcile_guard.used_borrowed_slot() {
+                s3v_objstore::IoOwner::HotQuery
+            } else {
+                s3v_objstore::IoOwner::QuietQuery
+            };
+            let run = ACTIVE_WORK_ACCOUNTING.scope(
+                reconcile_guard.work_handle(),
+                self.dispatch_wire_inner(
+                    principal,
+                    operation,
+                    body,
+                    guard,
+                    idempotency_key,
+                    request_id,
+                    Some(reconcile_guard.estimated_units()),
+                ),
+            );
+            let (wire_resp, actual_units) = s3v_objstore::with_io_tenant(io_tenant, async {
+                if is_query && s3v_objstore::current_io_owner().is_none() {
+                    s3v_objstore::with_io_owner(io_owner, run).await
+                } else {
+                    run.await
+                }
+            })
+            .await;
             reconcile_guard.finish(actual_units.unwrap_or(1));
             return wire_resp;
         }
-        self.dispatch_wire_inner(
+        let run = self.dispatch_wire_inner(
             principal,
             operation,
             body,
@@ -2833,7 +2865,14 @@ impl Api {
             idempotency_key,
             request_id,
             None,
-        )
+        );
+        s3v_objstore::with_io_tenant(io_tenant, async {
+            if is_query && s3v_objstore::current_io_owner().is_none() {
+                s3v_objstore::with_io_owner(s3v_objstore::IoOwner::HotQuery, run).await
+            } else {
+                run.await
+            }
+        })
         .await
         .0
     }
@@ -6885,6 +6924,10 @@ impl AdmissionReconcileGuard {
 
     pub(in crate::api) fn work_handle(&self) -> crate::admission::WorkAccountingHandle {
         self.permit.work_handle()
+    }
+
+    pub(in crate::api) fn used_borrowed_slot(&self) -> bool {
+        self.permit.used_borrowed_slot()
     }
 
     pub(in crate::api) fn finish(mut self, actual_units: u64) {
