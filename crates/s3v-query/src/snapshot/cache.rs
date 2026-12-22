@@ -34,7 +34,9 @@ const COMPACT_CACHE_BYTES_PER_ENTRY: usize = 16 * 1024;
 const DIRECTORY_CACHE_BYTES_PER_ENTRY: usize = 4 * 1024;
 const MAX_SCALED_CACHE_ENTRIES: usize = 65_536;
 const MAX_DIRECTORY_CACHE_ENTRIES: usize = 16_384;
-const WAL_CACHE_MAX_ENTRIES: usize = 1024;
+const WAL_CACHE_BYTES_PER_ENTRY: usize = 32 * 1024;
+const MIN_WAL_CACHE_ENTRIES: usize = 1024;
+const MAX_WAL_CACHE_ENTRIES: usize = 16_384;
 const MAX_POINT_RECORD_CACHE_KEYS: usize = 8;
 const POINT_RECORD_CACHE_BYTES_PER_ENTRY: usize = 4 * 1024;
 const MAX_RERANK_PROMOTION_ENTRIES: usize = 16_384;
@@ -3159,7 +3161,16 @@ impl SnapshotCache {
                 MAX_SCALED_CACHE_ENTRIES,
             ),
         );
-        let mut wal = ReadCache::with_capacity(wal_budget, WAL_CACHE_MAX_ENTRIES);
+        let mut wal = ReadCache::with_capacity(
+            wal_budget,
+            scaled_cache_entries(
+                wal_budget,
+                WAL_CACHE_BYTES_PER_ENTRY,
+                MIN_WAL_CACHE_ENTRIES,
+                MAX_WAL_CACHE_ENTRIES,
+            ),
+        );
+        wal.enable_fair_tenant_entries();
         let mut replayed = (replay_budget > 0).then(|| ReadCache::new(replay_budget));
         let mut centroids = ReadCache::new(wal_budget / 16);
         let mut centroid_directories = ReadCache::with_capacity(
@@ -3641,7 +3652,8 @@ impl SnapshotCache {
         if self.wal_key_summaries.is_none() && self.wal.budget != 0 && allocation >= 4 {
             let bytes = allocation / 4;
             let mut summaries =
-                ReadCache::with_capacity(bytes, (bytes / 512).clamp(1, WAL_CACHE_MAX_ENTRIES));
+                ReadCache::with_capacity(bytes, (bytes / 512).clamp(1, MAX_WAL_CACHE_ENTRIES));
+            summaries.enable_fair_tenant_entries();
             if self.configured_budget > 0 {
                 summaries.attach_byte_pool_with_class(
                     Arc::clone(&self.byte_pool),
@@ -3711,7 +3723,7 @@ impl SnapshotCache {
 
     fn install_live_wal_directory(&mut self, bytes: usize) {
         let mut live_wal =
-            ReadCache::with_capacity(bytes, (bytes / 1024).min(WAL_CACHE_MAX_ENTRIES));
+            ReadCache::with_capacity(bytes, (bytes / 1024).clamp(1, MAX_WAL_CACHE_ENTRIES));
         if self.configured_budget > 0 {
             live_wal.attach_byte_pool_with_class(
                 Arc::clone(&self.byte_pool),
@@ -7033,6 +7045,300 @@ mod slice2_cache_tests {
         assert_eq!(cache.wal_key_summary_usage().0, 300);
         assert!(cache.verified_wal_decode_directory_usage().0 > 0);
         assert_eq!(cache.verified_wal_decode_directory_usage().2, 256 * 1024);
+    }
+
+    #[tokio::test]
+    async fn wal_cache_scales_entries_with_budget_and_reclaims_wal_budget_without_evicting_quiet_tenant()
+     {
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let make_key = |tenant: &str, seq: u64| WalKey {
+            index: IndexId {
+                tenant: tenant.into(),
+                index: "idx".into(),
+            },
+            schema: schema.clone(),
+            reference: WalRef {
+                request_id: format!("req-{tenant}-{seq}"),
+                digest: "0".repeat(64),
+                object: ObjectRef {
+                    key: format!("v1/tenants/{tenant}/indexes/idx/slots/{seq}"),
+                    sha256: "a".repeat(64),
+                    bytes: 128,
+                },
+                slot: Some(seq),
+                token: CommitToken {
+                    first_sequence: seq,
+                    last_sequence: seq,
+                },
+            },
+        };
+        let make_batch = |tenant: &str, seq: u64| WalBatch {
+            format_version: FORMAT_VERSION,
+            index: IndexId {
+                tenant: tenant.into(),
+                index: "idx".into(),
+            },
+            schema_version: FORMAT_VERSION,
+            request_id: format!("req-{tenant}-{seq}"),
+            mutations: vec![Mutation::Delete {
+                key: format!("k-{tenant}-{seq}"),
+            }],
+        };
+
+        // 1. With a 512 MiB cache budget (64 MiB wal_budget), cache.wal and wal_key_summaries
+        //    scale well past the old hardcoded 1,024-entry cap.
+        let mut big_cache = SnapshotCache::new(
+            512 * 1024 * 1024,
+            Arc::new(EmptyFactory),
+            Arc::new(UnitObserver),
+        );
+        big_cache.enable_wal_key_summaries();
+        let big_budget = SharedWalBatchBudget::new(Arc::new(UnitObserver));
+        for seq in 1..=1_500u64 {
+            let key = make_key("solo", seq);
+            let batch = make_batch("solo", seq);
+            super::super::WalKeySummary::remember(
+                big_cache.wal_key_summaries.as_ref().unwrap(),
+                &big_cache.wal,
+                &key,
+                &batch,
+            );
+            big_cache
+                .wal
+                .remember(key, big_budget.retain(batch, 128).unwrap(), 1024);
+        }
+        assert_eq!(
+            big_cache.wal.len(),
+            1_500,
+            "cache.wal must scale past 1,024 entries when budget allows"
+        );
+        assert_eq!(
+            big_cache.wal_key_summary_usage().0,
+            1_500,
+            "wal_key_summaries must scale past 1,024 entries when budget allows"
+        );
+
+        // 2. Under a tight SharedWalBatchBudget (16 batches total: 4 quiet + 12 noisy),
+        //    loading a 13th noisy WAL batch via load_wal must self-evict noisy entries
+        //    from cache.wal (NOT quiet entries!) and succeed without Error::Capacity.
+        let cache = SnapshotCache::new(
+            64 * 1024 * 1024,
+            Arc::new(EmptyFactory),
+            Arc::new(UnitObserver),
+        );
+        let encode_test_slot = |id: &IndexId, seq: u64, batch: &WalBatch| {
+            let batch_digest = s3v_format::layout::checksum(&serde_json::to_vec(batch).unwrap());
+            let token = CommitToken {
+                first_sequence: seq,
+                last_sequence: seq,
+            };
+            let record = s3v_proto::slot::SlotRecord::Data(s3v_proto::slot::SlotData {
+                plan: s3v_proto::slot::SlotPlan {
+                    header: s3v_proto::slot::SlotHeader {
+                        slot_format_version: s3v_proto::slot::SLOT_FORMAT_VERSION,
+                        index: id.clone(),
+                        slot: seq,
+                        kind: s3v_proto::slot::SlotKind::Data,
+                        epoch: 1,
+                        owner: "w".into(),
+                        attempt_id: "00000000-0000-4000-8000-000000000001".into(),
+                    },
+                    schema_version: schema.version,
+                    request_id: batch.request_id.clone(),
+                    batch_digest: batch_digest.clone(),
+                    token: token.clone(),
+                },
+                batch: batch.clone(),
+            });
+            let encoded = s3v_format::slot::encode_slot(&record, id, &schema).unwrap();
+            (encoded, batch_digest, token)
+        };
+        let noisy_id = IndexId {
+            tenant: "noisy".into(),
+            index: "idx".into(),
+        };
+        let seq13 = 13u64;
+        let batch13 = make_batch("noisy", seq13);
+        let (encoded13, digest13, token13) = encode_test_slot(&noisy_id, seq13, &batch13);
+        let entry_bytes = encoded13.len() as u64;
+        let tight_budget = SharedWalBatchBudget::with_capacity(
+            (entry_bytes as usize) * 16,
+            Arc::new(UnitObserver),
+        )
+        .unwrap();
+        let mut quiet_keys = Vec::new();
+        for seq in 1..=4u64 {
+            let key = make_key("quiet", seq);
+            let batch = make_batch("quiet", seq);
+            cache.wal.remember(
+                key.clone(),
+                tight_budget.retain(batch, entry_bytes).unwrap(),
+                1024,
+            );
+            quiet_keys.push(key);
+        }
+        for seq in 1..=12u64 {
+            let key = make_key("noisy", seq);
+            let batch = make_batch("noisy", seq);
+            cache
+                .wal
+                .remember(key, tight_budget.retain(batch, entry_bytes).unwrap(), 1024);
+        }
+        assert_eq!(tight_budget.reserved_bytes(), (entry_bytes as usize) * 16);
+
+        let slot_key13 = s3v_format::layout::slot_key(&noisy_id, seq13).unwrap();
+        let ref13 = WalRef {
+            request_id: batch13.request_id.clone(),
+            digest: digest13,
+            object: ObjectRef {
+                key: slot_key13.clone(),
+                sha256: s3v_format::layout::checksum(&encoded13),
+                bytes: entry_bytes,
+            },
+            slot: Some(seq13),
+            token: token13,
+        };
+        struct OneSlotStore {
+            key: String,
+            bytes: bytes::Bytes,
+        }
+        #[async_trait::async_trait]
+        impl super::super::SnapshotRead for OneSlotStore {
+            async fn get(&self, reference: &ObjectRef) -> Result<bytes::Bytes> {
+                if reference.key == self.key {
+                    Ok(self.bytes.clone())
+                } else {
+                    Err(Error::Corrupt("missing test slot".into()))
+                }
+            }
+        }
+        let store = OneSlotStore {
+            key: slot_key13,
+            bytes: encoded13,
+        };
+        let snap13 = Snapshot {
+            schema: schema.clone(),
+            cursor: seq13,
+            manifest: None,
+            wal: vec![ref13],
+            slot_cut: None,
+            wal_floor: 0,
+        };
+        let loaded = super::super::wal_replay::load_wal(
+            &store,
+            &noisy_id,
+            &snap13,
+            Some(&cache),
+            &tight_budget,
+            None,
+        )
+        .await
+        .expect("load_wal must self-evict cache.wal under SharedWalBatchBudget pressure");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].request_id, "req-noisy-13");
+        drop(loaded);
+        for qk in &quiet_keys {
+            assert!(
+                cache.wal.get(qk).is_some(),
+                "quiet WAL entry {} must survive noisy budget reclamation",
+                qk.reference.request_id
+            );
+        }
+
+        // 3. Exact 4-quiet / 4-noisy boundary: 5th noisy batch needs only 1 eviction and must
+        //    keep ALL 4 quiet entries intact (no over-eviction batching).
+        let boundary_cache = SnapshotCache::new(
+            64 * 1024 * 1024,
+            Arc::new(EmptyFactory),
+            Arc::new(UnitObserver),
+        );
+        let boundary_budget =
+            SharedWalBatchBudget::with_capacity((entry_bytes as usize) * 8, Arc::new(UnitObserver))
+                .unwrap();
+        let mut bq_keys = Vec::new();
+        for seq in 1..=4u64 {
+            let key = make_key("quiet", seq);
+            boundary_cache.wal.remember(
+                key.clone(),
+                boundary_budget
+                    .retain(make_batch("quiet", seq), entry_bytes)
+                    .unwrap(),
+                1024,
+            );
+            bq_keys.push(key);
+        }
+        for seq in 1..=4u64 {
+            boundary_cache.wal.remember(
+                make_key("noisy", seq),
+                boundary_budget
+                    .retain(make_batch("noisy", seq), entry_bytes)
+                    .unwrap(),
+                1024,
+            );
+        }
+        let b5_batch = make_batch("noisy", 5);
+        let (b5_enc, b5_dig, b5_tok) = encode_test_slot(&noisy_id, 5, &b5_batch);
+        let b5_key = s3v_format::layout::slot_key(&noisy_id, 5).unwrap();
+        let b5_store = OneSlotStore {
+            key: b5_key.clone(),
+            bytes: b5_enc.clone(),
+        };
+        let b5_snap = Snapshot {
+            schema: schema.clone(),
+            cursor: 5,
+            manifest: None,
+            wal: vec![WalRef {
+                request_id: b5_batch.request_id.clone(),
+                digest: b5_dig,
+                object: ObjectRef {
+                    key: b5_key,
+                    sha256: s3v_format::layout::checksum(&b5_enc),
+                    bytes: b5_enc.len() as u64,
+                },
+                slot: Some(5),
+                token: b5_tok,
+            }],
+            slot_cut: None,
+            wal_floor: 0,
+        };
+        let b5_loaded = super::super::wal_replay::load_wal(
+            &b5_store,
+            &noisy_id,
+            &b5_snap,
+            Some(&boundary_cache),
+            &boundary_budget,
+            None,
+        )
+        .await
+        .expect("4-quiet/4-noisy boundary must evict 1 noisy entry and succeed");
+        drop(b5_loaded);
+        assert_eq!(boundary_cache.wal.len(), 8);
+        for qk in &bq_keys {
+            assert!(
+                boundary_cache.wal.get(qk).is_some(),
+                "quiet boundary entry {} must survive 1-entry noisy eviction",
+                qk.reference.request_id
+            );
+        }
+
+        // 4. Oversized reservation (> budget.capacity_bytes()) must fail immediately with 0 evictions.
+        let oversized_err = super::super::wal_replay::retain_wal_batch_with_cache_eviction(
+            &boundary_budget,
+            &boundary_cache,
+            "noisy",
+            make_batch("noisy", 99),
+            (boundary_budget.capacity_bytes() as u64) + 1,
+        );
+        assert!(matches!(oversized_err, Err(Error::Capacity(_))));
+        assert_eq!(
+            boundary_cache.wal.len(),
+            8,
+            "oversized WAL reservation must not evict any cached entries"
+        );
     }
 
     #[tokio::test]

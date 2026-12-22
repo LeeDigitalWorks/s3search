@@ -1178,6 +1178,47 @@ async fn fetch_wal<'a>(
     Ok((reference, key, read))
 }
 
+pub(super) fn retain_wal_batch_with_cache_eviction(
+    budget: &SharedWalBatchBudget,
+    cache: &SnapshotCache,
+    tenant: &str,
+    batch: s3v_proto::WalBatch,
+    object_bytes: u64,
+) -> Result<wal_batch_budget::BudgetedWalBatch> {
+    if object_bytes > budget.capacity_bytes() as u64 {
+        return Err(budget.record_rejected());
+    }
+    const MAX_EVICTIONS: usize = 512;
+    const MAX_ZERO_PROGRESS: usize = 16;
+    let mut pending = batch;
+    let mut zero_progress = 0usize;
+    for _ in 0..MAX_EVICTIONS {
+        match budget.try_retain_quiet(pending, object_bytes) {
+            Ok(retained) => return Ok(retained),
+            Err(returned) => {
+                pending = returned;
+                let before_reserved = budget.reserved_bytes();
+                // Evict one entry at a time so reclamation stops as soon as space suffices
+                // without over-evicting quiet tenants in a single batch.
+                if cache.wal.evict_for_wal_budget(tenant, 1) == 0 {
+                    return Err(budget.record_rejected());
+                }
+                if budget.reserved_bytes() >= before_reserved {
+                    zero_progress += 1;
+                    if zero_progress >= MAX_ZERO_PROGRESS {
+                        return Err(budget.record_rejected());
+                    }
+                } else {
+                    zero_progress = 0;
+                }
+            }
+        }
+    }
+    budget
+        .try_retain_quiet(pending, object_bytes)
+        .map_err(|_| budget.record_rejected())
+}
+
 pub(super) async fn load_wal(
     blobs: SnapshotReadRef<'_>,
     id: &IndexId,
@@ -1305,7 +1346,13 @@ pub(super) async fn load_wal_refs(
                 if let Some(summaries) = &cache.wal_key_summaries {
                     WalKeySummary::remember(summaries, &cache.wal, &key, &batch);
                 }
-                let batch = budget.retain(batch, reference.object.bytes)?;
+                let batch = retain_wal_batch_with_cache_eviction(
+                    budget,
+                    cache,
+                    &key.index.tenant,
+                    batch,
+                    reference.object.bytes,
+                )?;
                 let charge = 1024 + payload.len() * 4 + batch.mutations.len() * 512;
                 let retention = timing.as_mut().map(|t| &mut t.summary.wal_retention);
                 let live_key = cache.live_wal.as_ref().map(|_| key.clone());

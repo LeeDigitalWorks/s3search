@@ -946,6 +946,7 @@ pub(super) struct ReadCache<K, V> {
     pub(super) budget: usize,
     max_entries: usize,
     pub(super) per_tenant_budget: Option<usize>,
+    fair_tenant_entries: bool,
     track_tenant: Arc<AtomicBool>,
     total_bytes: Arc<AtomicUsize>,
     live_bytes: Arc<AtomicUsize>,
@@ -971,6 +972,7 @@ impl<K, V> Clone for ReadCache<K, V> {
             budget: self.budget,
             max_entries: self.max_entries,
             per_tenant_budget: self.per_tenant_budget,
+            fair_tenant_entries: self.fair_tenant_entries,
             track_tenant: Arc::clone(&self.track_tenant),
             total_bytes: Arc::clone(&self.total_bytes),
             live_bytes: Arc::clone(&self.live_bytes),
@@ -4345,6 +4347,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             budget,
             max_entries,
             per_tenant_budget: None,
+            fair_tenant_entries: false,
             track_tenant: Arc::new(AtomicBool::new(false)),
             total_bytes: Arc::new(AtomicUsize::new(0)),
             live_bytes: Arc::new(AtomicUsize::new(0)),
@@ -4699,10 +4702,99 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         best.map(|(_, val)| val)
     }
 
+    #[inline]
+    fn tracks_tenant_order(&self) -> bool {
+        self.per_tenant_budget.is_some() || self.fair_tenant_entries
+    }
+
+    /// Enable multi-tenant fair entry eviction so one tenant cannot evict quiet tenants'
+    /// entries when `max_entries` is reached, even when `per_tenant_budget` is `None`.
+    pub(super) fn enable_fair_tenant_entries(&mut self) {
+        let was_tracking = self.tracks_tenant_order();
+        self.fair_tenant_entries = true;
+        self.track_tenant.store(true, Release);
+        if !was_tracking {
+            let _evict = self.evict_lock.acquire();
+            self.evicting.store(true, SeqCst);
+            let _reset = ResetEvictingFlag(&self.evicting);
+            for stripe_slot in self.stripes.iter() {
+                if stripe_slot.is_empty_hint() {
+                    continue;
+                }
+                let needs_rebuild = !stripe_slot.read().entries.is_empty();
+                if needs_rebuild {
+                    let mut stripe = stripe_slot.write();
+                    if !stripe.entries.is_empty() {
+                        stripe.rebuild_tenant_order();
+                    }
+                }
+            }
+        }
+    }
+
+    fn tenant_entry_share(&self, tenant: &str) -> (usize, bool) {
+        let mut tenant_entries = 0usize;
+        let mut has_other_tenant = false;
+        for stripe_slot in self.stripes.iter() {
+            if stripe_slot.is_empty_hint() {
+                continue;
+            }
+            let stripe = stripe_slot.read();
+            tenant_entries += stripe.tenant_counts.get(tenant).copied().unwrap_or(0);
+            if !has_other_tenant
+                && stripe
+                    .tenant_counts
+                    .iter()
+                    .any(|(t, &c)| c > 0 && t.as_str() != tenant)
+            {
+                has_other_tenant = true;
+            }
+        }
+        (tenant_entries, has_other_tenant)
+    }
+
+    /// Evict up to `max_count` entries to reclaim `SharedWalBatchBudget` permits, dropping
+    /// evicted values off-lock so their permit reservations are released back to the budget.
+    pub(super) fn evict_for_wal_budget(&self, tenant: &str, max_count: usize) -> usize {
+        if max_count == 0 {
+            return 0;
+        }
+        let mut evicted_entries = Vec::with_capacity(max_count);
+        {
+            let _evict = self.evict_lock.acquire();
+            self.evicting.store(true, SeqCst);
+            let _reset = ResetEvictingFlag(&self.evicting);
+            for _ in 0..max_count {
+                let evicted = if self.fair_tenant_entries {
+                    let (tenant_entries, has_other_tenant) = self.tenant_entry_share(tenant);
+                    let half = (self.total_entries.load(Acquire) / 2).max(1);
+                    if has_other_tenant && tenant_entries > 0 && tenant_entries >= half {
+                        self.evict_oldest_for_tenant_across_stripes_collecting(
+                            tenant,
+                            &mut evicted_entries,
+                        ) || self.evict_oldest_across_stripes_collecting(&mut evicted_entries)
+                    } else {
+                        self.evict_oldest_across_stripes_collecting(&mut evicted_entries)
+                    }
+                } else {
+                    self.evict_oldest_across_stripes_collecting(&mut evicted_entries)
+                };
+                if !evicted {
+                    break;
+                }
+            }
+            self.record_policy_evictions(&evicted_entries);
+        }
+        let count = evicted_entries.len();
+        drop(evicted_entries);
+        count
+    }
+
     pub(super) fn set_per_tenant_budget(&mut self, bytes: Option<usize>) {
-        let was_none = self.per_tenant_budget.is_none();
+        let was_tracking = self.tracks_tenant_order();
         self.per_tenant_budget = bytes;
-        self.track_tenant.store(bytes.is_some(), Release);
+        let now_tracking = self.tracks_tenant_order();
+        self.track_tenant.store(now_tracking, Release);
         if let Some(cap) = bytes {
             let mut evicted_entries = Vec::new();
             {
@@ -4716,7 +4808,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                     if stripe_slot.is_empty_hint() {
                         continue;
                     }
-                    if was_none {
+                    if !was_tracking {
                         let needs_rebuild = !stripe_slot.read().entries.is_empty();
                         if needs_rebuild {
                             let mut stripe = stripe_slot.write();
@@ -4744,6 +4836,15 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
                 }
             }
             drop(evicted_entries);
+        } else if !now_tracking {
+            let _evict = self.evict_lock.acquire();
+            for stripe_slot in self.stripes.iter() {
+                if stripe_slot.is_empty_hint() {
+                    continue;
+                }
+                let mut stripe = stripe_slot.write();
+                stripe.tenant_order.clear();
+            }
         }
     }
 
@@ -5002,7 +5103,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             self.record_policy_miss(idx, hash, key.tenant());
             return None;
         }
-        let track_tenant = self.per_tenant_budget.is_some();
+        let track_tenant = self.tracks_tenant_order();
         {
             let stripe = stripe_slot.read();
             let Some(slot) = stripe.entries.peek_slot_hashed(hash, key) else {
@@ -5149,7 +5250,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             &self.total_entries,
             &self.total_bytes,
             &self.access_clock,
-            self.per_tenant_budget.is_some(),
+            self.tracks_tenant_order(),
             self.byte_pool.as_deref(),
             self.pool_tier,
             self.policy_handle(),
@@ -5174,7 +5275,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             &self.total_entries,
             &self.total_bytes,
             &self.access_clock,
-            self.per_tenant_budget.is_some(),
+            self.tracks_tenant_order(),
             self.byte_pool.as_deref(),
             self.pool_tier,
             self.policy_handle(),
@@ -5193,7 +5294,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             &self.total_entries,
             &self.total_bytes,
             &self.access_clock,
-            self.per_tenant_budget.is_some(),
+            self.tracks_tenant_order(),
             self.byte_pool.as_deref(),
             self.pool_tier,
             self.policy_handle(),
@@ -5216,7 +5317,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             &self.total_entries,
             &self.total_bytes,
             &self.access_clock,
-            self.per_tenant_budget.is_some(),
+            self.tracks_tenant_order(),
             self.byte_pool.as_deref(),
             self.pool_tier,
             self.policy_handle(),
@@ -5297,6 +5398,42 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         evicted
     }
 
+    fn trim_to_collecting_for_tenant(
+        &self,
+        tenant: &str,
+        bytes: usize,
+        full_budget: usize,
+        charge: usize,
+        fair_cap: usize,
+        evicted_entries: &mut Vec<CacheEntry<K, V>>,
+    ) -> usize {
+        if !self.fair_tenant_entries {
+            return self.trim_to_collecting(bytes, evicted_entries);
+        }
+        let tenant_byte_cap = (full_budget * 3 / 4).max(1);
+        let mut evicted = 0usize;
+        while self.total_bytes.load(Acquire) > bytes {
+            let (tenant_entries, has_other_tenant) = self.tenant_entry_share(tenant);
+            let prefer_self = has_other_tenant
+                && (self.tenant_bytes(tenant).saturating_add(charge) > tenant_byte_cap
+                    || tenant_entries.saturating_add(1) > fair_cap);
+            if prefer_self
+                && self.evict_oldest_for_tenant_across_stripes_collecting(tenant, evicted_entries)
+            {
+                evicted += 1;
+                continue;
+            }
+            let target_bytes = self.total_bytes.load(Acquire).saturating_sub(bytes).max(1);
+            let removed =
+                self.evict_up_to_target_across_stripes_collecting(target_bytes, evicted_entries);
+            if removed == 0 {
+                break;
+            }
+            evicted += removed;
+        }
+        evicted
+    }
+
     pub(super) fn trim_to_locked(&self, bytes: usize) -> usize {
         let mut evicted_entries = Vec::new();
         let evicted = self.trim_to_collecting(bytes, &mut evicted_entries);
@@ -5352,7 +5489,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             }
             return TrackedArc::untracked(value);
         }
-        let track_tenant = self.per_tenant_budget.is_some();
+        let track_tenant = self.tracks_tenant_order();
         {
             let stripe = self.stripes[idx].read();
             if let Some(slot) = stripe.entries.peek_slot_hashed(hash, &key) {
@@ -6005,7 +6142,7 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
     ) -> Result<(TrackedArc<V>, bool), (K, Arc<V>)> {
         let hash = cache_key_hash(&key);
         let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
-        let track_tenant = self.per_tenant_budget.is_some();
+        let track_tenant = self.tracks_tenant_order();
         {
             let mut stripe = self.stripes[idx].write();
             if !promote_existing {
@@ -6043,14 +6180,35 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             evicted += self.trim_tenant_to_collecting(key.tenant(), cap - charge, tenant_evicted);
         }
         let mut spins = 0u32;
+        let fair_cap = (self.max_entries * 3 / 4).max(1);
         loop {
             while self.total_entries.load(Acquire) >= self.max_entries {
-                if !self.evict_oldest_across_stripes_collecting(evicted_entries) {
+                let removed_one = if self.fair_tenant_entries {
+                    let (tenant_entries, has_other_tenant) = self.tenant_entry_share(key.tenant());
+                    if has_other_tenant && tenant_entries >= fair_cap {
+                        self.evict_oldest_for_tenant_across_stripes_collecting(
+                            key.tenant(),
+                            evicted_entries,
+                        ) || self.evict_oldest_across_stripes_collecting(evicted_entries)
+                    } else {
+                        self.evict_oldest_across_stripes_collecting(evicted_entries)
+                    }
+                } else {
+                    self.evict_oldest_across_stripes_collecting(evicted_entries)
+                };
+                if !removed_one {
                     break;
                 }
                 evicted += 1;
             }
-            evicted += self.trim_to_collecting(budget - charge, evicted_entries);
+            evicted += self.trim_to_collecting_for_tenant(
+                key.tenant(),
+                budget - charge,
+                budget,
+                charge,
+                fair_cap,
+                evicted_entries,
+            );
             match self.try_reserve_under_stripe_lock(charge, budget) {
                 ReserveOutcome::Reserved => break,
                 ReserveOutcome::PoolFull => return Err((key, value)),
@@ -6058,11 +6216,49 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
             }
             let cur_bytes = self.total_bytes.load(Acquire);
             let removed = if cur_bytes.saturating_add(charge) > budget {
-                let target_bytes = cur_bytes
-                    .saturating_add(charge)
-                    .saturating_sub(budget)
-                    .max(1);
-                self.evict_up_to_target_across_stripes_collecting(target_bytes, evicted_entries)
+                if self.fair_tenant_entries {
+                    let (tenant_entries, has_other_tenant) = self.tenant_entry_share(key.tenant());
+                    let tenant_byte_cap = (budget * 3 / 4).max(1);
+                    if has_other_tenant
+                        && (self.tenant_bytes(key.tenant()).saturating_add(charge)
+                            > tenant_byte_cap
+                            || tenant_entries.saturating_add(1) > fair_cap)
+                    {
+                        usize::from(
+                            self.evict_oldest_for_tenant_across_stripes_collecting(
+                                key.tenant(),
+                                evicted_entries,
+                            ) || self.evict_oldest_across_stripes_collecting(evicted_entries),
+                        )
+                    } else {
+                        let target_bytes = cur_bytes
+                            .saturating_add(charge)
+                            .saturating_sub(budget)
+                            .max(1);
+                        self.evict_up_to_target_across_stripes_collecting(
+                            target_bytes,
+                            evicted_entries,
+                        )
+                    }
+                } else {
+                    let target_bytes = cur_bytes
+                        .saturating_add(charge)
+                        .saturating_sub(budget)
+                        .max(1);
+                    self.evict_up_to_target_across_stripes_collecting(target_bytes, evicted_entries)
+                }
+            } else if self.fair_tenant_entries {
+                let (tenant_entries, has_other_tenant) = self.tenant_entry_share(key.tenant());
+                if has_other_tenant && tenant_entries >= fair_cap {
+                    usize::from(
+                        self.evict_oldest_for_tenant_across_stripes_collecting(
+                            key.tenant(),
+                            evicted_entries,
+                        ) || self.evict_oldest_across_stripes_collecting(evicted_entries),
+                    )
+                } else {
+                    usize::from(self.evict_oldest_across_stripes_collecting(evicted_entries))
+                }
             } else {
                 usize::from(self.evict_oldest_across_stripes_collecting(evicted_entries))
             };
@@ -8352,5 +8548,99 @@ mod tests {
         assert_eq!(tenant_cache.len(), 1);
         assert_eq!(*tenant_cache.peek_ref(&kt1).unwrap(), 3);
         assert!(tenant_cache.peek_ref(&kt2).is_none());
+    }
+
+    #[test]
+    fn fair_tenant_entries_preserves_quiet_tenant_under_noisy_flood_and_allows_full_single_tenant_use()
+     {
+        #[derive(Clone, Eq, PartialEq, Hash)]
+        struct ScopeKey {
+            tenant: String,
+            name: String,
+        }
+        impl CacheScope for ScopeKey {
+            fn tenant(&self) -> &str {
+                &self.tenant
+            }
+            fn index_id(&self) -> &IndexId {
+                unreachable!("index_id unused")
+            }
+        }
+        impl CacheKeyCharge for ScopeKey {
+            fn heap_bytes(&self) -> usize {
+                self.tenant.capacity().saturating_add(self.name.capacity())
+            }
+        }
+        let mk = |tenant: &str, name: &str| ScopeKey {
+            tenant: tenant.into(),
+            name: name.into(),
+        };
+        // 1. Single tenant running alone can use 100% of max_entries (16/16).
+        let mut single = ReadCache::<ScopeKey, usize>::with_capacity(10_000, 16);
+        single.enable_fair_tenant_entries();
+        for i in 0..16 {
+            single.remember(mk("solo", &format!("k-{i}")), i, 100);
+        }
+        assert_eq!(single.len(), 16);
+        assert_eq!(single.tenant_entry_share("solo"), (16, false));
+
+        // 2. Multi-tenant flood: quiet holds 3 entries; noisy floods 64 entries with no per-tenant byte cap.
+        let mut shared = ReadCache::<ScopeKey, usize>::with_capacity(10_000, 16);
+        shared.enable_fair_tenant_entries();
+        for i in 0..3 {
+            shared.remember(mk("quiet", &format!("q-{i}")), i, 100);
+        }
+        for i in 0..64 {
+            shared.remember(mk("noisy", &format!("n-{i}")), i, 100);
+        }
+        assert_eq!(shared.len(), 16);
+        let (noisy_count, noisy_sees_other) = shared.tenant_entry_share("noisy");
+        assert!(noisy_sees_other);
+        assert!(
+            noisy_count <= 13,
+            "noisy must stay bounded near 75% fair cap, got {noisy_count}"
+        );
+        for i in 0..3 {
+            assert_eq!(
+                *shared.peek_ref(&mk("quiet", &format!("q-{i}"))).unwrap(),
+                i,
+                "quiet entry q-{i} must survive noisy flood"
+            );
+        }
+
+        // 3. Toggling set_per_tenant_budget(Some) -> None preserves fair_tenant_entries tracking.
+        shared.set_per_tenant_budget(Some(10_000));
+        shared.set_per_tenant_budget(None);
+        assert!(shared.tracks_tenant_order());
+        assert!(shared.track_tenant.load(Acquire));
+        for i in 64..128 {
+            shared.remember(mk("noisy", &format!("n-{i}")), i, 100);
+        }
+        for i in 0..3 {
+            assert!(
+                shared.peek_ref(&mk("quiet", &format!("q-{i}"))).is_some(),
+                "quiet entry q-{i} must survive noisy flood after set_per_tenant_budget(None)"
+            );
+        }
+
+        // 4. Byte pressure at/under max_entries must also prefer evicting the flooding tenant.
+        let mut byte_shared = ReadCache::<ScopeKey, usize>::with_capacity(1_600, 16);
+        byte_shared.enable_fair_tenant_entries();
+        for i in 0..3 {
+            byte_shared.remember(mk("quiet", &format!("bq-{i}")), i, 100);
+        }
+        for i in 0..13 {
+            byte_shared.remember(mk("noisy", &format!("bn-{i}")), i, 100);
+        }
+        // Incoming larger noisy entry forces byte trimming (not just 1 entry eviction).
+        byte_shared.remember(mk("noisy", "bn-big"), 999, 400);
+        for i in 0..3 {
+            assert!(
+                byte_shared
+                    .peek_ref(&mk("quiet", &format!("bq-{i}")))
+                    .is_some(),
+                "quiet entry bq-{i} must survive noisy byte-pressure trim"
+            );
+        }
     }
 }

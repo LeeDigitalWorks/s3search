@@ -157,20 +157,41 @@ impl SharedWalBatchBudget {
         Ok(self)
     }
 
-    fn acquire_reservation(&self, bytes: u64) -> Result<WalBatchReservation> {
-        let Some(permit) = self.owner.try_acquire(bytes) else {
-            self.observer.observe_decoded_wal_batch("rejected");
-            return Err(Error::Capacity(WAL_BATCH_BUDGET_ERROR.into()));
-        };
+    fn try_acquire_reservation_quiet(&self, bytes: u64) -> Option<WalBatchReservation> {
+        let permit = self.owner.try_acquire(bytes)?;
         let reserved = permit.num_permits();
         self.observer
             .adjust_decoded_wal_batch_reserved(reserved as i64);
         self.observer.observe_decoded_wal_batch("admitted");
-        Ok(WalBatchReservation {
+        Some(WalBatchReservation {
             owner: self.clone(),
             permit: Some(permit),
             bytes: reserved as i64,
         })
+    }
+
+    pub(super) fn try_retain_quiet(
+        &self,
+        batch: WalBatch,
+        bytes: u64,
+    ) -> std::result::Result<BudgetedWalBatch, WalBatch> {
+        match self.try_acquire_reservation_quiet(bytes) {
+            Some(reservation) => Ok(BudgetedWalBatch {
+                batch,
+                _reservation: reservation,
+            }),
+            None => Err(batch),
+        }
+    }
+
+    pub(super) fn record_rejected(&self) -> Error {
+        self.observer.observe_decoded_wal_batch("rejected");
+        Error::Capacity(WAL_BATCH_BUDGET_ERROR.into())
+    }
+
+    fn acquire_reservation(&self, bytes: u64) -> Result<WalBatchReservation> {
+        self.try_acquire_reservation_quiet(bytes)
+            .ok_or_else(|| self.record_rejected())
     }
 
     pub fn try_reserve_bytes(&self, bytes: u64) -> Result<WalBatchReservation> {
