@@ -6451,3 +6451,98 @@ async fn tenant_io_fairness_cancelling_final_pending_waiter_wakes_other_tenant_a
     assert_eq!(budget.available_pending(), 16);
     assert_eq!(fairness.active_waiters(), 0);
 }
+
+#[tokio::test]
+async fn io_contention_tracker_flags_only_queued_multitenant_waiters() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let budget = ImmutableIoBudget::with_concurrency(8).unwrap();
+    let noisy: Arc<str> = Arc::from("noisy");
+    let quiet: Arc<str> = Arc::from("quiet");
+
+    // Single-tenant active pool = 8 - 2 = 6; 7th active waits with other_active == 0 -> flag false.
+    let mut noisy_active = Vec::new();
+    for _ in 0..6 {
+        noisy_active.push(
+            with_io_tenant(
+                noisy.clone(),
+                budget.acquire_owned_active_at(Some(tokio::time::Instant::now())),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let single_flag = Arc::new(AtomicBool::new(false));
+    let mut single_wait = Box::pin(with_io_contention_tracker(
+        Arc::clone(&single_flag),
+        with_io_tenant(noisy.clone(), budget.acquire_owned_active_at(None)),
+    ));
+    assert!(futures::poll!(&mut single_wait).is_pending());
+    assert!(
+        !single_flag.load(Ordering::Relaxed),
+        "single-tenant IO wait must leave contention flag false"
+    );
+    drop(single_wait);
+
+    // Multi-tenant: peer granted immediately stays false; queued noisy waiter sets true.
+    let quiet_flag = Arc::new(AtomicBool::new(false));
+    let quiet_permit = with_io_contention_tracker(
+        Arc::clone(&quiet_flag),
+        with_io_tenant(
+            quiet.clone(),
+            budget.acquire_owned_active_at(Some(tokio::time::Instant::now())),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !quiet_flag.load(Ordering::Relaxed),
+        "immediately granted peer must leave IO contention flag false"
+    );
+
+    let noisy_flag = Arc::new(AtomicBool::new(false));
+    let mut noisy_wait = Box::pin(with_io_contention_tracker(
+        Arc::clone(&noisy_flag),
+        with_io_tenant(noisy.clone(), budget.acquire_owned_active_at(None)),
+    ));
+    assert!(futures::poll!(&mut noisy_wait).is_pending());
+    assert!(
+        noisy_flag.load(Ordering::Relaxed),
+        "queued IO waiter under multi-tenant contention must set contention flag true"
+    );
+    drop(noisy_wait);
+
+    // Same for pending lane (query cap = 6 when quiet is active? No, quiet has active=1 so noisy query cap is 3).
+    // Verify with 6 noisy pending permits -> 7th waits while quiet is active -> flag true.
+    let mut noisy_pending = Vec::new();
+    for _ in 0..3 {
+        noisy_pending.push(
+            with_io_tenant(
+                noisy.clone(),
+                with_io_owner(IoOwner::HotQuery, async {
+                    budget.try_owned_pending().unwrap()
+                }),
+            )
+            .await,
+        );
+    }
+    let fairness = budget.tenant_fairness.as_ref().unwrap().clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let pending_flag = Arc::new(AtomicBool::new(false));
+    let mut pending_wait = Box::pin(with_io_contention_tracker(
+        Arc::clone(&pending_flag),
+        with_io_tenant(
+            noisy.clone(),
+            with_io_owner(IoOwner::HotQuery, fairness.acquire_pending_at(deadline)),
+        ),
+    ));
+    assert!(futures::poll!(&mut pending_wait).is_pending());
+    assert!(
+        pending_flag.load(Ordering::Relaxed),
+        "queued pending IO waiter under multi-tenant contention must set contention flag true"
+    );
+    drop(pending_wait);
+    drop(noisy_pending);
+    drop(quiet_permit);
+    drop(noisy_active);
+}

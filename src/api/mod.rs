@@ -2793,15 +2793,25 @@ impl Api {
                 request_id,
             ),
         );
+        let request_contended = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let response = s3v_objstore::with_io_tenant(
             Arc::clone(&io_tenant),
-            s3v_query::snapshot::with_cpu_tenant(io_tenant, async {
-                if is_query && s3v_objstore::current_io_owner().is_none() {
-                    s3v_objstore::with_io_owner(io_owner, run).await
-                } else {
-                    run.await
-                }
-            }),
+            s3v_objstore::with_io_contention_tracker(
+                Arc::clone(&request_contended),
+                s3v_query::snapshot::with_cpu_tenant(
+                    io_tenant,
+                    s3v_query::snapshot::with_cpu_contention_tracker(
+                        Arc::clone(&request_contended),
+                        async {
+                            if is_query && s3v_objstore::current_io_owner().is_none() {
+                                s3v_objstore::with_io_owner(io_owner, run).await
+                            } else {
+                                run.await
+                            }
+                        },
+                    ),
+                ),
+            ),
         )
         .await;
         let actual_units = actual_s3v_work_units(
@@ -2813,7 +2823,10 @@ impl Api {
         );
         reconcile_guard.finish_with_downstream_outcome(
             actual_units,
-            crate::admission::DownstreamOutcome::from_http_status(response.status),
+            crate::admission::DownstreamOutcome::from_http_status_and_contention(
+                response.status,
+                request_contended.load(std::sync::atomic::Ordering::Relaxed),
+            ),
         );
         response
     }
@@ -2856,20 +2869,33 @@ impl Api {
                     Some(reconcile_guard.estimated_units()),
                 ),
             );
+            let request_contended = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (wire_resp, actual_units) = s3v_objstore::with_io_tenant(
                 Arc::clone(&io_tenant),
-                s3v_query::snapshot::with_cpu_tenant(io_tenant, async {
-                    if is_query && s3v_objstore::current_io_owner().is_none() {
-                        s3v_objstore::with_io_owner(io_owner, run).await
-                    } else {
-                        run.await
-                    }
-                }),
+                s3v_objstore::with_io_contention_tracker(
+                    Arc::clone(&request_contended),
+                    s3v_query::snapshot::with_cpu_tenant(
+                        io_tenant,
+                        s3v_query::snapshot::with_cpu_contention_tracker(
+                            Arc::clone(&request_contended),
+                            async {
+                                if is_query && s3v_objstore::current_io_owner().is_none() {
+                                    s3v_objstore::with_io_owner(io_owner, run).await
+                                } else {
+                                    run.await
+                                }
+                            },
+                        ),
+                    ),
+                ),
             )
             .await;
             reconcile_guard.finish_with_downstream_outcome(
                 actual_units.unwrap_or(1),
-                crate::admission::DownstreamOutcome::from_http_status(wire_resp.status),
+                crate::admission::DownstreamOutcome::from_http_status_and_contention(
+                    wire_resp.status,
+                    request_contended.load(std::sync::atomic::Ordering::Relaxed),
+                ),
             );
             return wire_resp;
         }
@@ -2993,6 +3019,36 @@ impl Api {
             workload,
             estimated_units,
         )
+    }
+
+    pub(in crate::api) fn check_admission_concurrency(
+        &self,
+        principal: &Principal,
+        credential: &str,
+        class: crate::policy::BudgetClass,
+        fallback_workload: AdmissionWorkloadClass,
+        max_possible_units: u64,
+    ) -> std::result::Result<(), crate::admission::AdmissionError> {
+        let Some(admission) = &self.admission else {
+            return Ok(());
+        };
+        let start = std::time::Instant::now();
+        let result = admission.check_concurrency_available(
+            principal.tenant(),
+            Some(credential),
+            class,
+            max_possible_units,
+        );
+        if let Err(err) = result {
+            let err_res: std::result::Result<crate::admission::AdmissionPermit, _> = Err(err);
+            self.metrics().observe_admission_workload(
+                fallback_workload.label(),
+                &err_res,
+                start.elapsed(),
+            );
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub(super) fn admit_budget_weighted_estimated(

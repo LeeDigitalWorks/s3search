@@ -41,8 +41,9 @@ mod read_cache;
 mod read_cpu_trace;
 pub use cpu_fairness::{
     CpuFairAcquireError, CpuFairnessRegistration, FairCpuPermit, TenantCpuFairness, TenantCpuSlot,
-    acquire_fair_cpu, current_cpu_tenant, lookup_cpu_fairness, register_cpu_fairness,
-    try_acquire_fair_cpu, with_cpu_tenant, with_optional_cpu_tenant,
+    acquire_fair_cpu, current_cpu_contention_tracker, current_cpu_tenant, lookup_cpu_fairness,
+    register_cpu_fairness, try_acquire_fair_cpu, with_cpu_contention_tracker, with_cpu_tenant,
+    with_optional_cpu_contention_tracker, with_optional_cpu_tenant,
 };
 pub use read_cpu_trace::{ReadCpuEvent, ReadCpuPermit, with_read_cpu_trace};
 mod replay_cache;

@@ -19,10 +19,11 @@ pub use storage::{
     ImmutableIoWaitOutcome, IoContext, IoOwner, ORPHAN_GRACE, ORPHAN_GRACE_MS, ObjectStoreBlob,
     PhysicalIoObserver, PlaintextRangeTarget, PreparedBlob, S3Config, StorageObserver,
     StorageReadObserver, UploadedObject, VerifiedOrphanProof, bounded_wal_retirement,
-    building_checkpoint_for, cpu_owner_label, current_io_owner, current_io_tenant,
-    fenced_retirement_release, is_physical_io_observer_active, retirement_visit_id,
-    trace_retirement_visit, with_checkpoint_build_index, with_fenced_retirement_release,
-    with_io_owner, with_io_tenant, with_physical_io_observer, with_read_io_scope,
+    building_checkpoint_for, cpu_owner_label, current_io_contention_tracker, current_io_owner,
+    current_io_tenant, fenced_retirement_release, is_physical_io_observer_active,
+    retirement_visit_id, trace_retirement_visit, with_checkpoint_build_index,
+    with_fenced_retirement_release, with_io_contention_tracker, with_io_owner, with_io_tenant,
+    with_optional_io_contention_tracker, with_physical_io_observer, with_read_io_scope,
     with_snapshot_pending_wait, with_wal_retirement_index,
 };
 

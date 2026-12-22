@@ -20,7 +20,10 @@ use budget::{
     ActiveAcquireError, ActiveIoWait, ActivePermit, AdmittedRawReadList, CheckpointWalReserve,
     ImmutableIoWaitObservation, KeyLocks, OwnedActivePermit, PendingPermit, TenantIoFairness,
 };
-pub use budget::{ImmutableIoBudget, ImmutableIoWaitOutcome};
+pub use budget::{
+    ImmutableIoBudget, ImmutableIoWaitOutcome, current_io_contention_tracker,
+    with_io_contention_tracker, with_optional_io_contention_tracker,
+};
 mod ciphertext_cache;
 pub use ciphertext_cache::CheckpointDiskCacheLimits;
 mod hedge;

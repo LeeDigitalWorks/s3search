@@ -6,13 +6,51 @@ use super::{
 use futures::StreamExt;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex as StdMutex, RwLock, Weak},
+    future::Future,
+    sync::{
+        Arc, Mutex as StdMutex, RwLock, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
     sync::{Mutex, Notify, Semaphore},
     time::Instant,
 };
+
+tokio::task_local! {
+    static IO_CONTENTION_FLAG: Option<Arc<AtomicBool>>;
+}
+
+/// Scope a contention flag for `future`; set to `true` only when a caller waits
+/// behind multi-tenant I/O fairness (`other_active > 0`).
+pub fn with_io_contention_tracker<F: Future>(
+    flag: Arc<AtomicBool>,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    IO_CONTENTION_FLAG.scope(Some(flag), future)
+}
+
+/// Scope an optional I/O contention flag for `future` (propagating `None` explicitly clears).
+pub fn with_optional_io_contention_tracker<F: Future>(
+    flag: Option<Arc<AtomicBool>>,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    IO_CONTENTION_FLAG.scope(flag, future)
+}
+
+/// Capture the active I/O contention tracker flag, if any.
+pub fn current_io_contention_tracker() -> Option<Arc<AtomicBool>> {
+    IO_CONTENTION_FLAG.try_with(Clone::clone).ok().flatten()
+}
+
+fn mark_io_contended() {
+    let _ = IO_CONTENTION_FLAG.try_with(|opt| {
+        if let Some(flag) = opt {
+            flag.store(true, Ordering::Relaxed);
+        }
+    });
+}
 
 /// Outcomes of a top-level active immutable-I/O acquisition, not a whole blob operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -293,14 +331,14 @@ impl TenantIoFairness {
         (active, pending, pending_query)
     }
 
-    /// Computes `(active_cap, pending_cap, query_pending_cap, earliest_hold_expiry)`.
+    /// Computes `(active_cap, pending_cap, query_pending_cap, earliest_hold_expiry, is_contended)`.
     /// Always reserves arrival headroom before dividing remaining pool across active tenants.
-    fn caps_for(
+    fn caps_and_contended_for(
         &self,
         tenants: &HashMap<TenantKey, TenantIoEntry>,
         key: &TenantKey,
         now: Instant,
-    ) -> (usize, usize, Option<usize>, Option<Instant>) {
+    ) -> (usize, usize, Option<usize>, Option<Instant>, bool) {
         let mut other_active = 0usize;
         let mut earliest_hold_expiry: Option<Instant> = None;
         for (k, e) in tenants {
@@ -327,6 +365,23 @@ impl TenantIoFairness {
                 .max(2)
                 .min(self.query_pending_capacity.unwrap_or(qp))
         });
+        (
+            active_cap,
+            pending_cap,
+            query_cap,
+            earliest_hold_expiry,
+            other_active > 0,
+        )
+    }
+
+    fn caps_for(
+        &self,
+        tenants: &HashMap<TenantKey, TenantIoEntry>,
+        key: &TenantKey,
+        now: Instant,
+    ) -> (usize, usize, Option<usize>, Option<Instant>) {
+        let (active_cap, pending_cap, query_cap, earliest_hold_expiry, _) =
+            self.caps_and_contended_for(tenants, key, now);
         (active_cap, pending_cap, query_cap, earliest_hold_expiry)
     }
 
@@ -442,8 +497,8 @@ impl TenantIoFairness {
                     Some((k, _, _)) => k.clone(),
                     None => Self::resolve_key(&mut state, &tenant),
                 };
-                let (_, pending_cap, query_cap, earliest_hold_expiry) =
-                    self.caps_for(&state.tenants, &key, now);
+                let (_, pending_cap, query_cap, earliest_hold_expiry, is_contended) =
+                    self.caps_and_contended_for(&state.tenants, &key, now);
                 let (_, total_pending, total_pending_query) = Self::aggregate_usage(&state.tenants);
                 let (_, pending_pool, query_pool) = self.pool_limits();
                 let entry = state.tenants.entry(key.clone()).or_insert(TenantIoEntry {
@@ -537,6 +592,9 @@ impl TenantIoFairness {
                         n
                     }
                 };
+                if is_contended {
+                    mark_io_contended();
+                }
                 let mut notified = Box::pin(notify.notified_owned());
                 notified.as_mut().enable();
                 (notified, earliest_hold_expiry)
@@ -608,8 +666,8 @@ impl TenantIoFairness {
                     Some((k, _, _)) => k.clone(),
                     None => Self::resolve_key(&mut state, &tenant),
                 };
-                let (active_cap, _, _, earliest_hold_expiry) =
-                    self.caps_for(&state.tenants, &key, now);
+                let (active_cap, _, _, earliest_hold_expiry, is_contended) =
+                    self.caps_and_contended_for(&state.tenants, &key, now);
                 let (total_active, _, _) = Self::aggregate_usage(&state.tenants);
                 let (active_pool, _, _) = self.pool_limits();
                 let entry = state.tenants.entry(key.clone()).or_insert(TenantIoEntry {
@@ -650,6 +708,9 @@ impl TenantIoFairness {
                         fairness: Arc::clone(self),
                         key,
                     }));
+                }
+                if is_contended {
+                    mark_io_contended();
                 }
                 let notify = match &registered {
                     Some((_, _, n)) => Arc::clone(n),

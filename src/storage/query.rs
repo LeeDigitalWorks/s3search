@@ -22,6 +22,8 @@ pub(crate) struct ReadContext {
     pub(crate) deadline: Option<Instant>,
     pub(crate) io: s3v_objstore::IoContext,
     pub(crate) cpu_tenant: Option<std::sync::Arc<str>>,
+    pub(crate) cpu_contention: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) io_contention: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) explain: Option<std::sync::Arc<s3v_query::snapshot::QueryExplainCollector>>,
 }
 
@@ -74,13 +76,23 @@ impl ReadContext {
             deadline: VECTOR_QUERY_REQUEST_DEADLINE.try_with(|d| *d).ok(),
             io: s3v_objstore::IoContext::capture(),
             cpu_tenant: s3v_query::snapshot::current_cpu_tenant(),
+            cpu_contention: s3v_query::snapshot::current_cpu_contention_tracker(),
+            io_contention: s3v_objstore::current_io_contention_tracker(),
             explain: s3v_query::snapshot::explain::capture(),
         }
     }
 
     pub(crate) async fn scope<T>(self, future: impl Future<Output = T> + Send) -> T {
         let cpu_tenant = self.cpu_tenant;
-        let inner = s3v_query::snapshot::with_optional_cpu_tenant(cpu_tenant, future);
+        let cpu_contention = self.cpu_contention;
+        let io_contention = self.io_contention;
+        let inner = s3v_objstore::with_optional_io_contention_tracker(
+            io_contention,
+            s3v_query::snapshot::with_optional_cpu_tenant(
+                cpu_tenant,
+                s3v_query::snapshot::with_optional_cpu_contention_tracker(cpu_contention, future),
+            ),
+        );
         match (self.deadline, self.explain) {
             (Some(deadline), Some(explain)) => {
                 scope_explain(

@@ -300,6 +300,7 @@ struct Tenant {
     downstream_cap: Option<u32>,
     downstream_cap_expires_at: Option<Duration>,
     downstream_cap_last_step_at: Option<Duration>,
+    downstream_cap_last_decrease_at: Option<Duration>,
 }
 
 /// Post-execution downstream outcome feeding per-tenant AIMD concurrency clamping.
@@ -307,18 +308,25 @@ struct Tenant {
 pub enum DownstreamOutcome {
     None,
     Success,
+    Contended,
     Capacity,
 }
 
 impl DownstreamOutcome {
-    pub const fn from_http_status(status: u16) -> Self {
+    pub const fn from_http_status_and_contention(status: u16, contended: bool) -> Self {
         if status == 429 {
             Self::Capacity
+        } else if status < 400 && contended {
+            Self::Contended
         } else if status < 400 {
             Self::Success
         } else {
             Self::None
         }
+    }
+
+    pub const fn from_http_status(status: u16) -> Self {
+        Self::from_http_status_and_contention(status, false)
     }
 }
 
@@ -327,6 +335,7 @@ impl Tenant {
         self.downstream_cap = None;
         self.downstream_cap_expires_at = None;
         self.downstream_cap_last_step_at = None;
+        self.downstream_cap_last_decrease_at = None;
     }
 
     fn apply_downstream_feedback(
@@ -335,15 +344,20 @@ impl Tenant {
         now: Duration,
         hold: Duration,
         default_reserved: u32,
+        fg_ceiling: u32,
+        other_tenants_active: bool,
     ) {
         let tenant_reserved = self.reserved_concurrency.unwrap_or(default_reserved).max(1);
+        let ttl = if other_tenants_active {
+            hold.saturating_mul(20).max(Duration::from_secs(2))
+        } else {
+            hold.saturating_mul(4).max(Duration::from_millis(500))
+        };
+        let floor = tenant_reserved.clamp(1, 4);
         match outcome {
             DownstreamOutcome::None => {}
             DownstreamOutcome::Capacity => {
-                // Keep expiry strictly beyond one additive recovery step even for long reclaim_hold.
-                let ttl = hold.saturating_mul(4).max(Duration::from_millis(500));
                 let active: u32 = self.active[..4].iter().sum();
-                let floor = tenant_reserved.clamp(1, 4);
                 let prev_or_active = match self.downstream_cap {
                     Some(prev) if self.downstream_cap_expires_at.is_some_and(|exp| now < exp) => {
                         prev
@@ -354,6 +368,37 @@ impl Tenant {
                 self.downstream_cap = Some(next_cap);
                 self.downstream_cap_expires_at = Some(now.saturating_add(ttl));
                 self.downstream_cap_last_step_at = Some(now);
+                self.downstream_cap_last_decrease_at = Some(now);
+            }
+            DownstreamOutcome::Contended => {
+                if !other_tenants_active {
+                    return;
+                }
+                let active: u32 = self.active[..4].iter().sum();
+                match self.downstream_cap {
+                    Some(prev) if self.downstream_cap_expires_at.is_some_and(|exp| now < exp) => {
+                        self.downstream_cap_expires_at = Some(now.saturating_add(ttl));
+                        self.downstream_cap_last_step_at = Some(now);
+                        if self
+                            .downstream_cap_last_decrease_at
+                            .is_none_or(|ts| now >= ts.saturating_add(hold))
+                        {
+                            let next_cap = (prev / 2).min(tenant_reserved).max(floor);
+                            self.downstream_cap = Some(next_cap);
+                            self.downstream_cap_last_decrease_at = Some(now);
+                        }
+                    }
+                    _ => {
+                        if active <= floor {
+                            return;
+                        }
+                        let next_cap = (active / 2).min(tenant_reserved).max(floor);
+                        self.downstream_cap = Some(next_cap);
+                        self.downstream_cap_expires_at = Some(now.saturating_add(ttl));
+                        self.downstream_cap_last_step_at = Some(now);
+                        self.downstream_cap_last_decrease_at = Some(now);
+                    }
+                }
             }
             DownstreamOutcome::Success => {
                 let Some(cap) = self.downstream_cap else {
@@ -365,11 +410,14 @@ impl Tenant {
                     .downstream_cap_last_step_at
                     .is_none_or(|ts| now >= ts.saturating_add(hold))
                 {
-                    if cap >= tenant_reserved {
+                    if (!other_tenants_active && cap >= tenant_reserved) || cap >= fg_ceiling {
                         self.clear_downstream_cap();
                     } else {
                         self.downstream_cap = Some(cap.saturating_add(1));
                         self.downstream_cap_last_step_at = Some(now);
+                        if other_tenants_active {
+                            self.downstream_cap_expires_at = Some(now.saturating_add(ttl));
+                        }
                     }
                 }
             }
@@ -553,12 +601,21 @@ impl AdmissionPermit {
                     .as_ref()
                     .map(|w| w.config.default_reserved_concurrency)
                     .unwrap_or(fg_ceiling);
+                let other_tenants_active = state.tenants.iter().any(|(name, other)| {
+                    name != &self.tenant
+                        && (other.active[..4].iter().sum::<u32>() > 0
+                            || other
+                                .last_active_at
+                                .is_some_and(|ts| now.saturating_sub(ts) < hold))
+                });
                 if let Some(tenant) = state.tenants.get_mut(&self.tenant) {
                     tenant.apply_downstream_feedback(
                         downstream_outcome,
                         now,
                         hold,
                         default_reserved,
+                        fg_ceiling,
+                        other_tenants_active,
                     );
                 }
             }
@@ -887,6 +944,7 @@ impl LocalAdmission {
                     downstream_cap: None,
                     downstream_cap_expires_at: None,
                     downstream_cap_last_step_at: None,
+                    downstream_cap_last_decrease_at: None,
                 },
             );
         }
@@ -1126,6 +1184,7 @@ impl LocalAdmission {
                         downstream_cap: None,
                         downstream_cap_expires_at: None,
                         downstream_cap_last_step_at: None,
+                        downstream_cap_last_decrease_at: None,
                     },
                 );
             }
@@ -1216,6 +1275,88 @@ impl LocalAdmission {
         }
         state.last_now = now;
         Ok((state, now))
+    }
+    /// Fast non-mutating concurrency pre-check used to shed `429` storms before parsing
+    /// large request bodies. Returns `Ok(())` whenever tenant/policy/lease/weight validation
+    /// must run in `admit_estimated` so canonical non-concurrency errors are preserved.
+    pub fn check_concurrency_available(
+        &self,
+        tenant: &str,
+        credential: Option<&str>,
+        budget: BudgetClass,
+        max_possible_units: u64,
+    ) -> AdmissionResult<()> {
+        if credential.is_some_and(|key| !identifier(key)) {
+            return Ok(());
+        }
+        let (mut state, now) = self.locked()?;
+        let cred_ceiling = state.per_credential_foreground_concurrency;
+        let fg_ceiling_cfg = self.inner.config.tenant_foreground_concurrency;
+        let maint_ceiling_cfg = self.inner.config.tenant_maintenance_concurrency;
+        let Some(tenant_state) = state.tenants.get_mut(tenant) else {
+            return Ok(());
+        };
+        let Some(policy) = tenant_state.policy.as_ref() else {
+            return Ok(());
+        };
+        if credential.is_some_and(|key| policy.revoked_access_keys.iter().any(|id| id == key)) {
+            return Ok(());
+        }
+        if !policy.permits(budget) {
+            return Ok(());
+        }
+        let Some(lease) = tenant_state.classes[budget.index()].lease.as_ref() else {
+            return Ok(());
+        };
+        if !lease.is_local_static && now >= lease.deadline {
+            return Ok(());
+        }
+        if lease.wire.policy_revision != policy.revision {
+            return Ok(());
+        }
+        let limit = &lease.wire.policy.limits.budgets[budget.index()];
+        let max_admissible = limit.burst.min(limit.max_grant_units);
+        if max_possible_units > max_admissible
+            || (!lease.is_local_static && lease.remaining < max_possible_units)
+        {
+            return Ok(());
+        }
+        let active = if budget == BudgetClass::Maintenance {
+            tenant_state.active[4]
+        } else {
+            tenant_state.active[..4].iter().sum()
+        };
+        let ceiling = if budget == BudgetClass::Maintenance {
+            maint_ceiling_cfg
+        } else {
+            fg_ceiling_cfg
+        };
+        if active >= ceiling.min(lease.wire.concurrency) {
+            return Err(AdmissionError::TenantConcurrency);
+        }
+        if budget != BudgetClass::Maintenance {
+            if tenant_state
+                .downstream_cap_expires_at
+                .is_some_and(|exp| now >= exp)
+            {
+                tenant_state.clear_downstream_cap();
+            } else if let Some(cap) = tenant_state.downstream_cap
+                && active >= cap
+            {
+                return Err(AdmissionError::TenantConcurrency);
+            }
+            if let (Some(cred_limit), Some(cred)) = (cred_ceiling, credential) {
+                let cred_active = tenant_state
+                    .active_by_credential
+                    .get(cred)
+                    .copied()
+                    .unwrap_or(0);
+                if cred_active >= cred_limit {
+                    return Err(AdmissionError::CredentialConcurrency);
+                }
+            }
+        }
+        Ok(())
     }
     pub fn admit(
         &self,
@@ -4759,6 +4900,178 @@ mod retry_tests {
             let st = long_adm.inner.state.lock().unwrap();
             assert_eq!(st.tenants["noisy"].downstream_cap, None);
         }
+        drop(np);
+    }
+
+    #[test]
+    fn downstream_contention_aimd_holds_steady_without_snapback_and_preserves_single_tenant_and_quiet()
+     {
+        let clock = Arc::new(Clock::default());
+        clock.0.store(1_000, Ordering::Relaxed);
+        let admission = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "atl1".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["noisy".into(), "quiet".into()],
+                tenant_foreground_concurrency: 24,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 1,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            clock.clone(),
+        )
+        .unwrap()
+        .with_wfq(WfqConfig {
+            shared_foreground_concurrency: 32,
+            default_reserved_concurrency: 8,
+            reclaim_hold: Duration::from_millis(100),
+            ..WfqConfig::default()
+        })
+        .unwrap();
+        let local_cfg = LocalStaticPolicyConfig {
+            tenant_foreground_concurrency: 24,
+            default_reserved_concurrency: 8,
+            query_units_per_window: 1_000,
+            query_burst: 1_000,
+            ..LocalStaticPolicyConfig::default()
+        };
+        admission
+            .mark_tenants_local_static(&["noisy".into(), "quiet".into()])
+            .unwrap();
+        admission
+            .sync_tenants_with_local_policy(["noisy".into(), "quiet".into()], &local_cfg)
+            .unwrap();
+
+        // 1. Single-tenant Contended is a no-op.
+        let mut np: Vec<_> = (0..21)
+            .map(|_| {
+                admission
+                    .admit_estimated("noisy", Some("k1"), BudgetClass::Query, 1)
+                    .unwrap()
+            })
+            .collect();
+        np.pop()
+            .unwrap()
+            .reconcile_actual_with_downstream_outcome(1, DownstreamOutcome::Contended);
+        {
+            let st = admission.inner.state.lock().unwrap();
+            assert_eq!(st.tenants["noisy"].downstream_cap, None);
+        }
+
+        // 2. Multi-tenant: quiet tenant at active <= 4 is never clamped by Contended.
+        let mut qp: Vec<_> = (0..4)
+            .map(|_| {
+                admission
+                    .admit_estimated("quiet", Some("q1"), BudgetClass::Query, 1)
+                    .unwrap()
+            })
+            .collect();
+        qp.pop()
+            .unwrap()
+            .reconcile_actual_with_downstream_outcome(1, DownstreamOutcome::Contended);
+        {
+            let st = admission.inner.state.lock().unwrap();
+            assert_eq!(st.tenants["quiet"].downstream_cap, None);
+        }
+
+        // 3. Multi-tenant: noisy at active=20 clamps 20 -> min(10, 8)=8 -> 4 with per-hold rate limit.
+        // Drop one permit first so active=19 (or admit one more so active=20 on reconcile).
+        let extra_n = admission
+            .admit_estimated("noisy", Some("k1"), BudgetClass::Query, 1)
+            .unwrap();
+        extra_n.reconcile_actual_with_downstream_outcome(1, DownstreamOutcome::Contended);
+        {
+            let st = admission.inner.state.lock().unwrap();
+            assert_eq!(st.tenants["noisy"].downstream_cap, Some(8));
+        }
+        // Within same hold window, another Contended holds steady at 8 (does not double-halve).
+        np.pop()
+            .unwrap()
+            .reconcile_actual_with_downstream_outcome(1, DownstreamOutcome::Contended);
+        {
+            let st = admission.inner.state.lock().unwrap();
+            assert_eq!(st.tenants["noisy"].downstream_cap, Some(8));
+        }
+        // Fast concurrency pre-check rejects noisy without consuming work units,
+        // while oversized max_possible_units falls through to preserve WeightExceedsLimit.
+        assert_eq!(
+            admission.check_concurrency_available("noisy", Some("k1"), BudgetClass::Query, 16),
+            Err(AdmissionError::TenantConcurrency)
+        );
+        assert_eq!(
+            admission.check_concurrency_available("noisy", Some("k1"), BudgetClass::Query, 1_001),
+            Ok(())
+        );
+        // Remote (non-static) lease with remaining < max_possible_units must defer so
+        // canonical admission records unmet_demand for immediate renewal.
+        {
+            let mut st = admission.inner.state.lock().unwrap();
+            let lease = st.tenants.get_mut("noisy").unwrap().classes[BudgetClass::Query.index()]
+                .lease
+                .as_mut()
+                .unwrap();
+            let saved = (lease.is_local_static, lease.remaining);
+            lease.is_local_static = false;
+            lease.remaining = 5;
+            drop(st);
+            assert_eq!(
+                admission.check_concurrency_available("noisy", Some("k1"), BudgetClass::Query, 16),
+                Ok(())
+            );
+            let mut st = admission.inner.state.lock().unwrap();
+            let lease = st.tenants.get_mut("noisy").unwrap().classes[BudgetClass::Query.index()]
+                .lease
+                .as_mut()
+                .unwrap();
+            lease.is_local_static = saved.0;
+            lease.remaining = saved.1;
+        }
+        // After hold elapses, Contended halves 8 -> 4.
+        clock.0.fetch_add(100, Ordering::Relaxed);
+        np.pop()
+            .unwrap()
+            .reconcile_actual_with_downstream_outcome(1, DownstreamOutcome::Contended);
+        {
+            let st = admission.inner.state.lock().unwrap();
+            assert_eq!(st.tenants["noisy"].downstream_cap, Some(4));
+        }
+
+        // 4. Success while quiet is still active steps +1 per hold past tenant_reserved (8)
+        // and extends expiry so it does not snap back to 24 at 500ms or 2000ms.
+        let mut expected_cap = 4u32;
+        for _ in 0..6 {
+            clock.0.fetch_add(100, Ordering::Relaxed);
+            np.pop()
+                .unwrap()
+                .reconcile_actual_with_downstream_outcome(1, DownstreamOutcome::Success);
+            expected_cap += 1;
+            let st = admission.inner.state.lock().unwrap();
+            assert_eq!(st.tenants["noisy"].downstream_cap, Some(expected_cap));
+        }
+        // At cap=10 (> tenant_reserved=8), advance 1500ms (< 2000ms TTL): still clamped and steps to 11.
+        clock.0.fetch_add(1_500, Ordering::Relaxed);
+        np.pop()
+            .unwrap()
+            .reconcile_actual_with_downstream_outcome(1, DownstreamOutcome::Success);
+        {
+            let st = admission.inner.state.lock().unwrap();
+            assert_eq!(st.tenants["noisy"].downstream_cap, Some(11));
+        }
+
+        // 5. Once quiet drains and hold expires, single-tenant Success clears cleanly (>= tenant_reserved).
+        drop(qp);
+        clock.0.fetch_add(150, Ordering::Relaxed);
+        np.pop()
+            .unwrap()
+            .reconcile_actual_with_downstream_outcome(1, DownstreamOutcome::Success);
+        {
+            let st = admission.inner.state.lock().unwrap();
+            assert_eq!(st.tenants["noisy"].downstream_cap, None);
+        }
+        assert_eq!(
+            admission.check_concurrency_available("noisy", Some("k1"), BudgetClass::Query, 16),
+            Ok(())
+        );
         drop(np);
     }
 }

@@ -1141,6 +1141,8 @@ impl Engine {
                 ..Default::default()
             },
             cpu_tenant: None,
+            cpu_contention: None,
+            io_contention: None,
             explain: None,
         }
     }

@@ -466,8 +466,19 @@ async fn dispatch_inner(
             .get(axum::http::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok());
         let admission_context = if serving.api().admission_enabled() {
-            let workload = classify_native_workload(&route, content_type, &body);
-            let estimated_units = estimate_native_work_units(&route, content_type, &body, workload);
+            if let Some(max_units) = route.fast_max_estimated_units()
+                && let Err(err) = serving.api().check_admission_concurrency(
+                    &principal,
+                    &authenticated.access_key,
+                    route.budget_class(),
+                    route.fast_workload_class(),
+                    max_units,
+                )
+            {
+                return wire_response(admission_response(err, request_id.clone()).into());
+            }
+            let (workload, estimated_units, query_include_extra) =
+                classify_and_estimate_native_request(&route, content_type, &body);
             let work_kind = route.work_kind();
             match serving.api().admit_budget_weighted_estimated(
                 &principal,
@@ -481,6 +492,7 @@ async fn dispatch_inner(
                         super::AdmissionReconcileGuard::new(p, serving.api().metrics()),
                         workload,
                         work_kind,
+                        query_include_extra,
                     )
                 }),
                 Err(err) => {
@@ -510,7 +522,9 @@ async fn dispatch_inner(
                 | NativeRoute::QueryBatchNamespace(_)
                 | NativeRoute::RecallMemories(_)
         );
-        let result = if let Some((reconcile_guard, workload, work_kind)) = admission_context {
+        let result = if let Some((reconcile_guard, workload, work_kind, query_include_extra)) =
+            admission_context
+        {
             if !route.is_read_only()
                 && let Err(err) = serving.api().check_write_cell_placement(principal.tenant())
             {
@@ -537,15 +551,25 @@ async fn dispatch_inner(
                     request_id.clone(),
                 )),
             );
+            let request_contended = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let wire_res = s3v_objstore::with_io_tenant(
                 Arc::clone(&io_tenant),
-                s3v_query::snapshot::with_cpu_tenant(io_tenant, async {
-                    if is_query_route {
-                        s3v_objstore::with_io_owner(io_owner, run).await
-                    } else {
-                        run.await
-                    }
-                }),
+                s3v_objstore::with_io_contention_tracker(
+                    Arc::clone(&request_contended),
+                    s3v_query::snapshot::with_cpu_tenant(
+                        io_tenant,
+                        s3v_query::snapshot::with_cpu_contention_tracker(
+                            Arc::clone(&request_contended),
+                            async {
+                                if is_query_route {
+                                    s3v_objstore::with_io_owner(io_owner, run).await
+                                } else {
+                                    run.await
+                                }
+                            },
+                        ),
+                    ),
+                ),
             )
             .await;
             let actual_units = actual_native_work_units(
@@ -556,10 +580,14 @@ async fn dispatch_inner(
                 workload,
                 content_type,
                 &body,
+                query_include_extra,
             );
             reconcile_guard.finish_with_downstream_outcome(
                 actual_units,
-                crate::admission::DownstreamOutcome::from_http_status(wire_res.status),
+                crate::admission::DownstreamOutcome::from_http_status_and_contention(
+                    wire_res.status,
+                    request_contended.load(std::sync::atomic::Ordering::Relaxed),
+                ),
             );
             wire_res
         } else {
@@ -642,6 +670,50 @@ enum NativeWorkKind {
 }
 
 impl NativeRoute {
+    fn fast_workload_class(&self) -> AdmissionWorkloadClass {
+        match self {
+            Self::QueryNamespace(_) | Self::QueryBatchNamespace(_) => {
+                AdmissionWorkloadClass::VectorQuery
+            }
+            Self::RecallMemories(_) => AdmissionWorkloadClass::FilteredOrHybridQuery,
+            Self::ListNamespaces { .. }
+            | Self::GetNamespace(_)
+            | Self::HintCacheWarm(_)
+            | Self::FetchDocuments(_)
+            | Self::FetchMemories(_) => AdmissionWorkloadClass::PointRead,
+            Self::UpsertDocuments(_)
+            | Self::DeleteDocuments(_)
+            | Self::UpsertMemories(_)
+            | Self::SupersedeMemory(_)
+            | Self::DeleteMemories(_) => AdmissionWorkloadClass::Mutation { batch_len: 1 },
+            Self::CreateNamespace(_) | Self::DeleteNamespace(_) | Self::PublishFreshness(_) => {
+                AdmissionWorkloadClass::Admin
+            }
+        }
+    }
+
+    /// Upper bound on estimated work units for routes safe to fast-reject on concurrency
+    /// before parsing the body. `None` defers to `admit_estimated` so weight-limit errors
+    /// (`WeightExceedsLimit` 400) are never masked by `429`.
+    fn fast_max_estimated_units(&self) -> Option<u64> {
+        match self {
+            Self::QueryNamespace(_) | Self::FetchDocuments(_) | Self::FetchMemories(_) => Some(16),
+            Self::RecallMemories(_) => Some(AdmissionWorkloadClass::FilteredOrHybridQuery.units()),
+            Self::ListNamespaces { .. } | Self::GetNamespace(_) | Self::HintCacheWarm(_) => {
+                Some(AdmissionWorkloadClass::PointRead.units())
+            }
+            Self::CreateNamespace(_) | Self::DeleteNamespace(_) | Self::PublishFreshness(_) => {
+                Some(AdmissionWorkloadClass::Admin.units())
+            }
+            Self::QueryBatchNamespace(_)
+            | Self::UpsertDocuments(_)
+            | Self::DeleteDocuments(_)
+            | Self::UpsertMemories(_)
+            | Self::SupersedeMemory(_)
+            | Self::DeleteMemories(_) => None,
+        }
+    }
+
     fn work_kind(&self) -> NativeWorkKind {
         match self {
             Self::QueryNamespace(_) => NativeWorkKind::Query,
@@ -2272,7 +2344,7 @@ fn extract_query_meta_slice<'a>(content_type: Option<&str>, body: &'a [u8]) -> &
 }
 
 #[derive(Deserialize)]
-struct NativeQueryWorkloadPeek {
+struct NativeQueryAdmissionPeek {
     #[serde(default)]
     mode: Option<super::QueryModePeek>,
     #[serde(default)]
@@ -2285,6 +2357,12 @@ struct NativeQueryWorkloadPeek {
     facets_non_empty: bool,
     #[serde(default)]
     text_query: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    include_metadata: bool,
+    #[serde(default)]
+    include_vector: bool,
     // Retained strictly to preserve Serde duplicate-key rejection on `vector`/`query_vector`
     // before full request deserialization runs.
     #[serde(default, rename = "query_vector")]
@@ -2310,7 +2388,7 @@ fn deserialize_query_batch_units<'de, D: Deserializer<'de>>(
             mut seq: A,
         ) -> std::result::Result<Self::Value, A::Error> {
             let mut total_units = 0usize;
-            while let Some(query) = seq.next_element::<NativeQueryWorkloadPeek>()? {
+            while let Some(query) = seq.next_element::<NativeQueryAdmissionPeek>()? {
                 let units = usize::try_from(classify_query_peek(&query).units()).unwrap_or(1);
                 total_units = total_units.saturating_add(units);
             }
@@ -2351,7 +2429,7 @@ struct NativeIdsPeek {
     ids: usize,
 }
 
-fn classify_query_peek(peek: &NativeQueryWorkloadPeek) -> AdmissionWorkloadClass {
+fn classify_query_peek(peek: &NativeQueryAdmissionPeek) -> AdmissionWorkloadClass {
     let effective_lexical_or_hybrid =
         matches!(peek.mode, Some(super::QueryModePeek::LexicalOrHybrid))
             || (peek.mode.is_none() && peek.text_query.is_some());
@@ -2362,12 +2440,40 @@ fn classify_query_peek(peek: &NativeQueryWorkloadPeek) -> AdmissionWorkloadClass
     }
 }
 
-fn classify_query_meta(meta_json: &[u8]) -> AdmissionWorkloadClass {
-    serde_json::from_slice::<NativeQueryWorkloadPeek>(meta_json)
-        .ok()
-        .map_or(AdmissionWorkloadClass::VectorQuery, |peek| {
-            classify_query_peek(&peek)
-        })
+fn classify_and_estimate_query_meta(meta_json: &[u8]) -> (AdmissionWorkloadClass, u64, bool) {
+    if let Ok(peek) = serde_json::from_slice::<NativeQueryAdmissionPeek>(meta_json) {
+        let workload = classify_query_peek(&peek);
+        let base = workload.units();
+        let top_k_extra = peek.top_k.unwrap_or(10).saturating_sub(10).div_ceil(25) as u64;
+        let include_extra = peek.include_metadata || peek.include_vector;
+        (
+            workload,
+            (base + top_k_extra + u64::from(include_extra)).clamp(1, 16),
+            include_extra,
+        )
+    } else {
+        let workload = AdmissionWorkloadClass::VectorQuery;
+        (workload, workload.units(), false)
+    }
+}
+
+fn classify_and_estimate_native_request(
+    route: &NativeRoute,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> (AdmissionWorkloadClass, u64, Option<bool>) {
+    match route {
+        NativeRoute::QueryNamespace(_) => {
+            let (workload, estimated, include_extra) =
+                classify_and_estimate_query_meta(extract_query_meta_slice(content_type, body));
+            (workload, estimated, Some(include_extra))
+        }
+        _ => {
+            let workload = classify_native_workload(route, content_type, body);
+            let estimated_units = estimate_native_work_units(route, content_type, body, workload);
+            (workload, estimated_units, None)
+        }
+    }
 }
 
 fn classify_native_workload(
@@ -2382,7 +2488,7 @@ fn classify_native_workload(
         | NativeRoute::FetchDocuments(_)
         | NativeRoute::FetchMemories(_) => AdmissionWorkloadClass::PointRead,
         NativeRoute::QueryNamespace(_) => {
-            classify_query_meta(extract_query_meta_slice(content_type, body))
+            classify_and_estimate_query_meta(extract_query_meta_slice(content_type, body)).0
         }
         // `memories:recall` always constructs and executes filtered episodic (+ optional pinned) queries.
         NativeRoute::RecallMemories(_) => AdmissionWorkloadClass::FilteredOrHybridQuery,
@@ -2416,16 +2522,6 @@ fn classify_native_workload(
         | NativeRoute::DeleteNamespace(_)
         | NativeRoute::PublishFreshness(_) => AdmissionWorkloadClass::Admin,
     }
-}
-
-#[derive(Deserialize)]
-struct NativeQueryEstimatePeek {
-    #[serde(default)]
-    top_k: Option<usize>,
-    #[serde(default)]
-    include_metadata: bool,
-    #[serde(default)]
-    include_vector: bool,
 }
 
 #[derive(Deserialize)]
@@ -2495,15 +2591,7 @@ fn estimate_native_work_units(
 ) -> u64 {
     match route {
         NativeRoute::QueryNamespace(_) => {
-            let meta = extract_query_meta_slice(content_type, body);
-            if let Ok(peek) = serde_json::from_slice::<NativeQueryEstimatePeek>(meta) {
-                let base = workload.units();
-                let top_k_extra = peek.top_k.unwrap_or(10).saturating_sub(10).div_ceil(25) as u64;
-                let include_extra = u64::from(peek.include_metadata || peek.include_vector);
-                (base + top_k_extra + include_extra).clamp(1, 16)
-            } else {
-                workload.units()
-            }
+            classify_and_estimate_query_meta(extract_query_meta_slice(content_type, body)).1
         }
         NativeRoute::FetchDocuments(_) => {
             let batch_len = serde_json::from_slice::<NativeDeleteDocumentsPeek>(body)
@@ -2523,6 +2611,7 @@ fn estimate_native_work_units(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn actual_native_work_units(
     work_kind: NativeWorkKind,
     status: u16,
@@ -2531,6 +2620,7 @@ fn actual_native_work_units(
     workload: AdmissionWorkloadClass,
     content_type: Option<&str>,
     request_body: &[u8],
+    query_include_extra: Option<bool>,
 ) -> u64 {
     if (400..500).contains(&status) {
         return 1;
@@ -2551,10 +2641,12 @@ fn actual_native_work_units(
                 1u64
             };
             let hit_cost = hits_len.saturating_sub(10).div_ceil(25) as u64;
-            let meta = extract_query_meta_slice(content_type, request_body);
-            let include_extra = serde_json::from_slice::<NativeQueryEstimatePeek>(meta)
-                .ok()
-                .is_some_and(|peek| peek.include_metadata || peek.include_vector);
+            let include_extra = query_include_extra.unwrap_or_else(|| {
+                let meta = extract_query_meta_slice(content_type, request_body);
+                serde_json::from_slice::<NativeQueryAdmissionPeek>(meta)
+                    .ok()
+                    .is_some_and(|peek| peek.include_metadata || peek.include_vector)
+            });
             (base + hit_cost + u64::from(include_extra)).clamp(1, 16)
         }
         NativeWorkKind::RecallMemories => {
@@ -2745,6 +2837,20 @@ fn classify_internal_error_reason(error: &Error) -> Option<&'static str> {
             "canonical keys or sequences are not unique/ordered" => "canonical_order_invalid",
             "committed object is missing" => "missing_committed_object",
             "unreferenced centroid object" => "unreferenced_centroid_object",
+            "duplicate compact candidate key" => "duplicate_compact_candidate_key",
+            "invalid query record" => "invalid_query_record",
+            "WAL digest or length mismatch" => "wal_digest_mismatch",
+            "candidate bundle missing selected centroid" => "candidate_bundle_missing_centroid",
+            "checkpoint duplicate centroid record identity" => {
+                "checkpoint_duplicate_centroid_identity"
+            }
+            "checkpoint centroid byte limit" => "checkpoint_centroid_byte_limit",
+            "corrupt cached rerank metadata" => "corrupt_cached_rerank_metadata",
+            "query member missing" => "query_member_missing",
+            "deferred shard context missing" => "deferred_shard_context_missing",
+            other if other.starts_with("corrupt posting filter index:") => {
+                "corrupt_posting_filter_index"
+            }
             _ => "corrupt_unspecified",
         }),
         _ => None,
@@ -6516,6 +6622,18 @@ mod tests {
         assert_eq!(
             classify_internal_error_reason(&Error::Corrupt("packed vector page scope".into())),
             Some("packed_page_scope")
+        );
+        assert_eq!(
+            classify_internal_error_reason(&Error::Corrupt(
+                "duplicate compact candidate key".into()
+            )),
+            Some("duplicate_compact_candidate_key")
+        );
+        assert_eq!(
+            classify_internal_error_reason(&Error::Corrupt(
+                "corrupt posting filter index: secret=do-not-leak".into()
+            )),
+            Some("corrupt_posting_filter_index")
         );
         let secret_msg = "secret=sk-test-123 user@example.com key=doc42";
         let fallback = classify_internal_error_reason(&Error::Corrupt(secret_msg.into()));

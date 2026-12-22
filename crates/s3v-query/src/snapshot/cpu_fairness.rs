@@ -29,6 +29,37 @@ const TENANT_CPU_EVICT_AFTER: Duration = Duration::from_secs(60);
 
 tokio::task_local! {
     static CPU_TENANT: Option<Arc<str>>;
+    static CPU_CONTENTION_FLAG: Option<Arc<std::sync::atomic::AtomicBool>>;
+}
+
+/// Scope a contention flag for `future`; set to `true` only when a caller waits
+/// behind multi-tenant CPU fairness (`other_active > 0`).
+pub fn with_cpu_contention_tracker<F: Future>(
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    CPU_CONTENTION_FLAG.scope(Some(flag), future)
+}
+
+/// Scope an optional contention flag for `future` (propagating `None` explicitly clears).
+pub fn with_optional_cpu_contention_tracker<F: Future>(
+    flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    CPU_CONTENTION_FLAG.scope(flag, future)
+}
+
+/// Capture the active CPU contention tracker flag, if any.
+pub fn current_cpu_contention_tracker() -> Option<Arc<std::sync::atomic::AtomicBool>> {
+    CPU_CONTENTION_FLAG.try_with(Clone::clone).ok().flatten()
+}
+
+fn mark_cpu_contended() {
+    let _ = CPU_CONTENTION_FLAG.try_with(|opt| {
+        if let Some(flag) = opt {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
 }
 
 /// Scope `tenant` as the active CPU-fairness identity for `future`.
@@ -223,15 +254,15 @@ impl TenantCpuFairness {
         }
     }
 
-    /// Computes `(cap, earliest_hold_expiry)` for `key`.
+    /// Computes `(cap, earliest_hold_expiry, is_contended)` for `key`.
     /// When `other_active == 0`, the tenant may use `uncontended_pool` (leaving arrival reserve).
     /// When `other_active > 0`, `contended_pool` is divided equally across all active/held tenants.
-    fn cap_for(
+    fn cap_and_contended_for(
         &self,
         tenants: &HashMap<TenantKey, TenantCpuEntry>,
         key: &TenantKey,
         now: Instant,
-    ) -> (usize, Option<Instant>) {
+    ) -> (usize, Option<Instant>, bool) {
         let mut other_active = 0usize;
         let mut earliest_hold_expiry: Option<Instant> = None;
         for (k, e) in tenants {
@@ -258,6 +289,16 @@ impl TenantCpuFairness {
                 .max(1)
                 .min(self.capacity)
         };
+        (cap, earliest_hold_expiry, other_active > 0)
+    }
+
+    fn cap_for(
+        &self,
+        tenants: &HashMap<TenantKey, TenantCpuEntry>,
+        key: &TenantKey,
+        now: Instant,
+    ) -> (usize, Option<Instant>) {
+        let (cap, earliest_hold_expiry, _) = self.cap_and_contended_for(tenants, key, now);
         (cap, earliest_hold_expiry)
     }
 
@@ -403,7 +444,8 @@ impl TenantCpuFairness {
                 } else {
                     Self::resolve_key(&mut state, tenant)
                 };
-                let (cap, earliest_hold_expiry) = self.cap_for(&state.tenants, &key, now);
+                let (cap, earliest_hold_expiry, is_contended) =
+                    self.cap_and_contended_for(&state.tenants, &key, now);
                 let other_waiting = Self::has_other_waiting_tenant(&state.tenants, &key);
                 let my_waiter_id = guard.as_ref().map(|g| g.waiter.id);
                 let total_waiters = Self::total_waiters(&state);
@@ -468,6 +510,9 @@ impl TenantCpuFairness {
                     });
                     w
                 };
+                if is_contended {
+                    mark_cpu_contended();
+                }
 
                 // Enable notification while holding the mutex so no wakeup can be lost.
                 let notified = Arc::clone(&waiter.notify).notified_owned();
@@ -1053,5 +1098,59 @@ mod tests {
         drop(q_slot);
         drop(noisy_permits);
         drop(noisy_slots);
+    }
+
+    #[tokio::test]
+    async fn cpu_contention_tracker_flags_only_queued_multitenant_waiters() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let fairness = Arc::new(TenantCpuFairness::new(8, 8));
+        let noisy: Arc<str> = Arc::from("noisy");
+        let quiet: Arc<str> = Arc::from("quiet");
+
+        // Single-tenant wait (other_active == 0) must NOT set contention flag.
+        let mut single_slots = Vec::new();
+        for _ in 0..fairness.per_tenant_uncontended_cap() {
+            single_slots.push(fairness.try_acquire(&noisy).unwrap().unwrap());
+        }
+        let single_flag = Arc::new(AtomicBool::new(false));
+        let mut single_wait = Box::pin(with_cpu_contention_tracker(
+            Arc::clone(&single_flag),
+            fairness.acquire_wait(&noisy, Duration::from_secs(1)),
+        ));
+        assert!(futures::poll!(&mut single_wait).is_pending());
+        assert!(
+            !single_flag.load(Ordering::Relaxed),
+            "single-tenant waiting must leave contention flag false"
+        );
+        drop(single_wait);
+
+        // Multi-tenant: peer granted immediately stays false; queued noisy tenant sets true.
+        let quiet_flag = Arc::new(AtomicBool::new(false));
+        let quiet_slot = with_cpu_contention_tracker(
+            Arc::clone(&quiet_flag),
+            fairness.acquire_wait(&quiet, Duration::from_secs(1)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            !quiet_flag.load(Ordering::Relaxed),
+            "immediately granted peer must leave contention flag false"
+        );
+
+        let noisy_flag = Arc::new(AtomicBool::new(false));
+        let mut noisy_wait = Box::pin(with_cpu_contention_tracker(
+            Arc::clone(&noisy_flag),
+            fairness.acquire_wait(&noisy, Duration::from_secs(1)),
+        ));
+        assert!(futures::poll!(&mut noisy_wait).is_pending());
+        assert!(
+            noisy_flag.load(Ordering::Relaxed),
+            "queued waiter under multi-tenant contention must set contention flag true"
+        );
+        drop(noisy_wait);
+        drop(quiet_slot);
+        drop(single_slots);
     }
 }
