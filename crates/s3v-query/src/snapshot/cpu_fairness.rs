@@ -150,12 +150,17 @@ impl TenantCpuFairness {
         self.capacity >= MIN_FAIRNESS_CAPACITY
     }
 
+    /// Number of permits held in reserve for newly arriving tenants.
+    pub fn arrival_reserve(&self) -> usize {
+        (self.capacity / 4).clamp(2, 4)
+    }
+
     /// `(uncontended_pool, contended_pool)` leaving arrival headroom for new tenants
     /// and bounding multi-tenant concurrency so OS threads do not oversubscribe cores.
     fn pools(&self) -> (usize, usize) {
-        let arrival_reserve = (self.capacity / 4).clamp(2, 4);
+        let arrival_reserve = self.arrival_reserve();
         let uncontended_pool = self.capacity.saturating_sub(arrival_reserve).max(1);
-        let contended_pool = uncontended_pool.min(self.soft_parallelism.saturating_sub(2).max(2));
+        let contended_pool = uncontended_pool.min(self.soft_parallelism.max(4));
         (uncontended_pool, contended_pool)
     }
 
@@ -295,6 +300,43 @@ impl TenantCpuFairness {
         tenants
             .iter()
             .any(|(k, e)| k != key && !e.waiters.is_empty())
+    }
+
+    /// Non-blocking fair slot acquisition for zero-wait CPU calls that may borrow
+    /// idle global slack above the arrival reserve when no other tenant is waiting.
+    pub fn try_acquire_nonblocking(
+        self: &Arc<Self>,
+        tenant: &Arc<str>,
+        global_available: usize,
+    ) -> Result<Option<TenantCpuSlot>, CpuFairAcquireError> {
+        if !self.enabled() {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::evict_stale(&mut state, now);
+        let key = Self::resolve_key(&mut state, tenant);
+        let (cap, _) = self.cap_for(&state.tenants, &key, now);
+        let (uncontended_pool, _) = self.pools();
+        let other_waiting = Self::has_other_waiting_tenant(&state.tenants, &key);
+        let entry = Self::entry_mut(&mut state, &key, now);
+        let was_idle = entry.is_idle();
+        let within_fair_cap = entry.active < cap;
+        let can_borrow_slack = !other_waiting
+            && global_available > self.arrival_reserve()
+            && entry.active < uncontended_pool;
+        if entry.waiters.is_empty() && (within_fair_cap || can_borrow_slack) {
+            entry.active += 1;
+            entry.last_seen = now;
+            if was_idle {
+                Self::wake_prioritized(&state, &key, true);
+            }
+            return Ok(Some(TenantCpuSlot {
+                fairness: Arc::clone(self),
+                key,
+            }));
+        }
+        Err(CpuFairAcquireError::TenantCapacity)
     }
 
     /// Non-blocking fair slot acquisition for zero-wait CPU calls.
@@ -626,7 +668,9 @@ pub fn try_acquire_fair_cpu(
     cpu: &Arc<Semaphore>,
 ) -> Result<(OwnedSemaphorePermit, Option<TenantCpuSlot>), CpuFairAcquireError> {
     let slot = match (current_cpu_tenant(), lookup_cpu_fairness(cpu)) {
-        (Some(tenant), Some(fairness)) => fairness.try_acquire(&tenant)?,
+        (Some(tenant), Some(fairness)) => {
+            fairness.try_acquire_nonblocking(&tenant, cpu.available_permits())?
+        }
         _ => None,
     };
     match cpu.clone().try_acquire_owned() {
@@ -691,7 +735,7 @@ mod tests {
     #[tokio::test]
     async fn uncontended_and_contended_caps_and_arrival_reserve() {
         // Mirrors an 8-vCPU reader: capacity=16, soft_parallelism=8 ->
-        // uncontended_pool=12 (4 arrival reserve), contended_pool=6.
+        // uncontended_pool=12 (4 arrival reserve), contended_pool=8.
         let fairness = Arc::new(TenantCpuFairness::new(16, 8));
         let noisy: Arc<str> = Arc::from("noisy");
         let quiet: Arc<str> = Arc::from("quiet");
@@ -707,9 +751,9 @@ mod tests {
             Some(CpuFairAcquireError::TenantCapacity)
         );
 
-        // Quiet arrives: immediately granted 3 permits (contended_pool=6 / 2 = 3).
+        // Quiet arrives: immediately granted 4 permits (contended_pool=8 / 2 = 4).
         let mut quiet_slots = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..4 {
             quiet_slots.push(fairness.try_acquire(&quiet).unwrap().unwrap());
         }
         assert_eq!(
@@ -717,7 +761,7 @@ mod tests {
             Some(CpuFairAcquireError::TenantCapacity)
         );
 
-        // Third arrives: immediately granted 2 permits (contended_pool=6 / 3 = 2).
+        // Third arrives: immediately granted 2 permits (contended_pool=8 / 3 = 2).
         let mut third_slots = Vec::new();
         for _ in 0..2 {
             third_slots.push(fairness.try_acquire(&third).unwrap().unwrap());
@@ -730,6 +774,49 @@ mod tests {
         drop(third_slots);
         drop(quiet_slots);
         drop(noisy_slots);
+    }
+
+    #[tokio::test]
+    async fn nonblocking_try_acquire_borrows_idle_slack_on_small_core_host_while_protecting_arrival_reserve()
+     {
+        // Mirrors a 4-vCPU CI runner: capacity=16, soft_parallelism=4 ->
+        // uncontended_pool=12 (arrival_reserve=4), contended_pool=4 (2 per tenant for 2 tenants).
+        let fairness = Arc::new(TenantCpuFairness::new(16, 4));
+        let hot: Arc<str> = Arc::from("tenant-hot");
+        let quiet: Arc<str> = Arc::from("tenant-quiet");
+
+        // Hot holds 1 slot while 15 global permits remain free.
+        let h1 = fairness.try_acquire(&hot).unwrap().unwrap();
+        // Quiet sends 4 concurrent zero-wait calls: borrows idle slack above arrival_reserve (4).
+        let mut quiet_slots = Vec::new();
+        for _ in 0..4 {
+            let avail = 16 - 1 - quiet_slots.len();
+            quiet_slots.push(
+                fairness
+                    .try_acquire_nonblocking(&quiet, avail)
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        // Once global_available drops to arrival_reserve (4), slack borrowing stops.
+        assert_eq!(
+            fairness.try_acquire_nonblocking(&quiet, 4).err(),
+            Some(CpuFairAcquireError::TenantCapacity)
+        );
+        // If another tenant is waiting, slack borrowing also stops even when global permits are free.
+        let _h2 = fairness.try_acquire(&hot).unwrap().unwrap();
+        let mut h_wait = Box::pin(fairness.acquire_wait(&hot, Duration::from_secs(5)));
+        assert!(
+            futures::poll!(&mut h_wait).is_pending(),
+            "hot waiter must block once at contended cap=2"
+        );
+        assert_eq!(
+            fairness.try_acquire_nonblocking(&quiet, 10).err(),
+            Some(CpuFairAcquireError::TenantCapacity)
+        );
+        drop(h_wait);
+        drop(quiet_slots);
+        drop((_h2, h1));
     }
 
     #[tokio::test]

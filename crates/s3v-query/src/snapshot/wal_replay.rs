@@ -489,21 +489,23 @@ fn raw_read_cpu_permit(
         super::cpu_fairness::current_cpu_tenant(),
         super::cpu_fairness::lookup_cpu_fairness(&cpu),
     ) {
-        (Some(tenant), Some(fairness)) => match fairness.try_acquire(&tenant) {
-            Ok(slot) => slot,
-            Err(super::cpu_fairness::CpuFairAcquireError::TenantCapacity) => {
-                if let Some(timing) = timing.as_deref_mut() {
-                    timing.cpu_refusal = Some(stage);
+        (Some(tenant), Some(fairness)) => {
+            match fairness.try_acquire_nonblocking(&tenant, cpu.available_permits()) {
+                Ok(slot) => slot,
+                Err(super::cpu_fairness::CpuFairAcquireError::TenantCapacity) => {
+                    if let Some(timing) = timing.as_deref_mut() {
+                        timing.cpu_refusal = Some(stage);
+                    }
+                    return Err(Error::Capacity("tenant CPU operations".into()));
                 }
-                return Err(Error::Capacity("tenant CPU operations".into()));
-            }
-            Err(_) => {
-                if let Some(timing) = timing.as_deref_mut() {
-                    timing.cpu_refusal = Some(stage);
+                Err(_) => {
+                    if let Some(timing) = timing.as_deref_mut() {
+                        timing.cpu_refusal = Some(stage);
+                    }
+                    return Err(Error::Capacity("CPU operations".into()));
                 }
-                return Err(Error::Capacity("CPU operations".into()));
             }
-        },
+        }
         _ => None,
     };
     if let Some(timing) = timing.as_deref_mut()
