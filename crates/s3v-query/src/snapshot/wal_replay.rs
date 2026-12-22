@@ -93,6 +93,8 @@ pub struct MaterializationTiming {
     pub read_cpu_waits: u32,
     pub posting_cpu_waits: u32,
     pub posting_cpu_wait: Duration,
+    pub bundle_cpu_waits: u32,
+    pub bundle_cpu_wait: Duration,
     pub posting_cpu_refusal_after_wait: bool,
     pub overlay_cpu_waits: u32,
     pub ann_replay_cache_hit: bool,
@@ -301,6 +303,36 @@ fn observer_cpu_permit_stage(stage: &'static str) -> &'static str {
     }
 }
 
+#[inline]
+fn observe_cpu_permit_and_scoring(
+    obs: &dyn super::SnapshotObserver,
+    metric_stage: &'static str,
+    detail_stage: &'static str,
+    outcome: &'static str,
+) {
+    obs.observe_cpu_permit_event(metric_stage, outcome);
+    if matches!(detail_stage, "posting_scoring" | "bundle_scoring") {
+        obs.observe_cpu_scoring_permit_event(detail_stage, outcome);
+    }
+}
+
+struct ScoringWaitCancelGuard<'a> {
+    observer: Option<&'a dyn super::SnapshotObserver>,
+    metric_stage: &'static str,
+    detail_stage: &'static str,
+    armed: bool,
+}
+
+impl Drop for ScoringWaitCancelGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(obs) = self.observer
+        {
+            observe_cpu_permit_and_scoring(obs, self.metric_stage, self.detail_stage, "cancelled");
+        }
+    }
+}
+
 async fn raw_bounded_read_cpu_permit(
     cpu: Arc<Semaphore>,
     timing: Option<&mut MaterializationTiming>,
@@ -308,38 +340,72 @@ async fn raw_bounded_read_cpu_permit(
     wait: Duration,
     remaining: Option<&mut Duration>,
     observer: Option<&dyn super::SnapshotObserver>,
-) -> Result<tokio::sync::OwnedSemaphorePermit> {
+) -> Result<(
+    tokio::sync::OwnedSemaphorePermit,
+    Option<super::cpu_fairness::TenantCpuSlot>,
+)> {
     let wait = remaining.as_deref().copied().unwrap_or(wait);
     let metric_stage = observer_cpu_permit_stage(stage);
     if wait.is_zero() {
         let res = raw_read_cpu_permit(cpu, timing, stage);
         if let Some(obs) = observer {
-            obs.observe_cpu_permit_event(
-                metric_stage,
-                if res.is_ok() {
-                    "immediate"
-                } else {
-                    "zero_wait_rejected"
-                },
-            );
+            let outcome = match &res {
+                Ok(_) => "immediate",
+                Err(Error::Capacity(msg)) if msg == "tenant CPU operations" => "tenant_capacity",
+                Err(_) => "zero_wait_rejected",
+            };
+            observe_cpu_permit_and_scoring(obs, metric_stage, stage, outcome);
         }
         return res;
     }
-    if let Ok(permit) = cpu.clone().try_acquire_owned() {
+    let fair = super::cpu_fairness::current_cpu_tenant()
+        .zip(super::cpu_fairness::lookup_cpu_fairness(&cpu));
+    if let Some((ref tenant, ref fairness)) = fair {
+        if let Ok(slot) = fairness.try_acquire(tenant)
+            && let Ok(permit) = cpu.clone().try_acquire_owned()
+        {
+            record_active_cpu_queue_wait(Duration::ZERO);
+            if let Some(obs) = observer {
+                observe_cpu_permit_and_scoring(obs, metric_stage, stage, "immediate");
+            }
+            return Ok((permit, slot));
+        }
+    } else if let Ok(permit) = cpu.clone().try_acquire_owned() {
         record_active_cpu_queue_wait(Duration::ZERO);
         if let Some(obs) = observer {
-            obs.observe_cpu_permit_event(metric_stage, "immediate");
+            observe_cpu_permit_and_scoring(obs, metric_stage, stage, "immediate");
         }
-        return Ok(permit);
+        return Ok((permit, None));
     }
     let track_queue_wait = CPU_QUEUE_DELAY_EWMA.try_with(|_| ()).is_ok();
     let started = (timing.is_some() || remaining.is_some() || track_queue_wait)
         .then(tokio::time::Instant::now);
-    let permit = tokio::time::timeout(
-        wait,
-        checkpoint_cpu_trace::acquire(cpu.clone(), stage, checkpoint_cpu_trace::read_owner),
-    )
-    .await;
+    let mut cancel_guard = ScoringWaitCancelGuard {
+        observer,
+        metric_stage,
+        detail_stage: stage,
+        armed: true,
+    };
+    let permit = if fair.is_some() {
+        super::cpu_fairness::acquire_fair_cpu(
+            &cpu,
+            wait,
+            checkpoint_cpu_trace::acquire(cpu.clone(), stage, checkpoint_cpu_trace::read_owner),
+        )
+        .await
+    } else {
+        match tokio::time::timeout(
+            wait,
+            checkpoint_cpu_trace::acquire(cpu.clone(), stage, checkpoint_cpu_trace::read_owner),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => Ok((permit, None)),
+            Ok(Err(_)) => Err(super::cpu_fairness::CpuFairAcquireError::Closed),
+            Err(_) => Err(super::cpu_fairness::CpuFairAcquireError::Timeout),
+        }
+    };
+    cancel_guard.armed = false;
     let elapsed = started.map_or(Duration::ZERO, |t| t.elapsed());
     record_active_cpu_queue_wait(elapsed);
     if let Some(remaining) = remaining {
@@ -352,11 +418,15 @@ async fn raw_bounded_read_cpu_permit(
                 timing.posting_cpu_waits += 1;
                 timing.posting_cpu_wait += elapsed;
             }
+            "bundle_scoring" => {
+                timing.bundle_cpu_waits += 1;
+                timing.bundle_cpu_wait += elapsed;
+            }
             "overlay_scoring" => timing.overlay_cpu_waits += 1,
             _ => {}
         }
         timing.read_cpu_wait += elapsed;
-        if !matches!(permit, Ok(Ok(_))) {
+        if permit.is_err() {
             timing.cpu_refusal = Some(stage);
             if stage == "posting_scoring" && timing.trace_posting_cpu_refusal {
                 timing.posting_cpu_refusal = Some(checkpoint_cpu_trace::snapshot(&cpu));
@@ -365,24 +435,37 @@ async fn raw_bounded_read_cpu_permit(
         }
     }
     match permit {
-        Ok(Ok(permit)) => {
+        Ok((permit, slot)) => {
             if let Some(obs) = observer {
-                obs.observe_cpu_permit_event(metric_stage, "waited");
+                observe_cpu_permit_and_scoring(obs, metric_stage, stage, "waited");
             }
-            return Ok(permit);
+            Ok((permit, slot))
         }
-        Ok(Err(_)) => {
+        Err(super::cpu_fairness::CpuFairAcquireError::Closed) => {
             if let Some(obs) = observer {
-                obs.observe_cpu_permit_event(metric_stage, "closed");
+                observe_cpu_permit_and_scoring(obs, metric_stage, stage, "closed");
             }
+            Err(Error::Capacity("CPU operations".into()))
         }
-        Err(_) => {
+        Err(super::cpu_fairness::CpuFairAcquireError::Timeout) => {
             if let Some(obs) = observer {
-                obs.observe_cpu_permit_event(metric_stage, "timeout");
+                observe_cpu_permit_and_scoring(obs, metric_stage, stage, "timeout");
             }
+            Err(Error::Capacity("CPU operations".into()))
+        }
+        Err(super::cpu_fairness::CpuFairAcquireError::GlobalCapacity) => {
+            if let Some(obs) = observer {
+                observe_cpu_permit_and_scoring(obs, metric_stage, stage, "zero_wait_rejected");
+            }
+            Err(Error::Capacity("CPU operations".into()))
+        }
+        Err(super::cpu_fairness::CpuFairAcquireError::TenantCapacity) => {
+            if let Some(obs) = observer {
+                observe_cpu_permit_and_scoring(obs, metric_stage, stage, "tenant_capacity");
+            }
+            Err(Error::Capacity("tenant CPU operations".into()))
         }
     }
-    Err(Error::Capacity("CPU operations".into()))
 }
 
 pub(super) fn read_cpu_permit(
@@ -398,18 +481,45 @@ fn raw_read_cpu_permit(
     cpu: Arc<Semaphore>,
     mut timing: Option<&mut MaterializationTiming>,
     stage: &'static str,
-) -> Result<tokio::sync::OwnedSemaphorePermit> {
+) -> Result<(
+    tokio::sync::OwnedSemaphorePermit,
+    Option<super::cpu_fairness::TenantCpuSlot>,
+)> {
+    let tenant_slot = match (
+        super::cpu_fairness::current_cpu_tenant(),
+        super::cpu_fairness::lookup_cpu_fairness(&cpu),
+    ) {
+        (Some(tenant), Some(fairness)) => match fairness.try_acquire(&tenant) {
+            Ok(slot) => slot,
+            Err(super::cpu_fairness::CpuFairAcquireError::TenantCapacity) => {
+                if let Some(timing) = timing.as_deref_mut() {
+                    timing.cpu_refusal = Some(stage);
+                }
+                return Err(Error::Capacity("tenant CPU operations".into()));
+            }
+            Err(_) => {
+                if let Some(timing) = timing.as_deref_mut() {
+                    timing.cpu_refusal = Some(stage);
+                }
+                return Err(Error::Capacity("CPU operations".into()));
+            }
+        },
+        _ => None,
+    };
     if let Some(timing) = timing.as_deref_mut()
         && stage == "posting_scoring"
         && timing.trace_posting_cpu_refusal
     {
-        return checkpoint_cpu_trace::try_posting_permit(cpu).map_err(|snapshot| {
-            timing.cpu_refusal = Some(stage);
-            timing.posting_cpu_refusal = Some(snapshot);
-            Error::Capacity("CPU operations".into())
-        });
+        return checkpoint_cpu_trace::try_posting_permit(cpu)
+            .map(|permit| (permit, tenant_slot))
+            .map_err(|snapshot| {
+                timing.cpu_refusal = Some(stage);
+                timing.posting_cpu_refusal = Some(snapshot);
+                Error::Capacity("CPU operations".into())
+            });
     }
     cpu.try_acquire_owned()
+        .map(|permit| (permit, tenant_slot))
         .inspect(|_| record_active_cpu_queue_wait(Duration::ZERO))
         .map_err(|_| {
             if let Some(timing) = timing {

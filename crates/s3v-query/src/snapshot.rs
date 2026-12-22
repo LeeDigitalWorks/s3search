@@ -28,6 +28,7 @@ pub mod checkpoint_cpu_trace;
 mod compact_search;
 mod compact_workspace;
 mod condition_cache;
+pub mod cpu_fairness;
 mod decoded_centroid_page;
 mod decoded_value_budget;
 pub mod explain;
@@ -38,6 +39,11 @@ mod ports;
 mod prepared_query;
 mod read_cache;
 mod read_cpu_trace;
+pub use cpu_fairness::{
+    CpuFairAcquireError, CpuFairnessRegistration, FairCpuPermit, TenantCpuFairness, TenantCpuSlot,
+    acquire_fair_cpu, current_cpu_tenant, lookup_cpu_fairness, register_cpu_fairness,
+    try_acquire_fair_cpu, with_cpu_tenant, with_optional_cpu_tenant,
+};
 pub use read_cpu_trace::{ReadCpuEvent, ReadCpuPermit, with_read_cpu_trace};
 mod replay_cache;
 mod route_plan;
@@ -230,6 +236,7 @@ pub struct SnapshotCache {
     >,
     hydration_failures: Arc<cache::HydrationFailureCounters>,
     candidate_decode: Arc<Semaphore>,
+    candidate_decode_fairness: Option<cpu_fairness::CpuFairnessRegistration>,
     candidate_decode_limit: usize,
     centroid_scoring_cpu_wait: Duration,
     posting_cpu_wait_budget: Option<Duration>,

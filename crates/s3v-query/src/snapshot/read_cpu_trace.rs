@@ -100,22 +100,26 @@ impl Attempt {
 
     pub(super) fn finish(
         attempt: Option<Self>,
-        result: Result<OwnedSemaphorePermit>,
+        result: Result<(
+            OwnedSemaphorePermit,
+            Option<super::cpu_fairness::TenantCpuSlot>,
+        )>,
         stage: &'static str,
     ) -> Result<ReadCpuPermit> {
         let Some(mut sample) = attempt else {
-            return result.map(|permit| ReadCpuPermit {
+            return result.map(|(permit, tenant)| ReadCpuPermit {
                 permit: Some(super::checkpoint_cpu_trace::Permit::track(
                     permit,
                     stage,
                     super::checkpoint_cpu_trace::read_owner,
                 )),
+                _tenant: tenant,
                 sample: None,
             });
         };
         let now = now_ns();
         match result {
-            Ok(permit) => {
+            Ok((permit, tenant)) => {
                 let record = SCOPE.with(|scope| {
                     let n = scope.holds.get();
                     if n < MAX_HOLDS {
@@ -132,6 +136,7 @@ impl Attempt {
                         stage,
                         super::checkpoint_cpu_trace::read_owner,
                     )),
+                    _tenant: tenant,
                     sample: record.then_some(sample),
                 })
             }
@@ -145,6 +150,8 @@ impl Attempt {
 
 pub struct ReadCpuPermit {
     permit: Option<super::checkpoint_cpu_trace::Permit>,
+    // Field drop order releases the global semaphore permit BEFORE the per-tenant fair slot.
+    _tenant: Option<super::cpu_fairness::TenantCpuSlot>,
     sample: Option<Attempt>,
 }
 

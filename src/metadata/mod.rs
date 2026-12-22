@@ -333,6 +333,15 @@ pub trait Metadata: Send + Sync {
     async fn await_retirement_grace(&self, _id: &IndexId, _ticket_id: &str) -> Result<u64> {
         unsupported()
     }
+    /// Initialize/read the ticket's persisted grace deadline without waiting,
+    /// returning remaining milliseconds relative to the metadata clock (`0` = ready).
+    async fn retirement_grace_remaining_ms(
+        &self,
+        _id: &IndexId,
+        _ticket_id: &str,
+    ) -> Result<Option<u64>> {
+        Ok(None)
+    }
     async fn complete_retirement_ticket(&self, _id: &IndexId, _ticket_id: &str) -> Result<()> {
         unsupported()
     }

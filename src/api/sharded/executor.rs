@@ -2930,4 +2930,142 @@ mod tests {
             "direct probe returned unexpected error: {direct_err:?}"
         );
     }
+
+    // 36E.2: Property-based equivalence between Grouped and exhaustive Flat reduction
+    // across arbitrary shard partitions, route permutations, duplicate keys, score ties,
+    // empty groups, and varying K.
+    proptest::proptest! {
+        #[test]
+        fn proptest_grouped_matches_flat_exhaustive_reference(
+            shard_count in 1usize..=32,
+            group_size in 1usize..=8,
+            top_k in 1usize..=16,
+            seed in 0u64..10_000,
+            raw_hits in proptest::collection::vec(
+                (0usize..32, 0u8..20, 0i8..=6, proptest::bool::ANY),
+                0..64,
+            ),
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let mut target_order: Vec<usize> = (0..shard_count).collect();
+            // Deterministic Fisher-Yates permutation from seed.
+            let mut st = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            for i in (1..target_order.len()).rev() {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let j = (st as usize) % (i + 1);
+                target_order.swap(i, j);
+            }
+            let mut per_shard: Vec<Vec<s3v_query::SearchHit>> = vec![Vec::new(); shard_count];
+            for (shard_raw, key_id, dist_bucket, _has_meta) in raw_hits {
+                let s = shard_raw % shard_count;
+                // Deliberate duplicate keys and distance ties across shards.
+                let distance = (dist_bucket as f64) * 0.25;
+                per_shard[s].push(s3v_query::SearchHit {
+                    key: format!("k-{key_id}"),
+                    distance,
+                    sequence: u64::from(key_id) + 1,
+                });
+            }
+
+            let per_shard_ref = &per_shard;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let run_mode = |mode: ShardedExecutionMode| {
+                let hedge = AtomicUsize::new(0);
+                let targets = target_order.clone();
+                let ctx = ShardedExecutionContext {
+                    mode,
+                    top_k,
+                    has_facets: false,
+                    is_hybrid_pre_fusion: false,
+                    scores_globally_comparable: true,
+                    tie_dedup_safe: true,
+                    deadline,
+                    request_hedge_budget: &hedge,
+                    shared_cutoff: None,
+                };
+                rt.block_on(async {
+                    let mut deferred = Vec::new();
+                    execute_target_plan(
+                        targets,
+                        None,
+                        false,
+                        &ctx,
+                        &mut deferred,
+                        |group, gctx| async move {
+                            let mut outcome = VectorProbeOutcome::default();
+                            for (shard_idx, orig_ordinal) in group
+                                .into_iter()
+                                .zip(gctx.member_orig_ordinals.into_iter())
+                            {
+                                for (local_ordinal, h) in
+                                    per_shard_ref[shard_idx].iter().enumerate()
+                                {
+                                    outcome.payloads.push(
+                                        crate::api::sharded::probing::ShardHitPayload::HitsOnly(
+                                            h.clone(),
+                                        ),
+                                    );
+                                    outcome.payload_ordinals.push(PayloadOrdinal {
+                                        orig_ordinal,
+                                        local_ordinal,
+                                    });
+                                }
+                            }
+                            Ok(GroupProbeOutput {
+                                outcome,
+                                deferred_contexts: Vec::new(),
+                            })
+                        },
+                    )
+                    .await
+                    .unwrap()
+                })
+            };
+
+            let flat = run_mode(ShardedExecutionMode::Flat);
+            let grouped = run_mode(ShardedExecutionMode::Grouped { group_size });
+
+            let to_hits = |payloads: Vec<crate::api::sharded::probing::ShardHitPayload>| {
+                payloads
+                    .into_iter()
+                    .map(crate::api::sharded::probing::ShardHitPayload::into_search_hit)
+                    .collect::<Vec<_>>()
+            };
+            let flat_winners = to_hits(flat.probe.payloads);
+            let grouped_winners = to_hits(grouped.probe.payloads);
+
+            // Exhaustive reference over every emitted hit across all shards in target_order.
+            let mut exhaustive_payloads = Vec::new();
+            let mut exhaustive_ordinals = Vec::new();
+            for (orig_ordinal, &shard_idx) in target_order.iter().enumerate() {
+                for (local_ordinal, h) in per_shard[shard_idx].iter().enumerate() {
+                    exhaustive_payloads.push(
+                        crate::api::sharded::probing::ShardHitPayload::HitsOnly(h.clone()),
+                    );
+                    exhaustive_ordinals.push(PayloadOrdinal {
+                        orig_ordinal,
+                        local_ordinal,
+                    });
+                }
+            }
+            let (exhaustive_merged, _) = merge_sharded_hit_payloads_with_ordinals(
+                exhaustive_payloads,
+                exhaustive_ordinals,
+                top_k,
+            );
+            let exhaustive = to_hits(exhaustive_merged);
+
+            let key_dist = |hits: &[s3v_query::SearchHit]| -> Vec<(String, u64)> {
+                hits.iter()
+                    .map(|h| (h.key.clone(), h.distance.to_bits()))
+                    .collect()
+            };
+            proptest::prop_assert_eq!(key_dist(&grouped_winners), key_dist(&flat_winners));
+            proptest::prop_assert_eq!(key_dist(&grouped_winners), key_dist(&exhaustive));
+            proptest::prop_assert!(grouped_winners.len() <= top_k);
+        }
+    }
 }

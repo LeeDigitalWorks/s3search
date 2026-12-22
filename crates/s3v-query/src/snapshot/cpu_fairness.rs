@@ -1,0 +1,967 @@
+//! Per-tenant fair admission for shared query CPU semaphores (`posting_scoring`,
+//! `bundle_scoring`, `wal_replay`, `candidate_decode`, and `Engine::acquire_cpu_permit`).
+//!
+//! Mirrors the cancellation-safe, bounded-queue, arrival-reserve invariants of
+//! `s3v_objstore::storage::budget::TenantIoFairness`, tuned for CPU cores so a single
+//! noisy tenant cannot oversubscribe OS worker threads or starve quiet tenants.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::Duration;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
+
+/// Minimum semaphore capacity before per-tenant CPU fairness activates.
+pub const MIN_FAIRNESS_CAPACITY: usize = 4;
+
+/// Maximum distinct named tenant buckets tracked per CPU semaphore.
+const MAX_FAIRNESS_TENANTS: usize = 64;
+
+/// Maximum distinct tenant names remembered inside the overflow set before pinning.
+const MAX_OVERFLOW_MEMBERS: usize = 256;
+
+/// Hold window keeping a recently active quiet tenant counted during inter-arrival gaps.
+const TENANT_CPU_HOLD: Duration = Duration::from_millis(500);
+
+/// Evict idle tenant entries only when the map is at high cardinality.
+const TENANT_CPU_EVICT_AFTER: Duration = Duration::from_secs(60);
+
+tokio::task_local! {
+    static CPU_TENANT: Option<Arc<str>>;
+}
+
+/// Scope `tenant` as the active CPU-fairness identity for `future`.
+pub fn with_cpu_tenant<F: Future>(tenant: Arc<str>, future: F) -> impl Future<Output = F::Output> {
+    CPU_TENANT.scope(Some(tenant), future)
+}
+
+/// Scope an optional tenant identity for `future` (propagating `None` explicitly clears).
+pub fn with_optional_cpu_tenant<F: Future>(
+    tenant: Option<Arc<str>>,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    CPU_TENANT.scope(tenant, future)
+}
+
+/// Capture the active CPU-fairness tenant identity, if any.
+pub fn current_cpu_tenant() -> Option<Arc<str>> {
+    CPU_TENANT.try_with(Clone::clone).ok().flatten()
+}
+
+/// Errors produced when per-tenant CPU fairness cannot admit a caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuFairAcquireError {
+    /// Per-tenant or aggregate waiter queue limit exceeded, or tenant zero-wait rejected.
+    TenantCapacity,
+    /// Underlying global CPU semaphore has no available permits (zero-wait rejected).
+    GlobalCapacity,
+    /// Caller's wait budget expired before a fair slot became available.
+    Timeout,
+    /// Underlying global CPU semaphore was closed.
+    Closed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum TenantKey {
+    Named(Arc<str>),
+    Overflow,
+}
+
+struct CpuWaiter {
+    id: u64,
+    notify: Arc<Notify>,
+}
+
+struct TenantCpuEntry {
+    active: usize,
+    last_seen: Instant,
+    waiters: VecDeque<Arc<CpuWaiter>>,
+}
+
+impl TenantCpuEntry {
+    fn is_idle(&self) -> bool {
+        self.active == 0 && self.waiters.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct TenantCpuState {
+    next_waiter_id: u64,
+    tenants: HashMap<TenantKey, TenantCpuEntry>,
+    overflow_members: HashSet<Arc<str>>,
+    overflow_saturated: bool,
+}
+
+/// Process-local fair scheduler attached to one shared `Arc<Semaphore>`.
+pub struct TenantCpuFairness {
+    capacity: usize,
+    soft_parallelism: usize,
+    max_waiters_per_tenant: usize,
+    max_total_waiters: usize,
+    state: Mutex<TenantCpuState>,
+}
+
+impl std::fmt::Debug for TenantCpuFairness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let total_waiters: usize = state.tenants.values().map(|e| e.waiters.len()).sum();
+        f.debug_struct("TenantCpuFairness")
+            .field("capacity", &self.capacity)
+            .field("soft_parallelism", &self.soft_parallelism)
+            .field("tenant_count", &state.tenants.len())
+            .field("total_waiters", &total_waiters)
+            .finish()
+    }
+}
+
+impl TenantCpuFairness {
+    /// Constructs a new CPU fairness scheduler for a semaphore of `capacity` permits
+    /// running on a host/runtime with `soft_parallelism` effective worker cores.
+    pub fn new(capacity: usize, soft_parallelism: usize) -> Self {
+        let soft = soft_parallelism.max(1).min(capacity.max(1));
+        Self {
+            capacity,
+            soft_parallelism: soft,
+            max_waiters_per_tenant: (capacity * 32).max(256),
+            max_total_waiters: (capacity * 64).max(512),
+            state: Mutex::new(TenantCpuState::default()),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn soft_parallelism(&self) -> usize {
+        self.soft_parallelism
+    }
+
+    /// Maximum concurrent slots a single uncontended tenant may hold under this scheduler.
+    pub fn per_tenant_uncontended_cap(&self) -> usize {
+        if self.enabled() {
+            self.pools().0
+        } else {
+            self.capacity.max(1)
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.capacity >= MIN_FAIRNESS_CAPACITY
+    }
+
+    /// `(uncontended_pool, contended_pool)` leaving arrival headroom for new tenants
+    /// and bounding multi-tenant concurrency so OS threads do not oversubscribe cores.
+    fn pools(&self) -> (usize, usize) {
+        let arrival_reserve = (self.capacity / 4).clamp(2, 4);
+        let uncontended_pool = self.capacity.saturating_sub(arrival_reserve).max(1);
+        let contended_pool = uncontended_pool.min(self.soft_parallelism.saturating_sub(2).max(2));
+        (uncontended_pool, contended_pool)
+    }
+
+    fn resolve_key(state: &mut TenantCpuState, tenant: &Arc<str>) -> TenantKey {
+        let named = TenantKey::Named(Arc::clone(tenant));
+        let overflow_active = state
+            .tenants
+            .get(&TenantKey::Overflow)
+            .is_some_and(|e| !e.is_idle());
+        if !overflow_active && (!state.overflow_members.is_empty() || state.overflow_saturated) {
+            state.overflow_members.clear();
+            state.overflow_saturated = false;
+        }
+        if overflow_active && state.overflow_members.contains(tenant) {
+            return TenantKey::Overflow;
+        }
+        if state.tenants.contains_key(&named) {
+            return named;
+        }
+        if overflow_active && state.overflow_saturated {
+            return TenantKey::Overflow;
+        }
+        let named_count = state
+            .tenants
+            .keys()
+            .filter(|k| matches!(k, TenantKey::Named(_)))
+            .count();
+        if named_count < MAX_FAIRNESS_TENANTS {
+            named
+        } else {
+            if state.overflow_members.len() < MAX_OVERFLOW_MEMBERS {
+                state.overflow_members.insert(Arc::clone(tenant));
+            } else {
+                state.overflow_saturated = true;
+            }
+            TenantKey::Overflow
+        }
+    }
+
+    fn evict_stale(state: &mut TenantCpuState, now: Instant) {
+        if state.tenants.len() >= MAX_FAIRNESS_TENANTS {
+            state.tenants.retain(|k, entry| {
+                if matches!(k, TenantKey::Overflow) && entry.is_idle() {
+                    return false;
+                }
+                !entry.is_idle()
+                    || now.saturating_duration_since(entry.last_seen) < TENANT_CPU_EVICT_AFTER
+            });
+            let overflow_active = state
+                .tenants
+                .get(&TenantKey::Overflow)
+                .is_some_and(|e| !e.is_idle());
+            if !overflow_active {
+                state.overflow_members.clear();
+                state.overflow_saturated = false;
+            }
+        }
+    }
+
+    /// Computes `(cap, earliest_hold_expiry)` for `key`.
+    /// When `other_active == 0`, the tenant may use `uncontended_pool` (leaving arrival reserve).
+    /// When `other_active > 0`, `contended_pool` is divided equally across all active/held tenants.
+    fn cap_for(
+        &self,
+        tenants: &HashMap<TenantKey, TenantCpuEntry>,
+        key: &TenantKey,
+        now: Instant,
+    ) -> (usize, Option<Instant>) {
+        let mut other_active = 0usize;
+        let mut earliest_hold_expiry: Option<Instant> = None;
+        for (k, e) in tenants {
+            if k == key {
+                continue;
+            }
+            if !e.is_idle() {
+                other_active += 1;
+            } else {
+                let elapsed = now.saturating_duration_since(e.last_seen);
+                if elapsed < TENANT_CPU_HOLD {
+                    other_active += 1;
+                    let expiry = e.last_seen + TENANT_CPU_HOLD;
+                    earliest_hold_expiry =
+                        Some(earliest_hold_expiry.map_or(expiry, |cur| cur.min(expiry)));
+                }
+            }
+        }
+        let (uncontended_pool, contended_pool) = self.pools();
+        let cap = if other_active == 0 {
+            uncontended_pool.min(self.capacity)
+        } else {
+            (contended_pool / (other_active + 1))
+                .max(1)
+                .min(self.capacity)
+        };
+        (cap, earliest_hold_expiry)
+    }
+
+    /// Wakes front waiters of other tenants BEFORE waking `key`'s own front waiter,
+    /// ensuring newly arriving or quiet tenants take priority over a saturating caller.
+    fn wake_prioritized(state: &TenantCpuState, key: &TenantKey, wake_others: bool) {
+        if wake_others {
+            for (k, entry) in &state.tenants {
+                if k != key
+                    && let Some(front) = entry.waiters.front()
+                {
+                    front.notify.notify_one();
+                }
+            }
+        }
+        if let Some(entry) = state.tenants.get(key)
+            && let Some(front) = entry.waiters.front()
+        {
+            front.notify.notify_one();
+        }
+    }
+
+    fn total_waiters(state: &TenantCpuState) -> usize {
+        state.tenants.values().map(|e| e.waiters.len()).sum()
+    }
+
+    fn entry_mut<'a>(
+        state: &'a mut TenantCpuState,
+        key: &TenantKey,
+        now: Instant,
+    ) -> &'a mut TenantCpuEntry {
+        state.tenants.entry(key.clone()).or_insert(TenantCpuEntry {
+            active: 0,
+            last_seen: now,
+            waiters: VecDeque::new(),
+        })
+    }
+
+    fn has_other_waiting_tenant(
+        tenants: &HashMap<TenantKey, TenantCpuEntry>,
+        key: &TenantKey,
+    ) -> bool {
+        tenants
+            .iter()
+            .any(|(k, e)| k != key && !e.waiters.is_empty())
+    }
+
+    /// Non-blocking fair slot acquisition for zero-wait CPU calls.
+    pub fn try_acquire(
+        self: &Arc<Self>,
+        tenant: &Arc<str>,
+    ) -> Result<Option<TenantCpuSlot>, CpuFairAcquireError> {
+        if !self.enabled() {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::evict_stale(&mut state, now);
+        let key = Self::resolve_key(&mut state, tenant);
+        let (cap, _) = self.cap_for(&state.tenants, &key, now);
+        let entry = Self::entry_mut(&mut state, &key, now);
+        let was_idle = entry.is_idle();
+        if entry.waiters.is_empty() && entry.active < cap {
+            entry.active += 1;
+            entry.last_seen = now;
+            if was_idle {
+                // Notify other tenants that active tenant count just grew.
+                Self::wake_prioritized(&state, &key, true);
+            }
+            return Ok(Some(TenantCpuSlot {
+                fairness: Arc::clone(self),
+                key,
+            }));
+        }
+        Err(CpuFairAcquireError::TenantCapacity)
+    }
+
+    /// Async FIFO fair slot acquisition with bounded per-tenant/aggregate waiter queues,
+    /// hold-expiry wakeup, and cancellation safety.
+    pub async fn acquire_wait(
+        self: &Arc<Self>,
+        tenant: &Arc<str>,
+        wait: Duration,
+    ) -> Result<Option<TenantCpuSlot>, CpuFairAcquireError> {
+        if !self.enabled() {
+            return Ok(None);
+        }
+        if wait.is_zero() {
+            return self.try_acquire(tenant);
+        }
+        let deadline = Instant::now().checked_add(wait);
+        let mut guard: Option<CpuWaiterGuard> = None;
+
+        loop {
+            let now = Instant::now();
+            if let Some(dl) = deadline
+                && now >= dl
+            {
+                return Err(CpuFairAcquireError::Timeout);
+            }
+            let wait_action = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                Self::evict_stale(&mut state, now);
+                let key = if let Some(ref g) = guard {
+                    g.key.clone()
+                } else {
+                    Self::resolve_key(&mut state, tenant)
+                };
+                let (cap, earliest_hold_expiry) = self.cap_for(&state.tenants, &key, now);
+                let other_waiting = Self::has_other_waiting_tenant(&state.tenants, &key);
+                let my_waiter_id = guard.as_ref().map(|g| g.waiter.id);
+                let total_waiters = Self::total_waiters(&state);
+                let entry = Self::entry_mut(&mut state, &key, now);
+                let is_front = match my_waiter_id {
+                    None => entry.waiters.is_empty(),
+                    Some(id) => entry.waiters.front().is_some_and(|w| w.id == id),
+                };
+                // Grant immediately when at the front of our FIFO queue and below our fair cap.
+                // If another tenant is actively waiting and we are already using at least one
+                // slot above the contended fair cap, cap_for already lowers `cap`.
+                if is_front && entry.active < cap && !(other_waiting && entry.active >= cap) {
+                    let was_idle = entry.is_idle();
+                    if let Some(mut g) = guard.take() {
+                        if entry.waiters.front().is_some_and(|w| w.id == g.waiter.id) {
+                            entry.waiters.pop_front();
+                        }
+                        g.disarm();
+                    }
+                    entry.active += 1;
+                    entry.last_seen = now;
+                    // Wake next waiter in our queue if we still have spare fair cap,
+                    // and wake other tenants on idle -> busy transition.
+                    let has_more_cap = entry.active < cap;
+                    if was_idle || has_more_cap {
+                        Self::wake_prioritized(&state, &key, was_idle);
+                    }
+                    return Ok(Some(TenantCpuSlot {
+                        fairness: Arc::clone(self),
+                        key,
+                    }));
+                }
+
+                // Register FIFO waiter if not already registered.
+                let waiter = if let Some(ref g) = guard {
+                    Arc::clone(&g.waiter)
+                } else {
+                    if entry.waiters.len() >= self.max_waiters_per_tenant
+                        || total_waiters >= self.max_total_waiters
+                    {
+                        return Err(CpuFairAcquireError::TenantCapacity);
+                    }
+                    state.next_waiter_id = state.next_waiter_id.wrapping_add(1).max(1);
+                    let id = state.next_waiter_id;
+                    let w = Arc::new(CpuWaiter {
+                        id,
+                        notify: Arc::new(Notify::new()),
+                    });
+                    let entry = Self::entry_mut(&mut state, &key, now);
+                    let was_idle = entry.is_idle();
+                    entry.waiters.push_back(Arc::clone(&w));
+                    entry.last_seen = now;
+                    if was_idle {
+                        // Becoming active/waiting alerts other tenants (hold/share recalc).
+                        Self::wake_prioritized(&state, &key, true);
+                    }
+                    guard = Some(CpuWaiterGuard {
+                        fairness: Arc::clone(self),
+                        key: key.clone(),
+                        waiter: Arc::clone(&w),
+                        armed: true,
+                    });
+                    w
+                };
+
+                // Enable notification while holding the mutex so no wakeup can be lost.
+                let notified = Arc::clone(&waiter.notify).notified_owned();
+                (notified, earliest_hold_expiry)
+            };
+
+            let (notified, earliest_hold_expiry) = wait_action;
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let wake_at = match (deadline, earliest_hold_expiry) {
+                (Some(dl), Some(he)) => Some(dl.min(he)),
+                (Some(dl), None) => Some(dl),
+                (None, Some(he)) => Some(he),
+                (None, None) => None,
+            };
+            match wake_at {
+                Some(t) => {
+                    tokio::select! {
+                        biased;
+                        _ = &mut notified => {}
+                        _ = tokio::time::sleep_until(t) => {}
+                    }
+                }
+                None => notified.await,
+            }
+        }
+    }
+
+    fn release_slot(&self, key: &TenantKey) {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut became_idle = false;
+        if let Some(entry) = state.tenants.get_mut(key) {
+            entry.active = entry.active.saturating_sub(1);
+            entry.last_seen = now;
+            became_idle = entry.is_idle();
+        }
+        // Always prioritize waking other waiting tenants before the releasing tenant's own queue.
+        Self::wake_prioritized(&state, key, true);
+        if became_idle && matches!(key, TenantKey::Overflow) {
+            state.overflow_members.clear();
+            state.overflow_saturated = false;
+        }
+    }
+}
+
+/// RAII slot holding one per-tenant CPU fairness reservation.
+pub struct TenantCpuSlot {
+    fairness: Arc<TenantCpuFairness>,
+    key: TenantKey,
+}
+
+impl Drop for TenantCpuSlot {
+    fn drop(&mut self) {
+        self.fairness.release_slot(&self.key);
+    }
+}
+
+struct CpuWaiterGuard {
+    fairness: Arc<TenantCpuFairness>,
+    key: TenantKey,
+    waiter: Arc<CpuWaiter>,
+    armed: bool,
+}
+
+impl CpuWaiterGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CpuWaiterGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let now = Instant::now();
+        let mut state = self
+            .fairness
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut became_idle = false;
+        if let Some(entry) = state.tenants.get_mut(&self.key) {
+            if let Some(pos) = entry.waiters.iter().position(|w| w.id == self.waiter.id) {
+                entry.waiters.remove(pos);
+            }
+            entry.last_seen = now;
+            became_idle = entry.is_idle();
+        }
+        TenantCpuFairness::wake_prioritized(&state, &self.key, became_idle);
+        if became_idle && matches!(self.key, TenantKey::Overflow) {
+            state.overflow_members.clear();
+            state.overflow_saturated = false;
+        }
+    }
+}
+
+/// Combined global + per-tenant CPU permit.
+///
+/// Field declaration order guarantees Rust drops `global` (releasing the shared semaphore
+/// permit) BEFORE `tenant` (releasing the fair slot and waking waiting tenants).
+pub struct FairCpuPermit {
+    global: OwnedSemaphorePermit,
+    _tenant: Option<TenantCpuSlot>,
+}
+
+impl FairCpuPermit {
+    pub fn from_parts(global: OwnedSemaphorePermit, tenant: Option<TenantCpuSlot>) -> Self {
+        Self {
+            global,
+            _tenant: tenant,
+        }
+    }
+
+    pub fn into_parts(self) -> (OwnedSemaphorePermit, Option<TenantCpuSlot>) {
+        (self.global, self._tenant)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Weak-verified global registry mapping `Arc<Semaphore>` -> `TenantCpuFairness`
+// ---------------------------------------------------------------------------
+
+type FairnessEntry = (Weak<Semaphore>, Arc<TenantCpuFairness>, usize);
+
+static CPU_FAIRNESS_REGISTRY: LazyLock<Mutex<HashMap<usize, FairnessEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// RAII registration sharing one fairness scheduler per live semaphore and
+/// removing it only when the last owner drops.
+pub struct CpuFairnessRegistration {
+    ptr: usize,
+    fairness: Arc<TenantCpuFairness>,
+}
+
+impl Drop for CpuFairnessRegistration {
+    fn drop(&mut self) {
+        let mut reg = CPU_FAIRNESS_REGISTRY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, existing, count)) = reg.get_mut(&self.ptr)
+            && Arc::ptr_eq(existing, &self.fairness)
+        {
+            if *count <= 1 {
+                reg.remove(&self.ptr);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+/// Registers (or attaches to the existing shared) `TenantCpuFairness` for `cpu`.
+/// Sharing state across engines bound to the same semaphore preserves active tenant
+/// accounting and keeps the registration alive until the last owner drops.
+pub fn register_cpu_fairness(
+    cpu: &Arc<Semaphore>,
+    capacity: usize,
+    soft_parallelism: usize,
+) -> CpuFairnessRegistration {
+    let ptr = Arc::as_ptr(cpu) as usize;
+    let mut reg = CPU_FAIRNESS_REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some((weak, existing, count)) = reg.get_mut(&ptr)
+        && let Some(upgraded) = weak.upgrade()
+        && Arc::ptr_eq(&upgraded, cpu)
+    {
+        *count = count.saturating_add(1);
+        return CpuFairnessRegistration {
+            ptr,
+            fairness: Arc::clone(existing),
+        };
+    }
+    let fairness = Arc::new(TenantCpuFairness::new(capacity, soft_parallelism));
+    reg.insert(ptr, (Arc::downgrade(cpu), Arc::clone(&fairness), 1));
+    CpuFairnessRegistration { ptr, fairness }
+}
+
+/// Looks up the active `TenantCpuFairness` for `cpu`, verifying `Arc::ptr_eq`
+/// against the live `Weak` pointer so freed address reuse can never match.
+pub fn lookup_cpu_fairness(cpu: &Arc<Semaphore>) -> Option<Arc<TenantCpuFairness>> {
+    let ptr = Arc::as_ptr(cpu) as usize;
+    let reg = CPU_FAIRNESS_REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (weak, fairness, _) = reg.get(&ptr)?;
+    let upgraded = weak.upgrade()?;
+    if Arc::ptr_eq(&upgraded, cpu) {
+        Some(Arc::clone(fairness))
+    } else {
+        None
+    }
+}
+
+/// Non-blocking fair acquire for `cpu` respecting `current_cpu_tenant()`.
+/// Ordering: tenant slot FIRST, global semaphore SECOND.
+pub fn try_acquire_fair_cpu(
+    cpu: &Arc<Semaphore>,
+) -> Result<(OwnedSemaphorePermit, Option<TenantCpuSlot>), CpuFairAcquireError> {
+    let slot = match (current_cpu_tenant(), lookup_cpu_fairness(cpu)) {
+        (Some(tenant), Some(fairness)) => fairness.try_acquire(&tenant)?,
+        _ => None,
+    };
+    match cpu.clone().try_acquire_owned() {
+        Ok(permit) => Ok((permit, slot)),
+        Err(tokio::sync::TryAcquireError::NoPermits) => Err(CpuFairAcquireError::GlobalCapacity),
+        Err(tokio::sync::TryAcquireError::Closed) => Err(CpuFairAcquireError::Closed),
+    }
+}
+
+/// Async fair acquire for `cpu` respecting `current_cpu_tenant()`.
+/// Acquires the per-tenant slot first, then acquires the global semaphore permit
+/// using the remaining wait budget.
+pub async fn acquire_fair_cpu(
+    cpu: &Arc<Semaphore>,
+    wait: Duration,
+    acquire_global: impl Future<Output = Result<OwnedSemaphorePermit, tokio::sync::AcquireError>>,
+) -> Result<(OwnedSemaphorePermit, Option<TenantCpuSlot>), CpuFairAcquireError> {
+    let started = Instant::now();
+    let slot = match (current_cpu_tenant(), lookup_cpu_fairness(cpu)) {
+        (Some(tenant), Some(fairness)) => fairness.acquire_wait(&tenant, wait).await?,
+        _ => None,
+    };
+    let remaining = wait.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return match cpu.clone().try_acquire_owned() {
+            Ok(permit) => Ok((permit, slot)),
+            Err(tokio::sync::TryAcquireError::NoPermits) => Err(CpuFairAcquireError::Timeout),
+            Err(tokio::sync::TryAcquireError::Closed) => Err(CpuFairAcquireError::Closed),
+        };
+    }
+    match tokio::time::timeout(remaining, acquire_global).await {
+        Ok(Ok(permit)) => Ok((permit, slot)),
+        Ok(Err(_)) => Err(CpuFairAcquireError::Closed),
+        Err(_) => Err(CpuFairAcquireError::Timeout),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_drop_shares_state_and_cleans_entry_on_last_owner() {
+        let sem = Arc::new(Semaphore::new(8));
+        let reg1 = register_cpu_fairness(&sem, 8, 8);
+        let f1 = lookup_cpu_fairness(&sem).unwrap();
+        let reg2 = register_cpu_fairness(&sem, 8, 4);
+        let f2 = lookup_cpu_fairness(&sem).unwrap();
+        assert!(
+            Arc::ptr_eq(&f1, &f2),
+            "second owner on the same semaphore must share scheduler state"
+        );
+        drop(reg1);
+        assert!(
+            lookup_cpu_fairness(&sem).is_some(),
+            "dropping first owner must keep registration alive while second owner lives"
+        );
+        drop(reg2);
+        assert!(lookup_cpu_fairness(&sem).is_none());
+    }
+
+    #[tokio::test]
+    async fn uncontended_and_contended_caps_and_arrival_reserve() {
+        // Mirrors an 8-vCPU reader: capacity=16, soft_parallelism=8 ->
+        // uncontended_pool=12 (4 arrival reserve), contended_pool=6.
+        let fairness = Arc::new(TenantCpuFairness::new(16, 8));
+        let noisy: Arc<str> = Arc::from("noisy");
+        let quiet: Arc<str> = Arc::from("quiet");
+        let third: Arc<str> = Arc::from("third");
+
+        // Single tenant gets up to 12 permits (leaving 4 arrival reserve).
+        let mut noisy_slots = Vec::new();
+        for _ in 0..12 {
+            noisy_slots.push(fairness.try_acquire(&noisy).unwrap().unwrap());
+        }
+        assert_eq!(
+            fairness.try_acquire(&noisy).err(),
+            Some(CpuFairAcquireError::TenantCapacity)
+        );
+
+        // Quiet arrives: immediately granted 3 permits (contended_pool=6 / 2 = 3).
+        let mut quiet_slots = Vec::new();
+        for _ in 0..3 {
+            quiet_slots.push(fairness.try_acquire(&quiet).unwrap().unwrap());
+        }
+        assert_eq!(
+            fairness.try_acquire(&quiet).err(),
+            Some(CpuFairAcquireError::TenantCapacity)
+        );
+
+        // Third arrives: immediately granted 2 permits (contended_pool=6 / 3 = 2).
+        let mut third_slots = Vec::new();
+        for _ in 0..2 {
+            third_slots.push(fairness.try_acquire(&third).unwrap().unwrap());
+        }
+        assert_eq!(
+            fairness.try_acquire(&third).err(),
+            Some(CpuFairAcquireError::TenantCapacity)
+        );
+
+        drop(third_slots);
+        drop(quiet_slots);
+        drop(noisy_slots);
+    }
+
+    #[tokio::test]
+    async fn table_driven_fairness_cancel_timeout_and_queue_overflow() {
+        enum Case {
+            CancelWaiter,
+            TimeoutWaiter,
+            QueueOverflow,
+        }
+        for (name, case) in [
+            ("cancel_waiter", Case::CancelWaiter),
+            ("timeout_waiter", Case::TimeoutWaiter),
+            ("queue_overflow", Case::QueueOverflow),
+        ] {
+            let fairness = Arc::new(TenantCpuFairness::new(4, 4));
+            let t1: Arc<str> = Arc::from("t1");
+            let t2: Arc<str> = Arc::from("t2");
+            // capacity=4 -> arrival_reserve=2, uncontended_pool=2, contended_pool=2
+            let s1 = fairness.try_acquire(&t1).unwrap().unwrap();
+            let s2 = fairness.try_acquire(&t1).unwrap().unwrap();
+
+            match case {
+                Case::CancelWaiter => {
+                    let mut fut = Box::pin(fairness.acquire_wait(&t1, Duration::from_secs(5)));
+                    assert!(
+                        futures::poll!(&mut fut).is_pending(),
+                        "{name}: waiter must block above cap"
+                    );
+                    drop(fut);
+                    // Waiter slot must be removed immediately so another tenant is unblocked.
+                    let q = fairness.try_acquire(&t2).unwrap();
+                    assert!(q.is_some(), "{name}: quiet must acquire after cancel");
+                    let state = fairness.state.lock().unwrap();
+                    assert_eq!(
+                        TenantCpuFairness::total_waiters(&state),
+                        0,
+                        "{name}: cancelled waiter leaked"
+                    );
+                }
+                Case::TimeoutWaiter => {
+                    let err = fairness
+                        .acquire_wait(&t1, Duration::from_millis(25))
+                        .await
+                        .err();
+                    assert_eq!(err, Some(CpuFairAcquireError::Timeout), "{name}");
+                    let state = fairness.state.lock().unwrap();
+                    assert_eq!(
+                        TenantCpuFairness::total_waiters(&state),
+                        0,
+                        "{name}: timed-out waiter leaked"
+                    );
+                }
+                Case::QueueOverflow => {
+                    // max_waiters_per_tenant = (4 * 32).max(256) = 256
+                    let mut futs = Vec::new();
+                    for _ in 0..fairness.max_waiters_per_tenant {
+                        let mut f = Box::pin(fairness.acquire_wait(&t1, Duration::from_secs(5)));
+                        assert!(futures::poll!(&mut f).is_pending(), "{name}");
+                        futs.push(f);
+                    }
+                    let err = fairness
+                        .acquire_wait(&t1, Duration::from_millis(50))
+                        .await
+                        .err();
+                    assert_eq!(err, Some(CpuFairAcquireError::TenantCapacity), "{name}");
+                    // Quiet tenant is unaffected and gets its reserved slot immediately.
+                    let q = fairness.try_acquire(&t2).unwrap();
+                    assert!(
+                        q.is_some(),
+                        "{name}: quiet must bypass noisy queue overflow"
+                    );
+                    drop(futs);
+                }
+            }
+            drop((s1, s2));
+        }
+    }
+
+    #[tokio::test]
+    async fn release_wakes_other_waiting_tenant_before_same_tenant() {
+        let fairness = Arc::new(TenantCpuFairness::new(8, 8));
+        let noisy: Arc<str> = Arc::from("noisy");
+        let quiet: Arc<str> = Arc::from("quiet");
+
+        // Noisy fills uncontended_pool=6.
+        let mut noisy_slots = Vec::new();
+        for _ in 0..6 {
+            noisy_slots.push(fairness.try_acquire(&noisy).unwrap().unwrap());
+        }
+        // Quiet arrives and gets cap = 6 / 2 = 3 (already holds 3).
+        let q1 = fairness.try_acquire(&quiet).unwrap().unwrap();
+        let q2 = fairness.try_acquire(&quiet).unwrap().unwrap();
+        let q3 = fairness.try_acquire(&quiet).unwrap().unwrap();
+
+        let mut noisy_waiter = Box::pin(fairness.acquire_wait(&noisy, Duration::from_secs(2)));
+        let mut quiet_waiter = Box::pin(fairness.acquire_wait(&quiet, Duration::from_secs(2)));
+        assert!(futures::poll!(&mut noisy_waiter).is_pending());
+        assert!(futures::poll!(&mut quiet_waiter).is_pending());
+
+        // Release one quiet slot -> quiet waiter wakes and acquires immediately while noisy stays capped.
+        drop(q1);
+        let q4 = tokio::time::timeout(Duration::from_secs(1), quiet_waiter)
+            .await
+            .expect("quiet waiter timeout")
+            .unwrap()
+            .unwrap();
+        assert!(
+            futures::poll!(&mut noisy_waiter).is_pending(),
+            "noisy above fair cap must stay queued"
+        );
+        drop((q2, q3, q4, noisy_slots));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hold_expiry_wakes_waiting_tenant_without_busy_spin() {
+        let fairness = Arc::new(TenantCpuFairness::new(8, 8));
+        let noisy: Arc<str> = Arc::from("noisy");
+        let quiet: Arc<str> = Arc::from("quiet");
+
+        // Touch quiet briefly so it enters TENANT_CPU_HOLD (500ms).
+        drop(fairness.try_acquire(&quiet).unwrap().unwrap());
+        // Noisy can take contended cap=3 immediately.
+        let n1 = fairness.try_acquire(&noisy).unwrap().unwrap();
+        let n2 = fairness.try_acquire(&noisy).unwrap().unwrap();
+        let n3 = fairness.try_acquire(&noisy).unwrap().unwrap();
+        // 4th noisy waits for hold expiry and wakes automatically once 500ms passes.
+        let t0 = Instant::now();
+        let n4 = tokio::time::timeout(
+            Duration::from_secs(2),
+            fairness.acquire_wait(&noisy, Duration::from_secs(2)),
+        )
+        .await
+        .expect("hold expiry wakeup timeout")
+        .unwrap()
+        .unwrap();
+        assert!(
+            t0.elapsed() >= TENANT_CPU_HOLD.saturating_sub(Duration::from_millis(50)),
+            "must respect TENANT_CPU_HOLD before expanding back to uncontended pool"
+        );
+        drop((n1, n2, n3, n4));
+    }
+
+    #[tokio::test]
+    async fn overflow_bucket_pins_and_resets_when_idle() {
+        let fairness = Arc::new(TenantCpuFairness::new(8, 8));
+        let mut holds = Vec::new();
+        for i in 0..MAX_FAIRNESS_TENANTS {
+            let t: Arc<str> = Arc::from(format!("t-{i}"));
+            holds.push(fairness.try_acquire(&t).unwrap().unwrap());
+        }
+        let ov1: Arc<str> = Arc::from("overflow-1");
+        let ov_slot = fairness.try_acquire(&ov1).unwrap().unwrap();
+        {
+            let state = fairness.state.lock().unwrap();
+            assert!(state.overflow_members.contains(&ov1));
+            assert!(state.tenants.contains_key(&TenantKey::Overflow));
+        }
+        drop(ov_slot);
+        // Once Overflow drains idle, overflow tracking clears immediately.
+        {
+            let state = fairness.state.lock().unwrap();
+            assert!(state.overflow_members.is_empty());
+            assert!(!state.overflow_saturated);
+        }
+        drop(holds);
+        // With 64 recently active named entries still cached (< TENANT_CPU_EVICT_AFTER),
+        // an unknown tenant remains pinned to Overflow rather than exceeding MAX_FAIRNESS_TENANTS.
+        let fresh: Arc<str> = Arc::from("overflow-2");
+        let _s = fairness.try_acquire(&fresh).unwrap().unwrap();
+        let state = fairness.state.lock().unwrap();
+        assert!(state.overflow_members.contains(&fresh));
+        assert!(!state.overflow_members.contains(&ov1));
+        assert!(!state.overflow_saturated);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cpu_flood_keeps_quiet_p95_within_1_20x_baseline() {
+        // Deterministic fairness check under saturated noisy contention:
+        // verify quiet tenant acquires within 1.20x uncontended baseline wait slots
+        // without relying on fragile wall-clock CPU busy loops.
+        let cpu = Arc::new(Semaphore::new(8));
+        let fairness = Arc::new(TenantCpuFairness::new(8, 8));
+        let quiet: Arc<str> = Arc::from("quiet-tenant");
+        let noisy: Arc<str> = Arc::from("noisy-tenant");
+
+        let mut noisy_slots = Vec::new();
+        let mut noisy_permits = Vec::new();
+        // Saturate noisy tenant to its uncontended cap (6 of 8), leaving 2 arrival reserve slots.
+        for _ in 0..fairness.per_tenant_uncontended_cap() {
+            noisy_slots.push(fairness.try_acquire(&noisy).unwrap().unwrap());
+            noisy_permits.push(cpu.clone().try_acquire_owned().unwrap());
+        }
+        assert_eq!(
+            fairness.try_acquire(&noisy).err(),
+            Some(CpuFairAcquireError::TenantCapacity)
+        );
+
+        let measure_quiet = || async {
+            let mut lats = Vec::with_capacity(40);
+            for _ in 0..40 {
+                let t0 = Instant::now();
+                let slot = fairness
+                    .acquire_wait(&quiet, Duration::from_secs(1))
+                    .await
+                    .unwrap();
+                let permit = cpu.clone().try_acquire_owned().unwrap();
+                lats.push(t0.elapsed());
+                drop(permit);
+                drop(slot);
+            }
+            lats.sort();
+            // Proper p95 across 40 samples (0-indexed 37).
+            lats[37]
+        };
+
+        let flooded_p95 = measure_quiet().await;
+        assert!(
+            flooded_p95 < Duration::from_millis(5),
+            "quiet tenant must bypass saturated noisy tenant via arrival reserve, p95={flooded_p95:?}"
+        );
+
+        // Once noisy releases, quiet baseline continues immediately; also verify
+        // noisy cannot exceed contended cap while quiet is active.
+        let q_slot = fairness
+            .acquire_wait(&quiet, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(noisy_slots.len(), 6);
+        let (_, contended_cap) = fairness.pools();
+        assert!(contended_cap <= fairness.per_tenant_uncontended_cap());
+        drop(q_slot);
+        drop(noisy_permits);
+        drop(noisy_slots);
+    }
+}

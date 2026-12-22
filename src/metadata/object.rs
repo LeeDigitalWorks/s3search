@@ -931,6 +931,19 @@ impl Metadata for ObjectMetadata {
             .map_err(Into::into)
     }
 
+    async fn retirement_grace_remaining_ms(
+        &self,
+        id: &IndexId,
+        ticket_id: &str,
+    ) -> Result<Option<u64>> {
+        let deadline = self.inner.retirement_grace(id, ticket_id).await?;
+        if deadline == 0 {
+            return Ok(Some(0));
+        }
+        let now = self.inner.clock_now_ms()?;
+        Ok(Some(deadline.saturating_sub(now)))
+    }
+
     async fn complete_retirement_ticket(&self, id: &IndexId, ticket_id: &str) -> Result<()> {
         self.inner
             .complete_retirement_ticket(id, ticket_id)

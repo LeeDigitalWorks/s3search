@@ -85,6 +85,10 @@ impl SnapshotObserver for QueryMetrics {
     fn observe_cpu_permit_event(&self, stage: &'static str, outcome: &'static str) {
         self.0.observe_cpu_permit_event(stage, outcome);
     }
+
+    fn observe_cpu_scoring_permit_event(&self, path: &'static str, outcome: &'static str) {
+        self.0.observe_cpu_scoring_permit_event(path, outcome);
+    }
 }
 
 #[cfg(test)]
@@ -124,5 +128,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn query_metrics_exports_scoring_wait_breakdown_reconciled_with_aggregate() {
+        let metrics = Arc::new(Metrics::default());
+        let observer = QueryMetrics(Arc::clone(&metrics));
+        observer.observe_cpu_permit_event("posting_scoring", "waited");
+        observer.observe_cpu_scoring_permit_event("posting_scoring", "waited");
+        observer.observe_cpu_permit_event("posting_scoring", "cancelled");
+        observer.observe_cpu_scoring_permit_event("bundle_scoring", "cancelled");
+        observer.observe_cpu_scoring_permit_event("unexpected_path", "weird_outcome");
+        let rendered = metrics.render_prometheus_text().expect("render metrics");
+        assert!(
+            rendered.contains(
+                "s3search_cpu_scoring_permit_events_total{outcome=\"waited\",path=\"posting_scoring\"} 1"
+            ),
+            "missing posting_scoring breakdown:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "s3search_cpu_scoring_permit_events_total{outcome=\"cancelled\",path=\"bundle_scoring\"} 1"
+            ),
+            "missing bundle_scoring cancelled breakdown:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "s3search_cpu_scoring_permit_events_total{outcome=\"other\",path=\"other\"} 1"
+            ),
+            "unknown labels must collapse to other:\n{rendered}"
+        );
+        assert!(!rendered.contains("unexpected_path"));
+        assert!(!rendered.contains("weird_outcome"));
     }
 }

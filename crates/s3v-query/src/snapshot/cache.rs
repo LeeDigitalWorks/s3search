@@ -3407,6 +3407,7 @@ impl SnapshotCache {
             backend_failure_classifier: None,
             hydration_failures: Arc::new(HydrationFailureCounters::default()),
             candidate_decode: Arc::new(Semaphore::new(4)),
+            candidate_decode_fairness: None,
             candidate_decode_limit: 4,
             #[cfg(test)]
             centroid_scoring_gate: None,
@@ -3459,7 +3460,15 @@ impl SnapshotCache {
     pub fn with_candidate_decode_limit(mut self, limit: usize) -> Self {
         let limit = limit.max(1);
         self.candidate_decode_limit = limit;
-        self.candidate_decode = Arc::new(Semaphore::new(limit));
+        let sem = Arc::new(Semaphore::new(limit));
+        let soft = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(limit)
+            .min(limit);
+        self.candidate_decode_fairness = Some(super::cpu_fairness::register_cpu_fairness(
+            &sem, limit, soft,
+        ));
+        self.candidate_decode = sem;
         self
     }
 

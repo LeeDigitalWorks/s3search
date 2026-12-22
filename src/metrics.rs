@@ -83,14 +83,18 @@ const CPU_PERMIT_STAGES: [&str; 7] = [
     "other",
 ];
 
-const CPU_PERMIT_OUTCOMES: [&str; 6] = [
+const CPU_PERMIT_OUTCOMES: [&str; 8] = [
     "immediate",
     "waited",
     "zero_wait_rejected",
+    "tenant_capacity",
     "timeout",
     "closed",
+    "cancelled",
     "other",
 ];
+
+const CPU_SCORING_PATHS: [&str; 3] = ["posting_scoring", "bundle_scoring", "other"];
 
 #[derive(Clone)]
 pub struct Metrics {
@@ -214,30 +218,18 @@ pub struct MetricsInner {
     eventual_bg_refresh_gets: IntCounter,
     eventual_bg_refresh_get_errors: IntCounter,
     cpu_permit_events: IntCounterVec,
-    // Pre-declared for index-freshness authority wiring; keep allow(dead_code) until callers land.
-    #[allow(dead_code)]
+    cpu_scoring_permit_events: IntCounterVec,
     index_freshness_refresh_attempt: IntCounter,
-    #[allow(dead_code)]
     index_freshness_refresh_ok: IntCounter,
-    #[allow(dead_code)]
     index_freshness_refresh_reused_bitmap: IntCounter,
-    #[allow(dead_code)]
     index_freshness_refresh_fetched_bitmap: IntCounter,
-    #[allow(dead_code)]
     index_freshness_refresh_fallback: IntCounter,
-    #[allow(dead_code)]
     index_freshness_refresh_error: IntCounter,
-    #[allow(dead_code)]
     index_freshness_refresh_singleflight_join: IntCounter,
-    #[allow(dead_code)]
     index_freshness_gets: IntCounter,
-    #[allow(dead_code)]
     index_freshness_shards_verified: IntCounter,
-    #[allow(dead_code)]
     index_freshness_shards_changed: IntCounter,
-    #[allow(dead_code)]
     index_freshness_shards_active_writer: IntCounter,
-    #[allow(dead_code)]
     index_freshness_shards_unverified: IntCounter,
     group_dir_member_collect: [IntCounter; GroupDirectoryMemberCollectOutcome::ALL.len()],
     group_dir_group_verify: [IntCounter; GroupDirectoryGroupVerifyOutcome::ALL.len()],
@@ -1442,6 +1434,22 @@ impl Default for MetricsInner {
         registry
             .register(Box::new(cpu_permit_events.clone()))
             .expect("unique metric");
+        let cpu_scoring_permit_events = IntCounterVec::new(
+            Opts::new(
+                "s3search_cpu_scoring_permit_events_total",
+                "CPU permit acquisition outcomes split by posting_scoring vs bundle_scoring.",
+            ),
+            &["path", "outcome"],
+        )
+        .expect("static metric descriptor");
+        for path in CPU_SCORING_PATHS {
+            for outcome in CPU_PERMIT_OUTCOMES {
+                cpu_scoring_permit_events.with_label_values(&[path, outcome]);
+            }
+        }
+        registry
+            .register(Box::new(cpu_scoring_permit_events.clone()))
+            .expect("unique metric");
         let index_freshness_refresh = IntCounterVec::new(
             Opts::new(
                 "s3search_index_freshness_refresh_total",
@@ -1624,6 +1632,7 @@ impl Default for MetricsInner {
             eventual_bg_refresh_gets,
             eventual_bg_refresh_get_errors,
             cpu_permit_events,
+            cpu_scoring_permit_events,
             index_freshness_refresh_attempt,
             index_freshness_refresh_ok,
             index_freshness_refresh_reused_bitmap,
@@ -2524,63 +2533,69 @@ impl Metrics {
             .inc();
     }
 
-    #[allow(dead_code)]
+    pub(crate) fn observe_cpu_scoring_permit_event(&self, path: &str, outcome: &str) {
+        let path = if CPU_SCORING_PATHS.contains(&path) {
+            path
+        } else {
+            "other"
+        };
+        let outcome = if CPU_PERMIT_OUTCOMES.contains(&outcome) {
+            outcome
+        } else {
+            "other"
+        };
+        self.inner
+            .cpu_scoring_permit_events
+            .with_label_values(&[path, outcome])
+            .inc();
+    }
+
     pub(crate) fn observe_index_freshness_refresh_attempt(&self) {
         self.inner.index_freshness_refresh_attempt.inc();
     }
 
-    #[allow(dead_code)]
     pub(crate) fn observe_index_freshness_refresh_ok(&self) {
         self.inner.index_freshness_refresh_ok.inc();
     }
 
-    #[allow(dead_code)]
     pub(crate) fn observe_index_freshness_refresh_reused_bitmap(&self) {
         self.inner.index_freshness_refresh_reused_bitmap.inc();
     }
 
-    #[allow(dead_code)]
     pub(crate) fn observe_index_freshness_refresh_fetched_bitmap(&self) {
         self.inner.index_freshness_refresh_fetched_bitmap.inc();
     }
 
-    #[allow(dead_code)]
     pub(crate) fn observe_index_freshness_refresh_fallback(&self) {
         self.inner.index_freshness_refresh_fallback.inc();
     }
 
-    #[allow(dead_code)]
     pub(crate) fn observe_index_freshness_refresh_error(&self) {
         self.inner.index_freshness_refresh_error.inc();
     }
 
-    #[allow(dead_code)]
     pub(crate) fn observe_index_freshness_refresh_singleflight_join(&self) {
         self.inner.index_freshness_refresh_singleflight_join.inc();
     }
 
-    #[allow(dead_code)]
     pub(crate) fn observe_index_freshness_gets(&self, count: u64) {
         if count > 0 {
             self.inner.index_freshness_gets.inc_by(count);
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn observe_index_freshness_shards_verified(&self, count: u64) {
         if count > 0 {
             self.inner.index_freshness_shards_verified.inc_by(count);
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn observe_index_freshness_shards_changed(&self, count: u64) {
         if count > 0 {
             self.inner.index_freshness_shards_changed.inc_by(count);
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn observe_index_freshness_shards_active_writer(&self, count: u64) {
         if count > 0 {
             self.inner
@@ -2589,7 +2604,6 @@ impl Metrics {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn observe_index_freshness_shards_unverified(&self, count: u64) {
         if count > 0 {
             self.inner.index_freshness_shards_unverified.inc_by(count);

@@ -1140,6 +1140,7 @@ impl Engine {
                 owner: Some(s3v_objstore::IoOwner::IndexingVisit),
                 ..Default::default()
             },
+            cpu_tenant: None,
             explain: None,
         }
     }
@@ -1736,25 +1737,53 @@ impl Engine {
     }
 
     #[cfg_attr(not(feature = "lexical-search"), allow(dead_code))]
-    pub(crate) async fn acquire_cpu_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+    pub(crate) async fn acquire_cpu_permit(&self) -> Result<s3v_query::snapshot::FairCpuPermit> {
         let wait = self.materialized_read_cpu_wait;
+        let fair = s3v_query::snapshot::current_cpu_tenant()
+            .zip(s3v_query::snapshot::lookup_cpu_fairness(&self.cpu));
         if wait.is_zero() {
-            let permit = self
-                .cpu
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| Error::Capacity("CPU operations".into()))?;
+            let (permit, slot) =
+                s3v_query::snapshot::try_acquire_fair_cpu(&self.cpu).map_err(|err| match err {
+                    s3v_query::snapshot::CpuFairAcquireError::TenantCapacity => {
+                        Error::Capacity("tenant CPU operations".into())
+                    }
+                    _ => Error::Capacity("CPU operations".into()),
+                })?;
             self.record_permit_wait(Duration::ZERO);
-            Ok(permit)
+            Ok(s3v_query::snapshot::FairCpuPermit::from_parts(permit, slot))
+        } else if let Some((ref tenant, ref fairness)) = fair {
+            if let Ok(slot) = fairness.try_acquire(tenant)
+                && let Ok(permit) = self.cpu.clone().try_acquire_owned()
+            {
+                self.record_permit_wait(Duration::ZERO);
+                return Ok(s3v_query::snapshot::FairCpuPermit::from_parts(permit, slot));
+            }
+            let started = tokio::time::Instant::now();
+            let res = s3v_query::snapshot::acquire_fair_cpu(
+                &self.cpu,
+                wait,
+                self.cpu.clone().acquire_owned(),
+            )
+            .await;
+            self.record_permit_wait(started.elapsed());
+            let (permit, slot) = res.map_err(|err| match err {
+                s3v_query::snapshot::CpuFairAcquireError::TenantCapacity => {
+                    Error::Capacity("tenant CPU operations".into())
+                }
+                _ => Error::Capacity("CPU operations".into()),
+            })?;
+            Ok(s3v_query::snapshot::FairCpuPermit::from_parts(permit, slot))
         } else if let Ok(permit) = self.cpu.clone().try_acquire_owned() {
             self.record_permit_wait(Duration::ZERO);
-            Ok(permit)
+            Ok(s3v_query::snapshot::FairCpuPermit::from_parts(permit, None))
         } else {
             let started = tokio::time::Instant::now();
             let res = tokio::time::timeout(wait, self.cpu.clone().acquire_owned()).await;
             self.record_permit_wait(started.elapsed());
-            res.map_err(|_| Error::Capacity("CPU operations".into()))?
-                .map_err(|_| Error::Capacity("CPU operations".into()))
+            let permit = res
+                .map_err(|_| Error::Capacity("CPU operations".into()))?
+                .map_err(|_| Error::Capacity("CPU operations".into()))?;
+            Ok(s3v_query::snapshot::FairCpuPermit::from_parts(permit, None))
         }
     }
 
@@ -1834,13 +1863,17 @@ impl Engine {
                 counts: Arc::clone(&io_counts),
                 metrics: metrics.clone(),
             };
+            let bg_tenant: Arc<str> = Arc::from(id.tenant.as_str());
             let result = s3v_objstore::with_io_tenant(
-                Arc::<str>::from(id.tenant.as_str()),
-                s3v_objstore::with_physical_io_observer(
-                    io_counts,
-                    s3v_objstore::with_snapshot_pending_wait(
-                        snapshot_pending_wait,
-                        metadata.snapshot(&id),
+                Arc::clone(&bg_tenant),
+                s3v_query::snapshot::with_cpu_tenant(
+                    bg_tenant,
+                    s3v_objstore::with_physical_io_observer(
+                        io_counts,
+                        s3v_objstore::with_snapshot_pending_wait(
+                            snapshot_pending_wait,
+                            metadata.snapshot(&id),
+                        ),
                     ),
                 ),
             )
@@ -1970,34 +2003,34 @@ impl Engine {
             let cache = self.eventual_snapshot_cache.read();
             let now = std::time::Instant::now();
             cache.peek(id).and_then(|(fetched_at, snapshot)| {
-                let effective_verified_at = if now.saturating_duration_since(*fetched_at) <= max_age
-                {
-                    *fetched_at
-                } else if let Some(proof) = freshness_proof
-                    && now.saturating_duration_since(proof.verified_at) <= max_age
-                    && proof.binding.tenant == id.tenant
-                    && shard_ordinal < proof.binding.shard_count
-                {
-                    let cut = snapshot_member_cut(&snapshot.0)?;
-                    let verdict = proof.bitmap.verify_member_unchanged(
-                        &proof.binding,
-                        proof.epoch,
-                        shard_ordinal,
-                        Some(cut),
-                    );
-                    if verdict
-                        != crate::checkpoint::snapshot_freshness::FreshnessVerdict::VerifiedUnchanged
+                let (effective_verified_at, used_proof) =
+                    if now.saturating_duration_since(*fetched_at) <= max_age {
+                        (*fetched_at, false)
+                    } else if let Some(proof) = freshness_proof
+                        && now.saturating_duration_since(proof.verified_at) <= max_age
+                        && proof.binding.tenant == id.tenant
+                        && shard_ordinal < proof.binding.shard_count
                     {
+                        let cut = snapshot_member_cut(&snapshot.0)?;
+                        let verdict = proof.bitmap.verify_member_unchanged(
+                            &proof.binding,
+                            proof.epoch,
+                            shard_ordinal,
+                            Some(cut),
+                        );
+                        if verdict
+                            != crate::checkpoint::snapshot_freshness::FreshnessVerdict::VerifiedUnchanged
+                        {
+                            return None;
+                        }
+                        (proof.verified_at, true)
+                    } else {
                         return None;
-                    }
-                    proof.verified_at
-                } else {
-                    return None;
-                };
-                Some((effective_verified_at, Arc::clone(&snapshot.0)))
+                    };
+                Some((effective_verified_at, used_proof, Arc::clone(&snapshot.0)))
             })
         };
-        if let Some((effective_verified_at, snapshot)) = hit
+        if let Some((effective_verified_at, used_proof, snapshot)) = hit
             && self.shard_filter_definitely_empty_on_snapshot_compiled(
                 id,
                 snapshot.as_ref(),
@@ -2005,6 +2038,9 @@ impl Engine {
                 filter,
             )
         {
+            if used_proof {
+                self.metrics.observe_index_freshness_shards_verified(1);
+            }
             return Some(effective_verified_at);
         }
         None

@@ -779,6 +779,47 @@ impl Metadata for MemoryMetadata {
         super::await_reclaim_deadline(self.clock.as_ref(), deadline).await
     }
 
+    async fn retirement_grace_remaining_ms(
+        &self,
+        id: &IndexId,
+        ticket: &str,
+    ) -> Result<Option<u64>> {
+        s3v_commit::index(id)?;
+        s3v_commit::ticket_id(ticket)?;
+        let deadline = {
+            let mut states = self.state.lock().await;
+            let mut candidate = states
+                .get(id)
+                .ok_or(Error::NotFound)
+                .and_then(|state| {
+                    state.check_encryption(self.encryption_required)?;
+                    Ok(state)
+                })?
+                .clone();
+            if candidate
+                .recovery_holds
+                .values()
+                .any(|capture| !capture.hold.released)
+            {
+                return Err(Error::RecoveryProtected);
+            }
+            if candidate.retirement_ticket(id, ticket)?.completed {
+                return Ok(Some(0));
+            }
+            candidate.initialize_retirement_grace(self.clock.now_ms()?)?;
+            let deadline = candidate.retirement_grace(id, ticket)?;
+            self.publish_candidate(id, &mut candidate, HistoryClass::Privileged)
+                .await?;
+            states.insert(id.clone(), candidate);
+            deadline
+        };
+        if deadline == 0 {
+            return Ok(Some(0));
+        }
+        let now = self.clock.now_ms()?;
+        Ok(Some(deadline.saturating_sub(now)))
+    }
+
     async fn complete_retirement_ticket(&self, id: &IndexId, ticket: &str) -> Result<()> {
         s3v_commit::index(id)?;
         s3v_commit::ticket_id(ticket)?;

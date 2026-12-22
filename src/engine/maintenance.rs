@@ -1059,6 +1059,17 @@ impl Engine {
         ticket_id: &str,
         stopped: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<bool> {
+        self.drain_retirement_ticket_with_grace_limit(id, ticket_id, stopped, None)
+            .await
+    }
+
+    async fn drain_retirement_ticket_with_grace_limit(
+        &self,
+        id: &IndexId,
+        ticket_id: &str,
+        stopped: Option<&tokio::sync::watch::Receiver<bool>>,
+        grace_wait_limit: Option<Duration>,
+    ) -> Result<bool> {
         let ticket = self.metadata.retirement_ticket(id, ticket_id).await?;
         lifecycle::validate_retirement_ticket(id, &ticket)?;
         if ticket.completed {
@@ -1082,27 +1093,45 @@ impl Engine {
         record("started", ticket.next_object, None);
         if ticket.next_object < ticket.objects.len() {
             let _grace = crate::read_trace::phase("retirement_grace_wait");
+            // When inline-draining with a bounded grace limit, finish durable grace
+            // initialization uncancelled before checking remaining time so slow metadata
+            // writes are never aborted mid-flight and reported as ordinary deferral.
+            if let Some(limit) = grace_wait_limit
+                && let Some(remaining_ms) = self
+                    .metadata
+                    .retirement_grace_remaining_ms(id, ticket_id)
+                    .await
+                    .inspect_err(|e| record("grace_failed", ticket.next_object, Some(e)))?
+                && Duration::from_millis(remaining_ms) > limit
+            {
+                crate::read_trace::event("retirement_grace_deferred");
+                record("grace_deferred", ticket.next_object, None);
+                return Ok(false);
+            }
             let wait = self.metadata.await_retirement_grace(id, ticket_id);
-            if let Some(stopped) = stopped {
-                let mut stopped = stopped.clone();
-                // A stopped worker leaves this ticket pending. Once deletion starts,
-                // the active drain still owns the DELETE and durable progress updates.
-                tokio::select! {
-                    biased;
-                    _ = async {
-                        if stopped.wait_for(|&stop| stop).await.is_err() {
-                            std::future::pending::<()>().await;
+            match stopped {
+                Some(stopped) => {
+                    let mut stopped = stopped.clone();
+                    // A stopped worker leaves this ticket pending. Once deletion starts,
+                    // the active drain still owns the DELETE and durable progress updates.
+                    tokio::select! {
+                        biased;
+                        _ = async {
+                            if stopped.wait_for(|&stop| stop).await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {
+                            crate::read_trace::event("retirement_grace_interrupted");
+                            record("interrupted_grace", ticket.next_object, None);
+                            return Ok(false);
                         }
-                    } => {
-                        crate::read_trace::event("retirement_grace_interrupted");
-                        record("interrupted_grace", ticket.next_object, None);
-                        return Ok(false);
+                        ready = wait => { ready.inspect_err(|e| record("grace_failed", ticket.next_object, Some(e)))?; }
                     }
-                    ready = wait => { ready.inspect_err(|e| record("grace_failed", ticket.next_object, Some(e)))?; }
                 }
-            } else {
-                wait.await
-                    .inspect_err(|e| record("grace_failed", ticket.next_object, Some(e)))?;
+                None => {
+                    wait.await
+                        .inspect_err(|e| record("grace_failed", ticket.next_object, Some(e)))?;
+                }
             }
         }
         record("ready", ticket.next_object, None);
@@ -1200,11 +1229,55 @@ impl Engine {
         closed: bool,
         stopped: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<usize> {
+        self.drain_pending_batch_with_grace_limit(principal, id, closed, stopped, None, None)
+            .await
+    }
+
+    /// Drains already-ready retirement tickets without blocking dirty-shard compaction
+    /// on young tickets whose grace deadline has not yet elapsed, and stops starting
+    /// new tickets once `budget` elapses so recovery cannot monopolize worker slots.
+    pub(crate) async fn drain_ready_pending_batch(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        stopped: Option<&tokio::sync::watch::Receiver<bool>>,
+        budget: Duration,
+    ) -> Result<usize> {
+        let deadline = tokio::time::Instant::now() + budget;
+        self.drain_pending_batch_with_grace_limit(
+            principal,
+            id,
+            false,
+            stopped,
+            Some(Duration::from_millis(500)),
+            Some(deadline),
+        )
+        .await
+    }
+
+    async fn drain_pending_batch_with_grace_limit(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        closed: bool,
+        stopped: Option<&tokio::sync::watch::Receiver<bool>>,
+        grace_wait_limit: Option<Duration>,
+        batch_deadline: Option<tokio::time::Instant>,
+    ) -> Result<usize> {
         let _timing = crate::read_trace::phase("drain_pending_tickets");
         principal.authorize(id)?;
+        let meta_timeout = batch_deadline
+            .map(|d| {
+                d.saturating_duration_since(tokio::time::Instant::now())
+                    .min(Duration::from_secs(30))
+            })
+            .unwrap_or(Duration::from_secs(30));
+        if meta_timeout.is_zero() {
+            return Ok(0);
+        }
         let view = {
             let _permit = self.admit()?;
-            tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::time::timeout(meta_timeout, async {
                 if closed {
                     self.metadata.retired_lifecycle_view(id).await.map(Some)
                 } else if self.metadata.resource_retirement(id).await?.is_some() {
@@ -1233,11 +1306,19 @@ impl Engine {
         tokio::time::timeout(Duration::from_secs(900), async {
             // All selected tickets were already durable before the grace
             // interval starts. Later tickets wait for a subsequent cycle.
+            // `batch_deadline` is checked strictly between tickets so already
+            // started DELETEs and durable progress updates always finish cleanly.
             let mut drained = 0;
             for ticket in view.pending_tickets.iter().take(limit) {
-                if stopped.is_some_and(|stopped| *stopped.borrow())
+                if batch_deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
+                    || stopped.is_some_and(|stopped| *stopped.borrow())
                     || !self
-                        .drain_retirement_ticket(id, &ticket.ticket_id, stopped)
+                        .drain_retirement_ticket_with_grace_limit(
+                            id,
+                            &ticket.ticket_id,
+                            stopped,
+                            grace_wait_limit,
+                        )
                         .await?
                 {
                     break;
@@ -1560,6 +1641,7 @@ impl Engine {
         let retirement = crate::read_trace::phase("plan_retirement");
         let retiring = async {
             let report = self.gc_plan_observed(principal, id, observed).await?;
+            let pending_tickets = report.counts.pending_tickets;
             if self.wal_ticket_priority {
                 self.retire_scheduled_group(principal, id, &report, published_checkpoint)
                     .await?;
@@ -1572,18 +1654,38 @@ impl Engine {
                 )
                 .await?;
             }
-            Result::<u64>::Ok(report.observed_cursor)
+            Result::<(u64, usize)>::Ok((report.observed_cursor, pending_tickets))
         }
         .await;
         drop(retirement);
+        let compacting_hit_retention_cap = matches!(
+            &compacting,
+            Err(Error::Capacity(msg))
+                if msg == s3v_commit::PENDING_RETIREMENT_CAPACITY
+                    || msg == "retained lifecycle jobs"
+                    || msg == "retained manifest generations"
+        );
+        let pending_tickets = retiring.as_ref().map(|(_, n)| *n).unwrap_or(0);
         // Even a full pending-ticket queue must drain rather than deadlock.
+        // Dirty-shard compactions also drain inline once tickets accumulate or a
+        // retention cap is hit so continuously written shards cannot build unbounded
+        // lifecycle metadata debt between catalog sweeps.
         let deleting = if delete_inline {
             self.delete_one_pending(principal, id).await.map(|_| ())
+        } else if pending_tickets >= 4 || compacting_hit_retention_cap {
+            match self
+                .drain_ready_pending_batch(principal, id, None, Duration::from_secs(30))
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(Error::Capacity(msg)) if msg == "background operations" => Ok(()),
+                Err(err) => Err(err),
+            }
         } else {
             Ok(())
         };
         compacting?;
-        let cursor = retiring?;
+        let (cursor, _) = retiring?;
         deleting?;
         Ok(cursor)
     }

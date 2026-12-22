@@ -2157,6 +2157,20 @@ async fn drain_dirty_compaction_shards(
                     | Error::LeaseExpired
                     | Error::UnknownOutcome),
                 )) => {
+                    if let Error::Capacity(msg) = error
+                        && (msg == s3v_commit::PENDING_RETIREMENT_CAPACITY
+                            || msg == "retained lifecycle jobs"
+                            || msg == "retained manifest generations")
+                    {
+                        let _ = engine
+                            .drain_ready_pending_batch(
+                                &principal,
+                                &item.id,
+                                Some(stopped),
+                                item_timeout,
+                            )
+                            .await;
+                    }
                     crate::observability::emit_operational_log(
                         "warn",
                         "dirty_compaction_transient_error",

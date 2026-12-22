@@ -253,6 +253,7 @@ pub struct Engine {
     max_operations: usize,
     background: Arc<Semaphore>,
     cpu: Arc<Semaphore>,
+    _cpu_fairness: s3v_query::snapshot::CpuFairnessRegistration,
     background_cpu: Arc<Semaphore>,
     cpu_tasks: usize,
     page_budget: checkpoint::BuildPageBudget,
@@ -359,6 +360,12 @@ impl Engine {
         }
         let blobs = crate::storage::deletion_guard::with_guard(&metadata, blobs);
         let cpu = Arc::new(Semaphore::new(limits.cpu_tasks));
+        let soft_parallelism = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(limits.cpu_tasks)
+            .min(limits.cpu_tasks);
+        let cpu_fairness =
+            s3v_query::snapshot::register_cpu_fairness(&cpu, limits.cpu_tasks, soft_parallelism);
         let eviction_epochs = TenantEvictionEpochs::new();
         Ok(Self {
             metadata,
@@ -372,6 +379,7 @@ impl Engine {
             background: Arc::new(Semaphore::new(limits.background_operations)),
             background_cpu: cpu.clone(),
             cpu,
+            _cpu_fairness: cpu_fairness,
             cpu_tasks: limits.cpu_tasks,
             page_budget: checkpoint::BuildPageBudget::new(
                 checkpoint::DEFAULT_PAGE_BUDGET_BYTES,
@@ -640,6 +648,12 @@ impl Engine {
         if Arc::ptr_eq(&self.background_cpu, &self.cpu) {
             self.background_cpu = cpu.clone();
         }
+        let soft_parallelism = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(self.cpu_tasks)
+            .min(self.cpu_tasks);
+        self._cpu_fairness =
+            s3v_query::snapshot::register_cpu_fairness(&cpu, self.cpu_tasks, soft_parallelism);
         self.cpu = cpu;
         self
     }

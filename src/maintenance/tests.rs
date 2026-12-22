@@ -5509,3 +5509,138 @@ async fn orphan_scanner_protects_hierarchical_posting_filters_and_reclaims_aged_
         );
     }
 }
+
+#[tokio::test]
+async fn dirty_compaction_inline_drains_pending_retirement_tickets() {
+    let cadence = CheckpointCadence {
+        min_batches: 1,
+        flush: false,
+    };
+
+    // Part A: when grace deadlines have elapsed, dirty-shard compactions inline-drain
+    // accumulated tickets instead of letting pending_tickets grow monotonically.
+    let fixture = Fixture::new("dirty-ticket-drain-expired").await;
+    let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+    let blobs = Arc::new(ObjectStoreBlob::new(fixture.store.clone()));
+    let metadata = Arc::new(
+        ObjectMetadata::new(fixture.store.clone(), &fixture.namespace, None)
+            .unwrap()
+            .with_clock(clock.clone())
+            .with_prompt_retirement_grace(true)
+            .with_checkpoint_retention_store(blobs.clone()),
+    );
+    let id = fixture.id.clone();
+    let s = schema();
+    let principal = Principal::local(id.tenant.clone()).unwrap();
+    let engine = Engine::new(metadata.clone(), blobs.clone()).with_vector_only_checkpoints(true);
+    engine.create_index(&principal, &id, &s).await.unwrap();
+    let writer = engine
+        .claim_writer(&principal, &id, "dirty-drain-writer")
+        .await
+        .unwrap();
+    for step in 0..12u64 {
+        engine
+            .apply(
+                &principal,
+                &id,
+                &writer,
+                &format!("dirty-write-{step}"),
+                vec![Mutation::Upsert {
+                    document: crate::model::Document {
+                        key: format!("doc-{step}"),
+                        vector: vec![1.0, (step as f32) * 0.01],
+                        metadata: Default::default(),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        let existing = metadata.lifecycle_view(&id).await.unwrap();
+        for ticket in &existing.pending_tickets {
+            let deadline = metadata
+                .retirement_grace(&id, &ticket.ticket_id)
+                .await
+                .unwrap();
+            clock.0.fetch_max(deadline, Ordering::SeqCst);
+        }
+        let (tick, _) = engine
+            .open_worker_cycle_observed(&principal, &id, "dirty-drain-writer", Some(cadence))
+            .await
+            .unwrap();
+        assert!(tick.unwrap().manifest.is_some());
+    }
+    let view = metadata.lifecycle_view(&id).await.unwrap();
+    assert!(
+        view.pending_tickets.len() < 8,
+        "dirty compaction must inline-drain expired pending retirement tickets, saw {}",
+        view.pending_tickets.len()
+    );
+
+    // Part B: young tickets whose grace deadline has NOT elapsed must NOT block
+    // dirty-shard compaction; the cycle completes promptly and leaves them pending.
+    let young_fixture = Fixture::new("dirty-ticket-drain-young").await;
+    let young_clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+    let young_blobs = Arc::new(ObjectStoreBlob::new(young_fixture.store.clone()));
+    let young_metadata = Arc::new(
+        ObjectMetadata::new(young_fixture.store.clone(), &young_fixture.namespace, None)
+            .unwrap()
+            .with_clock(young_clock.clone())
+            .with_prompt_retirement_grace(true)
+            .with_checkpoint_retention_store(young_blobs.clone()),
+    );
+    let young_id = young_fixture.id.clone();
+    let young_engine =
+        Engine::new(young_metadata.clone(), young_blobs.clone()).with_vector_only_checkpoints(true);
+    young_engine
+        .create_index(&principal, &young_id, &s)
+        .await
+        .unwrap();
+    let young_writer = young_engine
+        .claim_writer(&principal, &young_id, "dirty-young-writer")
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    for step in 0..6u64 {
+        young_engine
+            .apply(
+                &principal,
+                &young_id,
+                &young_writer,
+                &format!("young-write-{step}"),
+                vec![Mutation::Upsert {
+                    document: crate::model::Document {
+                        key: format!("young-doc-{step}"),
+                        vector: vec![1.0, (step as f32) * 0.01],
+                        metadata: Default::default(),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        let (tick, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            young_engine.open_worker_cycle_observed(
+                &principal,
+                &young_id,
+                "dirty-young-writer",
+                Some(cadence),
+            ),
+        )
+        .await
+        .expect("dirty compaction must not block waiting on young retirement grace")
+        .unwrap();
+        assert!(tick.unwrap().manifest.is_some());
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "young-ticket dirty compactions took {:?}, expected prompt return",
+        started.elapsed()
+    );
+    let young_view = young_metadata.lifecycle_view(&young_id).await.unwrap();
+    assert!(
+        !young_view.pending_tickets.is_empty(),
+        "young tickets whose grace has not elapsed must remain pending"
+    );
+}

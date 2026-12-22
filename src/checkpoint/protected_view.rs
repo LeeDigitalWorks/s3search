@@ -1934,28 +1934,74 @@ async fn decode_candidate_batch_with_cpu_hook(
     } else {
         None
     };
-    let raw_permit = match budget.shared.clone().try_acquire_owned() {
-        Ok(permit) => {
+    let fair = s3v_query::snapshot::current_cpu_tenant()
+        .zip(s3v_query::snapshot::lookup_cpu_fairness(&budget.shared));
+    let (raw_permit, tenant_slot) = if budget.wait.is_zero() {
+        match s3v_query::snapshot::try_acquire_fair_cpu(&budget.shared) {
+            Ok((permit, slot)) => {
+                s3v_query::snapshot::record_active_cpu_queue_wait(std::time::Duration::ZERO);
+                if let Some(metrics) = metrics {
+                    metrics.observe_cpu_permit_event("candidate_decode", "immediate");
+                }
+                (permit, slot)
+            }
+            Err(s3v_query::snapshot::CpuFairAcquireError::TenantCapacity) => {
+                if let Some(metrics) = metrics {
+                    metrics.observe_cpu_permit_event("candidate_decode", "tenant_capacity");
+                }
+                return Err(QueryError::Capacity(
+                    "tenant candidate decode CPU operations".into(),
+                ));
+            }
+            Err(s3v_query::snapshot::CpuFairAcquireError::Closed) => {
+                if let Some(metrics) = metrics {
+                    metrics.observe_cpu_permit_event("candidate_decode", "closed");
+                }
+                return Err(QueryError::Capacity(
+                    "candidate decode CPU operations".into(),
+                ));
+            }
+            Err(s3v_query::snapshot::CpuFairAcquireError::GlobalCapacity) => {
+                if let Some(metrics) = metrics {
+                    metrics.observe_cpu_permit_event("candidate_decode", "zero_wait_rejected");
+                }
+                return Err(QueryError::Capacity(
+                    "candidate decode CPU operations".into(),
+                ));
+            }
+            Err(_) => {
+                if let Some(metrics) = metrics {
+                    metrics.observe_cpu_permit_event("candidate_decode", "zero_wait_rejected");
+                }
+                return Err(QueryError::Capacity(
+                    "candidate decode CPU operations".into(),
+                ));
+            }
+        }
+    } else if let Some((ref tenant, ref fairness)) = fair {
+        let fast = if let Ok(slot) = fairness.try_acquire(tenant) {
+            budget
+                .shared
+                .clone()
+                .try_acquire_owned()
+                .ok()
+                .map(|p| (p, slot))
+        } else {
+            None
+        };
+        if let Some((permit, slot)) = fast {
             s3v_query::snapshot::record_active_cpu_queue_wait(std::time::Duration::ZERO);
             if let Some(metrics) = metrics {
                 metrics.observe_cpu_permit_event("candidate_decode", "immediate");
             }
-            permit
-        }
-        Err(_) if budget.wait.is_zero() => {
-            if let Some(metrics) = metrics {
-                metrics.observe_cpu_permit_event("candidate_decode", "zero_wait_rejected");
-            }
-            return Err(QueryError::Capacity(
-                "candidate decode CPU operations".into(),
-            ));
-        }
-        Err(_) => {
+            (permit, slot)
+        } else {
             let wait_started = tokio::time::Instant::now();
-            let res = tokio::time::timeout(
+            let res = s3v_query::snapshot::acquire_fair_cpu(
+                &budget.shared,
                 budget.wait,
                 s3v_query::snapshot::checkpoint_cpu_trace::acquire(
-                    budget.shared,
+                    budget.shared.clone(),
                     "candidate_decode",
                     s3v_objstore::cpu_owner_label,
                 ),
@@ -1963,13 +2009,21 @@ async fn decode_candidate_batch_with_cpu_hook(
             .await;
             s3v_query::snapshot::record_active_cpu_queue_wait(wait_started.elapsed());
             match res {
-                Ok(Ok(permit)) => {
+                Ok((permit, slot)) => {
                     if let Some(metrics) = metrics {
                         metrics.observe_cpu_permit_event("candidate_decode", "waited");
                     }
-                    permit
+                    (permit, slot)
                 }
-                Ok(Err(_)) => {
+                Err(s3v_query::snapshot::CpuFairAcquireError::TenantCapacity) => {
+                    if let Some(metrics) = metrics {
+                        metrics.observe_cpu_permit_event("candidate_decode", "tenant_capacity");
+                    }
+                    return Err(QueryError::Capacity(
+                        "tenant candidate decode CPU operations".into(),
+                    ));
+                }
+                Err(s3v_query::snapshot::CpuFairAcquireError::Closed) => {
                     if let Some(metrics) = metrics {
                         metrics.observe_cpu_permit_event("candidate_decode", "closed");
                     }
@@ -1977,13 +2031,63 @@ async fn decode_candidate_batch_with_cpu_hook(
                         "candidate decode CPU operations".into(),
                     ));
                 }
-                Err(_) => {
+                Err(
+                    s3v_query::snapshot::CpuFairAcquireError::Timeout
+                    | s3v_query::snapshot::CpuFairAcquireError::GlobalCapacity,
+                ) => {
                     if let Some(metrics) = metrics {
                         metrics.observe_cpu_permit_event("candidate_decode", "timeout");
                     }
                     return Err(QueryError::Capacity(
                         "candidate decode CPU operations".into(),
                     ));
+                }
+            }
+        }
+    } else {
+        match budget.shared.clone().try_acquire_owned() {
+            Ok(permit) => {
+                s3v_query::snapshot::record_active_cpu_queue_wait(std::time::Duration::ZERO);
+                if let Some(metrics) = metrics {
+                    metrics.observe_cpu_permit_event("candidate_decode", "immediate");
+                }
+                (permit, None)
+            }
+            Err(_) => {
+                let wait_started = tokio::time::Instant::now();
+                let res = tokio::time::timeout(
+                    budget.wait,
+                    s3v_query::snapshot::checkpoint_cpu_trace::acquire(
+                        budget.shared,
+                        "candidate_decode",
+                        s3v_objstore::cpu_owner_label,
+                    ),
+                )
+                .await;
+                s3v_query::snapshot::record_active_cpu_queue_wait(wait_started.elapsed());
+                match res {
+                    Ok(Ok(permit)) => {
+                        if let Some(metrics) = metrics {
+                            metrics.observe_cpu_permit_event("candidate_decode", "waited");
+                        }
+                        (permit, None)
+                    }
+                    Ok(Err(_)) => {
+                        if let Some(metrics) = metrics {
+                            metrics.observe_cpu_permit_event("candidate_decode", "closed");
+                        }
+                        return Err(QueryError::Capacity(
+                            "candidate decode CPU operations".into(),
+                        ));
+                    }
+                    Err(_) => {
+                        if let Some(metrics) = metrics {
+                            metrics.observe_cpu_permit_event("candidate_decode", "timeout");
+                        }
+                        return Err(QueryError::Capacity(
+                            "candidate decode CPU operations".into(),
+                        ));
+                    }
                 }
             }
         }
@@ -1996,6 +2100,8 @@ async fn decode_candidate_batch_with_cpu_hook(
     if payload.len() > 64 * 1024 {
         tokio::task::spawn_blocking(move || {
             let _query_permit = query_permit;
+            // Drop global semaphore permit BEFORE releasing per-tenant fair slot.
+            let _tenant_slot = tenant_slot;
             let _permit = permit;
             on_decode();
             RootCandidateBatch::from_payload(
@@ -2015,6 +2121,8 @@ async fn decode_candidate_batch_with_cpu_hook(
         })
     } else {
         let _query_permit = query_permit;
+        // Drop global semaphore permit BEFORE releasing per-tenant fair slot.
+        let _tenant_slot = tenant_slot;
         let _permit = permit;
         on_decode();
         Ok(RootCandidateBatch::from_payload(

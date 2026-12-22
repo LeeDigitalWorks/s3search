@@ -66,7 +66,7 @@ type LexicalBranchOutput = (
 );
 
 async fn open_lexical_pack_shards(
-    cpu: tokio::sync::OwnedSemaphorePermit,
+    cpu: s3v_query::snapshot::FairCpuPermit,
     schema: &IndexSchema,
     packs: Vec<(Vec<crate::text::LexicalMember>, u64, TextArchive)>,
     cache_dir: Option<std::path::PathBuf>,
@@ -164,6 +164,7 @@ pub(super) async fn prewarm_base_text_index_pack(
     let Ok(permit) = cpu.clone().try_acquire_owned() else {
         return Ok(BaseTextPackPrewarm::SkippedTransient);
     };
+    let permit = s3v_query::snapshot::FairCpuPermit::from_parts(permit, None);
     let prewarm_fence: Arc<dyn Fn() -> bool + Send + Sync> = {
         let cache = cache.clone();
         let index_id = target.index.clone();

@@ -537,13 +537,16 @@ async fn dispatch_inner(
                     request_id.clone(),
                 )),
             );
-            let wire_res = s3v_objstore::with_io_tenant(io_tenant, async {
-                if is_query_route {
-                    s3v_objstore::with_io_owner(io_owner, run).await
-                } else {
-                    run.await
-                }
-            })
+            let wire_res = s3v_objstore::with_io_tenant(
+                Arc::clone(&io_tenant),
+                s3v_query::snapshot::with_cpu_tenant(io_tenant, async {
+                    if is_query_route {
+                        s3v_objstore::with_io_owner(io_owner, run).await
+                    } else {
+                        run.await
+                    }
+                }),
+            )
             .await;
             let actual_units = actual_native_work_units(
                 work_kind,
@@ -574,13 +577,16 @@ async fn dispatch_inner(
                 },
                 request_id.clone(),
             ));
-            s3v_objstore::with_io_tenant(io_tenant, async {
-                if is_query_route {
-                    s3v_objstore::with_io_owner(s3v_objstore::IoOwner::HotQuery, run).await
-                } else {
-                    run.await
-                }
-            })
+            s3v_objstore::with_io_tenant(
+                Arc::clone(&io_tenant),
+                s3v_query::snapshot::with_cpu_tenant(io_tenant, async {
+                    if is_query_route {
+                        s3v_objstore::with_io_owner(s3v_objstore::IoOwner::HotQuery, run).await
+                    } else {
+                        run.await
+                    }
+                }),
+            )
             .await
         };
         let mut response = wire_response(result);

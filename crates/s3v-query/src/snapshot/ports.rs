@@ -967,6 +967,7 @@ pub trait SnapshotObserver: Send + Sync {
     fn observe_compact_workspace(&self, _outcome: &'static str) {}
     fn adjust_centroid_page_scratch_reserved(&self, _delta: i64) {}
     fn observe_cpu_permit_event(&self, _stage: &'static str, _outcome: &'static str) {}
+    fn observe_cpu_scoring_permit_event(&self, _path: &'static str, _outcome: &'static str) {}
 }
 
 #[cfg(test)]
