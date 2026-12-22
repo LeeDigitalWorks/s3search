@@ -457,6 +457,10 @@ async fn disk_cache_failures_fall_back_to_verified_objects() {
         .operations_for_test()
         .try_acquire_many_owned(8)
         .unwrap();
+    let occupied_writes = disk
+        .write_operations_for_test()
+        .try_acquire_many_owned(4)
+        .unwrap();
     assert_eq!(
         store.read_committed(&path, &reference).await.unwrap(),
         encoded
@@ -465,6 +469,7 @@ async fn disk_cache_failures_fall_back_to_verified_objects() {
     assert_eq!(event_count("write", "busy"), 1);
     assert_eq!(read_count("object"), 2);
     drop(occupied);
+    drop(occupied_writes);
 
     let cached = disk.cached_file(&reference).unwrap();
     std::fs::write(&cached, b"S3SE-tampered").unwrap();
@@ -544,9 +549,9 @@ async fn delayed_cache_write_cannot_discard_verified_object_bytes() {
             .checkpoint_disk
             .as_ref()
             .unwrap()
-            .operations_for_test()
+            .write_operations_for_test()
             .available_permits(),
-        7,
+        3,
         "detaching the caller must not release the running worker's permit"
     );
     release_tx.send(()).unwrap();
@@ -5895,4 +5900,64 @@ async fn physical_io_observer_tracks_conditional_gets_and_not_found_and_bytes() 
         };
     assert!(matches!(err, Error::ObjectStorage { .. }), "got {err:?}");
     assert_eq!(rec.snapshot(), (1, 0, 1, 0, 0));
+}
+
+#[tokio::test]
+async fn disk_cache_saturated_writes_do_not_starve_foreground_reads() {
+    let backend = Arc::new(InMemory::new());
+    let root = tempfile::tempdir().unwrap();
+    let observer = Arc::new(CacheObservations::default());
+    let store = ObjectStoreBlob::new(backend.clone())
+        .with_encryption(Arc::new(SyntheticCipher))
+        .with_metrics(observer.clone())
+        .with_checkpoint_disk_cache_limits(
+            root.path(),
+            CheckpointDiskCacheLimits {
+                capacity_bytes: 16 * 1024 * 1024,
+                minimum_available_bytes: 0,
+            },
+        )
+        .unwrap();
+    let key = "v1/tenants/synthetic/indexes/index/checkpoints/page-0";
+    let encoded = Bytes::from_static(b"S3SE-synthetic-ciphertext-page-0");
+    let path = Path::from(key);
+    backend.put(&path, encoded.clone().into()).await.unwrap();
+    let reference = ObjectRef {
+        key: key.into(),
+        sha256: checksum(&encoded),
+        bytes: encoded.len() as u64,
+    };
+    let disk = store.checkpoint_disk.as_ref().unwrap();
+    assert_eq!(
+        store.read_committed(&path, &reference).await.unwrap(),
+        encoded
+    );
+    disk.idle().await;
+
+    // Occupy all background write permits; foreground reads must still hit NVMe cleanly.
+    let write_permits = disk
+        .write_operations_for_test()
+        .try_acquire_many_owned(4)
+        .unwrap();
+    assert_eq!(
+        store.read_committed(&path, &reference).await.unwrap(),
+        encoded
+    );
+    let read_busy = observer
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|entry| **entry == ("read", "busy"))
+        .count();
+    let disk_reads = observer
+        .reads
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(tier, _)| *tier == "disk")
+        .count();
+    assert_eq!(read_busy, 0);
+    assert_eq!(disk_reads, 1);
+    drop(write_permits);
 }

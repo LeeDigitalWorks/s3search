@@ -428,6 +428,10 @@ pub(super) struct CiphertextCache {
     observer: RwLock<Option<Arc<dyn StorageObserver>>>,
     operations: Arc<Semaphore>,
     concurrency: usize,
+    // Separate bounded write semaphore so background NVMe fills cannot starve
+    // foreground disk-cache reads during cold bursts.
+    write_operations: Arc<Semaphore>,
+    write_concurrency: usize,
     // Dedicated cancellation-safe ciphertext memory bound for blocking disk range reads
     // (including detached workers after caller timeout/cancellation).
     range_buffer_units: Arc<Semaphore>,
@@ -550,6 +554,7 @@ impl CiphertextCache {
         max_entries: usize,
     ) -> std::io::Result<Arc<Self>> {
         let concurrency = concurrency.clamp(1, MAX_DISK_CONCURRENCY);
+        let write_concurrency = (concurrency / 2).clamp(1, 32);
         let max_entries = max_entries.clamp(1, MAX_PERSISTENT_ENTRIES);
         let (directory, initial_state, initial_gen) = if persistent {
             let root = parent.join(PERSISTENT_SUBDIR);
@@ -626,6 +631,8 @@ impl CiphertextCache {
             observer: RwLock::new(observer),
             operations: Arc::new(Semaphore::new(concurrency)),
             concurrency,
+            write_operations: Arc::new(Semaphore::new(write_concurrency)),
+            write_concurrency,
             range_buffer_units: Arc::new(Semaphore::new(DEFAULT_MAX_IN_FLIGHT_DISK_RANGE_UNITS)),
             range_buffer_unit_limit: DEFAULT_MAX_IN_FLIGHT_DISK_RANGE_UNITS,
             #[cfg(test)]
@@ -810,11 +817,23 @@ impl CiphertextCache {
         if let Ok(permits) = self.operations.acquire_many(self.concurrency as u32).await {
             drop(permits);
         }
+        if let Ok(permits) = self
+            .write_operations
+            .acquire_many(self.write_concurrency as u32)
+            .await
+        {
+            drop(permits);
+        }
     }
 
     #[cfg(test)]
     pub(super) fn operations_for_test(&self) -> Arc<Semaphore> {
         self.operations.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_operations_for_test(&self) -> Arc<Semaphore> {
+        self.write_operations.clone()
     }
 
     #[cfg(test)]
@@ -1268,7 +1287,7 @@ impl CiphertextCache {
             return Err(CacheWriteOutcome::Rejected);
         };
         let cache = self.clone();
-        let Ok(permit) = self.operations.clone().try_acquire_owned() else {
+        let Ok(permit) = self.write_operations.clone().try_acquire_owned() else {
             self.observe("write", CacheWriteOutcome::Busy.label());
             self.observe_insert_bypass("busy");
             return Err(CacheWriteOutcome::Busy);

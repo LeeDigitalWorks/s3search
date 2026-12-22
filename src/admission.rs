@@ -10,6 +10,7 @@ use std::{
 };
 
 const MAX_TENANTS: usize = 64;
+pub const MAX_TENANT_FOREGROUND_CONCURRENCY: u32 = 1024;
 const SCALE: u128 = WINDOW_MS as u128 * 1_000_000;
 const CLASSES: [BudgetClass; 5] = [
     BudgetClass::Query,
@@ -96,6 +97,94 @@ pub struct WfqConfig {
     /// Shared borrowable excess burst capacity (`0` when excess rate borrowing is disabled).
     pub shared_excess_burst: u64,
 }
+/// Standalone local policy defaults used when `LocalAdmission` runs without an
+/// external Policy Authority daemon. Local static leases renew monotonically on
+/// clock advance without resetting token buckets or debt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalStaticPolicyConfig {
+    pub tenant_foreground_concurrency: u32,
+    pub default_reserved_concurrency: u32,
+    pub query_units_per_window: u64,
+    pub query_burst: u64,
+    pub write_units_per_window: u64,
+    pub write_burst: u64,
+    pub admin_units_per_window: u64,
+    pub admin_burst: u64,
+    pub work_units_per_window: u64,
+    pub work_burst: u64,
+    pub maintenance_units_per_window: u64,
+    pub maintenance_burst: u64,
+}
+impl Default for LocalStaticPolicyConfig {
+    fn default() -> Self {
+        Self {
+            tenant_foreground_concurrency: 64,
+            default_reserved_concurrency: 8,
+            query_units_per_window: 10_000_000,
+            query_burst: 500_000,
+            write_units_per_window: 5_000_000,
+            write_burst: 250_000,
+            admin_units_per_window: 1_000_000,
+            admin_burst: 50_000,
+            work_units_per_window: 5_000_000,
+            work_burst: 250_000,
+            maintenance_units_per_window: 1_000_000,
+            maintenance_burst: 50_000,
+        }
+    }
+}
+impl LocalStaticPolicyConfig {
+    pub fn validate(&self) -> AdmissionResult<()> {
+        if !(1..=MAX_TENANT_FOREGROUND_CONCURRENCY).contains(&self.tenant_foreground_concurrency)
+            || self.default_reserved_concurrency > self.tenant_foreground_concurrency
+        {
+            return Err(AdmissionError::InvalidInput);
+        }
+        let pairs = [
+            (self.query_units_per_window, self.query_burst),
+            (self.write_units_per_window, self.write_burst),
+            (self.admin_units_per_window, self.admin_burst),
+            (self.work_units_per_window, self.work_burst),
+            (self.maintenance_units_per_window, self.maintenance_burst),
+        ];
+        for (rate, burst) in pairs {
+            if rate == 0 || rate > 1_000_000_000 || burst == 0 || burst > rate {
+                return Err(AdmissionError::InvalidInput);
+            }
+        }
+        Ok(())
+    }
+
+    fn budget_limits(&self) -> [crate::policy::BudgetLimit; 5] {
+        [
+            crate::policy::BudgetLimit {
+                units_per_window: self.query_units_per_window,
+                max_grant_units: self.query_units_per_window,
+                burst: self.query_burst,
+            },
+            crate::policy::BudgetLimit {
+                units_per_window: self.write_units_per_window,
+                max_grant_units: self.write_units_per_window,
+                burst: self.write_burst,
+            },
+            crate::policy::BudgetLimit {
+                units_per_window: self.admin_units_per_window,
+                max_grant_units: self.admin_units_per_window,
+                burst: self.admin_burst,
+            },
+            crate::policy::BudgetLimit {
+                units_per_window: self.work_units_per_window,
+                max_grant_units: self.work_units_per_window,
+                burst: self.work_burst,
+            },
+            crate::policy::BudgetLimit {
+                units_per_window: self.maintenance_units_per_window,
+                max_grant_units: self.maintenance_units_per_window,
+                burst: self.maintenance_burst,
+            },
+        ]
+    }
+}
 impl Default for WfqConfig {
     fn default() -> Self {
         Self {
@@ -165,6 +254,33 @@ struct State {
     sequence: u64,
     per_credential_foreground_concurrency: Option<u32>,
     wfq: Option<WfqState>,
+    local_static_reserved_target: Option<u32>,
+}
+impl State {
+    fn recalculate_local_static_reservations(&mut self) {
+        let (Some(wfq), Some(target)) = (&self.wfq, self.local_static_reserved_target) else {
+            return;
+        };
+        let shared_cap = wfq.config.shared_foreground_concurrency;
+        let default_res = wfq.config.default_reserved_concurrency;
+        let mut non_local_reserved = 0u32;
+        let mut local_count = 0u32;
+        for tenant_state in self.tenants.values() {
+            if tenant_state.local_static_managed {
+                local_count = local_count.saturating_add(1);
+            } else {
+                non_local_reserved = non_local_reserved
+                    .saturating_add(tenant_state.reserved_concurrency.unwrap_or(default_res));
+            }
+        }
+        let safe_res =
+            target.min(shared_cap.saturating_sub(non_local_reserved) / local_count.max(1));
+        for tenant_state in self.tenants.values_mut() {
+            if tenant_state.local_static_managed {
+                tenant_state.reserved_concurrency = Some(safe_res);
+            }
+        }
+    }
 }
 struct Tenant {
     policy: Option<EffectivePolicy>,
@@ -179,6 +295,8 @@ struct Tenant {
     last_excess_slot_at: Option<Duration>,
     last_excess_rate_at: Option<Duration>,
     excess_rate_waiting: bool,
+    local_static_managed: bool,
+    pending_retirement: bool,
 }
 struct Class {
     lease: Option<LocalLease>,
@@ -195,6 +313,7 @@ struct LocalLease {
     bucket: u128,
     refill_at: Duration,
     unmet_demand: bool,
+    is_local_static: bool,
 }
 struct Pending {
     id: String,
@@ -513,16 +632,23 @@ impl Tenant {
             let Some(lease) = self.classes[cls_budget.index()].lease.as_ref() else {
                 continue;
             };
-            if now >= lease.deadline || lease.wire.policy_revision != policy.revision {
+            if (!lease.is_local_static && now >= lease.deadline)
+                || lease.wire.policy_revision != policy.revision
+            {
                 continue;
             }
             let limit = &lease.wire.policy.limits.budgets[cls_budget.index()];
-            if lease.remaining == 0 || limit.burst == 0 || limit.max_grant_units == 0 {
+            let effective_remaining = if lease.is_local_static && lease.remaining == 0 {
+                lease.wire.units
+            } else {
+                lease.remaining
+            };
+            if effective_remaining == 0 || limit.burst == 0 || limit.max_grant_units == 0 {
                 continue;
             }
             let cls_cap = fg_ceiling_cfg.min(lease.wire.concurrency);
             if cls_cap > active {
-                entries[len] = (cls_cap, lease.remaining);
+                entries[len] = (cls_cap, effective_remaining);
                 len += 1;
             }
         }
@@ -611,7 +737,8 @@ impl LocalAdmission {
             || !canonical_uuid(&config.process)
             || config.tenants.is_empty()
             || config.tenants.len() > MAX_TENANTS
-            || !(1..=8).contains(&config.tenant_foreground_concurrency)
+            || !(1..=MAX_TENANT_FOREGROUND_CONCURRENCY)
+                .contains(&config.tenant_foreground_concurrency)
             || config.tenant_maintenance_concurrency != 1
             || !(1..=16).contains(&config.refresh_concurrency)
             || config.clock_uncertainty > Duration::from_secs(5)
@@ -638,6 +765,8 @@ impl LocalAdmission {
                     last_excess_slot_at: None,
                     last_excess_rate_at: None,
                     excess_rate_waiting: false,
+                    local_static_managed: false,
+                    pending_retirement: false,
                 },
             );
         }
@@ -654,6 +783,7 @@ impl LocalAdmission {
                     sequence: 0,
                     per_credential_foreground_concurrency: None,
                     wfq: None,
+                    local_static_reserved_target: None,
                 }),
             }),
         })
@@ -757,6 +887,194 @@ impl LocalAdmission {
         drop(state);
         Ok(self)
     }
+    /// Marks the named already-registered tenants as managed by local static policy
+    /// (never overwriting tenants that already hold external Policy Authority leases/refreshes).
+    pub fn mark_tenants_local_static(&self, tenants: &[String]) -> AdmissionResult<()> {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| AdmissionError::StateUnavailable)?;
+        for name in tenants {
+            let tenant = state
+                .tenants
+                .get_mut(name)
+                .ok_or(AdmissionError::UnknownTenant)?;
+            let has_external = tenant.classes.iter().any(|c| {
+                c.lease.as_ref().is_some_and(|l| !l.is_local_static)
+                    || c.refreshing.is_some()
+                    || c.pending.is_some()
+            });
+            if has_external {
+                return Err(AdmissionError::InvalidInput);
+            }
+            tenant.local_static_managed = true;
+        }
+        Ok(())
+    }
+    /// Register newly discovered tenants, retire drained local-static tenants
+    /// no longer in `tenants`, and install non-expiring local static policies/leases
+    /// for standalone deployments without an external Policy Authority.
+    /// Existing tenants retain their active permits, token buckets, and debt.
+    /// External PA-managed tenants and their reservations are never overwritten.
+    pub fn sync_tenants_with_local_policy(
+        &self,
+        tenants: impl IntoIterator<Item = String>,
+        defaults: &LocalStaticPolicyConfig,
+    ) -> AdmissionResult<()> {
+        defaults.validate()?;
+        let mut incoming = std::collections::BTreeSet::new();
+        for name in tenants {
+            if !identifier(&name) {
+                return Err(AdmissionError::InvalidInput);
+            }
+            incoming.insert(name);
+        }
+        let (mut state, now) = self.locked()?;
+        // Compute drained removals and prospective count BEFORE mutating state so a failed
+        // sync (e.g. > MAX_TENANTS) leaves the entire existing roster and accounting intact.
+        let to_remove: Vec<String> = state
+            .tenants
+            .iter()
+            .filter(|(name, t)| {
+                t.local_static_managed
+                    && !incoming.contains(*name)
+                    && t.active.iter().all(|&c| c == 0)
+                    && t.active_by_credential.is_empty()
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        let remove_set: std::collections::BTreeSet<&str> =
+            to_remove.iter().map(String::as_str).collect();
+        let total_after = state
+            .tenants
+            .keys()
+            .filter(|k| !remove_set.contains(k.as_str()))
+            .chain(incoming.iter())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        if total_after == 0 || total_after > MAX_TENANTS {
+            return Err(AdmissionError::InvalidInput);
+        }
+        let local_ttl = Duration::from_millis(MAX_LEASE_MS)
+            .checked_sub(self.inner.config.clock_uncertainty)
+            .filter(|d| !d.is_zero())
+            .ok_or(AdmissionError::InvalidInput)?;
+        let budget_limits = defaults.budget_limits();
+        let limits = crate::policy::Limits {
+            budgets: budget_limits.clone(),
+            max_concurrency: defaults.tenant_foreground_concurrency,
+            quotas: crate::quota::QuotaLimits {
+                max_indexes: u64::MAX,
+                max_live_records: u64::MAX,
+                max_logical_bytes: u64::MAX,
+                max_reserved_physical_bytes: u64::MAX,
+                max_index_records: u64::MAX,
+                max_index_logical_bytes: u64::MAX,
+            },
+        };
+        limits
+            .validate()
+            .map_err(|_| AdmissionError::InvalidInput)?;
+        for name in to_remove {
+            state.tenants.remove(&name);
+        }
+        for (name, t) in state.tenants.iter_mut() {
+            if t.local_static_managed {
+                t.pending_retirement = !incoming.contains(name);
+            }
+        }
+        for name in &incoming {
+            if !state.tenants.contains_key(name) {
+                state.tenants.insert(
+                    name.clone(),
+                    Tenant {
+                        policy: None,
+                        classes: std::array::from_fn(|_| Class::new()),
+                        active: [0; 5],
+                        active_by_credential: BTreeMap::new(),
+                        reserved_concurrency: None,
+                        weight: 1,
+                        last_active_at: None,
+                        reclaim_requested_at: None,
+                        weighted_excess_vtime: 0,
+                        last_excess_slot_at: None,
+                        last_excess_rate_at: None,
+                        excess_rate_waiting: false,
+                        local_static_managed: true,
+                        pending_retirement: false,
+                    },
+                );
+            }
+            let tenant_state = state
+                .tenants
+                .get_mut(name)
+                .expect("inserted or existing tenant");
+            // Never overwrite an external PA-managed tenant (even before its first lease arrives).
+            if !tenant_state.local_static_managed {
+                continue;
+            }
+            tenant_state.pending_retirement = false;
+            if tenant_state.policy.is_none() {
+                let policy = EffectivePolicy {
+                    tenant: name.clone(),
+                    revision: 1,
+                    tier: crate::policy::TierRef {
+                        tenant: None,
+                        id: "local-static".into(),
+                        version: 1,
+                    },
+                    status: crate::policy::TenantStatus::Active,
+                    limits: limits.clone(),
+                    revoked_access_keys: Vec::new(),
+                    effective_by_ms: 0,
+                };
+                tenant_state.policy = Some(policy.clone());
+                for class in CLASSES {
+                    let slot = &mut tenant_state.classes[class.index()];
+                    if slot.lease.is_none() {
+                        let limit = &budget_limits[class.index()];
+                        let concurrency = if class == BudgetClass::Maintenance {
+                            1
+                        } else {
+                            defaults.tenant_foreground_concurrency
+                        };
+                        slot.lease = Some(LocalLease {
+                            wire: AllocationLease {
+                                allocation_id: format!("local-{}-{}-1", name, class.index()),
+                                tenant: name.clone(),
+                                cell: self.inner.config.cell.clone(),
+                                process: self.inner.config.process.clone(),
+                                budget: class,
+                                epoch: 1,
+                                policy_revision: 1,
+                                issued_at_ms: 0,
+                                expires_at_ms: MAX_LEASE_MS,
+                                window: 0,
+                                units: limit.max_grant_units,
+                                concurrency,
+                                policy: policy.clone(),
+                            },
+                            deadline: now.saturating_add(local_ttl),
+                            remaining: limit.max_grant_units,
+                            bucket: u128::from(limit.burst) * SCALE,
+                            refill_at: now,
+                            unmet_demand: false,
+                            is_local_static: true,
+                        });
+                    }
+                }
+            }
+        }
+        state.local_static_reserved_target = Some(
+            defaults
+                .default_reserved_concurrency
+                .min(defaults.tenant_foreground_concurrency),
+        );
+        state.recalculate_local_static_reservations();
+        drop(state);
+        Ok(())
+    }
     pub fn cell(&self) -> &str {
         &self.inner.config.cell
     }
@@ -822,6 +1140,13 @@ impl LocalAdmission {
                 .lease
                 .as_mut()
                 .ok_or(AdmissionError::PolicyUnavailable)?;
+            let local_ttl = Duration::from_millis(MAX_LEASE_MS)
+                .checked_sub(self.inner.config.clock_uncertainty)
+                .unwrap_or_else(|| Duration::from_millis(MAX_LEASE_MS));
+            if lease.is_local_static && now >= lease.deadline {
+                lease.deadline = now.saturating_add(local_ttl);
+                lease.remaining = lease.wire.units;
+            }
             if now >= lease.deadline {
                 return Err(AdmissionError::LeaseExpired);
             }
@@ -834,6 +1159,9 @@ impl LocalAdmission {
             let max_admissible = limit.burst.min(limit.max_grant_units);
             if estimated_units > max_admissible {
                 return Err(AdmissionError::WeightExceedsLimit);
+            }
+            if lease.is_local_static && lease.remaining < estimated_units {
+                lease.remaining = lease.wire.units;
             }
             if lease.remaining < estimated_units {
                 lease.unmet_demand = true;
@@ -1260,6 +1588,9 @@ impl LocalAdmission {
                 .as_ref()
                 .is_none_or(|policy| policy.permits(budget));
             let due = class.lease.as_ref().is_none_or(|lease| {
+                if lease.is_local_static {
+                    return false;
+                }
                 lease.remaining == 0
                     || lease.unmet_demand
                     || lease.wire.policy_revision
@@ -1473,6 +1804,7 @@ impl LocalAdmission {
             deadline,
             wire: lease,
             unmet_demand: false,
+            is_local_static: false,
         });
         class.pending = None;
         class.failures = 0;
@@ -1526,7 +1858,7 @@ impl LocalAdmission {
                     class
                         .lease
                         .as_ref()
-                        .is_some_and(|lease| now < lease.deadline)
+                        .is_some_and(|lease| lease.is_local_static || now < lease.deadline)
                 })
                 .count(),
             active_requests: state
@@ -1615,7 +1947,7 @@ impl Drop for AdmissionPermit {
             let now = self.inner.clock.now().max(state.last_now);
             state.last_now = now;
             let _ = self.apply_cancel_debit(&mut state);
-            if let Some(tenant) = state.tenants.get_mut(&self.tenant) {
+            let should_retire = if let Some(tenant) = state.tenants.get_mut(&self.tenant) {
                 tenant.active[self.budget.index()] =
                     tenant.active[self.budget.index()].saturating_sub(1);
                 if self.budget != BudgetClass::Maintenance {
@@ -1629,6 +1961,15 @@ impl Drop for AdmissionPermit {
                         tenant.active_by_credential.remove(cred);
                     }
                 }
+                tenant.pending_retirement
+                    && tenant.active.iter().all(|&c| c == 0)
+                    && tenant.active_by_credential.is_empty()
+            } else {
+                false
+            };
+            if should_retire {
+                state.tenants.remove(&self.tenant);
+                state.recalculate_local_static_reservations();
             }
         }
     }
@@ -3884,5 +4225,183 @@ mod retry_tests {
             Some(AdmissionError::RateLimited { .. })
         ));
         drop(admission.admit("b", None, BudgetClass::Query, 1).unwrap());
+    }
+
+    #[test]
+    fn local_static_policy_supports_high_concurrency_dynamic_sync_and_lease_renewal() {
+        let clock = Arc::new(Clock::default());
+        let policy = LocalStaticPolicyConfig {
+            tenant_foreground_concurrency: 128,
+            default_reserved_concurrency: 16,
+            query_units_per_window: 100,
+            query_burst: 20,
+            ..LocalStaticPolicyConfig::default()
+        };
+        let admission = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "atl1".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["atl1".into()],
+                tenant_foreground_concurrency: 128,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 1,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            clock.clone(),
+        )
+        .unwrap()
+        .with_wfq(WfqConfig {
+            shared_foreground_concurrency: 24,
+            default_reserved_concurrency: 16,
+            reclaim_hold: Duration::from_millis(50),
+            shared_excess_units_per_window: 0,
+            shared_excess_burst: 0,
+        })
+        .unwrap();
+
+        // Syncing two tenants clamps default_reserved safely (`24 / 2 = 12 <= 16`).
+        admission
+            .mark_tenants_local_static(&["atl1".into()])
+            .unwrap();
+        admission
+            .sync_tenants_with_local_policy(["atl1".into(), "iso-quiet".into()], &policy)
+            .unwrap();
+        // L1: snapshot reports active local-static leases even after MAX_LEASE_MS of inactivity.
+        clock.0.fetch_add(120_000, Ordering::Relaxed);
+        assert_eq!(admission.snapshot().unwrap().active_leases, 10);
+        // M1: rotating 64 local-static tenants to a fresh replacement tenant succeeds cleanly.
+        let names_64: Vec<String> = (0..64).map(|i| format!("t-{i:02}")).collect();
+        let rot = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "atl1".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["t-00".into()],
+                tenant_foreground_concurrency: 128,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 1,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            Arc::new(Clock::default()),
+        )
+        .unwrap();
+        rot.mark_tenants_local_static(&["t-00".into()]).unwrap();
+        rot.sync_tenants_with_local_policy(names_64.clone(), &policy)
+            .unwrap();
+        let mut rotated = names_64[1..].to_vec();
+        rotated.push("t-64".into());
+        rot.sync_tenants_with_local_policy(rotated.clone(), &policy)
+            .unwrap();
+        assert_eq!(rot.snapshot().unwrap().known_tenants, 64);
+
+        // H1 regression: failing sync (> MAX_TENANTS with one drained + one active replaced)
+        // must NOT mutate existing roster or drop the drained tenant.
+        let active_t01 = rot.admit("t-01", None, BudgetClass::Query, 1).unwrap();
+        let mut too_many: Vec<String> = rotated[2..].to_vec();
+        too_many.push("t-65".into());
+        too_many.push("t-66".into());
+        assert!(matches!(
+            rot.sync_tenants_with_local_policy(too_many, &policy),
+            Err(AdmissionError::InvalidInput)
+        ));
+        assert_eq!(rot.snapshot().unwrap().known_tenants, 64);
+        assert!(
+            rot.remaining_units("t-02", BudgetClass::Query)
+                .unwrap()
+                .is_some()
+        );
+        drop(active_t01);
+
+        // M1 regression: removed active tenant retires and recalculates reservations once drained.
+        let draining = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "atl1".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["a".into()],
+                tenant_foreground_concurrency: 2,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 1,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            Arc::new(Clock::default()),
+        )
+        .unwrap()
+        .with_wfq(WfqConfig {
+            shared_foreground_concurrency: 2,
+            default_reserved_concurrency: 1,
+            reclaim_hold: Duration::from_millis(50),
+            shared_excess_units_per_window: 0,
+            shared_excess_burst: 0,
+        })
+        .unwrap();
+        let drain_policy = LocalStaticPolicyConfig {
+            tenant_foreground_concurrency: 2,
+            default_reserved_concurrency: 1,
+            ..LocalStaticPolicyConfig::default()
+        };
+        draining.mark_tenants_local_static(&["a".into()]).unwrap();
+        draining
+            .sync_tenants_with_local_policy(["a".into(), "b".into()], &drain_policy)
+            .unwrap();
+        let p_a = draining.admit("a", None, BudgetClass::Query, 1).unwrap();
+        draining
+            .sync_tenants_with_local_policy(["b".into(), "c".into()], &drain_policy)
+            .unwrap();
+        assert_eq!(draining.snapshot().unwrap().known_tenants, 3);
+        drop(p_a);
+        assert_eq!(draining.snapshot().unwrap().known_tenants, 2);
+        let mut noisy_permits = Vec::new();
+        for _ in 0..12 {
+            noisy_permits.push(
+                admission
+                    .admit("atl1", None, BudgetClass::Query, 1)
+                    .unwrap(),
+            );
+        }
+        // Borrowing succeeds past reservation (12) while iso-quiet is idle (reclaim holds on contention).
+        noisy_permits.push(
+            admission
+                .admit("atl1", None, BudgetClass::Query, 1)
+                .unwrap(),
+        );
+        assert_eq!(admission.wfq_snapshot().unwrap().borrow_admissions, 1);
+
+        // Advance well past MAX_LEASE_MS (30s): local-static lease renews monotonically without error
+        // and preserves active permits.
+        clock.0.fetch_add(120_000, Ordering::Relaxed);
+        let q = admission
+            .admit("iso-quiet", None, BudgetClass::Query, 1)
+            .unwrap();
+        assert!(q.used_reclaimed_slot());
+        assert_eq!(admission.wfq_snapshot().unwrap().reclaim_admissions, 1);
+
+        // Syncing a third tenant mid-flight preserves existing active permits and clamps to `24 / 3 = 8`.
+        admission
+            .sync_tenants_with_local_policy(
+                ["atl1".into(), "iso-quiet".into(), "iso-noisy".into()],
+                &policy,
+            )
+            .unwrap();
+        assert_eq!(
+            admission.wfq_snapshot().unwrap().total_foreground_active,
+            14
+        );
+        let n = admission
+            .admit("iso-noisy", None, BudgetClass::Query, 1)
+            .unwrap();
+        drop(n);
+        drop(q);
+        drop(noisy_permits);
+        assert_eq!(admission.wfq_snapshot().unwrap().total_foreground_active, 0);
+        assert!(
+            admission
+                .sync_tenants_with_local_policy(
+                    ["atl1".into()],
+                    &LocalStaticPolicyConfig {
+                        tenant_foreground_concurrency: MAX_TENANT_FOREGROUND_CONCURRENCY + 1,
+                        ..LocalStaticPolicyConfig::default()
+                    },
+                )
+                .is_err()
+        );
     }
 }

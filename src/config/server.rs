@@ -31,6 +31,14 @@ use std::{
 };
 use url::{Host, Url};
 
+/// Validated standalone `LocalAdmission` + WFQ settings resolved from env vars.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalAdmissionSettings {
+    pub per_credential_concurrency: Option<u32>,
+    pub wfq: crate::admission::WfqConfig,
+    pub policy: crate::admission::LocalStaticPolicyConfig,
+}
+
 /// Supported `ServerConfig.format_version`.
 pub const SERVER_CONFIG_FORMAT_VERSION: u32 = 1;
 /// Maximum number of layered JSON config files combined at startup.
@@ -1580,6 +1588,125 @@ impl<'a, E: EnvLookup> ConfigResolver<'a, E> {
                 })
                 .transpose(),
         }
+    }
+
+    /// Resolved opt-in local admission + WFQ configuration for standalone deployments.
+    pub fn resolve_local_admission_config(
+        &self,
+        http_requests: usize,
+        reserved_vector_reads: usize,
+    ) -> Result<Option<LocalAdmissionSettings>> {
+        if !self.flag("S3SEARCH_ADMISSION_ENABLED", false)? {
+            return Ok(None);
+        }
+        let non_read_limit = http_requests.saturating_sub(reserved_vector_reads);
+        let effective_http_ceiling = if non_read_limit > 1 {
+            http_requests.min(non_read_limit)
+        } else {
+            http_requests
+        };
+        let max_fg = crate::admission::MAX_TENANT_FOREGROUND_CONCURRENCY as usize;
+        let tenant_fg = self.usize_in(
+            "S3SEARCH_ADMISSION_TENANT_FOREGROUND_CONCURRENCY",
+            1..=max_fg,
+            64.min(effective_http_ceiling.saturating_sub(1).max(1)),
+        )?;
+        let per_credential = self.optional_usize_in(
+            "S3SEARCH_ADMISSION_PER_CREDENTIAL_CONCURRENCY",
+            1..=max_fg,
+            None,
+        )?;
+        let default_shared = (effective_http_ceiling * 3 / 4)
+            .min(effective_http_ceiling.saturating_sub(1))
+            .clamp(1, 192);
+        let shared_fg = self.usize_in(
+            "S3SEARCH_ADMISSION_WFQ_SHARED_CONCURRENCY",
+            1..=max_fg,
+            default_shared,
+        )?;
+        if shared_fg >= http_requests {
+            return Err(Error::Invalid(format!(
+                "S3SEARCH_ADMISSION_WFQ_SHARED_CONCURRENCY ({shared_fg}) must be strictly less than HTTP max requests ({http_requests})"
+            )));
+        }
+        if non_read_limit > 1 && shared_fg >= non_read_limit {
+            return Err(Error::Invalid(format!(
+                "S3SEARCH_ADMISSION_WFQ_SHARED_CONCURRENCY ({shared_fg}) must be strictly less than HTTP non-read capacity ({non_read_limit})"
+            )));
+        }
+        let reserved = self.usize_in(
+            "S3SEARCH_ADMISSION_WFQ_RESERVED_CONCURRENCY",
+            0..=shared_fg,
+            8.min(shared_fg),
+        )?;
+        let reclaim_hold_ms =
+            self.u64_in("S3SEARCH_ADMISSION_WFQ_RECLAIM_HOLD_MS", 1..=60_000, 100)?;
+        let excess_units = self.u64_in(
+            "S3SEARCH_ADMISSION_WFQ_EXCESS_UNITS_PER_WINDOW",
+            0..=1_000_000_000,
+            0,
+        )?;
+        let excess_burst =
+            self.u64_in("S3SEARCH_ADMISSION_WFQ_EXCESS_BURST", 0..=1_000_000_000, 0)?;
+        if (excess_units > 0) != (excess_burst > 0) {
+            return Err(Error::Invalid(
+                "S3SEARCH_ADMISSION_WFQ_EXCESS_UNITS_PER_WINDOW and S3SEARCH_ADMISSION_WFQ_EXCESS_BURST must both be 0 or both be > 0".into(),
+            ));
+        }
+        let query_rate = self.u64_in(
+            "S3SEARCH_ADMISSION_TENANT_QUERY_UNITS_PER_WINDOW",
+            1..=1_000_000_000,
+            10_000_000,
+        )?;
+        let query_burst = self.u64_in(
+            "S3SEARCH_ADMISSION_TENANT_QUERY_BURST",
+            1..=query_rate,
+            500_000.min(query_rate),
+        )?;
+        let write_rate = self.u64_in(
+            "S3SEARCH_ADMISSION_TENANT_WRITE_UNITS_PER_WINDOW",
+            1..=1_000_000_000,
+            5_000_000,
+        )?;
+        let write_burst = self.u64_in(
+            "S3SEARCH_ADMISSION_TENANT_WRITE_BURST",
+            1..=write_rate,
+            250_000.min(write_rate),
+        )?;
+        let admin_rate = self.u64_in(
+            "S3SEARCH_ADMISSION_TENANT_ADMIN_UNITS_PER_WINDOW",
+            1..=1_000_000_000,
+            1_000_000,
+        )?;
+        let admin_burst = self.u64_in(
+            "S3SEARCH_ADMISSION_TENANT_ADMIN_BURST",
+            1..=admin_rate,
+            50_000.min(admin_rate),
+        )?;
+        Ok(Some(LocalAdmissionSettings {
+            per_credential_concurrency: per_credential.map(|v| v as u32),
+            wfq: crate::admission::WfqConfig {
+                shared_foreground_concurrency: shared_fg as u32,
+                default_reserved_concurrency: reserved as u32,
+                reclaim_hold: Duration::from_millis(reclaim_hold_ms),
+                shared_excess_units_per_window: excess_units,
+                shared_excess_burst: excess_burst,
+            },
+            policy: crate::admission::LocalStaticPolicyConfig {
+                tenant_foreground_concurrency: tenant_fg as u32,
+                default_reserved_concurrency: reserved.min(tenant_fg) as u32,
+                query_units_per_window: query_rate,
+                query_burst,
+                write_units_per_window: write_rate,
+                write_burst,
+                admin_units_per_window: admin_rate,
+                admin_burst,
+                work_units_per_window: write_rate,
+                work_burst: write_burst,
+                maintenance_units_per_window: admin_rate,
+                maintenance_burst: admin_burst,
+            },
+        }))
     }
 
     /// Resolves `HttpLimits` with `defaults < ServerConfig < explicit env` precedence.

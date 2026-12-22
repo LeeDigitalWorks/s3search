@@ -27,17 +27,60 @@ pub(super) fn read_page_token_key(path: &Path) -> Result<[u8; 32]> {
     Ok(key)
 }
 
+#[derive(Clone)]
+pub(super) struct AdmissionSync {
+    pub(super) admission: Arc<crate::admission::LocalAdmission>,
+    pub(super) policy: crate::admission::LocalStaticPolicyConfig,
+    pub(super) reload_lock: Arc<std::sync::Mutex<()>>,
+}
+
+fn sync_admission_prospective(
+    prospective: std::collections::BTreeSet<String>,
+    admission_sync: Option<&AdmissionSync>,
+) -> std::result::Result<(), ()> {
+    if let Some(sync) = admission_sync
+        && let Err(err) = sync
+            .admission
+            .sync_tenants_with_local_policy(prospective, &sync.policy)
+    {
+        crate::observability::emit_operational_log(
+            "warn",
+            "admission_tenant_sync_failed",
+            "failed syncing reloaded credential tenants into local admission",
+            serde_json::json!({ "error": err.to_string() }),
+        );
+        return Err(());
+    }
+    Ok(())
+}
+
 pub(super) async fn watch_credentials_file(
     path: std::path::PathBuf,
     initial: zeroize::Zeroizing<Vec<u8>>,
     verifier: Arc<SigV4Verifier>,
     sigv4_only: bool,
+    admission_sync: Option<AdmissionSync>,
 ) {
     watch_file_loop(
         path,
         initial,
         WatchMeta::auth("credentials"),
         move |bytes| {
+            let _guard = admission_sync
+                .as_ref()
+                .map(|s| s.reload_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            if admission_sync.is_some() {
+                let mut prospective = match SigV4Verifier::parse_json_tenants(&bytes, sigv4_only) {
+                    Ok(t) => t,
+                    Err(_) => return std::future::ready(Err(())),
+                };
+                if sigv4_only {
+                    prospective.extend(verifier.bearer_tenants());
+                }
+                if sync_admission_prospective(prospective, admission_sync.as_ref()).is_err() {
+                    return std::future::ready(Err(()));
+                }
+            }
             let result = if sigv4_only {
                 verifier.reload_sigv4_only_from_json(&bytes).map_err(|_| ())
             } else {
@@ -53,17 +96,30 @@ pub(super) async fn watch_bearer_tokens_file(
     path: std::path::PathBuf,
     initial: zeroize::Zeroizing<Vec<u8>>,
     verifier: Arc<SigV4Verifier>,
+    admission_sync: Option<AdmissionSync>,
 ) {
     watch_file_loop(
         path,
         initial,
         WatchMeta::auth("bearer_tokens"),
         move |bytes| {
-            std::future::ready(
-                verifier
-                    .reload_bearer_credentials_from_json(&bytes)
-                    .map_err(|_| ()),
-            )
+            let _guard = admission_sync
+                .as_ref()
+                .map(|s| s.reload_lock.lock().unwrap_or_else(|e| e.into_inner()));
+            if admission_sync.is_some() {
+                let mut prospective = match SigV4Verifier::parse_bearer_json_tenants(&bytes) {
+                    Ok(t) => t,
+                    Err(_) => return std::future::ready(Err(())),
+                };
+                prospective.extend(verifier.sigv4_tenants());
+                if sync_admission_prospective(prospective, admission_sync.as_ref()).is_err() {
+                    return std::future::ready(Err(()));
+                }
+            }
+            let result = verifier
+                .reload_bearer_credentials_from_json(&bytes)
+                .map_err(|_| ());
+            std::future::ready(result)
         },
     )
     .await;

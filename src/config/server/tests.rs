@@ -860,3 +860,88 @@ fn straggler_hedge_section_defaults_disabled_validates_bounds_and_resolves_env()
         Err(Error::Invalid(_))
     ));
 }
+
+#[test]
+fn resolve_local_admission_config_validates_wfq_and_http_headroom() {
+    let empty = BTreeMap::new();
+    assert!(
+        ConfigResolver::new(None, &empty)
+            .resolve_local_admission_config(256, 32)
+            .unwrap()
+            .is_none()
+    );
+    // Default HTTP limit (16, reserved=2 -> non_read=14) scales proportionally rather than collapsing to 1.
+    let default_enabled = BTreeMap::from([("S3SEARCH_ADMISSION_ENABLED".into(), "1".into())]);
+    let def_settings = ConfigResolver::new(None, &default_enabled)
+        .resolve_local_admission_config(16, 2)
+        .unwrap()
+        .expect("default enabled admission config");
+    assert_eq!(def_settings.wfq.shared_foreground_concurrency, 10);
+    assert!(def_settings.wfq.shared_foreground_concurrency < 14);
+    assert_eq!(def_settings.wfq.default_reserved_concurrency, 8);
+
+    let enabled = BTreeMap::from([
+        ("S3SEARCH_ADMISSION_ENABLED".into(), "1".into()),
+        (
+            "S3SEARCH_ADMISSION_WFQ_SHARED_CONCURRENCY".into(),
+            "160".into(),
+        ),
+        (
+            "S3SEARCH_ADMISSION_WFQ_RESERVED_CONCURRENCY".into(),
+            "16".into(),
+        ),
+        (
+            "S3SEARCH_ADMISSION_TENANT_FOREGROUND_CONCURRENCY".into(),
+            "128".into(),
+        ),
+        (
+            "S3SEARCH_ADMISSION_PER_CREDENTIAL_CONCURRENCY".into(),
+            "96".into(),
+        ),
+    ]);
+    let settings = ConfigResolver::new(None, &enabled)
+        .resolve_local_admission_config(256, 32)
+        .unwrap()
+        .expect("enabled admission config");
+    assert_eq!(settings.wfq.shared_foreground_concurrency, 160);
+    assert_eq!(settings.wfq.default_reserved_concurrency, 16);
+    assert_eq!(settings.policy.tenant_foreground_concurrency, 128);
+    assert_eq!(settings.per_credential_concurrency, Some(96));
+
+    // shared_foreground_concurrency >= http_requests or >= non_read_limit must be rejected.
+    let too_high = BTreeMap::from([
+        ("S3SEARCH_ADMISSION_ENABLED".into(), "1".into()),
+        (
+            "S3SEARCH_ADMISSION_WFQ_SHARED_CONCURRENCY".into(),
+            "256".into(),
+        ),
+    ]);
+    assert!(matches!(
+        ConfigResolver::new(None, &too_high).resolve_local_admission_config(256, 32),
+        Err(Error::Invalid(_))
+    ));
+    let exceeds_non_read = BTreeMap::from([
+        ("S3SEARCH_ADMISSION_ENABLED".into(), "1".into()),
+        (
+            "S3SEARCH_ADMISSION_WFQ_SHARED_CONCURRENCY".into(),
+            "48".into(),
+        ),
+    ]);
+    assert!(matches!(
+        ConfigResolver::new(None, &exceeds_non_read).resolve_local_admission_config(64, 16),
+        Err(Error::Invalid(_))
+    ));
+
+    // Excess rate/burst mismatch must be rejected.
+    let mismatch = BTreeMap::from([
+        ("S3SEARCH_ADMISSION_ENABLED".into(), "1".into()),
+        (
+            "S3SEARCH_ADMISSION_WFQ_EXCESS_UNITS_PER_WINDOW".into(),
+            "1000".into(),
+        ),
+    ]);
+    assert!(matches!(
+        ConfigResolver::new(None, &mismatch).resolve_local_admission_config(256, 32),
+        Err(Error::Invalid(_))
+    ));
+}

@@ -14789,8 +14789,8 @@ mod adaptive_cache_policy_and_manifest_tests {
                 >= steady_cache.byte_pool.policy().rerank_floor()
         );
 
-        // Pressured steady pool (required = 13_608 us): 2-get query (8_256 us) promotes on Hit 2;
-        // descriptor-assisted 1-get query (4_128 us) promotes on Hit 4 (never on Hit 1).
+        // Pressured steady pool (required = 9_072 us): 2-get query (8_256 us) promotes on Hit 2;
+        // descriptor-assisted 1-get query (4_128 us) promotes on Hit 3 (never on Hit 1 or Hit 2).
         let key_steady_2gets = make_page_key("t-steady-2gets", 20);
         assert!(!steady_cache.admit_compact_rerank_full_load_cost(
             key_steady_2gets.clone(),
@@ -14817,7 +14817,7 @@ mod adaptive_cache_policy_and_manifest_tests {
         ));
 
         let key_steady_1get = make_page_key("t-steady-1get", 21);
-        for hit in 1..=3 {
+        for hit in 1..=2 {
             assert!(
                 !steady_cache.admit_compact_rerank_full_load_cost(
                     key_steady_1get.clone(),
@@ -14846,7 +14846,44 @@ mod adaptive_cache_policy_and_manifest_tests {
             false,
         ));
 
-        // (d2) Pages exceeding compact_rerank per_tenant_budget remain rejected regardless of hits.
+        // (d2) Parameterized pressure check across 256 KiB and 512 KiB pages:
+        // low-coverage 1-GET reads stay deferred on Hits 1 & 2 and promote deterministically on Hit 3.
+        for (idx, encoded_bytes) in [(22usize, 256 * 1024u64), (23usize, ENCODED_512_KIB)] {
+            let key_param = make_page_key("t-steady-param", idx);
+            for hit in 1..=2 {
+                assert!(
+                    !steady_cache.admit_compact_rerank_full_load_cost(
+                        key_param.clone(),
+                        encoded_bytes,
+                        DECODED_1024_KIB,
+                        1,
+                        8 * 1024,
+                        false,
+                    ),
+                    "encoded={encoded_bytes} 1-get page must stay deferred on hit {hit}"
+                );
+                steady_cache.record_compact_rerank_sparse_read(
+                    key_param.clone(),
+                    encoded_bytes,
+                    DECODED_1024_KIB,
+                    1,
+                    8 * 1024,
+                );
+            }
+            assert!(
+                steady_cache.admit_compact_rerank_full_load_cost(
+                    key_param,
+                    encoded_bytes,
+                    DECODED_1024_KIB,
+                    1,
+                    8 * 1024,
+                    false,
+                ),
+                "encoded={encoded_bytes} 1-get page must promote on hit 3"
+            );
+        }
+
+        // (d3) Pages exceeding compact_rerank per_tenant_budget remain rejected regardless of hits.
         let mut capped_cache = SnapshotCache::new_with_replay_cache(
             POOL_BUDGET,
             Arc::new(NoopFactory),

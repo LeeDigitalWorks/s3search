@@ -645,8 +645,9 @@ pub(super) async fn run_with_role_and_protocol_args(
         ));
     }
     let mut bearer_watch = None;
+    let is_directory_mode = directory_prefix.is_some() || hooks.tenant_resolver.is_some();
     let verifier = {
-        let verifier = if directory_prefix.is_some() || hooks.tenant_resolver.is_some() {
+        let verifier = if is_directory_mode {
             if directory_prefix.is_some()
                 && (optional("S3SEARCH_API_CREDENTIALS_FILE")?.is_some()
                     || optional("S3SEARCH_ENCRYPTION_CONFIG_FILE")?.is_some())
@@ -968,6 +969,65 @@ pub(super) async fn run_with_role_and_protocol_args(
     let queue_wait = Duration::from_millis(queue_wait as u64);
     let freshness_authority_enabled =
         resolver.flag("S3SEARCH_FRESHNESS_AUTHORITY_ENABLED", false)?;
+    let admission_settings = resolver
+        .resolve_local_admission_config(http_limits.requests, http_limits.reserved_vector_reads)?;
+    let admission_sync: Option<super::auth_watch::AdmissionSync> = match admission_settings {
+        Some(settings) => {
+            if is_directory_mode {
+                return Err(Error::Invalid(
+                    "S3SEARCH_ADMISSION_ENABLED is not supported with directory-backed tenant resolution".into(),
+                ));
+            }
+            let initial_tenants: Vec<String> = verifier.tenants().into_iter().collect();
+            if initial_tenants.is_empty() {
+                return Err(Error::Invalid(
+                    "S3SEARCH_ADMISSION_ENABLED requires at least one configured credential tenant"
+                        .into(),
+                ));
+            }
+            let local_policy = settings.policy;
+            let safe_res = settings
+                .wfq
+                .default_reserved_concurrency
+                .min(local_policy.tenant_foreground_concurrency)
+                .min(settings.wfq.shared_foreground_concurrency / (initial_tenants.len() as u32));
+            let mut wfq = settings.wfq;
+            wfq.default_reserved_concurrency = safe_res;
+            let admission = crate::admission::LocalAdmission::new(
+                crate::admission::AdmissionConfig {
+                    cell: region.clone(),
+                    process: uuid::Uuid::new_v4().to_string(),
+                    tenants: initial_tenants.clone(),
+                    tenant_foreground_concurrency: local_policy.tenant_foreground_concurrency,
+                    tenant_maintenance_concurrency: 1,
+                    refresh_concurrency: 1,
+                    clock_uncertainty: Duration::from_secs(1),
+                },
+                Arc::new(crate::admission::SystemAdmissionClock::default()),
+            )
+            .map_err(|e| Error::Invalid(format!("invalid local admission config: {e}")))?
+            .with_wfq(wfq)
+            .map_err(|e| Error::Invalid(format!("invalid WFQ admission config: {e}")))?;
+            let admission = match settings.per_credential_concurrency {
+                Some(limit) => admission
+                    .with_per_credential_concurrency(limit)
+                    .map_err(|e| Error::Invalid(format!("invalid per-credential limit: {e}")))?,
+                None => admission,
+            };
+            admission
+                .mark_tenants_local_static(&initial_tenants)
+                .map_err(|e| Error::Invalid(format!("failed marking local static tenants: {e}")))?;
+            admission
+                .sync_tenants_with_local_policy(initial_tenants, &local_policy)
+                .map_err(|e| Error::Invalid(format!("failed initializing local admission: {e}")))?;
+            Some(super::auth_watch::AdmissionSync {
+                admission: Arc::new(admission),
+                policy: local_policy,
+                reload_lock: Arc::new(std::sync::Mutex::new(())),
+            })
+        }
+        None => None,
+    };
     let api = Api::new(
         engine.clone(),
         catalog.clone(),
@@ -982,6 +1042,10 @@ pub(super) async fn run_with_role_and_protocol_args(
     .with_freshness_authority_enabled(freshness_authority_enabled)
     .with_operation_limit(http_limits.requests)
     .with_index_write_wait(Duration::from_millis(index_write_wait_ms as u64));
+    let api = match &admission_sync {
+        Some(sync) => api.with_admission(sync.admission.clone()),
+        None => api,
+    };
     let api = match &usage_meter {
         Some(meter) => api.with_usage_meter(meter.clone()),
         None => api,
@@ -1302,10 +1366,16 @@ pub(super) async fn run_with_role_and_protocol_args(
             initial,
             verifier.clone(),
             has_dedicated_bearer,
+            admission_sync.clone(),
         ))
     });
     let bearer_watcher = bearer_watch.map(|(path, initial)| {
-        tokio::spawn(watch_bearer_tokens_file(path, initial, verifier.clone()))
+        tokio::spawn(watch_bearer_tokens_file(
+            path,
+            initial,
+            verifier.clone(),
+            admission_sync.clone(),
+        ))
     });
     let encryption_watcher = encryption_watch.map(|(path, initial, keys)| {
         tokio::spawn(watch_encryption_config_file(path, initial, keys))

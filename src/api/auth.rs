@@ -595,6 +595,57 @@ impl SigV4Verifier {
             .expect("sigv4 derived key lock")
             .clear();
     }
+    /// Returns tenant identifiers present only in the SigV4 roster.
+    pub fn sigv4_tenants(&self) -> BTreeSet<String> {
+        self.roster
+            .read()
+            .expect("sigv4 verifier lock")
+            .tenants
+            .clone()
+    }
+    /// Returns tenant identifiers present only in the bearer roster.
+    pub fn bearer_tenants(&self) -> BTreeSet<String> {
+        self.bearer_roster
+            .read()
+            .expect("sigv4 bearer lock")
+            .tenants
+            .clone()
+    }
+    /// Parses tenant names from a credentials JSON document without swapping rosters.
+    pub fn parse_json_tenants(
+        bytes: &[u8],
+        sigv4_only: bool,
+    ) -> Result<BTreeSet<String>, AuthError> {
+        let (credentials, bearer_credentials) = Self::parse_json_credentials(bytes)?;
+        if sigv4_only && !bearer_credentials.is_empty() {
+            return Err(AuthError::InvalidConfiguration);
+        }
+        let roster = Self::build_roster(credentials)?;
+        let mut tenants = roster.tenants;
+        if !sigv4_only {
+            let bearer_roster = Self::build_bearer_roster(bearer_credentials)?;
+            tenants.extend(bearer_roster.tenants);
+        }
+        Ok(tenants)
+    }
+    /// Parses tenant names from a bearer-tokens JSON document without swapping rosters.
+    pub fn parse_bearer_json_tenants(bytes: &[u8]) -> Result<BTreeSet<String>, AuthError> {
+        let bindings = Self::parse_bearer_json(bytes)?;
+        let bearer_roster = Self::build_bearer_roster(bindings)?;
+        Ok(bearer_roster.tenants)
+    }
+    /// Returns the union of tenant identifiers present in the SigV4 and bearer rosters.
+    pub fn tenants(&self) -> BTreeSet<String> {
+        let mut tenants = self
+            .roster
+            .read()
+            .expect("sigv4 verifier lock")
+            .tenants
+            .clone();
+        let bearer = self.bearer_roster.read().expect("sigv4 bearer lock");
+        tenants.extend(bearer.tenants.iter().cloned());
+        tenants
+    }
     /// Atomically replace the verified credential roster without interrupting
     /// in-flight request verification. Rejects invalid inputs before swapping.
     pub fn reload_credentials(&self, credentials: Vec<LocalCredential>) -> Result<(), AuthError> {

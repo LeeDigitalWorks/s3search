@@ -2688,11 +2688,41 @@ const CAPACITY_429_LOG_BURST: u64 = 5;
 const CAPACITY_429_LOG_SAMPLE_EVERY: u64 = 256;
 static CAPACITY_429_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// Allowlist mapper for operational 500 diagnostics. Never forwards dynamic error
+/// text (which may include document keys, JSON snippets, or secrets) to logs.
+fn classify_internal_error_reason(error: &Error) -> Option<&'static str> {
+    match error {
+        Error::Json(_) => Some("json_decode_error"),
+        Error::Corrupt(msg) => Some(match msg.as_str() {
+            "record page length disagrees with manifest" => "record_page_length_mismatch",
+            "canonical byte limit" => "canonical_byte_limit",
+            "packed vector page scope" => "packed_page_scope",
+            "invalid packed vector page format" => "packed_page_format_invalid",
+            "packed vector page exceeds 1 MiB" => "packed_page_oversized",
+            "empty packed vector page" => "packed_page_empty",
+            "packed vector size overflow" => "packed_vector_size_overflow",
+            "truncated packed vector" => "packed_vector_truncated",
+            "truncated packed header length" => "packed_header_length_truncated",
+            "truncated packed header" => "packed_header_truncated",
+            "packed record count overflow" => "packed_record_count_overflow",
+            "packed record header size overflow" => "packed_record_header_overflow",
+            "invalid canonical record" => "invalid_canonical_record",
+            "record page range disagrees with contents" => "record_page_range_mismatch",
+            "canonical keys or sequences are not unique/ordered" => "canonical_order_invalid",
+            "committed object is missing" => "missing_committed_object",
+            "unreferenced centroid object" => "unreferenced_centroid_object",
+            _ => "corrupt_unspecified",
+        }),
+        _ => None,
+    }
+}
+
 fn native_error_response(
     error: Error,
     request_id: String,
     mutation_conflict: bool,
 ) -> WireResponse {
+    let diagnostic_reason = classify_internal_error_reason(&error);
     let (status, code, message) = match error {
         Error::Unsupported(message) => (501, "NotImplementedException", message),
         Error::Invalid(_) => (400, "ValidationException", "Invalid native request"),
@@ -2773,15 +2803,19 @@ fn native_error_response(
             )
             .is_some())
     {
+        let mut fields = serde_json::json!({
+            "status": status,
+            "code": code,
+            "request_id": request_id,
+        });
+        if let Some(reason) = diagnostic_reason {
+            fields["reason"] = serde_json::Value::String(reason.to_owned());
+        }
         crate::observability::emit_operational_log(
             if status >= 500 { "error" } else { "warn" },
             "native_http_error",
             message,
-            serde_json::json!({
-                "status": status,
-                "code": code,
-                "request_id": request_id,
-            }),
+            fields,
         );
     }
     native_wire_error(status, code, message, request_id)
@@ -6435,5 +6469,226 @@ mod tests {
             )
         );
         assert_eq!(admission.snapshot().unwrap().active_requests, 0);
+    }
+
+    #[tokio::test]
+    async fn corrupt_error_keeps_external_500_opaque_and_allowlists_internal_reason() {
+        assert_eq!(
+            classify_internal_error_reason(&Error::Corrupt(
+                "record page length disagrees with manifest".into()
+            )),
+            Some("record_page_length_mismatch")
+        );
+        assert_eq!(
+            classify_internal_error_reason(&Error::Corrupt("packed vector page scope".into())),
+            Some("packed_page_scope")
+        );
+        let secret_msg = "secret=sk-test-123 user@example.com key=doc42";
+        let fallback = classify_internal_error_reason(&Error::Corrupt(secret_msg.into()));
+        assert_eq!(fallback, Some("corrupt_unspecified"));
+        assert!(!fallback.unwrap().contains("sk-test-123"));
+        assert!(!fallback.unwrap().contains("example.com"));
+        assert!(!fallback.unwrap().contains("doc42"));
+
+        let resp = native_error_response(
+            Error::Corrupt(secret_msg.into()),
+            "req-corrupt-1".into(),
+            false,
+        );
+        assert_eq!(resp.status, 500);
+        let body = String::from_utf8(resp.body.to_vec()).unwrap();
+        assert_eq!(
+            body,
+            r#"{"message":"Committed state could not be verified"}"#
+        );
+        assert!(!body.contains("sk-test-123"));
+    }
+
+    #[tokio::test]
+    async fn native_http_wfq_reclaims_quiet_tenant_slot_while_throttling_noisy_tenant() {
+        use crate::admission::{
+            AdmissionConfig, LocalAdmission, LocalStaticPolicyConfig, WfqConfig,
+        };
+        use crate::api::auth::{BearerCredential, BearerRole, SigV4Verifier};
+        use crate::catalog::MemoryCatalog;
+        use crate::engine::Engine;
+        use crate::metadata::memory::MemoryMetadata;
+        use crate::storage::ObjectStoreBlob;
+        use object_store::memory::InMemory;
+        use std::time::Duration;
+        use tower::ServiceExt;
+
+        let metadata = Arc::new(MemoryMetadata::new());
+        let engine = Arc::new(Engine::new(
+            metadata.clone(),
+            Arc::new(ObjectStoreBlob::new(Arc::new(InMemory::new()))),
+        ));
+        let catalog = Arc::new(MemoryCatalog::new(metadata));
+        let policy = LocalStaticPolicyConfig {
+            tenant_foreground_concurrency: 3,
+            default_reserved_concurrency: 1,
+            ..LocalStaticPolicyConfig::default()
+        };
+        struct FixedZeroClock;
+        impl crate::admission::AdmissionClock for FixedZeroClock {
+            fn now(&self) -> Duration {
+                Duration::ZERO
+            }
+        }
+        let admission = Arc::new(
+            LocalAdmission::new(
+                AdmissionConfig {
+                    cell: "cell-wfq".into(),
+                    process: uuid::Uuid::new_v4().to_string(),
+                    tenants: vec!["noisy".into(), "quiet".into()],
+                    tenant_foreground_concurrency: 3,
+                    tenant_maintenance_concurrency: 1,
+                    refresh_concurrency: 1,
+                    clock_uncertainty: Duration::from_secs(1),
+                },
+                Arc::new(FixedZeroClock),
+            )
+            .unwrap()
+            .with_wfq(WfqConfig {
+                shared_foreground_concurrency: 3,
+                default_reserved_concurrency: 1,
+                reclaim_hold: Duration::from_millis(100),
+                shared_excess_units_per_window: 0,
+                shared_excess_burst: 0,
+            })
+            .unwrap(),
+        );
+        admission
+            .mark_tenants_local_static(&["noisy".into(), "quiet".into()])
+            .unwrap();
+        admission
+            .sync_tenants_with_local_policy(["noisy".into(), "quiet".into()], &policy)
+            .unwrap();
+
+        let api = Arc::new(
+            Api::new(
+                engine,
+                catalog,
+                crate::api::ApiConfig {
+                    region: "us-east-1".into(),
+                    account_id: "000000000000".into(),
+                    writer_owner: "wfq-test".into(),
+                },
+            )
+            .unwrap()
+            .with_admission(admission.clone()),
+        );
+        let noisy_tok = "s3s_live_toknoisy_synthetic-noisy-secret-1234";
+        let quiet_tok = "s3s_live_tokquiet_synthetic-quiet-secret-1234";
+        let verifier = Arc::new(
+            SigV4Verifier::for_directory("us-east-1".into())
+                .unwrap()
+                .with_bearer_credentials(vec![
+                    BearerCredential {
+                        id: "toknoisy".into(),
+                        token: noisy_tok.into(),
+                        secret_sha256_hex: None,
+                        tenant: "noisy".into(),
+                        role: BearerRole::Admin,
+                        actions: None,
+                        namespaces: vec![],
+                        namespace_prefixes: vec![],
+                        expires_at_ms: None,
+                    },
+                    BearerCredential {
+                        id: "tokquiet".into(),
+                        token: quiet_tok.into(),
+                        secret_sha256_hex: None,
+                        tenant: "quiet".into(),
+                        role: BearerRole::Admin,
+                        actions: None,
+                        namespaces: vec![],
+                        namespace_prefixes: vec![],
+                        expires_at_ms: None,
+                    },
+                ])
+                .unwrap(),
+        );
+        let router = router(api.clone(), verifier);
+
+        // Hold noisy at shared capacity (1 reserved + 1 borrowed = 2, leaving quiet's 1 reserved slot).
+        let n1 = admission
+            .admit_estimated(
+                "noisy",
+                Some("toknoisy"),
+                crate::policy::BudgetClass::Query,
+                1,
+            )
+            .unwrap();
+        let n2 = admission
+            .admit_estimated(
+                "noisy",
+                Some("toknoisy"),
+                crate::policy::BudgetClass::Query,
+                1,
+            )
+            .unwrap();
+        let n3 = admission
+            .admit_estimated(
+                "noisy",
+                Some("toknoisy"),
+                crate::policy::BudgetClass::Query,
+                1,
+            )
+            .unwrap();
+        assert_eq!(admission.wfq_snapshot().unwrap().borrow_admissions, 2);
+
+        // Next noisy request is rejected synchronously with 429 + retry-after.
+        let noisy_req = Request::builder()
+            .method("POST")
+            .uri("/v1/namespaces/missing-ns/query")
+            .header("authorization", format!("Bearer {noisy_tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"vector":[1.0,0.0],"top_k":10}"#))
+            .unwrap();
+        let noisy_resp = router.clone().oneshot(noisy_req).await.unwrap();
+        assert_eq!(noisy_resp.status(), 429);
+        assert!(noisy_resp.headers().contains_key("retry-after"));
+
+        // Quiet tenant requests reclaim: first triggers reclaim_requested_at at saturation (429),
+        // then after releasing one borrowed noisy slot, quiet reclaims cleanly (404, not 429) while
+        // a competing noisy admission is still denied (`TenantConcurrency`).
+        let quiet_req1 = Request::builder()
+            .method("POST")
+            .uri("/v1/namespaces/missing-ns/query")
+            .header("authorization", format!("Bearer {quiet_tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"vector":[1.0,0.0],"top_k":10}"#))
+            .unwrap();
+        let quiet_resp1 = router.clone().oneshot(quiet_req1).await.unwrap();
+        assert_eq!(quiet_resp1.status(), 429);
+        assert!(quiet_resp1.headers().contains_key("retry-after"));
+        drop(n3);
+
+        // Competing noisy attempt while quiet's reclaim hold is active must be rejected.
+        let noisy_compete_req = Request::builder()
+            .method("POST")
+            .uri("/v1/namespaces/missing-ns/query")
+            .header("authorization", format!("Bearer {noisy_tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"vector":[1.0,0.0],"top_k":10}"#))
+            .unwrap();
+        let noisy_compete_resp = router.clone().oneshot(noisy_compete_req).await.unwrap();
+        assert_eq!(noisy_compete_resp.status(), 429);
+
+        let quiet_req2 = Request::builder()
+            .method("POST")
+            .uri("/v1/namespaces/missing-ns/query")
+            .header("authorization", format!("Bearer {quiet_tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"vector":[1.0,0.0],"top_k":10}"#))
+            .unwrap();
+        let quiet_resp = router.oneshot(quiet_req2).await.unwrap();
+        assert_eq!(quiet_resp.status(), 404);
+        assert_eq!(admission.wfq_snapshot().unwrap().reclaim_admissions, 1);
+        let prom = String::from_utf8(api.metrics().encode_for_test().unwrap()).unwrap();
+        assert!(prom.contains(r#"s3search_admission_wfq_events_total{event="reclaim"} 1"#));
+        drop(n2);
+        drop(n1);
     }
 }

@@ -381,6 +381,11 @@ async fn capacity_busy_corrupt_and_missing_outcomes_are_bounded() {
     Arc::get_mut(&mut cache).unwrap().limits.capacity_bytes = MIN_ENTRY_CHARGE;
 
     let occupied = cache.operations.clone().try_acquire_many_owned(8).unwrap();
+    let occupied_writes = cache
+        .write_operations
+        .clone()
+        .try_acquire_many_owned(4)
+        .unwrap();
     assert_eq!(cache.get(&first).await, CacheReadOutcome::Busy);
     assert_eq!(
         cache
@@ -389,6 +394,7 @@ async fn capacity_busy_corrupt_and_missing_outcomes_are_bounded() {
         CacheWriteOutcome::Busy
     );
     drop(occupied);
+    drop(occupied_writes);
     assert_eq!(
         cache
             .insert(&first, Bytes::from_static(b"S3SE-first"))
@@ -458,7 +464,8 @@ async fn slow_insert_io_does_not_block_concurrent_cache_reads_or_parameterized_p
     entered_rx
         .recv_timeout(Duration::from_secs(1))
         .expect("slow insert must reach post-write gate with lock released");
-    assert_eq!(cache.operations.available_permits(), 2);
+    assert_eq!(cache.operations.available_permits(), 3);
+    assert_eq!(cache.write_operations.available_permits(), 0);
 
     // Concurrent read succeeds immediately without waiting on the blocked writer.
     let hit = tokio::time::timeout(Duration::from_secs(1), cache.get(&seeded_ref))
@@ -2310,7 +2317,11 @@ async fn ephemeral_and_persistent_start_insert_run_writeback_fadvise_and_dirty_b
         .unwrap()
         .limits
         .minimum_available_bytes = 0;
-    let occupied = cache.operations.clone().try_acquire_many_owned(8).unwrap();
+    let occupied = cache
+        .write_operations
+        .clone()
+        .try_acquire_many_owned(4)
+        .unwrap();
     assert_eq!(
         cache.insert(&small_ref, small_bytes).await,
         CacheWriteOutcome::Busy

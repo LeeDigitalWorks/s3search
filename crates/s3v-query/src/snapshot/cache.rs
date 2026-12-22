@@ -629,7 +629,7 @@ impl RerankPromotionHistory {
         let displacement_cost_us = if !is_pressured || rerank_resident_bytes < rerank_floor {
             0
         } else {
-            full_load_cost_us
+            full_load_cost_us / 4
         };
         let hysteresis_margin_us = full_load_cost_us / 4;
         let base_required_us = full_load_cost_us.saturating_add(hysteresis_margin_us);
@@ -652,6 +652,13 @@ impl RerankPromotionHistory {
                 && current_epoch.saturating_sub(attempt_epoch) < 1
                 && (entry.sparse_reads < 4
                     || total_benefit_us < required_benefit_us.saturating_mul(2))
+            {
+                return RerankAdmissionDecision::DeferredNotHotEnough;
+            }
+            if displacement_cost_us > 0
+                && !allow_first_hit_promotion
+                && anticipated_sparse_gets < 2
+                && entry.sparse_reads < 2
             {
                 return RerankAdmissionDecision::DeferredNotHotEnough;
             }
