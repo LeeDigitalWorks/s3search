@@ -2848,9 +2848,115 @@ fn classify_internal_error_reason(error: &Error) -> Option<&'static str> {
             "corrupt cached rerank metadata" => "corrupt_cached_rerank_metadata",
             "query member missing" => "query_member_missing",
             "deferred shard context missing" => "deferred_shard_context_missing",
+            // compact_search.rs
+            "duplicate compact candidate sequence" => "duplicate_compact_candidate_sequence",
+            "compact candidate disagrees with canonical record" => {
+                "compact_candidate_canonical_mismatch"
+            }
+            "duplicate or unsorted key in compact rerank page" => "compact_rerank_page_unsorted",
+            "compact candidate ordinal disagrees with verified rerank row" => {
+                "compact_candidate_ordinal_mismatch"
+            }
+            "compact candidate cluster index exceeds u16 range" => "compact_cluster_index_overflow",
+            "compact candidate cluster index collides with sentinel" => {
+                "compact_cluster_index_sentinel"
+            }
+            "compact candidate page count exceeds ordinal range" => "compact_page_count_overflow",
+            "posting filter cluster index out of bounds" => "posting_filter_cluster_oob",
+            "posting filter page count disagrees with cluster pages" => {
+                "posting_filter_page_count_mismatch"
+            }
+            "posting filter page range out of bounds" => "posting_filter_page_range_oob",
+            "posting filter page offset disagrees with cluster posting_row_offsets" => {
+                "posting_filter_page_offset_mismatch"
+            }
+            "posting filter row count disagrees with cluster rerank metadata" => {
+                "posting_filter_rerank_row_mismatch"
+            }
+            "posting filter row count disagrees with cluster filter hints" => {
+                "posting_filter_hint_row_mismatch"
+            }
+            "posting filter index row count disagrees with posting page" => {
+                "posting_filter_posting_row_mismatch"
+            }
+            // winner_materialization.rs
+            "duplicate winner key" => "winner_duplicate_key",
+            "ready winner identity mismatch" => "winner_ready_identity_mismatch",
+            "ready winner failed validation" => "winner_ready_validation_failed",
+            "cached winner identity mismatch" => "winner_cached_identity_mismatch",
+            "cached winner materialized identity mismatch" => "winner_cached_materialized_mismatch",
+            "cached winner failed validation" => "winner_cached_validation_failed",
+            "columnar winner sequence mismatch" => "winner_columnar_sequence_mismatch",
+            "columnar winner scope or dimension mismatch" => "winner_columnar_scope_mismatch",
+            "columnar winner row_in_page out of page bounds" => "winner_columnar_row_oob",
+            "duplicate winner record during materialization" => "winner_duplicate_materialized",
+            "winner metadata response length mismatch" => "winner_metadata_length_mismatch",
+            "columnar winner record failed validation" => "winner_columnar_validation_failed",
+            // read_cache.rs & packed_search.rs
+            "corrupt cached rerank text" => "corrupt_cached_rerank_text",
+            "duplicate canonical sequence across pages" => "duplicate_canonical_sequence_pages",
+            // protected_view.rs
+            "checkpoint lacks hierarchical IVF directory for posting filters" => {
+                "posting_filter_missing_hier_dir"
+            }
+            "hierarchical L0 partition out of bounds for posting filters" => {
+                "posting_filter_l0_oob"
+            }
+            "hierarchical L1 posting filter metadata bounds invalid" => {
+                "posting_filter_l1_bounds_invalid"
+            }
+            "hierarchical L1 posting filter row count overflow" => "posting_filter_l1_row_overflow",
+            "hierarchical L1 posting filter row count mismatch" => "posting_filter_l1_row_mismatch",
+            "hierarchical L1 posting filter layout digest mismatch" => {
+                "posting_filter_l1_layout_digest"
+            }
+            "hierarchical L1 posting filter plaintext length mismatch" => {
+                "posting_filter_l1_plaintext_len"
+            }
+            "decoded posting filter index disagrees with directory metadata" => {
+                "posting_filter_dir_meta_mismatch"
+            }
+            "decoded posting filter cluster layout disagrees with directory" => {
+                "posting_filter_dir_layout_mismatch"
+            }
+            // s3v-objstore/src/storage/ops.rs & cipher.rs
+            "object length or checksum mismatch" => "object_length_or_checksum_mismatch",
+            "object reference length mismatch" => "object_reference_length_mismatch",
+            "object exceeds format size limit" => "object_exceeds_format_size",
+            "object stream exceeds format size limit" => "object_stream_exceeds_format_size",
+            "envelope range descriptor mismatch" => "envelope_range_descriptor_mismatch",
+            "envelope range descriptor encoded_bytes mismatch" => {
+                "envelope_range_encoded_bytes_mismatch"
+            }
+            "invalid envelope range descriptor" => "invalid_envelope_range_descriptor",
+            "decrypted range count mismatch" => "decrypted_range_count_mismatch",
+            "range descriptor supplied for unencrypted blob store" => {
+                "range_descriptor_unencrypted_store"
+            }
+            "range descriptor supplied for non-encrypted object" => {
+                "range_descriptor_non_encrypted_object"
+            }
+            "range descriptor requires a protected checkpoint object key" => {
+                "range_descriptor_unprotected_key"
+            }
+            "range descriptor supplied for unsupported cipher" => {
+                "range_descriptor_unsupported_cipher"
+            }
             other if other.starts_with("corrupt posting filter index:") => {
                 "corrupt_posting_filter_index"
             }
+            other if other.starts_with("checkpoint ") => "checkpoint_format_corrupt",
+            other if other.starts_with("envelope range descriptor ") => {
+                "envelope_range_descriptor_corrupt"
+            }
+            other if other.starts_with("compacted checkpoint identity mismatch:") => {
+                "compacted_checkpoint_identity_mismatch"
+            }
+            other if other.starts_with("invalid WAL") || other.starts_with("WAL ") => {
+                "wal_format_corrupt"
+            }
+            other if other.starts_with("invalid ") => "format_invalid_corrupt",
+            other if other.starts_with("truncated ") => "format_truncated_corrupt",
             _ => "corrupt_unspecified",
         }),
         _ => None,
@@ -6635,6 +6741,58 @@ mod tests {
             )),
             Some("corrupt_posting_filter_index")
         );
+        for (input, expected) in [
+            (
+                "compact candidate disagrees with canonical record",
+                "compact_candidate_canonical_mismatch",
+            ),
+            (
+                "duplicate compact candidate sequence",
+                "duplicate_compact_candidate_sequence",
+            ),
+            (
+                "compact candidate ordinal disagrees with verified rerank row",
+                "compact_candidate_ordinal_mismatch",
+            ),
+            (
+                "winner metadata response length mismatch",
+                "winner_metadata_length_mismatch",
+            ),
+            (
+                "decoded posting filter cluster layout disagrees with directory",
+                "posting_filter_dir_layout_mismatch",
+            ),
+            (
+                "object length or checksum mismatch",
+                "object_length_or_checksum_mismatch",
+            ),
+            ("corrupt cached rerank text", "corrupt_cached_rerank_text"),
+            (
+                "duplicate canonical sequence across pages",
+                "duplicate_canonical_sequence_pages",
+            ),
+            (
+                "checkpoint bad secret=do-not-leak",
+                "checkpoint_format_corrupt",
+            ),
+            (
+                "envelope range descriptor header length 99 out of bounds",
+                "envelope_range_descriptor_corrupt",
+            ),
+            (
+                "compacted checkpoint identity mismatch: base=1",
+                "compacted_checkpoint_identity_mismatch",
+            ),
+            ("invalid WAL header secret=x", "wal_format_corrupt"),
+            ("WAL sequence mismatch", "wal_format_corrupt"),
+            ("invalid record key=doc42", "format_invalid_corrupt"),
+            ("truncated frame payload", "format_truncated_corrupt"),
+        ] {
+            let reason = classify_internal_error_reason(&Error::Corrupt(input.into()));
+            assert_eq!(reason, Some(expected), "case={input}");
+            assert!(!reason.unwrap().contains("secret"));
+            assert!(!reason.unwrap().contains("doc42"));
+        }
         let secret_msg = "secret=sk-test-123 user@example.com key=doc42";
         let fallback = classify_internal_error_reason(&Error::Corrupt(secret_msg.into()));
         assert_eq!(fallback, Some("corrupt_unspecified"));

@@ -22,7 +22,7 @@ const MAX_FAIRNESS_TENANTS: usize = 64;
 const MAX_OVERFLOW_MEMBERS: usize = 256;
 
 /// Hold window keeping a recently active quiet tenant counted during inter-arrival gaps.
-const TENANT_CPU_HOLD: Duration = Duration::from_millis(500);
+const TENANT_CPU_HOLD: Duration = Duration::from_secs(2);
 
 /// Evict idle tenant entries only when the map is at high cardinality.
 const TENANT_CPU_EVICT_AFTER: Duration = Duration::from_secs(60);
@@ -984,22 +984,20 @@ mod tests {
         let noisy: Arc<str> = Arc::from("noisy");
         let quiet: Arc<str> = Arc::from("quiet");
 
-        // Touch quiet briefly so it enters TENANT_CPU_HOLD (500ms).
+        // Touch quiet briefly so it enters TENANT_CPU_HOLD (2s).
         drop(fairness.try_acquire(&quiet).unwrap().unwrap());
         // Noisy can take contended cap=3 immediately.
         let n1 = fairness.try_acquire(&noisy).unwrap().unwrap();
         let n2 = fairness.try_acquire(&noisy).unwrap().unwrap();
         let n3 = fairness.try_acquire(&noisy).unwrap().unwrap();
-        // 4th noisy waits for hold expiry and wakes automatically once 500ms passes.
+        // 4th noisy waits for hold expiry and wakes automatically once 2s passes.
         let t0 = Instant::now();
-        let n4 = tokio::time::timeout(
-            Duration::from_secs(2),
-            fairness.acquire_wait(&noisy, Duration::from_secs(2)),
-        )
-        .await
-        .expect("hold expiry wakeup timeout")
-        .unwrap()
-        .unwrap();
+        let wait_budget = TENANT_CPU_HOLD + Duration::from_secs(2);
+        let n4 = tokio::time::timeout(wait_budget, fairness.acquire_wait(&noisy, wait_budget))
+            .await
+            .expect("hold expiry wakeup timeout")
+            .unwrap()
+            .unwrap();
         assert!(
             t0.elapsed() >= TENANT_CPU_HOLD.saturating_sub(Duration::from_millis(50)),
             "must respect TENANT_CPU_HOLD before expanding back to uncontended pool"
