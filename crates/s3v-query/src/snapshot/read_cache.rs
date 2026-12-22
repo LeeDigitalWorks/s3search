@@ -5000,6 +5000,22 @@ impl<K: Eq + Hash + Clone + CacheScope + CacheKeyCharge, V> ReadCache<K, V> {
         Some(slot.entry.value.clone())
     }
 
+    /// Read-only cache residency check returning the cached charge without modifying LRU order or miss counters.
+    pub(super) fn peek_charged<Q: KeyEquivalent<K> + ?Sized>(
+        &self,
+        key: &Q,
+    ) -> Option<(TrackedArc<V>, usize)> {
+        let hash = cache_key_hash(key);
+        let idx = (hash as usize) & (READ_CACHE_STRIPES - 1);
+        let stripe_slot = &self.stripes[idx];
+        if stripe_slot.is_empty_hint() {
+            return None;
+        }
+        let stripe = stripe_slot.read();
+        let slot = stripe.entries.peek_slot_hashed(hash, key)?;
+        Some((slot.entry.value.clone(), slot.entry.charge))
+    }
+
     pub(super) fn get_charged(&self, key: &K) -> Option<(TrackedArc<V>, usize)> {
         self.get_charged_ref(key)
     }

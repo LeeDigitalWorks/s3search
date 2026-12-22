@@ -233,6 +233,7 @@ pub async fn search_hierarchical_snapshot_deferred(
                         snapshot,
                         cache,
                         budget,
+                        cpu.clone(),
                         workspace,
                         &key,
                         &view,
@@ -302,6 +303,7 @@ pub(super) async fn finish_manifest_only_zero_match(
     snapshot: &Snapshot,
     cache: &SnapshotCache,
     budget: &super::SharedWalBatchBudget,
+    cpu: Arc<Semaphore>,
     workspace: &super::SharedCompactWorkspaceBudget,
     key: &CheckpointKey,
     view: &super::ProtectedView,
@@ -317,6 +319,7 @@ pub(super) async fn finish_manifest_only_zero_match(
         snapshot,
         cache,
         budget,
+        cpu,
         workspace,
         key,
         view.as_ref(),
@@ -339,6 +342,7 @@ pub(super) async fn try_manifest_only_zero_match(
     snapshot: &Snapshot,
     cache: &SnapshotCache,
     budget: &super::SharedWalBatchBudget,
+    cpu: Arc<Semaphore>,
     workspace: &super::SharedCompactWorkspaceBudget,
     key: &CheckpointKey,
     view: &super::ProtectedView,
@@ -350,7 +354,7 @@ pub(super) async fn try_manifest_only_zero_match(
         return Ok(None);
     }
     finish_manifest_only_zero_match(
-        blobs, snapshot, cache, budget, workspace, key, view, request, filter, timing,
+        blobs, snapshot, cache, budget, cpu, workspace, key, view, request, filter, timing,
     )
     .await
     .map(Some)
@@ -362,6 +366,7 @@ pub(super) async fn score_zero_match_overlay(
     snapshot: &Snapshot,
     cache: &SnapshotCache,
     budget: &super::SharedWalBatchBudget,
+    cpu: Arc<Semaphore>,
     workspace: &super::SharedCompactWorkspaceBudget,
     key: &CheckpointKey,
     directory: &dyn ProtectedCheckpointView,
@@ -370,7 +375,14 @@ pub(super) async fn score_zero_match_overlay(
     mut timing: Option<&mut MaterializationTiming>,
 ) -> Result<SearchOutput> {
     let wal_overlay = cache
-        .ann_overlay(blobs, key, snapshot, budget, timing.as_deref_mut())
+        .ann_overlay_with_cpu(
+            blobs,
+            key,
+            snapshot,
+            budget,
+            Some(&cpu),
+            timing.as_deref_mut(),
+        )
         .await?;
     let overlay =
         compact_search::merge_delta_and_wal_overlay(blobs, cache, key, directory, wal_overlay)
@@ -382,16 +394,53 @@ pub(super) async fn score_zero_match_overlay(
             SearchOutput::Deferred(Vec::new())
         });
     }
-    let _score = super::PhaseTimer::start(timing.map(|t| &mut t.scoring));
-    // Pass all overlay records directly so `rank_records` validates malformed
-    // records and query inputs before applying scoped shard ownership.
-    let (scored_rows, hits) = crate::score_records_with_count(
-        &key.schema,
-        &overlay.records,
-        request.vector,
-        request.top_k,
-        Some(filter),
-    )?;
+    let (scored_rows, hits, overlay) =
+        if overlay.records.len() >= compact_search::OVERLAY_OFFLOAD_ROW_THRESHOLD {
+            let permit = super::bounded_read_cpu_permit_with_observer(
+                cpu,
+                timing.as_deref_mut(),
+                "rerank",
+                cache.centroid_scoring_cpu_wait,
+                None,
+                Some(cache.metrics.as_ref()),
+            )
+            .await?;
+            let _score = super::PhaseTimer::start(timing.map(|t| &mut t.scoring));
+            let ownership = super::prepared_query::current_shard_key_ownership();
+            let schema = key.schema.clone();
+            let vector = request.vector.to_vec();
+            let filter = filter.clone();
+            let top_k = request.top_k;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                super::prepared_query::with_shard_key_ownership_sync(ownership, || {
+                    // Pass all overlay records directly so `rank_records` validates malformed
+                    // records and query inputs before applying scoped shard ownership.
+                    let (scored_rows, hits) = crate::score_records_with_count(
+                        &schema,
+                        &overlay.records,
+                        &vector,
+                        top_k,
+                        Some(&filter),
+                    )?;
+                    Ok::<_, crate::QueryError>((scored_rows, hits, overlay))
+                })
+            })
+            .await
+            .map_err(|_| crate::QueryError::Dependency("overlay rerank scoring failed".into()))??
+        } else {
+            let _score = super::PhaseTimer::start(timing.map(|t| &mut t.scoring));
+            // Pass all overlay records directly so `rank_records` validates malformed
+            // records and query inputs before applying scoped shard ownership.
+            let (scored_rows, hits) = crate::score_records_with_count(
+                &key.schema,
+                &overlay.records,
+                request.vector,
+                request.top_k,
+                Some(filter),
+            )?;
+            (scored_rows, hits, overlay)
+        };
     super::explain::record_scored_rows(scored_rows as u64);
     compact_search::wrap_ready_search_output(hits, &overlay.records, workspace)
 }
@@ -423,7 +472,7 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
             || cache.cached_shard_filter_base_hints_definitely_empty(key, filter))
     {
         return score_zero_match_overlay(
-            blobs, snapshot, cache, budget, workspace, key, directory, request, filter, timing,
+            blobs, snapshot, cache, budget, cpu, workspace, key, directory, request, filter, timing,
         )
         .await;
     }
@@ -476,7 +525,8 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
         if l0_order.is_empty() {
             cache.maybe_upgrade_shard_filter_summary_from_l0(key, directory, gen_before);
             return score_zero_match_overlay(
-                blobs, snapshot, cache, budget, workspace, key, directory, request, filter, timing,
+                blobs, snapshot, cache, budget, cpu, workspace, key, directory, request, filter,
+                timing,
             )
             .await;
         }
@@ -485,7 +535,14 @@ pub(super) async fn search_hierarchical_snapshot_observed_deferred(
     let mut next_l0 = initial_l0;
     let overlay_fut = async {
         let wal_overlay = cache
-            .ann_overlay(blobs, key, snapshot, budget, timing.as_deref_mut())
+            .ann_overlay_with_cpu(
+                blobs,
+                key,
+                snapshot,
+                budget,
+                Some(&cpu),
+                timing.as_deref_mut(),
+            )
             .await?;
         compact_search::merge_delta_and_wal_overlay(blobs, cache, key, directory, wal_overlay).await
     };
@@ -9107,6 +9164,7 @@ mod deferred_hierarchical_tests {
                 &mixed_snap,
                 &cache,
                 &wal_budget,
+                Arc::new(Semaphore::new(4)),
                 &ws,
                 &key,
                 view.as_ref(),
@@ -9148,6 +9206,7 @@ mod deferred_hierarchical_tests {
                 &mixed_snap,
                 &cache,
                 &wal_budget,
+                Arc::new(Semaphore::new(4)),
                 &ws,
                 &key,
                 view.as_ref(),
@@ -9185,6 +9244,7 @@ mod deferred_hierarchical_tests {
                 &mixed_snap,
                 &cache,
                 &wal_budget,
+                Arc::new(Semaphore::new(4)),
                 &ws,
                 &key,
                 view.as_ref(),
@@ -9209,6 +9269,7 @@ mod deferred_hierarchical_tests {
                 &mixed_snap,
                 &cache,
                 &wal_budget,
+                Arc::new(Semaphore::new(4)),
                 &ws,
                 &key,
                 view.as_ref(),
@@ -9268,6 +9329,7 @@ mod deferred_hierarchical_tests {
             &mixed_snap,
             &cache,
             &wal_budget,
+            Arc::new(Semaphore::new(4)),
             &ws,
             &key,
             &probe_view,
@@ -10755,6 +10817,246 @@ mod deferred_hierarchical_tests {
                 resolve_base_rerank(ov, compact, default_r, top_k, filtered),
                 expected,
                 "case={name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn score_zero_match_overlay_offloads_only_at_or_above_overlay_threshold() {
+        struct RerankObserver {
+            events: std::sync::Mutex<Vec<(&'static str, &'static str)>>,
+        }
+        impl crate::snapshot::SnapshotObserver for RerankObserver {
+            fn observe_checkpoint_load(&self, _: &'static str) {}
+            fn observe_centroid_page_lookup(&self, _: bool) {}
+            fn observe_centroid_page_read(&self, _: usize) {}
+            fn observe_compact_page_read(&self, _: &'static str) {}
+            fn observe_filtered_page_lookup(&self, _: bool) {}
+            fn observe_centroid_query_route(&self, _: &'static str) {}
+            fn observe_cpu_permit_event(&self, stage: &'static str, outcome: &'static str) {
+                self.events.lock().unwrap().push((stage, outcome));
+            }
+        }
+        let id = IndexId {
+            tenant: "t-rerank".into(),
+            index: "idx-rerank".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        let key = CheckpointKey::new(
+            id.clone(),
+            schema.clone(),
+            ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 1,
+                indexed_through: 0,
+                object: ObjectRef {
+                    key: "v1/tenants/t-rerank/indexes/idx-rerank/checkpoints/1/manifest".into(),
+                    sha256: "1".repeat(64),
+                    bytes: 64,
+                },
+            },
+        );
+        let snap = Snapshot {
+            schema,
+            cursor: 0,
+            wal_floor: 0,
+            manifest: Some(key.manifest.clone()),
+            slot_cut: None,
+            wal: Vec::new(),
+        };
+        let filter = Filter::Eq {
+            field: "shard".into(),
+            value: serde_json::json!(99),
+        };
+        let qvec = [1.0_f32, 0.0_f32];
+        struct RerankZeroView;
+        #[async_trait::async_trait]
+        impl ProtectedCheckpointView for RerankZeroView {
+            fn packed(&self) -> bool {
+                true
+            }
+            fn has_delta_overlay(&self) -> bool {
+                true
+            }
+            fn page_count(&self) -> usize {
+                1
+            }
+            fn page_may_match(&self, _: usize, _: &Filter) -> bool {
+                false
+            }
+            fn page_identity(&self, _: usize) -> crate::snapshot::CanonicalPageIdentity<'_> {
+                unreachable!()
+            }
+            fn page_key_bounds(&self, _: usize) -> (&str, &str) {
+                unreachable!()
+            }
+            fn clusters(&self) -> Option<&[Cluster]> {
+                None
+            }
+            fn compact_encoding(&self) -> Option<s3v_index::Encoding> {
+                None
+            }
+            async fn read_page(&self, _: SnapshotReadRef<'_>, _: usize) -> Result<Records> {
+                unreachable!()
+            }
+            async fn read_centroid_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &s3v_proto::ObjectRef,
+            ) -> Result<crate::snapshot::CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_centroid_page_with_budget(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &s3v_proto::ObjectRef,
+                _: &crate::snapshot::SharedDecodedCentroidPageBudget,
+            ) -> Result<crate::snapshot::CentroidPageData> {
+                unreachable!()
+            }
+            async fn read_rerank_page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &s3v_proto::ObjectRef,
+            ) -> Result<Vec<VersionedDocument>> {
+                unreachable!()
+            }
+            async fn read_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: usize,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_rerank_page_with_workspace(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &s3v_proto::ObjectRef,
+                _: &SharedCompactWorkspaceBudget,
+            ) -> Result<CompactPageRecords> {
+                unreachable!()
+            }
+            async fn read_candidate_batch(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &s3v_proto::ObjectRef,
+                _: Encoding,
+            ) -> Result<Arc<dyn ProtectedCandidateBatch>> {
+                unreachable!()
+            }
+        }
+        struct RerankZeroFactory;
+        #[async_trait::async_trait]
+        impl crate::snapshot::ProtectedCheckpointFactory for RerankZeroFactory {
+            async fn original(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &s3v_proto::IndexSchema,
+                _: &s3v_proto::ManifestRef,
+            ) -> Result<(Records, Option<crate::snapshot::TextArchiveData>)> {
+                unreachable!()
+            }
+            async fn records(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &s3v_proto::IndexSchema,
+                _: &s3v_proto::ManifestRef,
+            ) -> Result<(Records, u64)> {
+                unreachable!()
+            }
+            async fn keys(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &s3v_proto::IndexSchema,
+                _: &s3v_proto::ManifestRef,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn page(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &s3v_proto::IndexSchema,
+                _: &s3v_proto::ManifestRef,
+                _: &str,
+                _: usize,
+                _: &BTreeSet<&str>,
+            ) -> Result<Records> {
+                unreachable!()
+            }
+            async fn open_view(
+                &self,
+                _: SnapshotReadRef<'_>,
+                _: &IndexId,
+                _: &s3v_proto::IndexSchema,
+                _: &s3v_proto::ManifestRef,
+            ) -> Result<Arc<dyn ProtectedCheckpointView>> {
+                Ok(Arc::new(RerankZeroView))
+            }
+        }
+        let view = Arc::new(RerankZeroView);
+        for (name, count, expected_rerank_events) in [
+            ("inline_at_31", 31usize, 0usize),
+            ("offload_at_32", 32usize, 1usize),
+        ] {
+            let obs = Arc::new(RerankObserver {
+                events: std::sync::Mutex::new(Vec::new()),
+            });
+            let cache =
+                SnapshotCache::new(4 * 1024 * 1024, Arc::new(RerankZeroFactory), obs.clone());
+            let wal_budget = SharedWalBatchBudget::new(obs.clone());
+            let ws = SharedCompactWorkspaceBudget::new(obs.clone());
+            let mut records = Records::new();
+            let mut changed = BTreeSet::new();
+            for i in 0..count {
+                let k = format!("s0__doc-{i:03}");
+                let mut doc = make_hier_doc(&k, i as f32, 0, 99);
+                doc.document
+                    .metadata
+                    .insert("shard".into(), serde_json::json!(99));
+                records.insert(k.clone(), doc);
+                changed.insert(k);
+            }
+            cache.delta_overlays.remember(
+                key.clone(),
+                crate::snapshot::replay_cache::ReplayOverlay { changed, records },
+                1024 * count,
+            );
+            let out = score_zero_match_overlay(
+                &DeferredHierNoopStore,
+                &snap,
+                &cache,
+                &wal_budget,
+                Arc::new(Semaphore::new(4)),
+                &ws,
+                &key,
+                view.as_ref(),
+                CentroidQuery {
+                    vector: &qvec,
+                    top_k: 5,
+                    probes: 1,
+                    filter: Some(&filter),
+                },
+                &filter,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(out.len(), 5, "case={name}");
+            let events = obs.events.lock().unwrap().clone();
+            let rerank_events = events.iter().filter(|(s, _)| *s == "rerank").count();
+            assert_eq!(
+                rerank_events, expected_rerank_events,
+                "case={name} events={events:?}"
             );
         }
     }

@@ -23,6 +23,23 @@ use tokio::sync::{Notify, Semaphore};
 const DEFAULT_GLOBAL_RERANK_QUORUM_GRACE: Duration = Duration::from_millis(5);
 const DEFAULT_FILTERED_GLOBAL_RERANK_QUORUM_GRACE: Duration = Duration::from_millis(25);
 const COMPACT_PIPELINE_MIN_BATCH: usize = 4;
+pub(super) const RERANK_OFFLOAD_ROW_THRESHOLD: usize = 128;
+pub(super) const OVERLAY_OFFLOAD_ROW_THRESHOLD: usize = 32;
+
+#[inline]
+pub(super) fn should_offload_rerank(
+    cached_len: usize,
+    proven_len: usize,
+    unval_len: usize,
+    overlay_len: usize,
+) -> bool {
+    overlay_len >= OVERLAY_OFFLOAD_ROW_THRESHOLD
+        || cached_len
+            .saturating_add(proven_len)
+            .saturating_add(unval_len)
+            .saturating_add(overlay_len)
+            > RERANK_OFFLOAD_ROW_THRESHOLD
+}
 
 #[inline]
 fn adaptive_fetch_window(base_window: usize, pressure: super::ColdHydrationPressure) -> usize {
@@ -2900,6 +2917,220 @@ fn rerank_record_plaintext_bytes(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn score_compact_rerank_hits_only(
+    schema: &IndexSchema,
+    cached_hits: &[CachedRerankHit],
+    proven_uncached_records: &[Arc<VersionedDocument>],
+    unvalidated_records: &[Arc<VersionedDocument>],
+    overlay: &replay_cache::ReplayOverlay,
+    request: crate::CentroidQuery<'_>,
+    any_f16: bool,
+    use_derived_columns: bool,
+) -> Result<Vec<crate::SearchHit>> {
+    if !any_f16 {
+        let cached_iter = cached_hits.iter().filter_map(|hit| {
+            if !hit.proven_match
+                && let Some(f) = request.filter
+            {
+                match hit
+                    .page
+                    .matches_filter_at_with_derived(hit.row, f, use_derived_columns)
+                {
+                    Ok(true) => {}
+                    Ok(false) => return None,
+                    Err(err) => return Some(Err(err)),
+                }
+            }
+            Some(Ok(crate::PrevalidatedBorrowedRecord {
+                key: hit.page.key_at(hit.row),
+                sequence: hit.page.sequence_at(hit.row),
+                vector: hit
+                    .page
+                    .vector_f32_slice(hit.row)
+                    .expect("checked F32 slices above"),
+                inv_norm: hit.inv_norm,
+            }))
+        });
+        score_rerank_hits(
+            schema,
+            cached_iter,
+            proven_uncached_records,
+            unvalidated_records,
+            overlay,
+            request,
+        )
+    } else {
+        let mut filtered_cached: Vec<(usize, Option<(usize, usize)>)> =
+            Vec::with_capacity(cached_hits.len());
+        let mut total_f16_elems = 0usize;
+        for (idx, hit) in cached_hits.iter().enumerate() {
+            if !hit.proven_match
+                && let Some(f) = request.filter
+                && !hit
+                    .page
+                    .matches_filter_at_with_derived(hit.row, f, use_derived_columns)?
+            {
+                continue;
+            }
+            let elem_len = if hit.page.vector_f32_slice(hit.row).is_none() {
+                let len = hit.page.vector_len(hit.row);
+                total_f16_elems = total_f16_elems.saturating_add(len);
+                len
+            } else {
+                0
+            };
+            filtered_cached.push((idx, (elem_len > 0).then_some((elem_len, 0))));
+        }
+        let mut decoded_f16_vecs: Vec<f32> = Vec::with_capacity(total_f16_elems);
+        for (idx, range) in &mut filtered_cached {
+            if let Some(slot) = range {
+                let hit = &cached_hits[*idx];
+                let start = decoded_f16_vecs.len();
+                hit.page.append_vector_into(hit.row, &mut decoded_f16_vecs);
+                *slot = (start, decoded_f16_vecs.len());
+            }
+        }
+        let cached_iter = filtered_cached.iter().map(|&(idx, range)| {
+            let hit = &cached_hits[idx];
+            let vector = match range {
+                None => hit
+                    .page
+                    .vector_f32_slice(hit.row)
+                    .expect("F32 slice checked above"),
+                Some((start, end)) => &decoded_f16_vecs[start..end],
+            };
+            Ok(crate::PrevalidatedBorrowedRecord {
+                key: hit.page.key_at(hit.row),
+                sequence: hit.page.sequence_at(hit.row),
+                vector,
+                inv_norm: hit.inv_norm,
+            })
+        });
+        score_rerank_hits(
+            schema,
+            cached_iter,
+            proven_uncached_records,
+            unvalidated_records,
+            overlay,
+            request,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_compact_rerank_hits_tagged(
+    schema: &IndexSchema,
+    cached_hits: &[CachedRerankHit],
+    proven_base: usize,
+    proven_uncached_origins: &[ProvenUncachedOrigin],
+    unval_base: usize,
+    unvalidated_records: &[Arc<VersionedDocument>],
+    overlay: &replay_cache::ReplayOverlay,
+    request: crate::CentroidQuery<'_>,
+    any_f16: bool,
+    use_derived_columns: bool,
+) -> Result<Vec<(crate::SearchHit, usize)>> {
+    if !any_f16 {
+        let cached_iter = cached_hits.iter().enumerate().filter_map(|(idx, hit)| {
+            if !hit.proven_match
+                && let Some(f) = request.filter
+            {
+                match hit
+                    .page
+                    .matches_filter_at_with_derived(hit.row, f, use_derived_columns)
+                {
+                    Ok(true) => {}
+                    Ok(false) => return None,
+                    Err(err) => return Some(Err(err)),
+                }
+            }
+            Some(Ok((
+                crate::PrevalidatedBorrowedRecord {
+                    key: hit.page.key_at(hit.row),
+                    sequence: hit.page.sequence_at(hit.row),
+                    vector: hit
+                        .page
+                        .vector_f32_slice(hit.row)
+                        .expect("checked F32 slices above"),
+                    inv_norm: hit.inv_norm,
+                },
+                idx,
+            )))
+        });
+        score_rerank_hits_tagged(
+            schema,
+            cached_iter,
+            proven_base,
+            proven_uncached_origins,
+            unval_base,
+            unvalidated_records,
+            overlay,
+            request,
+        )
+    } else {
+        let mut filtered_cached: Vec<(usize, Option<(usize, usize)>)> =
+            Vec::with_capacity(cached_hits.len());
+        let mut total_f16_elems = 0usize;
+        for (idx, hit) in cached_hits.iter().enumerate() {
+            if !hit.proven_match
+                && let Some(f) = request.filter
+                && !hit
+                    .page
+                    .matches_filter_at_with_derived(hit.row, f, use_derived_columns)?
+            {
+                continue;
+            }
+            let elem_len = if hit.page.vector_f32_slice(hit.row).is_none() {
+                let len = hit.page.vector_len(hit.row);
+                total_f16_elems = total_f16_elems.saturating_add(len);
+                len
+            } else {
+                0
+            };
+            filtered_cached.push((idx, (elem_len > 0).then_some((elem_len, 0))));
+        }
+        let mut decoded_f16_vecs: Vec<f32> = Vec::with_capacity(total_f16_elems);
+        for (idx, range) in &mut filtered_cached {
+            if let Some(slot) = range {
+                let hit = &cached_hits[*idx];
+                let start = decoded_f16_vecs.len();
+                hit.page.append_vector_into(hit.row, &mut decoded_f16_vecs);
+                *slot = (start, decoded_f16_vecs.len());
+            }
+        }
+        let cached_iter = filtered_cached.iter().map(|&(idx, range)| {
+            let hit = &cached_hits[idx];
+            let vector = match range {
+                None => hit
+                    .page
+                    .vector_f32_slice(hit.row)
+                    .expect("F32 slice checked above"),
+                Some((start, end)) => &decoded_f16_vecs[start..end],
+            };
+            Ok((
+                crate::PrevalidatedBorrowedRecord {
+                    key: hit.page.key_at(hit.row),
+                    sequence: hit.page.sequence_at(hit.row),
+                    vector,
+                    inv_norm: hit.inv_norm,
+                },
+                idx,
+            ))
+        });
+        score_rerank_hits_tagged(
+            schema,
+            cached_iter,
+            proven_base,
+            proven_uncached_origins,
+            unval_base,
+            unvalidated_records,
+            overlay,
+            request,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn score_rerank_hits<'a, I>(
     schema: &s3v_proto::IndexSchema,
     cached_iter: I,
@@ -4934,14 +5165,48 @@ async fn search_compact_pages_core(
                 proven_before_prune,
             });
         }
-        let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
-        let (scored, hits) = crate::score_records_with_count(
-            &key.schema,
-            overlay.records.iter(),
-            request.vector,
-            request.top_k,
-            request.filter,
-        )?;
+        let (scored, hits, overlay) = if overlay.records.len() >= OVERLAY_OFFLOAD_ROW_THRESHOLD {
+            let permit = bounded_read_cpu_permit_with_observer(
+                cpu.clone(),
+                timing.as_deref_mut(),
+                "rerank",
+                cache.centroid_scoring_cpu_wait,
+                None,
+                Some(cache.metrics.as_ref()),
+            )
+            .await?;
+            let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
+            let ownership = super::prepared_query::current_shard_key_ownership();
+            let schema = key.schema.clone();
+            let vector = request.vector.to_vec();
+            let filter = request.filter.cloned();
+            let top_k = request.top_k;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                super::prepared_query::with_shard_key_ownership_sync(ownership, || {
+                    let (scored, hits) = crate::score_records_with_count(
+                        &schema,
+                        overlay.records.iter(),
+                        &vector,
+                        top_k,
+                        filter.as_ref(),
+                    )?;
+                    Ok::<_, Error>((scored, hits, overlay))
+                })
+            })
+            .await
+            .map_err(|_| Error::Dependency("compact rerank scoring failed".into()))??
+        } else {
+            let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
+            let (scored, hits) = crate::score_records_with_count(
+                &key.schema,
+                overlay.records.iter(),
+                request.vector,
+                request.top_k,
+                request.filter,
+            )?;
+            (scored, hits, overlay)
+        };
         super::explain::record_scored_rows(scored as u64);
         let output = match mode {
             RerankCollectionMode::HitsOnly => SearchOutput::HitsOnly(hits),
@@ -5647,98 +5912,71 @@ async fn search_compact_pages_core(
             }
         }
     }
-    let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
     let any_f16 = cached_hits
         .iter()
         .any(|hit| hit.page.vector_f32_slice(hit.row).is_none());
+    let offload = should_offload_rerank(
+        cached_hits.len(),
+        if skip_matched {
+            proven_uncached_records.len()
+        } else {
+            proven_uncached_origins.len()
+        },
+        unvalidated_records.len(),
+        overlay.records.len(),
+    );
 
     if skip_matched {
-        let hits = if !any_f16 {
-            let cached_iter = cached_hits.iter().filter_map(|hit| {
-                if !hit.proven_match
-                    && let Some(f) = request.filter
-                {
-                    match hit
-                        .page
-                        .matches_filter_at_with_derived(hit.row, f, use_derived_columns)
-                    {
-                        Ok(true) => {}
-                        Ok(false) => return None,
-                        Err(err) => return Some(Err(err)),
-                    }
-                }
-                Some(Ok(crate::PrevalidatedBorrowedRecord {
-                    key: hit.page.key_at(hit.row),
-                    sequence: hit.page.sequence_at(hit.row),
-                    vector: hit
-                        .page
-                        .vector_f32_slice(hit.row)
-                        .expect("checked F32 slices above"),
-                    inv_norm: hit.inv_norm,
-                }))
-            });
-            score_rerank_hits(
-                &key.schema,
-                cached_iter,
-                &proven_uncached_records,
-                &unvalidated_records,
-                &overlay,
-                request,
-            )?
-        } else {
-            let mut filtered_cached: Vec<(usize, Option<(usize, usize)>)> =
-                Vec::with_capacity(cached_hits.len());
-            let mut total_f16_elems = 0usize;
-            for (idx, hit) in cached_hits.iter().enumerate() {
-                if !hit.proven_match
-                    && let Some(f) = request.filter
-                    && !hit
-                        .page
-                        .matches_filter_at_with_derived(hit.row, f, use_derived_columns)?
-                {
-                    continue;
-                }
-                let elem_len = if hit.page.vector_f32_slice(hit.row).is_none() {
-                    let len = hit.page.vector_len(hit.row);
-                    total_f16_elems = total_f16_elems.saturating_add(len);
-                    len
-                } else {
-                    0
-                };
-                filtered_cached.push((idx, (elem_len > 0).then_some((elem_len, 0))));
-            }
-            let mut decoded_f16_vecs: Vec<f32> = Vec::with_capacity(total_f16_elems);
-            for (idx, range) in &mut filtered_cached {
-                if let Some(slot) = range {
-                    let hit = &cached_hits[*idx];
-                    let start = decoded_f16_vecs.len();
-                    hit.page.append_vector_into(hit.row, &mut decoded_f16_vecs);
-                    *slot = (start, decoded_f16_vecs.len());
-                }
-            }
-            let cached_iter = filtered_cached.iter().map(|&(idx, range)| {
-                let hit = &cached_hits[idx];
-                let vector = match range {
-                    None => hit
-                        .page
-                        .vector_f32_slice(hit.row)
-                        .expect("F32 slice checked above"),
-                    Some((start, end)) => &decoded_f16_vecs[start..end],
-                };
-                Ok(crate::PrevalidatedBorrowedRecord {
-                    key: hit.page.key_at(hit.row),
-                    sequence: hit.page.sequence_at(hit.row),
-                    vector,
-                    inv_norm: hit.inv_norm,
+        let hits = if offload {
+            let permit = bounded_read_cpu_permit_with_observer(
+                cpu.clone(),
+                timing.as_deref_mut(),
+                "rerank",
+                cache.centroid_scoring_cpu_wait,
+                None,
+                Some(cache.metrics.as_ref()),
+            )
+            .await?;
+            let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
+            let ownership = super::prepared_query::current_shard_key_ownership();
+            let schema = key.schema.clone();
+            let vector = request.vector.to_vec();
+            let filter = request.filter.cloned();
+            let top_k = request.top_k;
+            let probes = request.probes;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                super::prepared_query::with_shard_key_ownership_sync(ownership, || {
+                    score_compact_rerank_hits_only(
+                        &schema,
+                        &cached_hits,
+                        &proven_uncached_records,
+                        &unvalidated_records,
+                        &overlay,
+                        crate::CentroidQuery {
+                            vector: &vector,
+                            top_k,
+                            probes,
+                            filter: filter.as_ref(),
+                        },
+                        any_f16,
+                        use_derived_columns,
+                    )
                 })
-            });
-            score_rerank_hits(
+            })
+            .await
+            .map_err(|_| Error::Dependency("compact rerank scoring failed".into()))??
+        } else {
+            let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
+            score_compact_rerank_hits_only(
                 &key.schema,
-                cached_iter,
+                &cached_hits,
                 &proven_uncached_records,
                 &unvalidated_records,
                 &overlay,
                 request,
+                any_f16,
+                use_derived_columns,
             )?
         };
         return Ok(CompactDeferredSearchOutcome {
@@ -5751,104 +5989,82 @@ async fn search_compact_pages_core(
 
     let proven_base = cached_hits.len();
     let unval_base = proven_base + proven_uncached_origins.len();
-    let tagged_hits = if !any_f16 {
-        let cached_iter = cached_hits.iter().enumerate().filter_map(|(idx, hit)| {
-            if !hit.proven_match
-                && let Some(f) = request.filter
-            {
-                match hit
-                    .page
-                    .matches_filter_at_with_derived(hit.row, f, use_derived_columns)
-                {
-                    Ok(true) => {}
-                    Ok(false) => return None,
-                    Err(err) => return Some(Err(err)),
-                }
-            }
-            Some(Ok((
-                crate::PrevalidatedBorrowedRecord {
-                    key: hit.page.key_at(hit.row),
-                    sequence: hit.page.sequence_at(hit.row),
-                    vector: hit
-                        .page
-                        .vector_f32_slice(hit.row)
-                        .expect("checked F32 slices above"),
-                    inv_norm: hit.inv_norm,
-                },
-                idx,
-            )))
-        });
-        score_rerank_hits_tagged(
-            &key.schema,
-            cached_iter,
-            proven_base,
-            &proven_uncached_origins,
-            unval_base,
-            &unvalidated_records,
-            &overlay,
-            request,
-        )?
+    let permit = if offload {
+        Some(
+            bounded_read_cpu_permit_with_observer(
+                cpu.clone(),
+                timing.as_deref_mut(),
+                "rerank",
+                cache.centroid_scoring_cpu_wait,
+                None,
+                Some(cache.metrics.as_ref()),
+            )
+            .await?,
+        )
     } else {
-        let mut filtered_cached: Vec<(usize, Option<(usize, usize)>)> =
-            Vec::with_capacity(cached_hits.len());
-        let mut total_f16_elems = 0usize;
-        for (idx, hit) in cached_hits.iter().enumerate() {
-            if !hit.proven_match
-                && let Some(f) = request.filter
-                && !hit
-                    .page
-                    .matches_filter_at_with_derived(hit.row, f, use_derived_columns)?
-            {
-                continue;
-            }
-            let elem_len = if hit.page.vector_f32_slice(hit.row).is_none() {
-                let len = hit.page.vector_len(hit.row);
-                total_f16_elems = total_f16_elems.saturating_add(len);
-                len
-            } else {
-                0
-            };
-            filtered_cached.push((idx, (elem_len > 0).then_some((elem_len, 0))));
-        }
-        let mut decoded_f16_vecs: Vec<f32> = Vec::with_capacity(total_f16_elems);
-        for (idx, range) in &mut filtered_cached {
-            if let Some(slot) = range {
-                let hit = &cached_hits[*idx];
-                let start = decoded_f16_vecs.len();
-                hit.page.append_vector_into(hit.row, &mut decoded_f16_vecs);
-                *slot = (start, decoded_f16_vecs.len());
-            }
-        }
-        let cached_iter = filtered_cached.iter().map(|&(idx, range)| {
-            let hit = &cached_hits[idx];
-            let vector = match range {
-                None => hit
-                    .page
-                    .vector_f32_slice(hit.row)
-                    .expect("F32 slice checked above"),
-                Some((start, end)) => &decoded_f16_vecs[start..end],
-            };
-            Ok((
-                crate::PrevalidatedBorrowedRecord {
-                    key: hit.page.key_at(hit.row),
-                    sequence: hit.page.sequence_at(hit.row),
-                    vector,
-                    inv_norm: hit.inv_norm,
-                },
-                idx,
-            ))
-        });
-        score_rerank_hits_tagged(
-            &key.schema,
-            cached_iter,
-            proven_base,
-            &proven_uncached_origins,
-            unval_base,
-            &unvalidated_records,
-            &overlay,
-            request,
-        )?
+        None
     };
+    let _score = PhaseTimer::start(timing.map(|t| &mut t.scoring));
+    let (tagged_hits, cached_hits, proven_uncached_origins, unvalidated_records, overlay) =
+        if offload {
+            let ownership = super::prepared_query::current_shard_key_ownership();
+            let schema = key.schema.clone();
+            let vector = request.vector.to_vec();
+            let filter = request.filter.cloned();
+            let top_k = request.top_k;
+            let probes = request.probes;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                super::prepared_query::with_shard_key_ownership_sync(ownership, || {
+                    let tagged_hits = score_compact_rerank_hits_tagged(
+                        &schema,
+                        &cached_hits,
+                        proven_base,
+                        &proven_uncached_origins,
+                        unval_base,
+                        &unvalidated_records,
+                        &overlay,
+                        crate::CentroidQuery {
+                            vector: &vector,
+                            top_k,
+                            probes,
+                            filter: filter.as_ref(),
+                        },
+                        any_f16,
+                        use_derived_columns,
+                    )?;
+                    Ok::<_, Error>((
+                        tagged_hits,
+                        cached_hits,
+                        proven_uncached_origins,
+                        unvalidated_records,
+                        overlay,
+                    ))
+                })
+            })
+            .await
+            .map_err(|_| Error::Dependency("compact rerank scoring failed".into()))??
+        } else {
+            let tagged_hits = score_compact_rerank_hits_tagged(
+                &key.schema,
+                &cached_hits,
+                proven_base,
+                &proven_uncached_origins,
+                unval_base,
+                &unvalidated_records,
+                &overlay,
+                request,
+                any_f16,
+                use_derived_columns,
+            )?;
+            (
+                tagged_hits,
+                cached_hits,
+                proven_uncached_origins,
+                unvalidated_records,
+                overlay,
+            )
+        };
 
     if matches!(mode, RerankCollectionMode::Materialized) && proven_uncached_origins.is_empty() {
         let mut hits = Vec::with_capacity(tagged_hits.len());
@@ -6233,6 +6449,7 @@ pub async fn search_centroid_snapshot_observed_deferred(
                 &snapshot,
                 cache,
                 budget,
+                cpu,
                 workspace,
                 &key,
                 &view,
@@ -6302,7 +6519,14 @@ pub async fn search_centroid_snapshot_observed_deferred(
         }
     };
     let wal_overlay = cache
-        .ann_overlay(blobs, &key, &snapshot, budget, timing.as_deref_mut())
+        .ann_overlay_with_cpu(
+            blobs,
+            &key,
+            &snapshot,
+            budget,
+            Some(&cpu),
+            timing.as_deref_mut(),
+        )
         .await?;
     let overlay = merge_delta_and_wal_overlay(blobs, cache, &key, directory, wal_overlay).await?;
     if let Some(mut clusters) = clusters {

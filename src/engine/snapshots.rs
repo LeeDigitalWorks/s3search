@@ -995,6 +995,21 @@ impl Engine {
             .enable_verified_wal_decode_flights(self.decoded_wal_batch_budget.clone())
     }
 
+    /// Coalesce concurrent verified WAL decode misses with a caller-specified participant bound.
+    pub fn with_verified_wal_decode_flights_with_participants(
+        mut self,
+        participants: usize,
+    ) -> Result<Self> {
+        let cache = self.checkpoint_cache.as_mut().ok_or_else(|| {
+            Error::Invalid("verified WAL decode flights require a configured snapshot cache".into())
+        })?;
+        cache.enable_verified_wal_decode_flights_with_participants(
+            self.decoded_wal_batch_budget.clone(),
+            participants,
+        )?;
+        Ok(self)
+    }
+
     #[cfg(test)]
     pub(crate) fn verified_wal_decode_directory_usage(&self) -> (usize, usize, usize) {
         self.checkpoint_cache.as_ref().map_or((0, 0, 0), |cache| {

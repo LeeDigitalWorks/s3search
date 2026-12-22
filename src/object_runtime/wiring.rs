@@ -1583,7 +1583,9 @@ pub(super) fn configure_serving_reader_cache_with_options(
             engine.enable_append_replay();
         }
         if options.verified_reuse && options.cache_bytes != 0 {
-            engine = engine.with_verified_wal_decode_reuse()?;
+            engine = engine
+                .with_verified_wal_decode_reuse()?
+                .with_verified_wal_decode_flights_with_participants(256)?;
         }
         engine = match options.share_checkpoint_loads {
             None | Some("manifest") => engine.with_shared_checkpoint_loads(false),

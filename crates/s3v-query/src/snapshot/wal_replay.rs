@@ -1328,14 +1328,42 @@ pub(super) async fn load_wal_refs(
             }
             WalRead::Fetched(payload, participant) => (payload, participant),
         };
+        const WAL_DECODE_OFFLOAD_BYTES: usize = 4096;
+        const WAL_DECODE_MAX_BLOCKING_WORKERS: usize = 64;
+        static WAL_DECODE_WORKER_SLOTS: std::sync::LazyLock<Arc<Semaphore>> =
+            std::sync::LazyLock::new(|| Arc::new(Semaphore::new(WAL_DECODE_MAX_BLOCKING_WORKERS)));
         let mut initialized = false;
-        let decode = || -> Result<_> {
+        let decode_and_retain = || async {
             initialized = true;
             if let Some(timing) = timing.as_mut() {
                 timing.summary.wal_batch_bytes += payload.len() as u64;
                 timing.summary.wal_retention.decoded_batches += 1;
             }
-            let batch = crate::decode_wal_payload(id, schema, reference, &payload)?;
+            let batch = if payload.len() >= WAL_DECODE_OFFLOAD_BYTES {
+                // Hold the worker slot inside the blocking closure so cancelling a caller
+                // cannot spawn unbounded detached WAL decodes while prior workers finish.
+                let decode_permit = Arc::clone(&WAL_DECODE_WORKER_SLOTS)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Error::Dependency("WAL decode worker slots closed".into()))?;
+                let id_owned = id.clone();
+                let schema_owned = schema.clone();
+                let reference_owned = reference.clone();
+                let payload_owned = payload.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _decode_permit = decode_permit;
+                    crate::decode_wal_payload(
+                        &id_owned,
+                        &schema_owned,
+                        &reference_owned,
+                        &payload_owned,
+                    )
+                })
+                .await
+                .map_err(|_| Error::Dependency("WAL decode worker failed".into()))??
+            } else {
+                crate::decode_wal_payload(id, schema, reference, &payload)?
+            };
             if let (Some(timing), Some(started), Some(received)) =
                 (timing.as_mut(), started, received)
             {
@@ -1379,16 +1407,16 @@ pub(super) async fn load_wal_refs(
             } else {
                 TrackedArc::untracked(budget.retain(batch, reference.object.bytes)?)
             };
-            Ok(batch)
+            Ok::<_, Error>(batch)
         };
         let batch = match participant {
             Some(p) => p
                 .flight
                 .batch
-                .get_or_try_init(|| std::future::ready(decode()))
+                .get_or_try_init(decode_and_retain)
                 .await?
                 .clone(),
-            None => decode()?,
+            None => decode_and_retain().await?,
         };
         if !initialized {
             super::explain::record_wal_cache_hit(1);

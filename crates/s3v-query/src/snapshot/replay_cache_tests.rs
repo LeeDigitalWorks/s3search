@@ -1882,3 +1882,146 @@ fn compact_wave_scratch_retained_bytes_tracks_mixed_int8_and_one_bit_reuse() {
         after_one_bit_cluster_bytes - after_int8_cluster_bytes
     );
 }
+
+#[tokio::test]
+async fn ann_overlay_with_cpu_coalesces_misses_survives_cancel_and_acquires_wal_replay_permit() {
+    struct GatedWalStore {
+        payloads: HashMap<(String, String), Bytes>,
+        gets: AtomicUsize,
+        gate_key: String,
+        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+    #[async_trait::async_trait]
+    impl SnapshotRead for GatedWalStore {
+        async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            let entered_tx = if reference.key == self.gate_key {
+                self.entered.lock().unwrap().take()
+            } else {
+                None
+            };
+            if let Some(tx) = entered_tx {
+                let _ = tx.send(());
+                if let Some(rx) = self.release.lock().await.take() {
+                    let _ = rx.await;
+                }
+            }
+            self.payloads
+                .get(&(reference.key.clone(), reference.sha256.clone()))
+                .cloned()
+                .ok_or_else(|| Error::Corrupt(format!("missing {}", reference.key)))
+        }
+    }
+    struct PermitRecorder {
+        events: Mutex<Vec<(&'static str, &'static str)>>,
+    }
+    impl SnapshotObserver for PermitRecorder {
+        fn observe_checkpoint_load(&self, _: &'static str) {}
+        fn observe_centroid_page_lookup(&self, _: bool) {}
+        fn observe_centroid_page_read(&self, _: usize) {}
+        fn observe_compact_page_read(&self, _: &'static str) {}
+        fn observe_filtered_page_lookup(&self, _: bool) {}
+        fn observe_centroid_query_route(&self, _: &'static str) {}
+        fn observe_cpu_permit_event(&self, stage: &'static str, outcome: &'static str) {
+            self.events.lock().unwrap().push((stage, outcome));
+        }
+    }
+
+    for cancel_leader in [false, true] {
+        let id = test_index();
+        let cp = test_checkpoint(&id, 1, 0);
+        let setup_store = CountingWalStore::new();
+        let wal: Vec<WalRef> = (1..=4)
+            .map(|seq| {
+                make_batch(
+                    &setup_store,
+                    &id,
+                    seq,
+                    seq,
+                    vec![upsert_mutation(&format!("doc-{seq}"), seq as f32)],
+                    "coalesce",
+                )
+            })
+            .collect();
+        let snap = Snapshot {
+            schema: test_schema(),
+            cursor: 4,
+            wal_floor: 0,
+            manifest: Some(cp.manifest.clone()),
+            slot_cut: Some(test_cut(&id, "cut-c", 4, 1)),
+            wal: wal.clone(),
+        };
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let store = GatedWalStore {
+            payloads: setup_store.payloads.lock().unwrap().clone(),
+            gets: AtomicUsize::new(0),
+            gate_key: wal[0].object.key.clone(),
+            entered: Mutex::new(Some(entered_tx)),
+            release: tokio::sync::Mutex::new(Some(release_rx)),
+        };
+        let obs = Arc::new(PermitRecorder {
+            events: Mutex::new(Vec::new()),
+        });
+        let budget = SharedWalBatchBudget::new(obs.clone());
+        let cache = SnapshotCache::new_with_replay_cache(
+            8 * 1024 * 1024,
+            Arc::new(crate::snapshot::cache_tests::NoopFactory),
+            obs.clone(),
+            true,
+        );
+        let cpu = Arc::new(Semaphore::new(4));
+
+        let mut leader =
+            Box::pin(cache.ann_overlay_with_cpu(&store, &cp, &snap, &budget, Some(&cpu), None));
+        assert!(futures::poll!(&mut leader).is_pending());
+        entered_rx.await.unwrap();
+
+        let mut followers = Vec::new();
+        for _ in 0..3 {
+            let mut f =
+                Box::pin(cache.ann_overlay_with_cpu(&store, &cp, &snap, &budget, Some(&cpu), None));
+            assert!(futures::poll!(&mut f).is_pending());
+            followers.push(f);
+        }
+
+        let primary = if cancel_leader {
+            drop(leader);
+            drop(release_tx);
+            let mut out = None;
+            for f in followers {
+                let res = f.await.unwrap();
+                assert_eq!(res.records.len(), 4);
+                out = Some(res);
+            }
+            out.unwrap()
+        } else {
+            release_tx.send(()).unwrap();
+            let first = leader.await.unwrap();
+            for f in followers {
+                let res = f.await.unwrap();
+                assert!(TrackedArc::ptr_eq(&first, &res));
+            }
+            first
+        };
+        assert_eq!(primary.records.len(), 4);
+        let expected_gets = if cancel_leader { 5 } else { 4 };
+        assert_eq!(
+            store.gets.load(Ordering::SeqCst),
+            expected_gets,
+            "cancel_leader={cancel_leader} must coalesce concurrent ann_overlay builds"
+        );
+        let events = obs.events.lock().unwrap().clone();
+        assert_eq!(
+            events.iter().filter(|(s, _)| *s == "wal_replay").count(),
+            1,
+            "expected exactly one wal_replay permit acquisition for 4-batch overlay, got {events:?}"
+        );
+        assert_eq!(
+            cache.ann_overlay_flights.lock().unwrap().len(),
+            0,
+            "flight map must be empty after all participants drop"
+        );
+    }
+}

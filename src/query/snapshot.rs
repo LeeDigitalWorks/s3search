@@ -465,6 +465,16 @@ impl SnapshotCache {
         Ok(())
     }
 
+    pub(crate) fn enable_verified_wal_decode_flights_with_participants(
+        &mut self,
+        budget: SharedWalBatchBudget,
+        participants: usize,
+    ) -> crate::Result<()> {
+        self.inner
+            .enable_verified_wal_decode_flights_with_participants(budget, participants)?;
+        Ok(())
+    }
+
     pub(crate) fn enable_verified_wal_decode_reuse(&mut self) {
         self.inner.enable_verified_wal_decode_reuse();
     }

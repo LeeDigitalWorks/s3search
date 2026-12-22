@@ -1017,6 +1017,152 @@ mod wal_batch_lifetime {
     }
 
     #[tokio::test]
+    async fn verified_wal_decode_flights_custom_participants_coalesces_large_spawn_blocking_decode()
+    {
+        for cancel_leader in [false, true] {
+            let id = IndexId {
+                tenant: "synthetic".into(),
+                index: "wal-offload".into(),
+            };
+            let schema = IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 2,
+                metric: Metric::Euclidean,
+            };
+            let mutations: Vec<Mutation> = (0..40)
+                .map(|i| Mutation::Upsert {
+                    document: Document {
+                        key: format!("doc-{i:03}"),
+                        vector: vec![1.0, i as f32],
+                        text: Some("x".repeat(120)),
+                        metadata: BTreeMap::new(),
+                    },
+                })
+                .collect();
+            let batch = WalBatch {
+                format_version: FORMAT_VERSION,
+                index: id.clone(),
+                schema_version: schema.version,
+                request_id: "batch-large-offload".into(),
+                mutations,
+            };
+            let payload = Bytes::from(serde_json::to_vec(&batch).unwrap());
+            assert!(
+                payload.len() >= 4096,
+                "fixture must cross WAL_DECODE_OFFLOAD_BYTES, got {}",
+                payload.len()
+            );
+            let digest = s3v_format::layout::checksum(&payload);
+            let object = ObjectRef {
+                key: "v1/tenants/synthetic/indexes/wal-offload/wal/large".into(),
+                sha256: digest.clone(),
+                bytes: payload.len() as u64,
+            };
+            let reference = WalRef {
+                object,
+                token: CommitToken {
+                    first_sequence: 1,
+                    last_sequence: 40,
+                },
+                request_id: batch.request_id,
+                digest,
+                slot: None,
+            };
+            let snapshot = Snapshot {
+                schema,
+                cursor: 40,
+                wal_floor: 0,
+                manifest: None,
+                slot_cut: None,
+                wal: vec![reference],
+            };
+            let cost = snapshot.wal[0].object.bytes as usize;
+            let fixture = WalFixture {
+                id: id.clone(),
+                snapshot,
+                payload,
+            };
+            let store = WalStore::new(&[&fixture]);
+            let budget = SharedWalBatchBudget::with_capacity(cost, Arc::new(UnitObserver)).unwrap();
+            let mut cache = SnapshotCache::new(
+                4 * 1024 * 1024,
+                Arc::new(NoopFactory),
+                Arc::new(UnitObserver),
+            );
+            cache.enable_verified_wal_decode_reuse();
+            assert!(
+                cache
+                    .enable_verified_wal_decode_flights_with_participants(budget.clone(), 0)
+                    .is_err()
+            );
+            cache
+                .enable_verified_wal_decode_flights_with_participants(budget.clone(), 32)
+                .unwrap();
+            let (entered, release) = store
+                .gate_on(fixture.snapshot.wal[0].object.key.clone())
+                .await;
+            let read = || {
+                load_wal(
+                    &store,
+                    &fixture.id,
+                    &fixture.snapshot,
+                    Some(&cache),
+                    &budget,
+                    None,
+                )
+            };
+            let mut joined = Vec::new();
+            for _ in 0..32 {
+                let mut f = Box::pin(read());
+                assert!(futures::poll!(&mut f).is_pending());
+                joined.push(f);
+            }
+            entered.await.unwrap();
+            assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+            let value = if cancel_leader {
+                drop(joined.remove(0));
+                assert!(release.send(()).is_err());
+                let mut results = Vec::new();
+                for f in joined {
+                    results.push(f.await.unwrap());
+                }
+                for r in &results[1..] {
+                    assert!(TrackedArc::ptr_eq(&results[0][0], &r[0]));
+                }
+                assert_eq!(store.reads.load(Ordering::SeqCst), 2);
+                results.pop().unwrap()
+            } else {
+                release.send(()).unwrap();
+                let mut results = Vec::new();
+                for f in joined {
+                    results.push(f.await.unwrap());
+                }
+                for r in &results[1..] {
+                    assert!(TrackedArc::ptr_eq(&results[0][0], &r[0]));
+                }
+                assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+                results.pop().unwrap()
+            };
+            assert_eq!(value[0].mutations.len(), 40);
+            assert_eq!(budget.reserved_bytes(), cost);
+            drop(value);
+            // The 4 MiB cache retains the decoded batch after the caller drops its handle.
+            assert_eq!(budget.reserved_bytes(), cost);
+            assert_eq!(
+                cache
+                    .wal_decode_flights
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .available_permits(),
+                32
+            );
+            drop(cache);
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn verified_wal_decode_flights_bound_joiners_before_get_admission() {
         let fixture = WalFixture::new("bounded");
         let store = WalStore::new(&[&fixture]);

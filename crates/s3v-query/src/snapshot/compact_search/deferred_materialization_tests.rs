@@ -1466,3 +1466,24 @@ async fn bounded_read_cpu_permit_with_observer_records_all_outcomes() {
         ]
     );
 }
+
+#[test]
+fn should_offload_rerank_respects_row_and_overlay_thresholds() {
+    let cases = [
+        ("empty", 0, 0, 0, 0, false),
+        ("inline_at_rerank_limit", 128, 0, 0, 0, false),
+        ("inline_split_at_rerank_limit", 64, 32, 16, 16, false),
+        ("offload_above_rerank_limit", 129, 0, 0, 0, true),
+        ("offload_split_above_rerank_limit", 100, 10, 10, 9, true),
+        ("inline_just_below_overlay_limit", 0, 0, 0, 31, false),
+        ("offload_at_overlay_limit", 0, 0, 0, 32, true),
+        ("offload_overlay_with_small_total", 1, 0, 0, 32, true),
+    ];
+    for (name, cached, proven, unval, overlay, expected) in cases {
+        assert_eq!(
+            should_offload_rerank(cached, proven, unval, overlay),
+            expected,
+            "case {name}"
+        );
+    }
+}

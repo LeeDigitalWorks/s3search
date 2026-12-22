@@ -3382,6 +3382,7 @@ impl SnapshotCache {
             wal,
             append_replay: false,
             replayed,
+            ann_overlay_flights: Mutex::default(),
             centroids,
             centroid_directories,
             shard_filter_summaries,
@@ -3748,12 +3749,27 @@ impl SnapshotCache {
         &mut self,
         owner: SharedWalBatchBudget,
     ) -> Result<()> {
+        self.enable_verified_wal_decode_flights_with_participants(owner, 16)
+    }
+
+    /// Join exact foreground WAL reads before GET admission with a caller-specified
+    /// participant bound. Bind the flights to the same decoded-value owner as the reads.
+    pub fn enable_verified_wal_decode_flights_with_participants(
+        &mut self,
+        owner: SharedWalBatchBudget,
+        participants: usize,
+    ) -> Result<()> {
+        if participants == 0 {
+            return Err(Error::Invalid(
+                "WAL decode flight participants must be at least 1".into(),
+            ));
+        }
         if self.wal.budget == 0 || self.live_wal.is_none() {
             return Err(Error::Invalid(
                 "WAL decode flights require ordinary verified WAL reuse".into(),
             ));
         }
-        self.wal_decode_flights = Some((owner, Arc::new(Semaphore::new(16))));
+        self.wal_decode_flights = Some((owner, Arc::new(Semaphore::new(participants))));
         Ok(())
     }
 

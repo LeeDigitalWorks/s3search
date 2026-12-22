@@ -196,6 +196,7 @@ pub struct SnapshotCache {
     wal: ReadCache<WalKey, wal_batch_budget::BudgetedWalBatch>,
     append_replay: bool,
     replayed: Option<ReadCache<replay_cache::ReplayKey, replay_cache::ReplayOverlay>>,
+    ann_overlay_flights: replay_cache::AnnOverlayFlightMap,
     centroids: ReadCache<CheckpointKey, s3v_index::Centroids>,
     centroid_directories: ReadCache<CheckpointKey, ProtectedView>,
     shard_filter_summaries: ReadCache<CheckpointKey, cache::CachedShardFilterSummary>,
