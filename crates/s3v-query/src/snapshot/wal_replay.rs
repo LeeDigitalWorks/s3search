@@ -361,7 +361,7 @@ async fn raw_bounded_read_cpu_permit(
     let fair = super::cpu_fairness::current_cpu_tenant()
         .zip(super::cpu_fairness::lookup_cpu_fairness(&cpu));
     if let Some((ref tenant, ref fairness)) = fair {
-        if let Ok(slot) = fairness.try_acquire(tenant)
+        if let Ok(slot) = fairness.try_acquire_with_burst(tenant)
             && let Ok(permit) = cpu.clone().try_acquire_owned()
         {
             record_active_cpu_queue_wait(Duration::ZERO);

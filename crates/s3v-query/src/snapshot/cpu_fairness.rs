@@ -24,6 +24,9 @@ const MAX_OVERFLOW_MEMBERS: usize = 256;
 /// Hold window keeping a recently active quiet tenant counted during inter-arrival gaps.
 const TENANT_CPU_HOLD: Duration = Duration::from_secs(2);
 
+/// Continuous-time EWMA time constant (seconds) tracking per-tenant active CPU utilization.
+const CPU_UTIL_TAU_SECS: f64 = 1.0;
+
 /// Evict idle tenant entries only when the map is at high cardinality.
 const TENANT_CPU_EVICT_AFTER: Duration = Duration::from_secs(60);
 
@@ -107,12 +110,36 @@ struct CpuWaiter {
 struct TenantCpuEntry {
     active: usize,
     last_seen: Instant,
+    last_accounted: Instant,
+    ewma_util: f64,
     waiters: VecDeque<Arc<CpuWaiter>>,
 }
 
 impl TenantCpuEntry {
     fn is_idle(&self) -> bool {
         self.active == 0 && self.waiters.is_empty()
+    }
+
+    fn decayed_util(&self, now: Instant) -> f64 {
+        let dt = now
+            .saturating_duration_since(self.last_accounted)
+            .as_secs_f64();
+        if dt > 0.0 {
+            let decay = (-dt / CPU_UTIL_TAU_SECS).exp();
+            self.ewma_util * decay + (self.active as f64) * (1.0 - decay)
+        } else {
+            self.ewma_util
+        }
+    }
+
+    fn account_usage(&mut self, now: Instant) {
+        let dt = now
+            .saturating_duration_since(self.last_accounted)
+            .as_secs_f64();
+        if dt > 0.0 {
+            self.ewma_util = self.decayed_util(now);
+            self.last_accounted = now;
+        }
     }
 }
 
@@ -302,6 +329,74 @@ impl TenantCpuFairness {
         (cap, earliest_hold_expiry)
     }
 
+    /// Computes `(effective_cap, earliest_wake_at, is_contended)` allowing a
+    /// low-utilization tenant to burst above static fair share into idle slots below
+    /// `uncontended_pool` when another active tenant is saturated, without bursting
+    /// into `arrival_reserve` or exceeding `soft_parallelism`.
+    ///
+    /// Invariant: any burst grant (`effective_cap > fair_cap`) strictly satisfies
+    /// `total_other_active + effective_cap <= uncontended_pool`. Grants at or below
+    /// `fair_cap` retain existing reserved-arrival access so newly arriving tenants
+    /// are never blocked by peers.
+    fn effective_cap_with_burst(
+        &self,
+        tenants: &HashMap<TenantKey, TenantCpuEntry>,
+        key: &TenantKey,
+        now: Instant,
+    ) -> (usize, Option<Instant>, bool) {
+        let (fair_cap, mut earliest_wake, is_contended) =
+            self.cap_and_contended_for(tenants, key, now);
+        if !is_contended {
+            return (fair_cap, earliest_wake, false);
+        }
+        let burst_util_threshold = (fair_cap as f64) * 0.5;
+        let mut total_other_active = 0usize;
+        let mut other_saturated = false;
+        let mut earliest_util_wake: Option<Instant> = None;
+        for (k, e) in tenants {
+            if k == key {
+                continue;
+            }
+            total_other_active = total_other_active.saturating_add(e.active);
+            // Only count currently active/queued peers as saturated so a recently
+            // released idle peer with residual EWMA cannot bypass TENANT_CPU_HOLD.
+            if !e.is_idle() {
+                let util = e.decayed_util(now);
+                if !e.waiters.is_empty() || util >= burst_util_threshold {
+                    other_saturated = true;
+                } else if (e.active as f64) > burst_util_threshold {
+                    let denom = (e.active as f64) - util;
+                    let numer = (e.active as f64) - burst_util_threshold;
+                    if denom > 0.0 && numer > 0.0 {
+                        let dt_secs = -CPU_UTIL_TAU_SECS * (numer / denom).ln();
+                        if dt_secs.is_finite() && dt_secs > 0.0 {
+                            let wake = now + Duration::from_secs_f64(dt_secs);
+                            earliest_util_wake =
+                                Some(earliest_util_wake.map_or(wake, |cur| cur.min(wake)));
+                        }
+                    }
+                }
+            }
+        }
+        let my_util = tenants.get(key).map_or(0.0, |e| e.decayed_util(now));
+        let (uncontended_pool, _) = self.pools();
+        let max_burst = uncontended_pool
+            .saturating_sub(total_other_active)
+            .min(self.soft_parallelism().max(fair_cap));
+        if other_saturated && my_util < burst_util_threshold && max_burst > fair_cap {
+            (max_burst, earliest_wake, true)
+        } else {
+            if !other_saturated
+                && my_util < burst_util_threshold
+                && max_burst > fair_cap
+                && let Some(uw) = earliest_util_wake
+            {
+                earliest_wake = Some(earliest_wake.map_or(uw, |cur| cur.min(uw)));
+            }
+            (fair_cap, earliest_wake, true)
+        }
+    }
+
     /// Wakes front waiters of other tenants BEFORE waking `key`'s own front waiter,
     /// ensuring newly arriving or quiet tenants take priority over a saturating caller.
     fn wake_prioritized(state: &TenantCpuState, key: &TenantKey, wake_others: bool) {
@@ -333,6 +428,8 @@ impl TenantCpuFairness {
         state.tenants.entry(key.clone()).or_insert(TenantCpuEntry {
             active: 0,
             last_seen: now,
+            last_accounted: now,
+            ewma_util: 0.0,
             waiters: VecDeque::new(),
         })
     }
@@ -356,8 +453,8 @@ impl TenantCpuFairness {
         if !self.enabled() {
             return Ok(None);
         }
-        let now = Instant::now();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
         Self::evict_stale(&mut state, now);
         let key = Self::resolve_key(&mut state, tenant);
         let (cap, _) = self.cap_for(&state.tenants, &key, now);
@@ -370,6 +467,7 @@ impl TenantCpuFairness {
             && global_available > self.arrival_reserve()
             && entry.active < uncontended_pool;
         if entry.waiters.is_empty() && (within_fair_cap || can_borrow_slack) {
+            entry.account_usage(now);
             entry.active += 1;
             entry.last_seen = now;
             if was_idle {
@@ -391,18 +489,50 @@ impl TenantCpuFairness {
         if !self.enabled() {
             return Ok(None);
         }
-        let now = Instant::now();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
         Self::evict_stale(&mut state, now);
         let key = Self::resolve_key(&mut state, tenant);
         let (cap, _) = self.cap_for(&state.tenants, &key, now);
         let entry = Self::entry_mut(&mut state, &key, now);
         let was_idle = entry.is_idle();
         if entry.waiters.is_empty() && entry.active < cap {
+            entry.account_usage(now);
             entry.active += 1;
             entry.last_seen = now;
             if was_idle {
                 // Notify other tenants that active tenant count just grew.
+                Self::wake_prioritized(&state, &key, true);
+            }
+            return Ok(Some(TenantCpuSlot {
+                fairness: Arc::clone(self),
+                key,
+            }));
+        }
+        Err(CpuFairAcquireError::TenantCapacity)
+    }
+
+    /// Non-blocking fair slot acquisition that allows low-utilization tenants to
+    /// burst into idle headroom below `uncontended_pool` when a peer is saturated.
+    pub fn try_acquire_with_burst(
+        self: &Arc<Self>,
+        tenant: &Arc<str>,
+    ) -> Result<Option<TenantCpuSlot>, CpuFairAcquireError> {
+        if !self.enabled() {
+            return Ok(None);
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        Self::evict_stale(&mut state, now);
+        let key = Self::resolve_key(&mut state, tenant);
+        let (cap, _, _) = self.effective_cap_with_burst(&state.tenants, &key, now);
+        let entry = Self::entry_mut(&mut state, &key, now);
+        let was_idle = entry.is_idle();
+        if entry.waiters.is_empty() && entry.active < cap {
+            entry.account_usage(now);
+            entry.active += 1;
+            entry.last_seen = now;
+            if was_idle {
                 Self::wake_prioritized(&state, &key, true);
             }
             return Ok(Some(TenantCpuSlot {
@@ -430,14 +560,14 @@ impl TenantCpuFairness {
         let mut guard: Option<CpuWaiterGuard> = None;
 
         loop {
-            let now = Instant::now();
-            if let Some(dl) = deadline
-                && now >= dl
-            {
-                return Err(CpuFairAcquireError::Timeout);
-            }
             let wait_action = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                if let Some(dl) = deadline
+                    && now >= dl
+                {
+                    return Err(CpuFairAcquireError::Timeout);
+                }
                 Self::evict_stale(&mut state, now);
                 let key = if let Some(ref g) = guard {
                     g.key.clone()
@@ -445,8 +575,7 @@ impl TenantCpuFairness {
                     Self::resolve_key(&mut state, tenant)
                 };
                 let (cap, earliest_hold_expiry, is_contended) =
-                    self.cap_and_contended_for(&state.tenants, &key, now);
-                let other_waiting = Self::has_other_waiting_tenant(&state.tenants, &key);
+                    self.effective_cap_with_burst(&state.tenants, &key, now);
                 let my_waiter_id = guard.as_ref().map(|g| g.waiter.id);
                 let total_waiters = Self::total_waiters(&state);
                 let entry = Self::entry_mut(&mut state, &key, now);
@@ -454,10 +583,8 @@ impl TenantCpuFairness {
                     None => entry.waiters.is_empty(),
                     Some(id) => entry.waiters.front().is_some_and(|w| w.id == id),
                 };
-                // Grant immediately when at the front of our FIFO queue and below our fair cap.
-                // If another tenant is actively waiting and we are already using at least one
-                // slot above the contended fair cap, cap_for already lowers `cap`.
-                if is_front && entry.active < cap && !(other_waiting && entry.active >= cap) {
+                // Grant immediately when at the front of our FIFO queue and below our effective cap.
+                if is_front && entry.active < cap {
                     let was_idle = entry.is_idle();
                     if let Some(mut g) = guard.take() {
                         if entry.waiters.front().is_some_and(|w| w.id == g.waiter.id) {
@@ -465,6 +592,7 @@ impl TenantCpuFairness {
                         }
                         g.disarm();
                     }
+                    entry.account_usage(now);
                     entry.active += 1;
                     entry.last_seen = now;
                     // Wake next waiter in our queue if we still have spare fair cap,
@@ -496,10 +624,12 @@ impl TenantCpuFairness {
                     });
                     let entry = Self::entry_mut(&mut state, &key, now);
                     let was_idle = entry.is_idle();
+                    let first_waiter = entry.waiters.is_empty();
                     entry.waiters.push_back(Arc::clone(&w));
                     entry.last_seen = now;
-                    if was_idle {
-                        // Becoming active/waiting alerts other tenants (hold/share recalc).
+                    if was_idle || first_waiter {
+                        // Becoming idle->active or active->queued alerts other tenants
+                        // so hold/share and burst eligibility recalculate immediately.
                         Self::wake_prioritized(&state, &key, true);
                     }
                     guard = Some(CpuWaiterGuard {
@@ -543,10 +673,11 @@ impl TenantCpuFairness {
     }
 
     fn release_slot(&self, key: &TenantKey) {
-        let now = Instant::now();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
         let mut became_idle = false;
         if let Some(entry) = state.tenants.get_mut(key) {
+            entry.account_usage(now);
             entry.active = entry.active.saturating_sub(1);
             entry.last_seen = now;
             became_idle = entry.is_idle();
@@ -590,12 +721,12 @@ impl Drop for CpuWaiterGuard {
         if !self.armed {
             return;
         }
-        let now = Instant::now();
         let mut state = self
             .fairness
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
         let mut became_idle = false;
         if let Some(entry) = state.tenants.get_mut(&self.key) {
             if let Some(pos) = entry.waiters.iter().position(|w| w.id == self.waiter.id) {
@@ -1150,5 +1281,213 @@ mod tests {
         drop(noisy_wait);
         drop(quiet_slot);
         drop(single_slots);
+    }
+
+    #[tokio::test]
+    async fn low_utilization_tenant_bursts_above_fair_cap_while_saturating_tenant_stays_pinned() {
+        tokio::time::pause();
+        // capacity=16, soft_parallelism=8 -> arrival_reserve=4, uncontended_pool=12, contended_pool=8.
+        let fairness = Arc::new(TenantCpuFairness::new(16, 8));
+        let noisy: Arc<str> = Arc::from("noisy");
+        let quiet: Arc<str> = Arc::from("quiet");
+        let atl1: Arc<str> = Arc::from("atl1");
+
+        // Quiet touches briefly so it enters hold; noisy takes its 2-tenant fair_cap=4.
+        drop(fairness.try_acquire(&quiet).unwrap().unwrap());
+        let mut noisy_slots = Vec::new();
+        for _ in 0..4 {
+            noisy_slots.push(fairness.try_acquire_with_burst(&noisy).unwrap().unwrap());
+        }
+        assert_eq!(
+            fairness.try_acquire_with_burst(&noisy).err(),
+            Some(CpuFairAcquireError::TenantCapacity)
+        );
+        // Advance 600ms so noisy's EWMA utilization crosses fair_cap * 0.5 (= 2.0):
+        // 4 * (1 - exp(-0.6)) ~= 1.80, so use 800ms -> 4 * (1 - exp(-0.8)) ~= 2.20 >= 2.0.
+        tokio::time::advance(Duration::from_millis(800)).await;
+        let mut noisy_waiter = Box::pin(fairness.acquire_wait(&noisy, Duration::from_secs(5)));
+        assert!(
+            futures::poll!(&mut noisy_waiter).is_pending(),
+            "saturating noisy waiter must remain pinned at fair_cap=4"
+        );
+
+        // Quiet (ewma_util ~= 0) bursts up to min(12 - 4, 8) = 8 slots.
+        let mut quiet_slots = Vec::new();
+        for i in 0..8 {
+            quiet_slots.push(
+                fairness
+                    .try_acquire_with_burst(&quiet)
+                    .unwrap_or_else(|e| panic!("quiet burst slot {i} failed: {e:?}"))
+                    .unwrap(),
+            );
+        }
+        // 9th quiet slot must block (respects both soft_parallelism=8 and arrival_reserve=4).
+        let mut quiet_9th = Box::pin(fairness.acquire_wait(&quiet, Duration::from_secs(5)));
+        assert!(
+            futures::poll!(&mut quiet_9th).is_pending(),
+            "9th quiet waiter must respect burst cap=8 and arrival_reserve=4"
+        );
+        assert!(
+            futures::poll!(&mut noisy_waiter).is_pending(),
+            "noisy must stay pinned at fair_cap=4 while quiet bursts"
+        );
+        drop(quiet_9th);
+        drop(quiet_slots);
+        drop(noisy_waiter);
+        drop(noisy_slots);
+
+        // 3-tenant case: noisy holds 2 (fair_cap=8/3=2) + queued waiter, atl1 holds 1,
+        // quiet bursts up to 8 slots (total_active = 2 + 1 + 8 = 11 <= uncontended_pool=12).
+        let fairness3 = Arc::new(TenantCpuFairness::new(16, 8));
+        drop(fairness3.try_acquire(&quiet).unwrap().unwrap());
+        let a1 = fairness3.try_acquire_with_burst(&atl1).unwrap().unwrap();
+        let n1 = fairness3.try_acquire_with_burst(&noisy).unwrap().unwrap();
+        let n2 = fairness3.try_acquire_with_burst(&noisy).unwrap().unwrap();
+        tokio::time::advance(Duration::from_millis(800)).await;
+        let mut n_wait = Box::pin(fairness3.acquire_wait(&noisy, Duration::from_secs(5)));
+        assert!(futures::poll!(&mut n_wait).is_pending());
+
+        let mut q3_slots = Vec::new();
+        for i in 0..8 {
+            q3_slots.push(
+                fairness3
+                    .try_acquire_with_burst(&quiet)
+                    .unwrap_or_else(|e| panic!("3-tenant quiet burst slot {i} failed: {e:?}"))
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            fairness3.try_acquire_with_burst(&quiet).err(),
+            Some(CpuFairAcquireError::TenantCapacity),
+            "3-tenant quiet burst must stop at 8"
+        );
+        drop(q3_slots);
+        drop(n_wait);
+        drop((n1, n2, a1));
+    }
+
+    #[tokio::test]
+    async fn second_heavy_tenant_loses_burst_once_utilization_rises() {
+        tokio::time::pause();
+        let fairness = Arc::new(TenantCpuFairness::new(16, 8));
+        let noisy1: Arc<str> = Arc::from("noisy-1");
+        let noisy2: Arc<str> = Arc::from("noisy-2");
+
+        // noisy2 touches briefly so both enter contended_pool=8 (fair_cap=4 each).
+        drop(fairness.try_acquire(&noisy2).unwrap().unwrap());
+        let mut n1_slots = Vec::new();
+        for _ in 0..4 {
+            n1_slots.push(fairness.try_acquire_with_burst(&noisy1).unwrap().unwrap());
+        }
+        tokio::time::advance(Duration::from_millis(800)).await;
+        let mut n1_wait = Box::pin(fairness.acquire_wait(&noisy1, Duration::from_secs(5)));
+        assert!(futures::poll!(&mut n1_wait).is_pending());
+
+        // Initially noisy2 has ewma_util ~= 0 and may burst above fair_cap=4 (taking 6 slots).
+        let mut n2_slots = Vec::new();
+        for i in 0..6 {
+            n2_slots.push(
+                fairness
+                    .try_acquire_with_burst(&noisy2)
+                    .unwrap_or_else(|e| panic!("initial noisy2 burst slot {i} failed: {e:?}"))
+                    .unwrap(),
+            );
+        }
+        // Hold 6 slots for 500ms -> ewma_util = 6 * (1 - exp(-0.5)) ~= 2.36 >= fair_cap*0.5 (= 2.0).
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert_eq!(
+            fairness.try_acquire_with_burst(&noisy2).err(),
+            Some(CpuFairAcquireError::TenantCapacity),
+            "noisy2 must lose burst privilege once its EWMA utilization crosses fair_cap * 0.5"
+        );
+        // Dropping down to fair_cap=4 keeps noisy2 pinned at fair_cap while still utilized.
+        n2_slots.truncate(4);
+        assert_eq!(
+            fairness.try_acquire_with_burst(&noisy2).err(),
+            Some(CpuFairAcquireError::TenantCapacity),
+            "noisy2 must stay pinned at fair_cap=4 while utilization remains >= 2.0"
+        );
+        drop(n2_slots);
+        drop(n1_wait);
+        drop(n1_slots);
+    }
+
+    #[tokio::test]
+    async fn idle_held_peer_with_residual_ewma_does_not_enable_burst() {
+        tokio::time::pause();
+        let fairness = Arc::new(TenantCpuFairness::new(16, 8));
+        let noisy: Arc<str> = Arc::from("noisy");
+        let quiet: Arc<str> = Arc::from("quiet");
+
+        // Noisy saturates and builds high EWMA, then releases completely to idle (still in TENANT_CPU_HOLD).
+        let mut n_slots = Vec::new();
+        for _ in 0..8 {
+            n_slots.push(fairness.try_acquire(&noisy).unwrap().unwrap());
+        }
+        tokio::time::advance(Duration::from_millis(800)).await;
+        drop(n_slots);
+
+        // Within TENANT_CPU_HOLD, noisy is idle so quiet must stay at fair_cap=4 (no burst).
+        let mut q_slots = Vec::new();
+        for i in 0..4 {
+            q_slots.push(
+                fairness
+                    .try_acquire_with_burst(&quiet)
+                    .unwrap_or_else(|e| panic!("quiet fair slot {i} failed: {e:?}"))
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            fairness.try_acquire_with_burst(&quiet).err(),
+            Some(CpuFairAcquireError::TenantCapacity),
+            "idle held peer with residual EWMA must not enable burst during TENANT_CPU_HOLD"
+        );
+        drop(q_slots);
+    }
+
+    #[tokio::test]
+    async fn ewma_threshold_crossing_wakes_waiting_burst_tenant_without_busy_spin() {
+        tokio::time::pause();
+        let fairness = Arc::new(TenantCpuFairness::new(16, 8));
+        let noisy: Arc<str> = Arc::from("noisy");
+        let quiet: Arc<str> = Arc::from("quiet");
+
+        // Quiet touches briefly (hold); noisy takes fair_cap=4 and runs 600ms (ewma ~= 1.80 < 2.0).
+        drop(fairness.try_acquire(&quiet).unwrap().unwrap());
+        let mut n_slots = Vec::new();
+        for _ in 0..4 {
+            n_slots.push(fairness.try_acquire(&noisy).unwrap().unwrap());
+        }
+        tokio::time::advance(Duration::from_millis(600)).await;
+        // Quiet arrives (ewma ~= 0), takes its 4 fair slots, then waits for a 5th until noisy
+        // crosses 0.5*fair_cap = 2.0 (~93ms later, while quiet's ewma is still ~0.35 << 2.0).
+        let mut q_slots = Vec::new();
+        for _ in 0..4 {
+            q_slots.push(fairness.try_acquire_with_burst(&quiet).unwrap().unwrap());
+        }
+        let fairness_bg = Arc::clone(&fairness);
+        let quiet_bg = Arc::clone(&quiet);
+        let t0 = Instant::now();
+        let q_task = tokio::spawn(async move {
+            fairness_bg
+                .acquire_wait(&quiet_bg, Duration::from_secs(5))
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(!q_task.is_finished(), "quiet 5th slot must wait initially");
+
+        tokio::time::advance(Duration::from_millis(150)).await;
+        let q5 = tokio::time::timeout(Duration::from_millis(50), q_task)
+            .await
+            .expect("quiet burst waiter must wake at peer EWMA threshold crossing")
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            t0.elapsed() >= Duration::from_millis(80),
+            "must wait until peer EWMA crosses threshold, elapsed={:?}",
+            t0.elapsed()
+        );
+        drop((q5, q_slots, n_slots));
     }
 }
