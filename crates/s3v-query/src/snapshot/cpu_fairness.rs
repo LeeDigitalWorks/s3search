@@ -29,7 +29,7 @@ const CPU_UTIL_TAU_SECS: f64 = 1.0;
 
 /// Minimum actual wait duration under active multi-tenant saturation before
 /// signaling admission AIMD backoff (`DownstreamOutcome::Contended`).
-const CPU_CONTENTION_MARK_WAIT: Duration = Duration::from_millis(15);
+const CPU_CONTENTION_MARK_WAIT: Duration = Duration::from_millis(50);
 
 /// Evict idle tenant entries only when the map is at high cardinality.
 const TENANT_CPU_EVICT_AFTER: Duration = Duration::from_secs(60);
@@ -702,7 +702,12 @@ impl TenantCpuFairness {
                     w
                 };
                 let started = *wait_started.get_or_insert(now);
-                if decision.other_active_or_waiting && decision.caller_saturated {
+                let (_, contended_pool) = self.pools();
+                let queue_depth = state.tenants.get(&key).map_or(0, |e| e.waiters.len());
+                if decision.other_active_or_waiting
+                    && decision.caller_saturated
+                    && queue_depth >= contended_pool
+                {
                     saw_active_peer_contention = true;
                 }
                 if saw_active_peer_contention
@@ -1323,7 +1328,7 @@ mod tests {
             fairness.acquire_wait(&noisy, Duration::from_secs(1)),
         ));
         assert!(futures::poll!(&mut single_wait).is_pending());
-        tokio::time::advance(Duration::from_millis(25)).await;
+        tokio::time::advance(Duration::from_millis(60)).await;
         assert!(futures::poll!(&mut single_wait).is_pending());
         assert!(
             !single_flag.load(Ordering::Relaxed),
@@ -1332,7 +1337,7 @@ mod tests {
         drop(single_wait);
         drop(single_slots);
 
-        // 2. Idle low-util peer in TENANT_CPU_HOLD: noisy waits 25ms against idle_hold_cap=6 -> false.
+        // 2. Idle low-util peer in TENANT_CPU_HOLD: noisy waits 60ms against idle_hold_cap=6 -> false.
         let fairness_idle = Arc::new(TenantCpuFairness::new(16, 8));
         drop(fairness_idle.try_acquire(&quiet).unwrap().unwrap());
         let mut idle_noisy_slots = Vec::new();
@@ -1357,7 +1362,7 @@ mod tests {
             async move { f_idle.acquire_wait(&n_idle, Duration::from_secs(1)).await },
         ));
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(25)).await;
+        tokio::time::advance(Duration::from_millis(60)).await;
         idle_noisy_slots.pop();
         drop(wait_idle.await.unwrap().unwrap().unwrap());
         assert!(
@@ -1366,7 +1371,10 @@ mod tests {
         );
         drop(idle_noisy_slots);
 
-        // 3. Active peer, noisy saturated: short wait (<15ms) -> false; sustained wait (>=15ms) -> true.
+        // 3. Active peer, noisy saturated:
+        //    - shallow queue (< contended_pool=8 waiters) even at 60ms -> false
+        //    - deep queue (>= 8 waiters) and short wait (20ms < 50ms) -> false
+        //    - deep queue (>= 8 waiters) and sustained wait (60ms >= 50ms) -> true
         let fairness_act = Arc::new(TenantCpuFairness::new(16, 8));
         let quiet_hold = fairness_act
             .try_acquire_with_burst(&quiet)
@@ -1383,6 +1391,23 @@ mod tests {
         }
         tokio::time::advance(Duration::from_millis(800)).await;
 
+        let shallow_flag = Arc::new(AtomicBool::new(false));
+        let f_sh = Arc::clone(&fairness_act);
+        let n_sh = Arc::clone(&noisy);
+        let wait_shallow = tokio::spawn(with_cpu_contention_tracker(
+            Arc::clone(&shallow_flag),
+            async move { f_sh.acquire_wait(&n_sh, Duration::from_secs(1)).await },
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(60)).await;
+        drop(n_slots.pop().unwrap());
+        let granted_shallow = wait_shallow.await.unwrap().unwrap().unwrap();
+        assert!(
+            !shallow_flag.load(Ordering::Relaxed),
+            "shallow queue (< contended_pool) must leave contention flag false even after 60ms"
+        );
+        n_slots.push(granted_shallow);
+
         let short_flag = Arc::new(AtomicBool::new(false));
         let f_s = Arc::clone(&fairness_act);
         let n_s = Arc::clone(&noisy);
@@ -1391,15 +1416,33 @@ mod tests {
             async move { f_s.acquire_wait(&n_s, Duration::from_secs(1)).await },
         ));
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(5)).await;
+        let mut bg_short = Vec::new();
+        for _ in 0..7 {
+            let f_b = Arc::clone(&fairness_act);
+            let n_b = Arc::clone(&noisy);
+            bg_short.push(tokio::spawn(async move {
+                f_b.acquire_wait(&n_b, Duration::from_secs(1)).await
+            }));
+        }
+        tokio::task::yield_now().await;
+        // Release 1 slot temporarily then re-acquire? Wait: wait_short is front at queue_depth=8;
+        // on the next wakeup after 20ms, let's check both grant-time and cancel-time behavior.
+        tokio::time::advance(Duration::from_millis(20)).await;
+        // Wake wait_short via releasing a slot so it re-checks queue_depth=8 and elapsed=20ms.
         drop(n_slots.pop().unwrap());
         let granted_short = wait_short.await.unwrap().unwrap().unwrap();
         assert!(
             !short_flag.load(Ordering::Relaxed),
-            "brief (<15ms) multi-tenant wait must leave contention flag false"
+            "deep queue wait under 50ms must leave contention flag false"
         );
+        for t in bg_short {
+            t.abort();
+        }
         n_slots.push(granted_short);
 
+        // For sustained (>=50ms) deep-queue check: put wait_long at front, fill 7 waiters behind it,
+        // advance 60ms, trigger a peer wakeup so wait_long re-observes queue_depth=8 and elapsed=60ms,
+        // then release a slot for wait_long to finish.
         let long_flag = Arc::new(AtomicBool::new(false));
         let f_l = Arc::clone(&fairness_act);
         let n_l = Arc::clone(&noisy);
@@ -1408,15 +1451,38 @@ mod tests {
             async move { f_l.acquire_wait(&n_l, Duration::from_secs(1)).await },
         ));
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(20)).await;
-        n_slots.pop();
+        let mut bg_long = Vec::new();
+        for _ in 0..7 {
+            let f_b = Arc::clone(&fairness_act);
+            let n_b = Arc::clone(&noisy);
+            bg_long.push(tokio::spawn(async move {
+                f_b.acquire_wait(&n_b, Duration::from_secs(1)).await
+            }));
+        }
+        tokio::task::yield_now().await;
+        // Briefly touch an idle third waiter on quiet (idle->active not needed; releasing quiet_hold
+        // isn't good, so just add and cancel an 8th noisy waiter at 60ms? Wait: wake_prioritized
+        // only fires on first_waiter or release. Simply put 7 waiters AHEAD of wait_long and
+        // release 1 slot at t=0? No, easiest: release 1 slot at t=60ms after waking wait_long via
+        // an extra quiet slot acquire+drop which flips quiet from 1->2->1 and wakes noisy's front!).
+        tokio::time::advance(Duration::from_millis(60)).await;
+        let q_poke = fairness_act
+            .try_acquire_with_burst(&quiet)
+            .unwrap()
+            .unwrap();
+        drop(q_poke);
+        tokio::task::yield_now().await;
+        drop(n_slots.pop().unwrap());
         drop(wait_long.await.unwrap().unwrap().unwrap());
+        for t in bg_long {
+            t.abort();
+        }
         assert!(
             long_flag.load(Ordering::Relaxed),
-            "sustained (>=15ms) wait by saturated tenant against active peer must set contention flag true"
+            "sustained (>=50ms) deep-queue (>=8) wait by saturated tenant against active peer must set contention flag true"
         );
 
-        // 4. Low-utilization quiet waiting 25ms while noisy is active -> false.
+        // 4. Low-utilization quiet waiting 60ms while noisy is active -> false.
         let fairness_q = Arc::new(TenantCpuFairness::new(16, 8));
         let mut n_q_slots = Vec::new();
         for _ in 0..4 {
@@ -1434,7 +1500,7 @@ mod tests {
             async move { f_q.acquire_wait(&q_k, Duration::from_secs(1)).await },
         ));
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(25)).await;
+        tokio::time::advance(Duration::from_millis(60)).await;
         q_slots.pop();
         drop(wait_q.await.unwrap().unwrap().unwrap());
         assert!(
