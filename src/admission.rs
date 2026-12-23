@@ -370,16 +370,20 @@ impl Tenant {
         } else {
             hold.saturating_mul(4).max(Duration::from_millis(500))
         };
-        let cpu_floor_cap = downstream_cpu_parallelism
+        let cap_floor_cap = downstream_cpu_parallelism
+            .map(|p| (p / 2).max(1))
+            .unwrap_or(4);
+        let cap_floor = tenant_reserved.clamp(1, cap_floor_cap);
+        let contended_floor_cap = downstream_cpu_parallelism
             .map(|p| {
-                if other_active_tenants > 0 {
-                    (p / other_active_tenants.saturating_add(1)).max(1)
+                if other_active_tenants == 1 {
+                    (p.saturating_mul(3) / 4).max(1)
                 } else {
                     (p / 2).max(1)
                 }
             })
             .unwrap_or(4);
-        let floor = tenant_reserved.clamp(1, cpu_floor_cap);
+        let contended_floor = tenant_reserved.clamp(1, contended_floor_cap);
         match outcome {
             DownstreamOutcome::None => {
                 // Bounded liveness under continuous non-success traffic (404/500/503):
@@ -418,7 +422,7 @@ impl Tenant {
                 let prev_or_active = self
                     .active_downstream_cap(now)
                     .unwrap_or_else(|| active.max(1));
-                let next_cap = (prev_or_active / 2).min(tenant_reserved).max(floor);
+                let next_cap = (prev_or_active / 2).min(tenant_reserved).max(cap_floor);
                 self.downstream_cap = Some(next_cap);
                 self.downstream_cap_expires_at = Some(now.saturating_add(ttl));
                 self.downstream_cap_last_step_at = Some(now);
@@ -437,16 +441,16 @@ impl Tenant {
                             .downstream_cap_last_decrease_at
                             .is_none_or(|ts| now >= ts.saturating_add(hold))
                         {
-                            let next_cap = (prev / 2).min(tenant_reserved).max(floor);
+                            let next_cap = (prev / 2).min(tenant_reserved).max(contended_floor);
                             self.downstream_cap = Some(next_cap);
                             self.downstream_cap_last_decrease_at = Some(now);
                         }
                     }
                     None => {
-                        if active <= floor {
+                        if active <= contended_floor {
                             return;
                         }
-                        let next_cap = (active / 2).min(tenant_reserved).max(floor);
+                        let next_cap = (active / 2).min(tenant_reserved).max(contended_floor);
                         self.downstream_cap = Some(next_cap);
                         self.downstream_cap_expires_at = Some(now.saturating_add(ttl));
                         self.downstream_cap_last_step_at = Some(now);
@@ -4773,17 +4777,97 @@ mod retry_tests {
     #[test]
     fn downstream_cpu_parallelism_scales_aimd_floor_table() {
         let cases = [
-            ("none_defaults_to_4", None, 12u32, 0u32, 4u32),
-            ("cpu_4_floor_2", Some(4u32), 12, 0, 2),
-            ("cpu_8_floor_4", Some(8), 12, 0, 4),
-            ("cpu_16_floor_8", Some(16), 12, 0, 8),
-            ("cpu_16_clamped_by_reserved", Some(16), 3, 0, 3),
-            ("cpu_1_floor_1", Some(1), 12, 0, 1),
-            ("cpu_8_two_active_peers_floor_2", Some(8), 12, 2, 2),
-            ("cpu_16_two_active_peers_floor_5", Some(16), 12, 2, 5),
+            (
+                "cap_none_defaults_to_4",
+                DownstreamOutcome::Capacity,
+                None,
+                12u32,
+                0u32,
+                4u32,
+            ),
+            (
+                "cap_cpu_4_floor_2",
+                DownstreamOutcome::Capacity,
+                Some(4u32),
+                12,
+                0,
+                2,
+            ),
+            (
+                "cap_cpu_8_floor_4",
+                DownstreamOutcome::Capacity,
+                Some(8),
+                12,
+                0,
+                4,
+            ),
+            (
+                "cap_cpu_16_floor_8",
+                DownstreamOutcome::Capacity,
+                Some(16),
+                12,
+                0,
+                8,
+            ),
+            (
+                "cap_cpu_16_clamped_by_reserved",
+                DownstreamOutcome::Capacity,
+                Some(16),
+                3,
+                0,
+                3,
+            ),
+            (
+                "cap_cpu_1_floor_1",
+                DownstreamOutcome::Capacity,
+                Some(1),
+                12,
+                0,
+                1,
+            ),
+            (
+                "cap_cpu_8_two_active_peers_floor_4",
+                DownstreamOutcome::Capacity,
+                Some(8),
+                12,
+                2,
+                4,
+            ),
+            (
+                "contended_cpu_8_one_peer_floor_6",
+                DownstreamOutcome::Contended,
+                Some(8),
+                12,
+                1,
+                6,
+            ),
+            (
+                "contended_cpu_8_two_peers_floor_4",
+                DownstreamOutcome::Contended,
+                Some(8),
+                12,
+                2,
+                4,
+            ),
+            (
+                "contended_cpu_16_one_peer_floor_12",
+                DownstreamOutcome::Contended,
+                Some(16),
+                12,
+                1,
+                12,
+            ),
+            (
+                "contended_cpu_16_two_peers_floor_8",
+                DownstreamOutcome::Contended,
+                Some(16),
+                12,
+                2,
+                8,
+            ),
         ];
 
-        for (name, parallelism, reserved, active_peers, expected_floor) in cases {
+        for (name, outcome, parallelism, reserved, active_peers, expected_floor) in cases {
             let clock = Arc::new(Clock::default());
             clock.0.store(1_000, Ordering::Relaxed);
             let mut tenants = vec!["noisy".into(), "quiet".into()];
@@ -4800,7 +4884,7 @@ mod retry_tests {
                     refresh_concurrency: 1,
                     clock_uncertainty: Duration::from_secs(1),
                 },
-                clock,
+                clock.clone(),
             )
             .unwrap()
             .with_wfq(WfqConfig {
@@ -4832,7 +4916,7 @@ mod retry_tests {
                         .unwrap()
                 })
                 .collect();
-            let mut permits: Vec<_> = (0..20)
+            let mut permits: Vec<_> = (0..24)
                 .map(|_| {
                     admission
                         .admit_estimated("noisy", Some("k1"), BudgetClass::Query, 1)
@@ -4843,7 +4927,8 @@ mod retry_tests {
                 permits
                     .pop()
                     .unwrap()
-                    .reconcile_actual_with_downstream_outcome(1, DownstreamOutcome::Capacity);
+                    .reconcile_actual_with_downstream_outcome(1, outcome);
+                clock.0.fetch_add(60, Ordering::Relaxed);
             }
             let cap = admission.inner.state.lock().unwrap().tenants["noisy"].downstream_cap;
             assert_eq!(cap, Some(expected_floor), "case={name}");

@@ -443,6 +443,16 @@ impl TenantCpuFairness {
             .min(self.soft_parallelism().max(fair_cap));
         let cap = if other_saturated && my_util < burst_util_threshold && max_burst > fair_cap {
             max_burst
+        } else if other_active_or_waiting
+            && caller_saturated
+            && !other_saturated
+            && total_other_util < 0.5
+            && fair_cap > 2
+        {
+            // Yield half of fair_cap (floor 2) to a tiny active quiet peer during its
+            // brief burst so 6 physical cores remain immediately available; release_slot
+            // wakes us right back up once the peer drains to idle.
+            (fair_cap / 2).max(2)
         } else {
             if !other_saturated
                 && my_util < burst_util_threshold
@@ -1775,6 +1785,75 @@ mod tests {
             assert!(decision.caller_saturated, "case={}", case.name);
             assert_eq!(decision.cap, case.expected_cap, "case={}", case.name);
             drop(state);
+            drop(held_noisy);
+            tokio::time::resume();
+        }
+    }
+
+    #[tokio::test]
+    async fn saturated_caller_yields_during_tiny_active_peer_burst_table() {
+        #[derive(Clone, Copy)]
+        struct Case {
+            name: &'static str,
+            quiet_hold_ms: u64,
+            add_saturated_peer: bool,
+            expected_cap: usize,
+        }
+
+        let cases = [
+            Case {
+                name: "two_tenant_tiny_active_peer_yields_to_2",
+                quiet_hold_ms: 0,
+                add_saturated_peer: false,
+                expected_cap: 2,
+            },
+            Case {
+                name: "two_tenant_heavy_active_peer_restores_4",
+                quiet_hold_ms: 800,
+                add_saturated_peer: false,
+                expected_cap: 4,
+            },
+            Case {
+                name: "three_tenant_saturated_peer_stays_2",
+                quiet_hold_ms: 0,
+                add_saturated_peer: true,
+                expected_cap: 2,
+            },
+        ];
+
+        for case in cases {
+            tokio::time::pause();
+            // capacity=16, soft_parallelism=8 -> arrival_reserve=4, uncontended_pool=12, contended_pool=8.
+            let fairness = Arc::new(TenantCpuFairness::new(16, 8));
+            let noisy: Arc<str> = Arc::from("noisy");
+            let quiet: Arc<str> = Arc::from("quiet");
+            let mut held_noisy = Vec::new();
+            for _ in 0..4 {
+                held_noisy.push(fairness.try_acquire_with_burst(&noisy).unwrap().unwrap());
+            }
+            tokio::time::advance(Duration::from_millis(800)).await;
+
+            let quiet_slot = fairness.try_acquire(&quiet).unwrap().unwrap();
+            let mut peer_slots = Vec::new();
+            if case.add_saturated_peer {
+                let peer: Arc<str> = Arc::from("peer-sat");
+                for _ in 0..2 {
+                    peer_slots.push(fairness.try_acquire(&peer).unwrap().unwrap());
+                }
+            }
+            if case.quiet_hold_ms > 0 {
+                tokio::time::advance(Duration::from_millis(case.quiet_hold_ms)).await;
+            }
+
+            let state = fairness.state.lock().unwrap();
+            let now = Instant::now();
+            let key = TenantKey::Named(Arc::clone(&noisy));
+            let decision = fairness.effective_cap_with_burst(&state.tenants, &key, now);
+            assert!(decision.caller_saturated, "case={}", case.name);
+            assert_eq!(decision.cap, case.expected_cap, "case={}", case.name);
+            drop(state);
+            drop(peer_slots);
+            drop(quiet_slot);
             drop(held_noisy);
             tokio::time::resume();
         }

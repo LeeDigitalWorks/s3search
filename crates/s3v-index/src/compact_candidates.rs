@@ -2757,7 +2757,7 @@ impl OwnedPage {
         checked_non_negative_distance(base_dist + nts * dot).map(Some)
     }
 
-    #[inline]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn score_rabitq_bitplane<const RABITQ_BITS: usize, F, V>(
         &self,
@@ -2939,7 +2939,7 @@ impl OwnedPage {
         )
     }
 
-    #[inline]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn score_rabitq_nibble_f32<F, V>(
         &self,
@@ -3028,7 +3028,7 @@ impl OwnedPage {
         )
     }
 
-    #[inline]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn score_rabitq_fallback_f64<F, V>(
         &self,
