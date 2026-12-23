@@ -300,7 +300,7 @@ impl CheckpointKeyInterner {
     }
 }
 
-pub(super) const READ_CACHE_STRIPES: usize = 64;
+pub(super) const READ_CACHE_STRIPES: usize = 128;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct FastBuildHasher;
@@ -1087,8 +1087,8 @@ impl<K: Eq, V> PrehashedLru<K, V> {
 
     #[inline(always)]
     fn bucket_start(hash: u64, mask: usize) -> usize {
-        // Skip the low 6 bits already consumed by stripe selection.
-        ((hash >> 6) as usize) & mask
+        // Skip the low bits already consumed by stripe selection.
+        ((hash >> READ_CACHE_STRIPES.trailing_zeros()) as usize) & mask
     }
 
     fn find_slot_pos<Q: KeyEquivalent<K> + ?Sized>(

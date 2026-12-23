@@ -107,14 +107,14 @@ async fn sharded_write_escalates_partial_commit_capacity_to_unknown_outcome() {
             "partial_commit_escalates_to_unknown",
             Case::PartialCommit,
             true,
-            6,
+            8,
         ),
-        ("all_fail_preserves_capacity", Case::AllFail, false, 10),
+        ("all_fail_preserves_capacity", Case::AllFail, false, 14),
         (
             "single_shard_preserves_capacity",
             Case::SingleShardFail,
             false,
-            5,
+            7,
         ),
     ] {
         let store: Arc<dyn object_store::ObjectStore> =

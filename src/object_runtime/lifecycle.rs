@@ -2048,7 +2048,6 @@ async fn maintain_page(
 }
 
 const DIRTY_COMPACTION_BATCH: usize = 16;
-const DIRTY_COMPACTION_CONCURRENCY: usize = 4;
 const DIRTY_COMPACTION_DEBOUNCE: Duration = Duration::from_millis(200);
 const DIRTY_COMPACTION_BACKLOG_COALESCE: Duration = Duration::from_millis(250);
 const DIRTY_COMPACTION_MAX_RETRIES: u8 = 6;
@@ -2128,9 +2127,7 @@ async fn drain_dirty_compaction_shards(
         RetryTransient,
         Stopped,
     }
-    let dirty_concurrency = engine
-        .background_limit()
-        .clamp(DIRTY_COMPACTION_CONCURRENCY, 8);
+    let dirty_concurrency = engine.background_limit().saturating_sub(2).clamp(2, 6);
     let mut work = stream::iter(eligible_batch)
         .map(|item| async move {
             if *stopped.borrow() {

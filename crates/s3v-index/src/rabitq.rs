@@ -919,30 +919,30 @@ impl<const BITS: usize> BitPlaneTables<BITS> {
 }
 
 #[inline(always)]
-fn accum_popcnt_u64_8(acc: &mut [u64; 8], w: &[u64; 8], pw: &[u64; 8]) {
-    for lane in 0..8 {
+fn accum_popcnt_u64_4(acc: &mut [u64; 4], w: &[u64; 4], pw: &[u64; 4]) {
+    for lane in 0..4 {
         acc[lane] += u64::from((w[lane] & pw[lane]).count_ones());
     }
 }
 
 #[inline(always)]
-fn accum_popcnt_4x8(
-    acc: &mut [[u64; 8]; 4],
-    w0: &[u64; 8],
-    w1: &[u64; 8],
-    w2: &[u64; 8],
-    w3: &[u64; 8],
-    pw: &[u64; 8],
+fn accum_popcnt_4x4(
+    acc: &mut [[u64; 4]; 4],
+    w0: &[u64; 4],
+    w1: &[u64; 4],
+    w2: &[u64; 4],
+    w3: &[u64; 4],
+    pw: &[u64; 4],
 ) {
-    accum_popcnt_u64_8(&mut acc[0], w0, pw);
-    accum_popcnt_u64_8(&mut acc[1], w1, pw);
-    accum_popcnt_u64_8(&mut acc[2], w2, pw);
-    accum_popcnt_u64_8(&mut acc[3], w3, pw);
+    accum_popcnt_u64_4(&mut acc[0], w0, pw);
+    accum_popcnt_u64_4(&mut acc[1], w1, pw);
+    accum_popcnt_u64_4(&mut acc[2], w2, pw);
+    accum_popcnt_u64_4(&mut acc[3], w3, pw);
 }
 
 #[inline(always)]
-fn hsum_u64_8(acc: [u64; 8]) -> u64 {
-    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+fn hsum_u64_4(acc: [u64; 4]) -> u64 {
+    (acc[0] + acc[1]) + (acc[2] + acc[3])
 }
 
 #[inline(always)]
@@ -966,14 +966,14 @@ fn accum_popcnt_4x2(
     accum_popcnt_u64_2(&mut acc[3], w3, pw);
 }
 
-#[inline(always)]
+#[inline(never)]
 fn ip_range_fused<const P: usize>(
     code_words: &[u64],
     planes: &[[u64; MAX_WORDS]],
     start_plane: usize,
 ) -> u32 {
     let words = code_words.len();
-    if words < 8 {
+    if words < 4 {
         let mut totals = [0_u64; P];
         for (idx, &w) in code_words.iter().enumerate() {
             for (total, plane) in totals.iter_mut().zip(planes) {
@@ -987,23 +987,23 @@ fn ip_range_fused<const P: usize>(
         return ip;
     }
 
-    let (cw_chunks, cw_rem) = code_words.as_chunks::<8>();
+    let (cw_chunks, cw_rem) = code_words.as_chunks::<4>();
     let n_chunks = cw_chunks.len();
     let rem_len = cw_rem.len();
     let p_slices: [&[u64]; P] = core::array::from_fn(|k| &planes[k][..words]);
-    let p_chunks: [&[[u64; 8]]; P] =
-        core::array::from_fn(|k| &p_slices[k].as_chunks::<8>().0[..n_chunks]);
+    let p_chunks: [&[[u64; 4]]; P] =
+        core::array::from_fn(|k| &p_slices[k].as_chunks::<4>().0[..n_chunks]);
 
-    let mut acc = [[0_u64; 8]; P];
+    let mut acc = [[0_u64; 4]; P];
     for (idx, w) in cw_chunks.iter().enumerate() {
         for (plane_acc, plane_chunks) in acc.iter_mut().zip(&p_chunks) {
-            accum_popcnt_u64_8(plane_acc, w, &plane_chunks[idx]);
+            accum_popcnt_u64_4(plane_acc, w, &plane_chunks[idx]);
         }
     }
 
-    let mut totals: [u64; P] = core::array::from_fn(|k| hsum_u64_8(acc[k]));
+    let mut totals: [u64; P] = core::array::from_fn(|k| hsum_u64_4(acc[k]));
     if rem_len != 0 {
-        let base = n_chunks * 8;
+        let base = n_chunks * 4;
         let p_rem: [&[u64]; P] = core::array::from_fn(|k| &p_slices[k][base..]);
         for (idx, &w) in cw_rem.iter().enumerate() {
             for (total, plane_rem) in totals.iter_mut().zip(&p_rem) {
@@ -1022,16 +1022,16 @@ fn ip_range_fused<const P: usize>(
 #[inline(always)]
 fn ip_range_generic(code_words: &[u64], planes: &[[u64; MAX_WORDS]], start_plane: usize) -> u32 {
     let words = code_words.len();
-    let (cw_chunks, cw_rem) = code_words.as_chunks::<8>();
+    let (cw_chunks, cw_rem) = code_words.as_chunks::<4>();
     let mut ip = 0_u32;
     for (p, plane) in planes.iter().enumerate() {
         let plane = &plane[..words];
-        let (p_chunks, p_rem) = plane.as_chunks::<8>();
-        let mut acc = [0_u64; 8];
+        let (p_chunks, p_rem) = plane.as_chunks::<4>();
+        let mut acc = [0_u64; 4];
         for (w, pw) in cw_chunks.iter().zip(p_chunks) {
-            accum_popcnt_u64_8(&mut acc, w, pw);
+            accum_popcnt_u64_4(&mut acc, w, pw);
         }
-        let mut s = hsum_u64_8(acc);
+        let mut s = hsum_u64_4(acc);
         for (&w, &pw) in cw_rem.iter().zip(p_rem) {
             s += u64::from((w & pw).count_ones());
         }
@@ -1111,7 +1111,7 @@ fn ip_range_4_fused_chunk2<const P: usize>(
     ips
 }
 
-#[inline(always)]
+#[inline(never)]
 fn ip_range_4_fused<const P: usize>(
     c0: &[u64],
     c1: &[u64],
@@ -1121,7 +1121,7 @@ fn ip_range_4_fused<const P: usize>(
     start_plane: usize,
 ) -> [u32; 4] {
     let words = c0.len();
-    if words < 8 {
+    if words < 4 {
         let mut totals = [[0_u64; 4]; P];
         for (idx, (((&w0, &w1), &w2), &w3)) in c0.iter().zip(c1).zip(c2).zip(c3).enumerate() {
             for (plane_totals, plane) in totals.iter_mut().zip(planes) {
@@ -1149,18 +1149,20 @@ fn ip_range_4_fused<const P: usize>(
         return ip_range_4_fused_chunk2::<P>(c0, c1, c2, c3, planes, start_plane);
     }
 
-    let (c0_chunks, c0_rem) = c0.as_chunks::<8>();
-    let (c1_chunks, c1_rem) = c1.as_chunks::<8>();
-    let (c2_chunks, c2_rem) = c2.as_chunks::<8>();
-    let (c3_chunks, c3_rem) = c3.as_chunks::<8>();
+    // Use 4-word (`[u64; 4]` = 1 AVX-256 YMM reg) chunks so `[[[u64; 4]; 4]; 4]` fits in
+    // 16 YMM registers without spilling and divides 768d (12 words) with zero remainder.
+    let (c0_chunks, c0_rem) = c0.as_chunks::<4>();
+    let (c1_chunks, c1_rem) = c1.as_chunks::<4>();
+    let (c2_chunks, c2_rem) = c2.as_chunks::<4>();
+    let (c3_chunks, c3_rem) = c3.as_chunks::<4>();
     let n_chunks = c0_chunks.len();
     let rem_len = c0_rem.len();
 
     let p_slices: [&[u64]; P] = core::array::from_fn(|k| &planes[k][..words]);
-    let p_chunks: [&[[u64; 8]]; P] =
-        core::array::from_fn(|k| &p_slices[k].as_chunks::<8>().0[..n_chunks]);
+    let p_chunks: [&[[u64; 4]]; P] =
+        core::array::from_fn(|k| &p_slices[k].as_chunks::<4>().0[..n_chunks]);
 
-    let mut acc = [[[0_u64; 8]; 4]; P];
+    let mut acc = [[[0_u64; 4]; 4]; P];
     for (idx, (((w0, w1), w2), w3)) in c0_chunks
         .iter()
         .zip(c1_chunks)
@@ -1169,19 +1171,19 @@ fn ip_range_4_fused<const P: usize>(
         .enumerate()
     {
         for (plane_acc, plane_chunks) in acc.iter_mut().zip(&p_chunks) {
-            accum_popcnt_4x8(plane_acc, w0, w1, w2, w3, &plane_chunks[idx]);
+            accum_popcnt_4x4(plane_acc, w0, w1, w2, w3, &plane_chunks[idx]);
         }
     }
 
     let mut totals = [[0_u64; 4]; P];
     for (plane_totals, plane_acc) in totals.iter_mut().zip(&acc) {
         for (total, row_acc) in plane_totals.iter_mut().zip(plane_acc) {
-            *total = hsum_u64_8(*row_acc);
+            *total = hsum_u64_4(*row_acc);
         }
     }
 
     if rem_len != 0 {
-        let base = n_chunks * 8;
+        let base = n_chunks * 4;
         let p_rem: [&[u64]; P] = core::array::from_fn(|k| &p_slices[k][base..]);
         for (idx, (((&w0, &w1), &w2), &w3)) in c0_rem
             .iter()

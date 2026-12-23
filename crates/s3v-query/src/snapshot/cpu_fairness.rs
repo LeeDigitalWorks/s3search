@@ -368,7 +368,10 @@ impl TenantCpuFairness {
                 caller_saturated,
             };
         }
+        let my_waiters = tenants.get(key).map_or(0, |e| e.waiters.len());
         let mut total_other_active = 0usize;
+        let mut other_active_count = 0usize;
+        let mut total_other_util = 0.0_f64;
         let mut other_active_or_waiting = false;
         let mut any_idle_peer_high_util = false;
         let mut other_saturated = false;
@@ -381,8 +384,10 @@ impl TenantCpuFairness {
             // Only count currently active/queued peers as saturated so a recently
             // released idle peer with residual EWMA cannot bypass TENANT_CPU_HOLD.
             if !e.is_idle() {
+                other_active_count += 1;
                 other_active_or_waiting = true;
                 let util = e.decayed_util(now);
+                total_other_util += util;
                 if !e.waiters.is_empty() || util >= burst_util_threshold {
                     other_saturated = true;
                 } else if (e.active as f64) > burst_util_threshold {
@@ -399,22 +404,32 @@ impl TenantCpuFairness {
                 }
             } else {
                 let elapsed = now.saturating_duration_since(e.last_seen);
-                if elapsed < TENANT_CPU_HOLD && e.decayed_util(now) >= burst_util_threshold {
-                    any_idle_peer_high_util = true;
+                if elapsed < TENANT_CPU_HOLD {
+                    other_active_count += 1;
+                    let util = e.decayed_util(now);
+                    total_other_util += util;
+                    if util >= burst_util_threshold {
+                        any_idle_peer_high_util = true;
+                    }
                 }
             }
         }
         let (uncontended_pool, contended_pool) = self.pools();
         // Work conservation when every held peer is currently idle and low-utilization:
-        // allow only a non-saturated caller to burst above static fair_cap while keeping
-        // 2 contended cores + burst/arrival headroom free for instant quiet arrival.
-        // Once the caller itself is saturated, hold it at fair_cap so a noisy flood cannot
-        // occupy 6/8 cores across a quiet peer's inter-arrival gaps.
+        // allow a non-saturated caller, OR a saturated caller facing a single tiny peer
+        // (`total_other_util < 0.5`) with bounded queuing (`my_waiters <= contended_pool`),
+        // to use idle cores while keeping `max(2, ceil(total_other_util))` contended cores
+        // plus arrival headroom free for instant quiet arrival.
         if !other_active_or_waiting && !any_idle_peer_high_util {
-            let idle_hold_cap = if caller_saturated {
-                fair_cap
+            let allow_idle_hold_burst = !caller_saturated
+                || (other_active_count == 1
+                    && total_other_util < 0.5
+                    && my_waiters <= contended_pool);
+            let idle_hold_cap = if allow_idle_hold_burst {
+                let reserve = (total_other_util.ceil() as usize).max(2);
+                contended_pool.saturating_sub(reserve).max(fair_cap)
             } else {
-                contended_pool.saturating_sub(2).max(fair_cap)
+                fair_cap
             };
             return CapDecision {
                 cap: idle_hold_cap,
@@ -1676,5 +1691,92 @@ mod tests {
             t0.elapsed()
         );
         drop((q5, q_slots, n_slots));
+    }
+
+    #[tokio::test]
+    async fn saturated_caller_idle_hold_cap_respects_peer_count_util_and_waiters_table() {
+        #[derive(Clone, Copy)]
+        struct Case {
+            name: &'static str,
+            other_peers: usize,
+            quiet_hold_ms: u64,
+            noisy_waiters: usize,
+            expected_cap: usize,
+        }
+
+        let cases = [
+            Case {
+                name: "two_tenant_tiny_peer_bounded_waiters_allows_6",
+                other_peers: 1,
+                quiet_hold_ms: 0,
+                noisy_waiters: 4,
+                expected_cap: 6,
+            },
+            Case {
+                name: "two_tenant_tiny_peer_waiter_flood_pins_4",
+                other_peers: 1,
+                quiet_hold_ms: 0,
+                noisy_waiters: 9,
+                expected_cap: 4,
+            },
+            Case {
+                name: "two_tenant_heavy_idle_peer_pins_4",
+                other_peers: 1,
+                quiet_hold_ms: 800,
+                noisy_waiters: 2,
+                expected_cap: 4,
+            },
+            Case {
+                name: "three_tenant_idle_peers_pins_2",
+                other_peers: 2,
+                quiet_hold_ms: 0,
+                noisy_waiters: 2,
+                expected_cap: 2,
+            },
+        ];
+
+        for case in cases {
+            tokio::time::pause();
+            // capacity=16, soft_parallelism=8 -> arrival_reserve=4, uncontended_pool=12, contended_pool=8.
+            let fairness = Arc::new(TenantCpuFairness::new(16, 8));
+            let noisy: Arc<str> = Arc::from("noisy");
+            let mut held_noisy = Vec::new();
+            for _ in 0..4 {
+                held_noisy.push(fairness.try_acquire_with_burst(&noisy).unwrap().unwrap());
+            }
+            // Drive noisy's EWMA above burst_util_threshold (4 * 0.5 = 2.0).
+            tokio::time::advance(Duration::from_millis(800)).await;
+
+            // Establish idle peer(s) within TENANT_CPU_HOLD.
+            for p in 0..case.other_peers {
+                let peer: Arc<str> = Arc::from(format!("peer-{p}"));
+                let slot = fairness.try_acquire(&peer).unwrap().unwrap();
+                if case.quiet_hold_ms > 0 {
+                    tokio::time::advance(Duration::from_millis(case.quiet_hold_ms)).await;
+                }
+                drop(slot);
+            }
+
+            // Populate noisy's waiters directly to test exact waiter-count threshold.
+            let mut state = fairness.state.lock().unwrap();
+            let now = Instant::now();
+            let key = TenantCpuFairness::resolve_key(&mut state, &noisy);
+            let waiter_count = case.noisy_waiters;
+            {
+                let entry = TenantCpuFairness::entry_mut(&mut state, &key, now);
+                for _ in 0..waiter_count {
+                    entry.waiters.push_back(Arc::new(CpuWaiter {
+                        id: 0,
+                        notify: Arc::new(tokio::sync::Notify::new()),
+                    }));
+                }
+            }
+            let decision = fairness.effective_cap_with_burst(&state.tenants, &key, now);
+            assert!(decision.caller_saturated, "case={}", case.name);
+            assert_eq!(decision.cap, case.expected_cap, "case={}", case.name);
+            drop(state);
+            drop(held_noisy);
+            tokio::time::resume();
+        }
     }
 }

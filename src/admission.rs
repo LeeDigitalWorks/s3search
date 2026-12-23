@@ -360,9 +360,10 @@ impl Tenant {
         hold: Duration,
         default_reserved: u32,
         fg_ceiling: u32,
-        other_tenants_active: bool,
+        other_active_tenants: u32,
         downstream_cpu_parallelism: Option<u32>,
     ) {
+        let other_tenants_active = other_active_tenants > 0;
         let tenant_reserved = self.reserved_concurrency.unwrap_or(default_reserved).max(1);
         let ttl = if other_tenants_active {
             hold.saturating_mul(20).max(Duration::from_secs(2))
@@ -370,7 +371,13 @@ impl Tenant {
             hold.saturating_mul(4).max(Duration::from_millis(500))
         };
         let cpu_floor_cap = downstream_cpu_parallelism
-            .map(|p| (p / 2).max(1))
+            .map(|p| {
+                if other_active_tenants > 0 {
+                    (p / other_active_tenants.saturating_add(1)).max(1)
+                } else {
+                    (p / 2).max(1)
+                }
+            })
             .unwrap_or(4);
         let floor = tenant_reserved.clamp(1, cpu_floor_cap);
         match outcome {
@@ -657,13 +664,20 @@ impl AdmissionPermit {
                     .map(|w| w.config.default_reserved_concurrency)
                     .unwrap_or(fg_ceiling);
                 let peer_hold = hold.max(Duration::from_secs(2));
-                let other_tenants_active = state.tenants.iter().any(|(name, other)| {
-                    name != &self.tenant
-                        && (other.active[..4].iter().sum::<u32>() > 0
-                            || other
-                                .last_active_at
-                                .is_some_and(|ts| now.saturating_sub(ts) < peer_hold))
-                });
+                let other_active_tenants = u32::try_from(
+                    state
+                        .tenants
+                        .iter()
+                        .filter(|(name, other)| {
+                            *name != &self.tenant
+                                && (other.active[..4].iter().sum::<u32>() > 0
+                                    || other
+                                        .last_active_at
+                                        .is_some_and(|ts| now.saturating_sub(ts) < peer_hold))
+                        })
+                        .count(),
+                )
+                .unwrap_or(u32::MAX);
                 let downstream_cpu_parallelism = state.downstream_cpu_parallelism;
                 if let Some(tenant) = state.tenants.get_mut(&self.tenant) {
                     tenant.apply_downstream_feedback(
@@ -672,7 +686,7 @@ impl AdmissionPermit {
                         hold,
                         default_reserved,
                         fg_ceiling,
-                        other_tenants_active,
+                        other_active_tenants,
                         downstream_cpu_parallelism,
                     );
                 }
@@ -4759,22 +4773,28 @@ mod retry_tests {
     #[test]
     fn downstream_cpu_parallelism_scales_aimd_floor_table() {
         let cases = [
-            ("none_defaults_to_4", None, 12u32, 4u32),
-            ("cpu_4_floor_2", Some(4u32), 12, 2),
-            ("cpu_8_floor_4", Some(8), 12, 4),
-            ("cpu_16_floor_8", Some(16), 12, 8),
-            ("cpu_16_clamped_by_reserved", Some(16), 3, 3),
-            ("cpu_1_floor_1", Some(1), 12, 1),
+            ("none_defaults_to_4", None, 12u32, 0u32, 4u32),
+            ("cpu_4_floor_2", Some(4u32), 12, 0, 2),
+            ("cpu_8_floor_4", Some(8), 12, 0, 4),
+            ("cpu_16_floor_8", Some(16), 12, 0, 8),
+            ("cpu_16_clamped_by_reserved", Some(16), 3, 0, 3),
+            ("cpu_1_floor_1", Some(1), 12, 0, 1),
+            ("cpu_8_two_active_peers_floor_2", Some(8), 12, 2, 2),
+            ("cpu_16_two_active_peers_floor_5", Some(16), 12, 2, 5),
         ];
 
-        for (name, parallelism, reserved, expected_floor) in cases {
+        for (name, parallelism, reserved, active_peers, expected_floor) in cases {
             let clock = Arc::new(Clock::default());
             clock.0.store(1_000, Ordering::Relaxed);
+            let mut tenants = vec!["noisy".into(), "quiet".into()];
+            for i in 0..active_peers {
+                tenants.push(format!("peer-{i}"));
+            }
             let mut admission = LocalAdmission::new(
                 AdmissionConfig {
                     cell: "atl1".into(),
                     process: uuid::Uuid::new_v4().to_string(),
-                    tenants: vec!["noisy".into(), "quiet".into()],
+                    tenants: tenants.clone(),
                     tenant_foreground_concurrency: 24,
                     tenant_maintenance_concurrency: 1,
                     refresh_concurrency: 1,
@@ -4784,7 +4804,7 @@ mod retry_tests {
             )
             .unwrap()
             .with_wfq(WfqConfig {
-                shared_foreground_concurrency: 32,
+                shared_foreground_concurrency: 64,
                 default_reserved_concurrency: reserved,
                 reclaim_hold: Duration::from_millis(50),
                 ..WfqConfig::default()
@@ -4800,13 +4820,18 @@ mod retry_tests {
                 query_burst: 1_000,
                 ..LocalStaticPolicyConfig::default()
             };
+            admission.mark_tenants_local_static(&tenants).unwrap();
             admission
-                .mark_tenants_local_static(&["noisy".into(), "quiet".into()])
-                .unwrap();
-            admission
-                .sync_tenants_with_local_policy(["noisy".into(), "quiet".into()], &local_cfg)
+                .sync_tenants_with_local_policy(tenants, &local_cfg)
                 .unwrap();
 
+            let peer_permits: Vec<_> = (0..active_peers)
+                .map(|i| {
+                    admission
+                        .admit_estimated(&format!("peer-{i}"), Some("pk"), BudgetClass::Query, 1)
+                        .unwrap()
+                })
+                .collect();
             let mut permits: Vec<_> = (0..20)
                 .map(|_| {
                     admission
@@ -4823,6 +4848,7 @@ mod retry_tests {
             let cap = admission.inner.state.lock().unwrap().tenants["noisy"].downstream_cap;
             assert_eq!(cap, Some(expected_floor), "case={name}");
             drop(permits);
+            drop(peer_permits);
         }
 
         // Reject zero parallelism.

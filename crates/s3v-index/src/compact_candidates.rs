@@ -2719,7 +2719,7 @@ impl OwnedPage {
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn score_rabitq_bitplane_row<const RABITQ_BITS: usize>(
         tables: &rabitq::BitPlaneTables<RABITQ_BITS>,
