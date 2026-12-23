@@ -367,12 +367,6 @@ impl Tenant {
             hold.saturating_mul(4).max(Duration::from_millis(500))
         };
         let floor = tenant_reserved.clamp(1, 4);
-        // Hard downstream exhaustion (e.g. storage_pending 429 storms) clamps down to `floor`
-        // (1..=4). Soft multi-tenant CPU/IO queue waits (`Contended`) keep a higher floor of
-        // half the tenant's reserved concurrency (min `floor`, max 8) so benign large-corpus
-        // tenants can overlap I/O with scoring instead of stalling at 4 req/pod while CPU
-        // fairness protects peers independently.
-        let contended_floor = (tenant_reserved / 2).clamp(floor, 8);
         match outcome {
             DownstreamOutcome::None => {
                 // Bounded liveness under continuous non-success traffic (404/500/503):
@@ -430,16 +424,16 @@ impl Tenant {
                             .downstream_cap_last_decrease_at
                             .is_none_or(|ts| now >= ts.saturating_add(hold))
                         {
-                            let next_cap = (prev / 2).min(tenant_reserved).max(contended_floor);
+                            let next_cap = (prev / 2).min(tenant_reserved).max(floor);
                             self.downstream_cap = Some(next_cap);
                             self.downstream_cap_last_decrease_at = Some(now);
                         }
                     }
                     None => {
-                        if active <= contended_floor {
+                        if active <= floor {
                             return;
                         }
-                        let next_cap = (active / 2).min(tenant_reserved).max(contended_floor);
+                        let next_cap = (active / 2).min(tenant_reserved).max(floor);
                         self.downstream_cap = Some(next_cap);
                         self.downstream_cap_expires_at = Some(now.saturating_add(ttl));
                         self.downstream_cap_last_step_at = Some(now);
@@ -5288,7 +5282,7 @@ mod retry_tests {
     }
 
     #[test]
-    fn contended_floor_respects_half_reserved_while_capacity_clamps_to_four() {
+    fn contended_and_capacity_both_clamp_to_floor_four_for_high_reserved() {
         let clock = Arc::new(Clock::default());
         clock.0.store(1_000, Ordering::Relaxed);
         let admission = LocalAdmission::new(
@@ -5329,7 +5323,8 @@ mod retry_tests {
             .admit_estimated("quiet", Some("q1"), BudgetClass::Query, 1)
             .unwrap();
 
-        // Repeated soft Contended events clamp active=24 -> 12 -> 8 (half of reserved=16), never 4.
+        // Repeated soft Contended events match Capacity floor=4 so HTTP requests do not queue
+        // 2x behind CPU fair_cap=4 on posting_scoring.
         let mut ap: Vec<_> = (0..25)
             .map(|_| {
                 admission
@@ -5337,7 +5332,7 @@ mod retry_tests {
                     .unwrap()
             })
             .collect();
-        for expected in [12u32, 8u32, 8u32] {
+        for expected in [12u32, 6u32, 4u32, 4u32] {
             ap.pop()
                 .unwrap()
                 .reconcile_actual_with_downstream_outcome(1, DownstreamOutcome::Contended);
@@ -5347,7 +5342,7 @@ mod retry_tests {
             clock.0.fetch_add(150, Ordering::Relaxed);
         }
 
-        // Hard Capacity (e.g. storage_pending 429 storm) still clamps strictly to floor=4.
+        // Hard Capacity (e.g. storage_pending 429 storm) also clamps strictly to floor=4.
         ap.pop()
             .unwrap()
             .reconcile_actual_with_downstream_outcome(1, DownstreamOutcome::Capacity);
