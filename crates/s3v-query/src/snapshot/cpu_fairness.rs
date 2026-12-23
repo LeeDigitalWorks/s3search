@@ -417,12 +417,13 @@ impl TenantCpuFairness {
         let (uncontended_pool, contended_pool) = self.pools();
         // Work conservation when every held peer is currently idle and low-utilization:
         // allow a non-saturated caller, OR a saturated caller facing a single tiny peer
-        // (`total_other_util < 0.5`) with bounded queuing (`my_waiters <= fair_cap`),
-        // to use idle cores while keeping `max(2, ceil(total_other_util))` contended cores
-        // plus arrival headroom free for instant quiet arrival.
+        // (`total_other_util < 0.5`), to use idle cores while keeping
+        // `max(2, ceil(total_other_util))` contended cores plus arrival headroom free for
+        // instant quiet arrival. Do not gate on `my_waiters` because 8-shard query fanout
+        // routinely queues more than `fair_cap` shard tasks on healthy workloads.
         if !other_active_or_waiting && !any_idle_peer_high_util {
-            let allow_idle_hold_burst = !caller_saturated
-                || (other_active_count == 1 && total_other_util < 0.5 && my_waiters <= fair_cap);
+            let allow_idle_hold_burst =
+                !caller_saturated || (other_active_count == 1 && total_other_util < 0.5);
             let idle_hold_cap = if allow_idle_hold_burst {
                 let reserve = (total_other_util.ceil() as usize).max(2);
                 contended_pool.saturating_sub(reserve).max(fair_cap)
@@ -442,16 +443,17 @@ impl TenantCpuFairness {
         let cap = if other_saturated && my_util < burst_util_threshold && max_burst > fair_cap {
             max_burst
         } else if other_active_or_waiting
+            && other_active_count >= 2
             && caller_saturated
             && !other_saturated
             && total_other_util < 1.0
             && my_waiters > fair_cap
         {
-            // Yield half of fair_cap (floor 1) only when the saturated caller is
-            // actively flooding (`my_waiters > fair_cap`) and all other peers
-            // combined are low-utilization (`< 1.0` core), avoiding a 6->2 cliff
-            // on healthy 5B traffic while freeing a core for quiet peers in 2- and
-            // 3-tenant saturation.
+            // Yield half of fair_cap (floor 1) during 3+-tenant saturation when the
+            // saturated caller is actively flooding (`my_waiters > fair_cap`) and all
+            // other peers combined are low-utilization (`< 1.0` core). Keep 2-tenant
+            // active contention at `fair_cap` (4 of 8 cores free) to avoid the 6->2 cliff
+            // triggered by 8-shard query fanout.
             (fair_cap / 2).max(1)
         } else {
             if !other_saturated
@@ -1723,11 +1725,11 @@ mod tests {
                 expected_cap: 6,
             },
             Case {
-                name: "two_tenant_tiny_peer_waiter_flood_pins_4",
+                name: "two_tenant_tiny_peer_shard_fanout_waiters_allows_6",
                 other_peers: 1,
                 quiet_hold_ms: 0,
-                noisy_waiters: 5,
-                expected_cap: 4,
+                noisy_waiters: 16,
+                expected_cap: 6,
             },
             Case {
                 name: "two_tenant_heavy_idle_peer_pins_4",
@@ -1814,13 +1816,13 @@ mod tests {
                 expected_cap: 4,
             },
             Case {
-                name: "two_tenant_flooding_caller_yields_to_2",
+                name: "two_tenant_active_peer_keeps_fair_cap_4",
                 quiet_slots: 1,
                 quiet_hold_ms: 0,
                 add_idle_quiet_peer: false,
                 add_saturated_peer: false,
-                noisy_waiters: 5,
-                expected_cap: 2,
+                noisy_waiters: 16,
+                expected_cap: 4,
             },
             Case {
                 name: "two_tenant_heavy_active_peer_restores_4",
