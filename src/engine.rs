@@ -140,7 +140,7 @@ mod decoded_value_tests;
 mod text_search;
 mod write;
 
-const PROACTIVE_COMPACTION_WAL_BATCHES: usize = 48;
+const PROACTIVE_COMPACTION_WAL_BATCHES: usize = 32;
 const PROACTIVE_WAL_DEBT_BYTES_PER_BATCH: u64 = 64 * 1024;
 const PROACTIVE_WAL_UNINDEXED_BYTES: u64 = MAX_TAIL_BYTES / 4;
 const PROACTIVE_WAL_AGE_DEBT_SECS: u64 = 15;

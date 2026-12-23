@@ -2001,7 +2001,7 @@ async fn sharded_read_cache_preserves_exact_accounting_and_per_tenant_lru_under_
 
     // Verify keys hash across multiple stripes rather than collapsing to one stripe.
     let mut distinct_stripes = HashSet::new();
-    for seq in 0..64 {
+    for seq in 0..(READ_CACHE_STRIPES as u64) {
         let key = ScopedKey {
             id: IndexId {
                 tenant: format!("t-{}", seq % 3),

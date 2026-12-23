@@ -417,14 +417,12 @@ impl TenantCpuFairness {
         let (uncontended_pool, contended_pool) = self.pools();
         // Work conservation when every held peer is currently idle and low-utilization:
         // allow a non-saturated caller, OR a saturated caller facing a single tiny peer
-        // (`total_other_util < 0.5`) with bounded queuing (`my_waiters <= contended_pool`),
+        // (`total_other_util < 0.5`) with bounded queuing (`my_waiters <= fair_cap`),
         // to use idle cores while keeping `max(2, ceil(total_other_util))` contended cores
         // plus arrival headroom free for instant quiet arrival.
         if !other_active_or_waiting && !any_idle_peer_high_util {
             let allow_idle_hold_burst = !caller_saturated
-                || (other_active_count == 1
-                    && total_other_util < 0.5
-                    && my_waiters <= contended_pool);
+                || (other_active_count == 1 && total_other_util < 0.5 && my_waiters <= fair_cap);
             let idle_hold_cap = if allow_idle_hold_burst {
                 let reserve = (total_other_util.ceil() as usize).max(2);
                 contended_pool.saturating_sub(reserve).max(fair_cap)
@@ -446,13 +444,15 @@ impl TenantCpuFairness {
         } else if other_active_or_waiting
             && caller_saturated
             && !other_saturated
-            && total_other_util < 0.5
-            && fair_cap > 2
+            && total_other_util < 1.0
+            && my_waiters > fair_cap
         {
-            // Yield half of fair_cap (floor 2) to a tiny active quiet peer during its
-            // brief burst so 6 physical cores remain immediately available; release_slot
-            // wakes us right back up once the peer drains to idle.
-            (fair_cap / 2).max(2)
+            // Yield half of fair_cap (floor 1) only when the saturated caller is
+            // actively flooding (`my_waiters > fair_cap`) and all other peers
+            // combined are low-utilization (`< 1.0` core), avoiding a 6->2 cliff
+            // on healthy 5B traffic while freeing a core for quiet peers in 2- and
+            // 3-tenant saturation.
+            (fair_cap / 2).max(1)
         } else {
             if !other_saturated
                 && my_util < burst_util_threshold
@@ -1726,7 +1726,7 @@ mod tests {
                 name: "two_tenant_tiny_peer_waiter_flood_pins_4",
                 other_peers: 1,
                 quiet_hold_ms: 0,
-                noisy_waiters: 9,
+                noisy_waiters: 5,
                 expected_cap: 4,
             },
             Case {
@@ -1795,28 +1795,58 @@ mod tests {
         #[derive(Clone, Copy)]
         struct Case {
             name: &'static str,
+            quiet_slots: usize,
             quiet_hold_ms: u64,
+            add_idle_quiet_peer: bool,
             add_saturated_peer: bool,
+            noisy_waiters: usize,
             expected_cap: usize,
         }
 
         let cases = [
             Case {
-                name: "two_tenant_tiny_active_peer_yields_to_2",
+                name: "two_tenant_healthy_caller_keeps_fair_cap_4",
+                quiet_slots: 1,
                 quiet_hold_ms: 0,
+                add_idle_quiet_peer: false,
                 add_saturated_peer: false,
+                noisy_waiters: 4,
+                expected_cap: 4,
+            },
+            Case {
+                name: "two_tenant_flooding_caller_yields_to_2",
+                quiet_slots: 1,
+                quiet_hold_ms: 0,
+                add_idle_quiet_peer: false,
+                add_saturated_peer: false,
+                noisy_waiters: 5,
                 expected_cap: 2,
             },
             Case {
                 name: "two_tenant_heavy_active_peer_restores_4",
+                quiet_slots: 2,
                 quiet_hold_ms: 800,
+                add_idle_quiet_peer: false,
                 add_saturated_peer: false,
+                noisy_waiters: 5,
                 expected_cap: 4,
             },
             Case {
-                name: "three_tenant_saturated_peer_stays_2",
+                name: "three_tenant_flooding_caller_yields_to_1_for_quiet_peers",
+                quiet_slots: 1,
                 quiet_hold_ms: 0,
+                add_idle_quiet_peer: true,
+                add_saturated_peer: false,
+                noisy_waiters: 3,
+                expected_cap: 1,
+            },
+            Case {
+                name: "three_tenant_saturated_peer_stays_2",
+                quiet_slots: 1,
+                quiet_hold_ms: 0,
+                add_idle_quiet_peer: false,
                 add_saturated_peer: true,
+                noisy_waiters: 3,
                 expected_cap: 2,
             },
         ];
@@ -1833,27 +1863,46 @@ mod tests {
             }
             tokio::time::advance(Duration::from_millis(800)).await;
 
-            let quiet_slot = fairness.try_acquire(&quiet).unwrap().unwrap();
             let mut peer_slots = Vec::new();
             if case.add_saturated_peer {
                 let peer: Arc<str> = Arc::from("peer-sat");
                 for _ in 0..2 {
                     peer_slots.push(fairness.try_acquire(&peer).unwrap().unwrap());
                 }
+                tokio::time::advance(Duration::from_millis(800)).await;
+            }
+            if case.add_idle_quiet_peer {
+                let peer: Arc<str> = Arc::from("peer-idle");
+                let slot = fairness.try_acquire(&peer).unwrap().unwrap();
+                drop(slot);
+            }
+
+            let mut quiet_slots = Vec::new();
+            for _ in 0..case.quiet_slots {
+                quiet_slots.push(fairness.try_acquire(&quiet).unwrap().unwrap());
             }
             if case.quiet_hold_ms > 0 {
                 tokio::time::advance(Duration::from_millis(case.quiet_hold_ms)).await;
             }
 
-            let state = fairness.state.lock().unwrap();
+            let mut state = fairness.state.lock().unwrap();
             let now = Instant::now();
-            let key = TenantKey::Named(Arc::clone(&noisy));
+            let key = TenantCpuFairness::resolve_key(&mut state, &noisy);
+            {
+                let entry = TenantCpuFairness::entry_mut(&mut state, &key, now);
+                for _ in 0..case.noisy_waiters {
+                    entry.waiters.push_back(Arc::new(CpuWaiter {
+                        id: 0,
+                        notify: Arc::new(tokio::sync::Notify::new()),
+                    }));
+                }
+            }
             let decision = fairness.effective_cap_with_burst(&state.tenants, &key, now);
             assert!(decision.caller_saturated, "case={}", case.name);
             assert_eq!(decision.cap, case.expected_cap, "case={}", case.name);
             drop(state);
             drop(peer_slots);
-            drop(quiet_slot);
+            drop(quiet_slots);
             drop(held_noisy);
             tokio::time::resume();
         }

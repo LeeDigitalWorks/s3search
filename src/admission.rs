@@ -371,13 +371,19 @@ impl Tenant {
             hold.saturating_mul(4).max(Duration::from_millis(500))
         };
         let cap_floor_cap = downstream_cpu_parallelism
-            .map(|p| (p / 2).max(1))
+            .map(|p| {
+                if other_active_tenants >= 2 {
+                    (p / other_active_tenants.saturating_add(1)).max(1)
+                } else {
+                    (p / 2).max(1)
+                }
+            })
             .unwrap_or(4);
         let cap_floor = tenant_reserved.clamp(1, cap_floor_cap);
         let contended_floor_cap = downstream_cpu_parallelism
             .map(|p| {
                 if other_active_tenants == 1 {
-                    (p.saturating_mul(3) / 4).max(1)
+                    p.saturating_sub(1).max(1)
                 } else {
                     (p / 2).max(1)
                 }
@@ -4826,20 +4832,20 @@ mod retry_tests {
                 1,
             ),
             (
-                "cap_cpu_8_two_active_peers_floor_4",
+                "cap_cpu_8_two_active_peers_floor_2",
                 DownstreamOutcome::Capacity,
                 Some(8),
                 12,
                 2,
-                4,
+                2,
             ),
             (
-                "contended_cpu_8_one_peer_floor_6",
+                "contended_cpu_8_one_peer_floor_7",
                 DownstreamOutcome::Contended,
                 Some(8),
                 12,
                 1,
-                6,
+                7,
             ),
             (
                 "contended_cpu_8_two_peers_floor_4",
@@ -4856,6 +4862,14 @@ mod retry_tests {
                 12,
                 1,
                 12,
+            ),
+            (
+                "contended_cpu_16_one_peer_reserved_16_floor_15",
+                DownstreamOutcome::Contended,
+                Some(16),
+                16,
+                1,
+                15,
             ),
             (
                 "contended_cpu_16_two_peers_floor_8",

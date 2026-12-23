@@ -1,6 +1,6 @@
 use super::*;
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn sharded_write_escalates_partial_commit_capacity_to_unknown_outcome() {
     use crate::catalog::MemoryCatalog;
     use crate::metadata::{CommitRequest, Metadata};
@@ -107,14 +107,14 @@ async fn sharded_write_escalates_partial_commit_capacity_to_unknown_outcome() {
             "partial_commit_escalates_to_unknown",
             Case::PartialCommit,
             true,
-            10,
+            12,
         ),
-        ("all_fail_preserves_capacity", Case::AllFail, false, 18),
+        ("all_fail_preserves_capacity", Case::AllFail, false, 22),
         (
             "single_shard_preserves_capacity",
             Case::SingleShardFail,
             false,
-            9,
+            11,
         ),
     ] {
         let store: Arc<dyn object_store::ObjectStore> =
