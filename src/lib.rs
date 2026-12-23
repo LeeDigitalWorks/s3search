@@ -48,6 +48,7 @@ pub mod quota;
 mod read_trace;
 pub mod recovery;
 pub mod resource_lifecycle;
+pub mod resource_policy;
 pub mod storage;
 pub mod text;
 

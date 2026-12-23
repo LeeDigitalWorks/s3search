@@ -173,8 +173,9 @@ impl MaintenanceScheduler {
 
     fn effective_active_budget(&self, engine: &Engine, work: ActiveWork<'_>) -> MaintenanceBudget {
         let mut budget = self.budget;
+        let policy = engine.resource_policy().maintenance;
         if matches!(work, ActiveWork::Index { .. })
-            && budget.item_timeout >= Duration::from_secs(30)
+            && budget.item_timeout >= policy.indexing_item_timeout
         {
             budget.item_timeout = budget
                 .item_timeout
@@ -182,6 +183,21 @@ impl MaintenanceScheduler {
             budget.pass_timeout = budget
                 .pass_timeout
                 .max(budget.item_timeout + Duration::from_secs(15));
+        }
+        budget
+    }
+
+    fn effective_retirement_budget(&self, engine: &Engine) -> MaintenanceBudget {
+        let mut budget = self.budget;
+        let policy = engine.resource_policy().maintenance;
+        // Use the larger of the explicit cursor budget and hardware-derived retirement policy
+        // when the cursor is using the default timeout, allowing long drains to stop cleanly
+        // between tickets at `soft_deadline` instead of hitting a hard 30s cancel.
+        if budget.item_timeout == Duration::from_secs(30) {
+            budget.item_timeout = policy.retirement_item_timeout;
+        }
+        if budget.pass_timeout == Duration::from_secs(90) {
+            budget.pass_timeout = policy.pass_timeout.max(budget.item_timeout);
         }
         budget
     }
@@ -204,16 +220,6 @@ impl MaintenanceScheduler {
             return Some(MaintenanceOutcome::WorkLimit);
         }
         None
-    }
-
-    fn control(
-        &self,
-        started: Instant,
-        deadline: Instant,
-        report: &MaintenanceReport,
-        stopped: &watch::Receiver<bool>,
-    ) -> Option<MaintenanceOutcome> {
-        self.control_with_budget(self.budget, started, deadline, report, stopped)
     }
 
     fn item_deadline_with_budget(budget: MaintenanceBudget, deadline: Instant) -> Instant {
@@ -252,15 +258,6 @@ impl MaintenanceScheduler {
                 "maintenance catalog read deadline exceeded".into(),
             )))),
         }
-    }
-
-    async fn catalog_page<T>(
-        &self,
-        deadline: Instant,
-        report: &mut MaintenanceReport,
-        operation: impl Future<Output = CatalogResult<Page<T>>>,
-    ) -> CatalogResult<Page<T>> {
-        Self::catalog_page_with_budget(self.budget, deadline, report, operation).await
     }
 
     /// Visit at most one bounded work slice. A result carries scheduler progress,
@@ -713,8 +710,9 @@ impl MaintenanceScheduler {
         principal: &Principal,
         stopped: &watch::Receiver<bool>,
     ) -> CatalogResult<()> {
+        let budget = self.effective_retirement_budget(engine);
         let start = Instant::now();
-        let deadline = start + self.budget.pass_timeout;
+        let deadline = start + budget.pass_timeout;
         let mut report = MaintenanceReport::default();
         let result = self
             .visit_retired(
@@ -723,6 +721,7 @@ impl MaintenanceScheduler {
                     catalog,
                     principal,
                 },
+                budget,
                 stopped,
                 deadline,
                 start,
@@ -741,30 +740,34 @@ impl MaintenanceScheduler {
     async fn visit_retired(
         &mut self,
         context: MaintenanceContext<'_>,
+        budget: MaintenanceBudget,
         stopped: &watch::Receiver<bool>,
         deadline: Instant,
         started: Instant,
         report: &mut MaintenanceReport,
     ) -> CatalogResult<MaintenanceOutcome> {
+        let policy = context.engine.resource_policy().maintenance;
         let mut page_token = None;
         loop {
-            if let Some(outcome) = self.control(started, deadline, report, stopped) {
+            if let Some(outcome) =
+                self.control_with_budget(budget, started, deadline, report, stopped)
+            {
                 return Ok(outcome);
             }
-            let page = self
-                .catalog_page(
-                    deadline,
-                    report,
-                    context.catalog.list_retired_indexes(
-                        context.principal.tenant(),
-                        ListRequest {
-                            prefix: "",
-                            max_results: CATALOG_PAGE,
-                            next_token: page_token.as_deref(),
-                        },
-                    ),
-                )
-                .await?;
+            let page = Self::catalog_page_with_budget(
+                budget,
+                deadline,
+                report,
+                context.catalog.list_retired_indexes(
+                    context.principal.tenant(),
+                    ListRequest {
+                        prefix: "",
+                        max_results: CATALOG_PAGE,
+                        next_token: page_token.as_deref(),
+                    },
+                ),
+            )
+            .await?;
             for index in page.items {
                 if self
                     .retired
@@ -773,22 +776,28 @@ impl MaintenanceScheduler {
                 {
                     continue;
                 }
-                if let Some(outcome) = self.control(started, deadline, report, stopped) {
+                if let Some(outcome) =
+                    self.control_with_budget(budget, started, deadline, report, stopped)
+                {
                     return Ok(outcome);
                 }
                 report.visited += 1;
                 self.retired = Some(index.id.clone());
                 report.attempted += 1;
-                let cleanup_ready = match self
-                    .bounded(
-                        deadline,
-                        context.engine.retired_worker_cycle_with_stop(
-                            context.principal,
-                            &index.id,
-                            Some(stopped),
-                        ),
-                    )
-                    .await
+                let item_deadline = Self::item_deadline_with_budget(budget, deadline);
+                let margin = policy.safety_margin_for(budget.item_timeout);
+                let soft_deadline = item_deadline.checked_sub(margin).unwrap_or(item_deadline);
+                let cleanup_ready = match tokio::time::timeout_at(
+                    item_deadline,
+                    context.engine.retired_worker_cycle_with_deadline(
+                        context.principal,
+                        &index.id,
+                        Some(stopped),
+                        Some(soft_deadline),
+                    ),
+                )
+                .await
+                .ok()
                 {
                     Some(Ok(cleanup)) => {
                         report.succeeded += 1;

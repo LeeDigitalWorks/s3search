@@ -960,8 +960,9 @@ async fn worker_tick_triggers_proactive_compaction_on_wal_byte_and_age_debt() {
         .unwrap();
     assert!(initial.manifest.is_some());
 
-    // Part A (age debt): 1 small batch with high min_batches does not trigger initially,
-    // then triggers once unindexed WAL age debt reaches PROACTIVE_WAL_AGE_DEBT_SECS.
+    // Part A (age debt): 1 small batch with high min_batches does not trigger at 15s
+    // (small_wal_age_limit avoids trickle write amplification), then triggers once
+    // unindexed WAL age debt reaches small_wal_age_limit.
     engine
         .apply(
             &principal,
@@ -990,7 +991,7 @@ async fn worker_tick_triggers_proactive_compaction_on_wal_byte_and_age_debt() {
         .unwrap();
     assert!(first_tick.manifest.is_none());
 
-    tokio::time::advance(Duration::from_secs(PROACTIVE_WAL_AGE_DEBT_SECS)).await;
+    tokio::time::advance(engine.resource_policy().compaction.small_wal_age_limit).await;
     let aged_tick = engine
         .open_worker_cycle(&principal, &id, "worker", high_cadence)
         .await

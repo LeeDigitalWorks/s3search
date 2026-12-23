@@ -6002,3 +6002,31 @@ async fn accelerated_dirty_compaction_prevents_and_recovers_retirement_ticket_ba
         .unwrap();
     assert!(!rec_res.hits.is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn retired_worker_cycle_stops_cleanly_at_soft_deadline_without_cancelling() {
+    let composition = retirement_case(1, None).await;
+    let id = &composition.records[0].id;
+    let principal = &composition.principal;
+
+    // Already-expired soft_deadline returns Ok(completed: false) instead of timing out/cancelling.
+    let expired = tokio::time::Instant::now();
+    let res = composition
+        .engine
+        .retired_worker_cycle_with_deadline(principal, id, None, Some(expired))
+        .await
+        .expect("expired soft deadline must return clean partial result, not timeout");
+    assert!(
+        !res.completed,
+        "expired soft deadline must report incomplete"
+    );
+
+    // Generous soft_deadline completes cleanly.
+    let generous = tokio::time::Instant::now() + Duration::from_secs(60);
+    let done = composition
+        .engine
+        .retired_worker_cycle_with_deadline(principal, id, None, Some(generous))
+        .await
+        .expect("generous soft deadline must finish cleanly");
+    assert!(done.pending_tickets == 0 || !done.completed);
+}

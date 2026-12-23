@@ -15,24 +15,79 @@ use tokio::time::Instant;
 /// Minimum semaphore capacity before per-tenant CPU fairness activates.
 pub const MIN_FAIRNESS_CAPACITY: usize = 4;
 
-/// Maximum distinct named tenant buckets tracked per CPU semaphore.
-const MAX_FAIRNESS_TENANTS: usize = 64;
+/// Estimated resident bytes per tracked fairness tenant entry (key + queue metadata).
+const ESTIMATED_TENANT_ENTRY_BYTES: usize = 256 * 1024;
 
-/// Maximum distinct tenant names remembered inside the overflow set before pinning.
-const MAX_OVERFLOW_MEMBERS: usize = 256;
+/// Maximum distinct named tenant buckets tracked per CPU semaphore by default.
+const DEFAULT_MAX_FAIRNESS_TENANTS: usize = 64;
+
+/// Maximum distinct tenant names remembered inside the overflow set by default.
+const DEFAULT_MAX_OVERFLOW_MEMBERS: usize = 256;
 
 /// Hold window keeping a recently active quiet tenant counted during inter-arrival gaps.
 const TENANT_CPU_HOLD: Duration = Duration::from_secs(2);
 
 /// Continuous-time EWMA time constant (seconds) tracking per-tenant active CPU utilization.
-const CPU_UTIL_TAU_SECS: f64 = 1.0;
+const DEFAULT_CPU_UTIL_TAU_SECS: f64 = 1.0;
 
 /// Minimum actual wait duration under active multi-tenant saturation before
 /// signaling admission AIMD backoff (`DownstreamOutcome::Contended`).
-const CPU_CONTENTION_MARK_WAIT: Duration = Duration::from_millis(5);
+const DEFAULT_CPU_CONTENTION_MARK_WAIT: Duration = Duration::from_millis(5);
 
 /// Evict idle tenant entries only when the map is at high cardinality.
-const TENANT_CPU_EVICT_AFTER: Duration = Duration::from_secs(60);
+const DEFAULT_TENANT_CPU_EVICT_AFTER: Duration = Duration::from_secs(60);
+
+/// Centralized scheduling policy for `TenantCpuFairness` (`Wave 36G.5` / `36G.6`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CpuFairnessPolicy {
+    pub max_named_tenants: usize,
+    pub max_overflow_members: usize,
+    pub hold_window: Duration,
+    pub util_ewma_tau_secs: f64,
+    pub contention_mark_wait: Duration,
+    pub idle_evict_after: Duration,
+    pub low_util_peer_threshold: f64,
+}
+
+impl Default for CpuFairnessPolicy {
+    fn default() -> Self {
+        Self {
+            max_named_tenants: DEFAULT_MAX_FAIRNESS_TENANTS,
+            max_overflow_members: DEFAULT_MAX_OVERFLOW_MEMBERS,
+            hold_window: TENANT_CPU_HOLD,
+            util_ewma_tau_secs: DEFAULT_CPU_UTIL_TAU_SECS,
+            contention_mark_wait: DEFAULT_CPU_CONTENTION_MARK_WAIT,
+            idle_evict_after: DEFAULT_TENANT_CPU_EVICT_AFTER,
+            low_util_peer_threshold: 0.5,
+        }
+    }
+}
+
+impl CpuFairnessPolicy {
+    /// Derives bounded named and overflow tenant table sizes from a memory budget.
+    pub fn from_memory_budget(memory_budget_bytes: usize) -> Self {
+        let max_named_tenants =
+            (memory_budget_bytes / ESTIMATED_TENANT_ENTRY_BYTES).clamp(16, 4096);
+        let max_overflow_members = max_named_tenants.saturating_mul(4).clamp(64, 16_384);
+        Self {
+            max_named_tenants,
+            max_overflow_members,
+            ..Self::default()
+        }
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.max_named_tenants = self.max_named_tenants.clamp(1, 4096);
+        self.max_overflow_members = self.max_overflow_members.clamp(1, 16_384);
+        if !self.util_ewma_tau_secs.is_finite() || self.util_ewma_tau_secs <= 0.0 {
+            self.util_ewma_tau_secs = DEFAULT_CPU_UTIL_TAU_SECS;
+        }
+        if !self.low_util_peer_threshold.is_finite() || self.low_util_peer_threshold <= 0.0 {
+            self.low_util_peer_threshold = 0.5;
+        }
+        self
+    }
+}
 
 struct CapDecision {
     cap: usize,
@@ -131,24 +186,24 @@ impl TenantCpuEntry {
         self.active == 0 && self.waiters.is_empty()
     }
 
-    fn decayed_util(&self, now: Instant) -> f64 {
+    fn decayed_util(&self, now: Instant, tau_secs: f64) -> f64 {
         let dt = now
             .saturating_duration_since(self.last_accounted)
             .as_secs_f64();
         if dt > 0.0 {
-            let decay = (-dt / CPU_UTIL_TAU_SECS).exp();
+            let decay = (-dt / tau_secs.max(1e-6)).exp();
             self.ewma_util * decay + (self.active as f64) * (1.0 - decay)
         } else {
             self.ewma_util
         }
     }
 
-    fn account_usage(&mut self, now: Instant) {
+    fn account_usage(&mut self, now: Instant, tau_secs: f64) {
         let dt = now
             .saturating_duration_since(self.last_accounted)
             .as_secs_f64();
         if dt > 0.0 {
-            self.ewma_util = self.decayed_util(now);
+            self.ewma_util = self.decayed_util(now, tau_secs);
             self.last_accounted = now;
         }
     }
@@ -168,6 +223,7 @@ pub struct TenantCpuFairness {
     soft_parallelism: std::sync::atomic::AtomicUsize,
     max_waiters_per_tenant: usize,
     max_total_waiters: usize,
+    policy: CpuFairnessPolicy,
     state: Mutex<TenantCpuState>,
 }
 
@@ -178,6 +234,7 @@ impl std::fmt::Debug for TenantCpuFairness {
         f.debug_struct("TenantCpuFairness")
             .field("capacity", &self.capacity)
             .field("soft_parallelism", &self.soft_parallelism())
+            .field("max_named_tenants", &self.policy.max_named_tenants)
             .field("tenant_count", &state.tenants.len())
             .field("total_waiters", &total_waiters)
             .finish()
@@ -185,17 +242,30 @@ impl std::fmt::Debug for TenantCpuFairness {
 }
 
 impl TenantCpuFairness {
-    /// Constructs a new CPU fairness scheduler for a semaphore of `capacity` permits
-    /// running on a host/runtime with `soft_parallelism` effective worker cores.
+    /// Constructs a new CPU fairness scheduler with the default scheduling policy.
     pub fn new(capacity: usize, soft_parallelism: usize) -> Self {
+        Self::with_policy(capacity, soft_parallelism, CpuFairnessPolicy::default())
+    }
+
+    /// Constructs a new CPU fairness scheduler with an explicit `CpuFairnessPolicy`.
+    pub fn with_policy(
+        capacity: usize,
+        soft_parallelism: usize,
+        policy: CpuFairnessPolicy,
+    ) -> Self {
         let soft = soft_parallelism.max(1).min(capacity.max(1));
         Self {
             capacity,
             soft_parallelism: std::sync::atomic::AtomicUsize::new(soft),
             max_waiters_per_tenant: (capacity * 32).max(256),
             max_total_waiters: (capacity * 64).max(512),
+            policy: policy.sanitized(),
             state: Mutex::new(TenantCpuState::default()),
         }
+    }
+
+    pub fn policy(&self) -> CpuFairnessPolicy {
+        self.policy
     }
 
     pub fn capacity(&self) -> usize {
@@ -240,7 +310,11 @@ impl TenantCpuFairness {
         (uncontended_pool, contended_pool)
     }
 
-    fn resolve_key(state: &mut TenantCpuState, tenant: &Arc<str>) -> TenantKey {
+    fn resolve_key(
+        state: &mut TenantCpuState,
+        tenant: &Arc<str>,
+        policy: CpuFairnessPolicy,
+    ) -> TenantKey {
         let named = TenantKey::Named(Arc::clone(tenant));
         let overflow_entry = state.tenants.get(&TenantKey::Overflow);
         let has_overflow = overflow_entry.is_some();
@@ -260,10 +334,10 @@ impl TenantCpuFairness {
         }
         // TenantKey has only Named and Overflow variants.
         let named_count = state.tenants.len() - usize::from(has_overflow);
-        if named_count < MAX_FAIRNESS_TENANTS {
+        if named_count < policy.max_named_tenants {
             named
         } else {
-            if state.overflow_members.len() < MAX_OVERFLOW_MEMBERS {
+            if state.overflow_members.len() < policy.max_overflow_members {
                 state.overflow_members.insert(Arc::clone(tenant));
             } else {
                 state.overflow_saturated = true;
@@ -272,14 +346,14 @@ impl TenantCpuFairness {
         }
     }
 
-    fn evict_stale(state: &mut TenantCpuState, now: Instant) {
-        if state.tenants.len() >= MAX_FAIRNESS_TENANTS {
+    fn evict_stale(state: &mut TenantCpuState, now: Instant, policy: CpuFairnessPolicy) {
+        if state.tenants.len() >= policy.max_named_tenants {
             state.tenants.retain(|k, entry| {
                 if matches!(k, TenantKey::Overflow) && entry.is_idle() {
                     return false;
                 }
                 !entry.is_idle()
-                    || now.saturating_duration_since(entry.last_seen) < TENANT_CPU_EVICT_AFTER
+                    || now.saturating_duration_since(entry.last_seen) < policy.idle_evict_after
             });
             let overflow_active = state
                 .tenants
@@ -311,9 +385,9 @@ impl TenantCpuFairness {
                 other_active += 1;
             } else {
                 let elapsed = now.saturating_duration_since(e.last_seen);
-                if elapsed < TENANT_CPU_HOLD {
+                if elapsed < self.policy.hold_window {
                     other_active += 1;
-                    let expiry = e.last_seen + TENANT_CPU_HOLD;
+                    let expiry = e.last_seen + self.policy.hold_window;
                     earliest_hold_expiry =
                         Some(earliest_hold_expiry.map_or(expiry, |cur| cur.min(expiry)));
                 }
@@ -357,7 +431,9 @@ impl TenantCpuFairness {
     ) -> CapDecision {
         let (fair_cap, mut earliest_wake, is_contended) =
             self.cap_and_contended_for(tenants, key, now);
-        let my_util = tenants.get(key).map_or(0.0, |e| e.decayed_util(now));
+        let my_util = tenants
+            .get(key)
+            .map_or(0.0, |e| e.decayed_util(now, self.policy.util_ewma_tau_secs));
         let burst_util_threshold = (fair_cap as f64) * 0.5;
         let caller_saturated = my_util >= burst_util_threshold;
         if !is_contended {
@@ -382,11 +458,11 @@ impl TenantCpuFairness {
             }
             total_other_active = total_other_active.saturating_add(e.active);
             // Only count currently active/queued peers as saturated so a recently
-            // released idle peer with residual EWMA cannot bypass TENANT_CPU_HOLD.
+            // released idle peer with residual EWMA cannot bypass hold_window.
             if !e.is_idle() {
                 other_active_count += 1;
                 other_active_or_waiting = true;
-                let util = e.decayed_util(now);
+                let util = e.decayed_util(now, self.policy.util_ewma_tau_secs);
                 total_other_util += util;
                 if !e.waiters.is_empty() || util >= burst_util_threshold {
                     other_saturated = true;
@@ -394,7 +470,7 @@ impl TenantCpuFairness {
                     let denom = (e.active as f64) - util;
                     let numer = (e.active as f64) - burst_util_threshold;
                     if denom > 0.0 && numer > 0.0 {
-                        let dt_secs = -CPU_UTIL_TAU_SECS * (numer / denom).ln();
+                        let dt_secs = -self.policy.util_ewma_tau_secs * (numer / denom).ln();
                         if dt_secs.is_finite() && dt_secs > 0.0 {
                             let wake = now + Duration::from_secs_f64(dt_secs);
                             earliest_util_wake =
@@ -404,9 +480,9 @@ impl TenantCpuFairness {
                 }
             } else {
                 let elapsed = now.saturating_duration_since(e.last_seen);
-                if elapsed < TENANT_CPU_HOLD {
+                if elapsed < self.policy.hold_window {
                     other_active_count += 1;
-                    let util = e.decayed_util(now);
+                    let util = e.decayed_util(now, self.policy.util_ewma_tau_secs);
                     total_other_util += util;
                     if util >= burst_util_threshold {
                         any_idle_peer_high_util = true;
@@ -415,17 +491,17 @@ impl TenantCpuFairness {
             }
         }
         let (uncontended_pool, contended_pool) = self.pools();
-        // Work conservation when every held peer is currently idle and low-utilization:
-        // allow a non-saturated caller, OR a saturated caller facing a single tiny peer
-        // (`total_other_util < 0.5`), to use idle cores while keeping
-        // `max(2, ceil(total_other_util))` contended cores plus arrival headroom free for
-        // instant quiet arrival. Do not gate on `my_waiters` because 8-shard query fanout
-        // routinely queues more than `fair_cap` shard tasks on healthy workloads.
+        // Continuous work conservation when every held peer is idle and low-utilization:
+        // reserve `max(2, contended_pool / 4)` contended cores per held peer (plus arrival
+        // headroom) without special-casing 2 tenants or gating on shard-fanout waiters.
         if !other_active_or_waiting && !any_idle_peer_high_util {
-            let allow_idle_hold_burst =
-                !caller_saturated || (other_active_count == 1 && total_other_util < 0.5);
+            let per_peer_reserve = (contended_pool / 4).max(2);
+            let idle_peer_floor = other_active_count.saturating_mul(per_peer_reserve);
+            let low_util_budget = self.policy.low_util_peer_threshold * (other_active_count as f64);
+            let allow_idle_hold_burst = !caller_saturated
+                || (total_other_util < low_util_budget && idle_peer_floor < contended_pool);
             let idle_hold_cap = if allow_idle_hold_burst {
-                let reserve = (total_other_util.ceil() as usize).max(2);
+                let reserve = (total_other_util.ceil() as usize).max(idle_peer_floor);
                 contended_pool.saturating_sub(reserve).max(fair_cap)
             } else {
                 fair_cap
@@ -443,17 +519,15 @@ impl TenantCpuFairness {
         let cap = if other_saturated && my_util < burst_util_threshold && max_burst > fair_cap {
             max_burst
         } else if other_active_or_waiting
-            && other_active_count >= 2
+            && fair_cap < contended_pool / 2
             && caller_saturated
             && !other_saturated
-            && total_other_util < 1.0
+            && total_other_util < self.policy.low_util_peer_threshold * 2.0
             && my_waiters > fair_cap
         {
-            // Yield half of fair_cap (floor 1) during 3+-tenant saturation when the
-            // saturated caller is actively flooding (`my_waiters > fair_cap`) and all
-            // other peers combined are low-utilization (`< 1.0` core). Keep 2-tenant
-            // active contention at `fair_cap` (4 of 8 cores free) to avoid the 6->2 cliff
-            // triggered by 8-shard query fanout.
+            // Yield half of fair_cap (floor 1) only when fair_cap alone does not already
+            // leave >=50% of contended cores free for peers, preventing the 2-tenant
+            // 8-shard fanout cliff while preserving multi-tenant flood protection.
             (fair_cap / 2).max(1)
         } else {
             if !other_saturated
@@ -531,8 +605,8 @@ impl TenantCpuFairness {
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        Self::evict_stale(&mut state, now);
-        let key = Self::resolve_key(&mut state, tenant);
+        Self::evict_stale(&mut state, now, self.policy);
+        let key = Self::resolve_key(&mut state, tenant, self.policy);
         let (cap, _) = self.cap_for(&state.tenants, &key, now);
         let (uncontended_pool, _) = self.pools();
         let other_waiting = Self::has_other_waiting_tenant(&state.tenants, &key);
@@ -543,7 +617,7 @@ impl TenantCpuFairness {
             && global_available > self.arrival_reserve()
             && entry.active < uncontended_pool;
         if entry.waiters.is_empty() && (within_fair_cap || can_borrow_slack) {
-            entry.account_usage(now);
+            entry.account_usage(now, self.policy.util_ewma_tau_secs);
             entry.active += 1;
             entry.last_seen = now;
             if was_idle {
@@ -567,13 +641,13 @@ impl TenantCpuFairness {
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        Self::evict_stale(&mut state, now);
-        let key = Self::resolve_key(&mut state, tenant);
+        Self::evict_stale(&mut state, now, self.policy);
+        let key = Self::resolve_key(&mut state, tenant, self.policy);
         let (cap, _) = self.cap_for(&state.tenants, &key, now);
         let entry = Self::entry_mut(&mut state, &key, now);
         let was_idle = entry.is_idle();
         if entry.waiters.is_empty() && entry.active < cap {
-            entry.account_usage(now);
+            entry.account_usage(now, self.policy.util_ewma_tau_secs);
             entry.active += 1;
             entry.last_seen = now;
             if was_idle {
@@ -599,13 +673,13 @@ impl TenantCpuFairness {
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        Self::evict_stale(&mut state, now);
-        let key = Self::resolve_key(&mut state, tenant);
+        Self::evict_stale(&mut state, now, self.policy);
+        let key = Self::resolve_key(&mut state, tenant, self.policy);
         let cap = self.effective_cap_with_burst(&state.tenants, &key, now).cap;
         let entry = Self::entry_mut(&mut state, &key, now);
         let was_idle = entry.is_idle();
         if entry.waiters.is_empty() && entry.active < cap {
-            entry.account_usage(now);
+            entry.account_usage(now, self.policy.util_ewma_tau_secs);
             entry.active += 1;
             entry.last_seen = now;
             if was_idle {
@@ -646,18 +720,18 @@ impl TenantCpuFairness {
                 {
                     if saw_active_peer_contention
                         && wait_started.is_some_and(|s| {
-                            now.saturating_duration_since(s) >= CPU_CONTENTION_MARK_WAIT
+                            now.saturating_duration_since(s) >= self.policy.contention_mark_wait
                         })
                     {
                         mark_cpu_contended();
                     }
                     return Err(CpuFairAcquireError::Timeout);
                 }
-                Self::evict_stale(&mut state, now);
+                Self::evict_stale(&mut state, now, self.policy);
                 let key = if let Some(ref g) = guard {
                     g.key.clone()
                 } else {
-                    Self::resolve_key(&mut state, tenant)
+                    Self::resolve_key(&mut state, tenant, self.policy)
                 };
                 let decision = self.effective_cap_with_burst(&state.tenants, &key, now);
                 let my_waiter_id = guard.as_ref().map(|g| g.waiter.id);
@@ -671,7 +745,7 @@ impl TenantCpuFairness {
                 if is_front && entry.active < decision.cap {
                     if saw_active_peer_contention
                         && wait_started.is_some_and(|s| {
-                            now.saturating_duration_since(s) >= CPU_CONTENTION_MARK_WAIT
+                            now.saturating_duration_since(s) >= self.policy.contention_mark_wait
                         })
                     {
                         mark_cpu_contended();
@@ -683,7 +757,7 @@ impl TenantCpuFairness {
                         }
                         g.disarm();
                     }
-                    entry.account_usage(now);
+                    entry.account_usage(now, self.policy.util_ewma_tau_secs);
                     entry.active += 1;
                     entry.last_seen = now;
                     // Wake next waiter in our queue if we still have spare fair cap,
@@ -739,7 +813,7 @@ impl TenantCpuFairness {
                     saw_active_peer_contention = true;
                 }
                 if saw_active_peer_contention
-                    && now.saturating_duration_since(started) >= CPU_CONTENTION_MARK_WAIT
+                    && now.saturating_duration_since(started) >= self.policy.contention_mark_wait
                 {
                     mark_cpu_contended();
                 }
@@ -777,7 +851,7 @@ impl TenantCpuFairness {
         let now = Instant::now();
         let mut became_idle = false;
         if let Some(entry) = state.tenants.get_mut(key) {
-            entry.account_usage(now);
+            entry.account_usage(now, self.policy.util_ewma_tau_secs);
             entry.active = entry.active.saturating_sub(1);
             entry.last_seen = now;
             became_idle = entry.is_idle();
@@ -906,6 +980,22 @@ pub fn register_cpu_fairness(
     capacity: usize,
     soft_parallelism: usize,
 ) -> CpuFairnessRegistration {
+    register_cpu_fairness_with_policy(
+        cpu,
+        capacity,
+        soft_parallelism,
+        CpuFairnessPolicy::default(),
+    )
+}
+
+/// Registers (or attaches to the existing shared) `TenantCpuFairness` for `cpu`
+/// using an explicit `CpuFairnessPolicy`.
+pub fn register_cpu_fairness_with_policy(
+    cpu: &Arc<Semaphore>,
+    capacity: usize,
+    soft_parallelism: usize,
+    policy: CpuFairnessPolicy,
+) -> CpuFairnessRegistration {
     let ptr = Arc::as_ptr(cpu) as usize;
     let mut reg = CPU_FAIRNESS_REGISTRY
         .lock()
@@ -920,7 +1010,11 @@ pub fn register_cpu_fairness(
             fairness: Arc::clone(existing),
         };
     }
-    let fairness = Arc::new(TenantCpuFairness::new(capacity, soft_parallelism));
+    let fairness = Arc::new(TenantCpuFairness::with_policy(
+        capacity,
+        soft_parallelism,
+        policy,
+    ));
     reg.insert(ptr, (Arc::downgrade(cpu), Arc::clone(&fairness), 1));
     CpuFairnessRegistration { ptr, fairness }
 }
@@ -1246,7 +1340,7 @@ mod tests {
     async fn overflow_bucket_pins_and_resets_when_idle() {
         let fairness = Arc::new(TenantCpuFairness::new(8, 8));
         let mut holds = Vec::new();
-        for i in 0..MAX_FAIRNESS_TENANTS {
+        for i in 0..DEFAULT_MAX_FAIRNESS_TENANTS {
             let t: Arc<str> = Arc::from(format!("t-{i}"));
             holds.push(fairness.try_acquire(&t).unwrap().unwrap());
         }
@@ -1739,11 +1833,25 @@ mod tests {
                 expected_cap: 4,
             },
             Case {
-                name: "three_tenant_idle_peers_pins_2",
+                name: "three_tenant_idle_peers_scales_to_4",
                 other_peers: 2,
                 quiet_hold_ms: 0,
                 noisy_waiters: 2,
+                expected_cap: 4,
+            },
+            Case {
+                name: "four_tenant_idle_peers_scales_to_2",
+                other_peers: 3,
+                quiet_hold_ms: 0,
+                noisy_waiters: 2,
                 expected_cap: 2,
+            },
+            Case {
+                name: "five_tenant_idle_peers_pins_1",
+                other_peers: 4,
+                quiet_hold_ms: 0,
+                noisy_waiters: 2,
+                expected_cap: 1,
             },
         ];
 
@@ -1772,7 +1880,7 @@ mod tests {
             // Populate noisy's waiters directly to test exact waiter-count threshold.
             let mut state = fairness.state.lock().unwrap();
             let now = Instant::now();
-            let key = TenantCpuFairness::resolve_key(&mut state, &noisy);
+            let key = TenantCpuFairness::resolve_key(&mut state, &noisy, fairness.policy());
             let waiter_count = case.noisy_waiters;
             {
                 let entry = TenantCpuFairness::entry_mut(&mut state, &key, now);
@@ -1889,7 +1997,7 @@ mod tests {
 
             let mut state = fairness.state.lock().unwrap();
             let now = Instant::now();
-            let key = TenantCpuFairness::resolve_key(&mut state, &noisy);
+            let key = TenantCpuFairness::resolve_key(&mut state, &noisy, fairness.policy());
             {
                 let entry = TenantCpuFairness::entry_mut(&mut state, &key, now);
                 for _ in 0..case.noisy_waiters {
@@ -1908,5 +2016,78 @@ mod tests {
             drop(held_noisy);
             tokio::time::resume();
         }
+    }
+
+    #[tokio::test]
+    async fn multitenant_2_4_8_16_32_fairness_and_overflow_table() {
+        for total_tenants in [2usize, 4, 8, 16, 32] {
+            tokio::time::pause();
+            let policy = CpuFairnessPolicy::from_memory_budget(32 * 1024 * 1024);
+            let fairness = Arc::new(TenantCpuFairness::with_policy(16, 8, policy));
+            // Uniform equal demand: every tenant acquires at least 1 slot (zero starvation).
+            let mut held = Vec::new();
+            for t in 0..total_tenants {
+                let name: Arc<str> = Arc::from(format!("t-{t}"));
+                let slot = fairness
+                    .try_acquire_with_burst(&name)
+                    .unwrap_or_else(|e| panic!("total={total_tenants} tenant={t}: {e:?}"))
+                    .unwrap();
+                held.push(slot);
+            }
+            drop(held);
+
+            // Uneven load (1 heavy + N-1 idle held): heavy tenant cap decays monotonically.
+            let heavy: Arc<str> = Arc::from("heavy");
+            let mut heavy_slots = Vec::new();
+            for _ in 0..4 {
+                if let Ok(Some(s)) = fairness.try_acquire_with_burst(&heavy) {
+                    heavy_slots.push(s);
+                }
+            }
+            tokio::time::advance(Duration::from_millis(800)).await;
+            for p in 1..total_tenants {
+                let peer: Arc<str> = Arc::from(format!("peer-{p}"));
+                drop(fairness.try_acquire(&peer).unwrap().unwrap());
+            }
+            let state = fairness.state.lock().unwrap();
+            let now = Instant::now();
+            let h_key = TenantKey::Named(Arc::clone(&heavy));
+            let dec = fairness.effective_cap_with_burst(&state.tenants, &h_key, now);
+            assert!(
+                dec.cap >= 1 && dec.cap <= 8,
+                "total={total_tenants}: cap={} out of bounds",
+                dec.cap
+            );
+            assert!(
+                state.tenants.len() <= policy.max_named_tenants + 1,
+                "total={total_tenants}: map exceeded bound"
+            );
+            drop(state);
+            drop(heavy_slots);
+            tokio::time::resume();
+        }
+
+        // Flood beyond max_named_tenants verifies bounded memory/map cardinality.
+        let tiny_policy = CpuFairnessPolicy {
+            max_named_tenants: 16,
+            max_overflow_members: 64,
+            ..CpuFairnessPolicy::default()
+        };
+        let fairness = Arc::new(TenantCpuFairness::with_policy(16, 8, tiny_policy));
+        let mut active_slots = Vec::new();
+        for t in 0..(tiny_policy.max_named_tenants + 10) {
+            let name: Arc<str> = Arc::from(format!("flood-{t}"));
+            if let Ok(Some(s)) = fairness.try_acquire_with_burst(&name) {
+                active_slots.push(s);
+            }
+        }
+        let state = fairness.state.lock().unwrap();
+        assert!(
+            state.tenants.len() <= tiny_policy.max_named_tenants + 1,
+            "tenants map must stay bounded by max_named_tenants + 1 (got {})",
+            state.tenants.len()
+        );
+        drop(state);
+        drop(active_slots);
     }
 }

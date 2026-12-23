@@ -112,7 +112,8 @@ async fn proactive_compaction_triggers_at_wal_batch_threshold() {
         .unwrap();
     assert!(first.manifest.is_some());
 
-    for batch in 1..PROACTIVE_COMPACTION_WAL_BATCHES {
+    let trigger = engine.resource_policy().compaction.wal_batch_trigger();
+    for batch in 1..trigger {
         engine
             .apply(
                 &principal,
@@ -127,7 +128,7 @@ async fn proactive_compaction_triggers_at_wal_batch_threshold() {
             .unwrap();
     }
     let high_cadence = Some(CheckpointCadence {
-        min_batches: PROACTIVE_COMPACTION_WAL_BATCHES + 32,
+        min_batches: trigger + 32,
         flush: false,
     });
     let below = engine

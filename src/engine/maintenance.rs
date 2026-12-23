@@ -1,8 +1,4 @@
-use super::{
-    CheckpointCadence, Engine, PROACTIVE_COMPACTION_WAL_BATCHES, PROACTIVE_WAL_AGE_DEBT_SECS,
-    PROACTIVE_WAL_DEBT_BYTES_PER_BATCH, PROACTIVE_WAL_UNINDEXED_BYTES, Principal, ResourceCleanup,
-    WorkerTick, checkpoint,
-};
+use super::{CheckpointCadence, Engine, Principal, ResourceCleanup, WorkerTick, checkpoint};
 #[cfg(feature = "lexical-search")]
 use crate::text::TextIndex;
 use crate::{
@@ -1395,23 +1391,60 @@ impl Engine {
         id: &IndexId,
         stopped: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<ResourceCleanup> {
+        self.retired_worker_cycle_with_deadline(principal, id, stopped, None)
+            .await
+    }
+
+    pub(crate) async fn retired_worker_cycle_with_deadline(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        stopped: Option<&tokio::sync::watch::Receiver<bool>>,
+        soft_deadline: Option<tokio::time::Instant>,
+    ) -> Result<ResourceCleanup> {
         let observation = self.metrics.start(Operation::ResourceCleanup);
+        let remaining_meta = || {
+            soft_deadline
+                .map(|d| {
+                    d.saturating_duration_since(tokio::time::Instant::now())
+                        .min(Duration::from_secs(30))
+                })
+                .unwrap_or(Duration::from_secs(30))
+        };
         let result = async {
             principal.authorize(id)?;
+            let meta_budget = remaining_meta();
+            if meta_budget.is_zero() {
+                return Ok(ResourceCleanup {
+                    completed: false,
+                    remaining_wal_batches: 0,
+                    remaining_generations: 0,
+                    pending_tickets: 1,
+                    protected_pins: 0,
+                });
+            }
             {
                 let _permit = self.admit()?;
-                let retirement = tokio::time::timeout(
-                    Duration::from_secs(30),
-                    self.metadata.resource_retirement(id),
-                )
-                .await
-                .map_err(|_| {
-                    Error::Dependency("retired resource status deadline exceeded".into())
-                })??;
+                let retirement =
+                    tokio::time::timeout(meta_budget, self.metadata.resource_retirement(id))
+                        .await
+                        .map_err(|_| {
+                            Error::Dependency("retired resource status deadline exceeded".into())
+                        })??;
                 if retirement.is_none() {
                     return Err(Error::Invalid("resource is not retired".into()));
                 }
                 self.evict_index_cache(id);
+            }
+            let plan_budget = remaining_meta();
+            if plan_budget.is_zero() {
+                return Ok(ResourceCleanup {
+                    completed: false,
+                    remaining_wal_batches: 0,
+                    remaining_generations: 0,
+                    pending_tickets: 1,
+                    protected_pins: 0,
+                });
             }
             self.reap_readers(principal, id).await?;
             let planning = async {
@@ -1420,7 +1453,11 @@ impl Engine {
                     .try_acquire()
                     .map_err(|_| Error::Capacity("background operations".into()))?;
                 let _permit = self.admit()?;
-                tokio::time::timeout(Duration::from_secs(30), async {
+                let timeout = remaining_meta();
+                if timeout.is_zero() {
+                    return Ok(());
+                }
+                tokio::time::timeout(timeout, async {
                     if self.metadata.resource_retirement(id).await?.is_none() {
                         return Err(Error::Invalid("resource is not retired".into()));
                     }
@@ -1470,7 +1507,18 @@ impl Engine {
             }
             .await;
             // Full queues and planning failures still permit the oldest authorized ticket to drain.
-            let deletion = self.drain_pending_batch(principal, id, true, stopped).await;
+            // Pass `soft_deadline` so draining stops cleanly between tickets before the outer
+            // maintenance item_timeout fires, preserving durable progress without cancelling.
+            let deletion = self
+                .drain_pending_batch_with_grace_limit(
+                    principal,
+                    id,
+                    true,
+                    stopped,
+                    None,
+                    soft_deadline,
+                )
+                .await;
             match (planning, deletion) {
                 (Err(Error::Capacity(message)), Ok(drained))
                     if drained > 0 && message == "pending retirement tickets" => {}
@@ -1479,13 +1527,22 @@ impl Engine {
                     deletion?;
                 }
             }
+            let view_budget = remaining_meta();
+            if view_budget.is_zero() {
+                return Ok(ResourceCleanup {
+                    completed: false,
+                    remaining_wal_batches: 0,
+                    remaining_generations: 0,
+                    pending_tickets: 1,
+                    protected_pins: 0,
+                });
+            }
             let _permit = self.admit()?;
-            let view = tokio::time::timeout(
-                Duration::from_secs(30),
-                self.metadata.retired_lifecycle_view(id),
-            )
-            .await
-            .map_err(|_| Error::Dependency("retired resource status deadline exceeded".into()))??;
+            let view = tokio::time::timeout(view_budget, self.metadata.retired_lifecycle_view(id))
+                .await
+                .map_err(|_| {
+                    Error::Dependency("retired resource status deadline exceeded".into())
+                })??;
             Ok(ResourceCleanup {
                 completed: view.current.wal.is_empty()
                     && view.retained_manifests.is_empty()
@@ -1811,19 +1868,16 @@ impl Engine {
                             unindexed_wal_bytes.saturating_add(batch.object.bytes);
                     }
                 }
-                let byte_debt_batches =
-                    (unindexed_wal_bytes / PROACTIVE_WAL_DEBT_BYTES_PER_BATCH) as usize;
-                let age_debt_batches = wal_age.as_secs() as usize;
-                let effective_batches = unindexed_batches
-                    .saturating_add(byte_debt_batches)
-                    .saturating_add(age_debt_batches);
-                view.current.manifest.is_none()
-                    || cadence.flush
-                    || effective_batches >= cadence.min_batches
-                    || view.current.wal.len() >= PROACTIVE_COMPACTION_WAL_BATCHES
-                    || unindexed_wal_bytes >= PROACTIVE_WAL_UNINDEXED_BYTES
-                    || total_wal_bytes >= MAX_TAIL_BYTES / 2
-                    || wal_age >= Duration::from_secs(PROACTIVE_WAL_AGE_DEBT_SECS)
+                self.resource_policy.compaction.should_checkpoint(
+                    view.current.manifest.is_some(),
+                    cadence.flush,
+                    cadence.min_batches,
+                    unindexed_batches,
+                    view.current.wal.len(),
+                    unindexed_wal_bytes,
+                    total_wal_bytes,
+                    wal_age,
+                )
             });
             let selected = view
                 .jobs

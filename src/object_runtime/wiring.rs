@@ -1195,14 +1195,20 @@ fn configured_engine_resolved<E: EnvLookup>(
     let decoded_page_mib =
         crate::query::snapshot::DEFAULT_DECODED_CENTROID_PAGE_BYTES / 1024 / 1024;
 
-    let mut engine = Engine::with_limits_and_metrics(
-        metadata,
-        store,
-        resolver.resolve_engine_limits(cpu_tasks)?,
-        metrics,
-    )?
-    .with_shared_cpu(cpu);
-    if let Some(worker_threads) = resolve_worker_threads_with_resolver(resolver)? {
+    let engine_limits = resolver.resolve_engine_limits(cpu_tasks)?;
+    let worker_threads_opt = resolve_worker_threads_with_resolver(resolver)?;
+    let hardware_profile = crate::resource_policy::HardwareProfile {
+        cpu_cores: worker_threads_opt.unwrap_or(cpu_tasks),
+        background_ops_limit: engine_limits.background_operations,
+        max_io_concurrency: cfg.http.max_requests,
+        ..crate::resource_policy::HardwareProfile::default()
+    };
+    let mut engine = Engine::with_limits_and_metrics(metadata, store, engine_limits, metrics)?
+        .with_resource_policy(crate::resource_policy::ResourcePolicy::from_hardware(
+            hardware_profile,
+        ))
+        .with_shared_cpu(cpu);
+    if let Some(worker_threads) = worker_threads_opt {
         engine = engine.with_cpu_soft_parallelism(worker_threads);
     }
     if cpu_tasks >= 2 {

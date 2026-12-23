@@ -140,11 +140,6 @@ mod decoded_value_tests;
 mod text_search;
 mod write;
 
-const PROACTIVE_COMPACTION_WAL_BATCHES: usize = 32;
-const PROACTIVE_WAL_DEBT_BYTES_PER_BATCH: u64 = 64 * 1024;
-const PROACTIVE_WAL_UNINDEXED_BYTES: u64 = MAX_TAIL_BYTES / 4;
-const PROACTIVE_WAL_AGE_DEBT_SECS: u64 = 15;
-
 /// Trusted application boundary. A network gateway must authenticate before constructing this.
 #[derive(Clone)]
 pub struct Principal {
@@ -252,12 +247,12 @@ pub struct Engine {
     operations: Semaphore,
     max_operations: usize,
     background: Arc<Semaphore>,
-    max_background_operations: usize,
     cpu: Arc<Semaphore>,
     _cpu_fairness: s3v_query::snapshot::CpuFairnessRegistration,
     cpu_soft_parallelism: Option<usize>,
     background_cpu: Arc<Semaphore>,
     cpu_tasks: usize,
+    resource_policy: crate::resource_policy::ResourcePolicy,
     page_budget: checkpoint::BuildPageBudget,
     centroid_training_budget: checkpoint::BuildCentroidTrainingBudget,
     decoded_wal_batch_budget: query::snapshot::SharedWalBatchBudget,
@@ -366,8 +361,19 @@ impl Engine {
             .map(usize::from)
             .unwrap_or(limits.cpu_tasks)
             .min(limits.cpu_tasks);
-        let cpu_fairness =
-            s3v_query::snapshot::register_cpu_fairness(&cpu, limits.cpu_tasks, soft_parallelism);
+        let resource_policy = crate::resource_policy::ResourcePolicy::from_hardware(
+            crate::resource_policy::HardwareProfile {
+                cpu_cores: soft_parallelism,
+                background_ops_limit: limits.background_operations,
+                ..crate::resource_policy::HardwareProfile::default()
+            },
+        );
+        let cpu_fairness = s3v_query::snapshot::register_cpu_fairness_with_policy(
+            &cpu,
+            limits.cpu_tasks,
+            soft_parallelism,
+            resource_policy.cpu_fairness,
+        );
         let eviction_epochs = TenantEvictionEpochs::new();
         Ok(Self {
             metadata,
@@ -379,12 +385,12 @@ impl Engine {
             reuse_publication_base: false,
             reuse_writer_schema: false,
             background: Arc::new(Semaphore::new(limits.background_operations)),
-            max_background_operations: limits.background_operations,
             background_cpu: cpu.clone(),
             cpu,
             _cpu_fairness: cpu_fairness,
             cpu_soft_parallelism: None,
             cpu_tasks: limits.cpu_tasks,
+            resource_policy,
             page_budget: checkpoint::BuildPageBudget::new(
                 checkpoint::DEFAULT_PAGE_BUDGET_BYTES,
                 metrics.clone(),
@@ -504,8 +510,13 @@ impl Engine {
         Ok(())
     }
 
-    pub(crate) fn background_limit(&self) -> usize {
-        self.max_background_operations
+    pub fn with_resource_policy(mut self, policy: crate::resource_policy::ResourcePolicy) -> Self {
+        self.resource_policy = policy;
+        self
+    }
+
+    pub fn resource_policy(&self) -> &crate::resource_policy::ResourcePolicy {
+        &self.resource_policy
     }
 
     pub(crate) fn set_dirty_compaction_min_batches(&self, min_batches: usize) {
@@ -692,8 +703,12 @@ impl Engine {
             .or_else(|| std::thread::available_parallelism().ok().map(usize::from))
             .unwrap_or(self.cpu_tasks)
             .clamp(1, self.cpu_tasks.max(1));
-        self._cpu_fairness =
-            s3v_query::snapshot::register_cpu_fairness(&cpu, self.cpu_tasks, soft_parallelism);
+        self._cpu_fairness = s3v_query::snapshot::register_cpu_fairness_with_policy(
+            &cpu,
+            self.cpu_tasks,
+            soft_parallelism,
+            self.resource_policy.cpu_fairness,
+        );
         if let Some(explicit) = self.cpu_soft_parallelism
             && let Some(fairness) = s3v_query::snapshot::lookup_cpu_fairness(&cpu)
         {
@@ -711,8 +726,12 @@ impl Engine {
         if let Some(fairness) = s3v_query::snapshot::lookup_cpu_fairness(&self.cpu) {
             fairness.set_soft_parallelism(clamped);
         } else {
-            self._cpu_fairness =
-                s3v_query::snapshot::register_cpu_fairness(&self.cpu, self.cpu_tasks, clamped);
+            self._cpu_fairness = s3v_query::snapshot::register_cpu_fairness_with_policy(
+                &self.cpu,
+                self.cpu_tasks,
+                clamped,
+                self.resource_policy.cpu_fairness,
+            );
         }
         self
     }

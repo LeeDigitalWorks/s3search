@@ -2127,7 +2127,10 @@ async fn drain_dirty_compaction_shards(
         RetryTransient,
         Stopped,
     }
-    let dirty_concurrency = engine.background_limit().saturating_sub(2).clamp(2, 6);
+    let dirty_concurrency = engine
+        .resource_policy()
+        .compaction
+        .dirty_compaction_concurrency;
     let mut work = stream::iter(eligible_batch)
         .map(|item| async move {
             if *stopped.borrow() {

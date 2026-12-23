@@ -853,18 +853,16 @@ pub(in crate::api) async fn write_mutations_sharded(
                 };
                 async move {
                     let mut committed_keys = Vec::new();
+                    let retry_policy = api.engine.resource_policy().write_retry;
                     for (chunk_write_id, chunk, bytes, chunk_keys, _) in chunks {
-                        const SHARD_CAPACITY_RETRY_DELAYS_MS: [u64; 12] = [
-                            50, 100, 200, 400, 800, 1200, 1500, 2000, 2000, 2000, 2000, 2000,
-                        ];
+                        let retry_deadline =
+                            tokio::time::Instant::now() + retry_policy.total_budget;
+                        let retry_seed = crate::resource_policy::WriteRetryPolicy::seed_for_shard(
+                            &chunk_write_id,
+                            &shard_id.index,
+                        );
                         let mut shard_res = Ok(());
-                        for (attempt, delay_ms) in SHARD_CAPACITY_RETRY_DELAYS_MS
-                            .iter()
-                            .copied()
-                            .map(Some)
-                            .chain(std::iter::once(None))
-                            .enumerate()
-                        {
+                        for attempt in 0..=retry_policy.max_attempts {
                             let chunk_payload = chunk.clone();
                             match Box::pin(api.write_raw_with_freshness_guard(
                                 principal,
@@ -885,15 +883,17 @@ pub(in crate::api) async fn write_mutations_sharded(
                                     break;
                                 }
                                 Err(err)
-                                    if delay_ms.is_some()
-                                        && is_retryable_shard_write_capacity(
-                                            err.error.as_ref(),
-                                        ) =>
+                                    if is_retryable_shard_write_capacity(err.error.as_ref()) =>
                                 {
-                                    if let Some(delay) = delay_ms {
-                                        tokio::time::sleep(std::time::Duration::from_millis(delay))
-                                            .await;
-                                    }
+                                    let remaining = retry_deadline
+                                        .saturating_duration_since(tokio::time::Instant::now());
+                                    let Some(delay) = retry_policy
+                                        .delay_for_attempt(attempt, retry_seed, remaining)
+                                    else {
+                                        shard_res = Err(err);
+                                        break;
+                                    };
+                                    tokio::time::sleep(delay).await;
                                 }
                                 Err(err) => {
                                     shard_res = Err(err);

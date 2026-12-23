@@ -361,6 +361,7 @@ impl Tenant {
         default_reserved: u32,
         fg_ceiling: u32,
         other_active_tenants: u32,
+        other_active_requests: u32,
         downstream_cpu_parallelism: Option<u32>,
     ) {
         let other_tenants_active = other_active_tenants > 0;
@@ -370,25 +371,13 @@ impl Tenant {
         } else {
             hold.saturating_mul(4).max(Duration::from_millis(500))
         };
-        let cap_floor_cap = downstream_cpu_parallelism
-            .map(|p| {
-                if other_active_tenants >= 2 {
-                    (p / other_active_tenants.saturating_add(1)).max(1)
-                } else {
-                    (p / 2).max(1)
-                }
-            })
-            .unwrap_or(4);
+        let (cap_floor_cap, contended_floor_cap) =
+            crate::resource_policy::AdmissionScalingPolicy::default().floor_caps(
+                downstream_cpu_parallelism,
+                other_active_tenants,
+                other_active_requests,
+            );
         let cap_floor = tenant_reserved.clamp(1, cap_floor_cap);
-        let contended_floor_cap = downstream_cpu_parallelism
-            .map(|p| {
-                if other_active_tenants == 1 {
-                    (p.saturating_mul(3) / 2).max(1)
-                } else {
-                    (p / 2).max(1)
-                }
-            })
-            .unwrap_or(4);
         let contended_floor = tenant_reserved.clamp(1, contended_floor_cap);
         match outcome {
             DownstreamOutcome::None => {
@@ -674,20 +663,22 @@ impl AdmissionPermit {
                     .map(|w| w.config.default_reserved_concurrency)
                     .unwrap_or(fg_ceiling);
                 let peer_hold = hold.max(Duration::from_secs(2));
-                let other_active_tenants = u32::try_from(
-                    state
-                        .tenants
-                        .iter()
-                        .filter(|(name, other)| {
-                            *name != &self.tenant
-                                && (other.active[..4].iter().sum::<u32>() > 0
-                                    || other
-                                        .last_active_at
-                                        .is_some_and(|ts| now.saturating_sub(ts) < peer_hold))
-                        })
-                        .count(),
-                )
-                .unwrap_or(u32::MAX);
+                let mut other_active_tenants = 0u32;
+                let mut other_active_requests = 0u32;
+                for (name, other) in &state.tenants {
+                    if name == &self.tenant {
+                        continue;
+                    }
+                    let reqs = other.active[..4].iter().sum::<u32>();
+                    if reqs > 0
+                        || other
+                            .last_active_at
+                            .is_some_and(|ts| now.saturating_sub(ts) < peer_hold)
+                    {
+                        other_active_tenants = other_active_tenants.saturating_add(1);
+                        other_active_requests = other_active_requests.saturating_add(reqs);
+                    }
+                }
                 let downstream_cpu_parallelism = state.downstream_cpu_parallelism;
                 if let Some(tenant) = state.tenants.get_mut(&self.tenant) {
                     tenant.apply_downstream_feedback(
@@ -697,6 +688,7 @@ impl AdmissionPermit {
                         default_reserved,
                         fg_ceiling,
                         other_active_tenants,
+                        other_active_requests,
                         downstream_cpu_parallelism,
                     );
                 }
@@ -4848,12 +4840,12 @@ mod retry_tests {
                 12,
             ),
             (
-                "contended_cpu_8_two_peers_floor_4",
+                "contended_cpu_8_two_peers_floor_8",
                 DownstreamOutcome::Contended,
                 Some(8),
                 12,
                 2,
-                4,
+                8,
             ),
             (
                 "contended_cpu_16_one_peer_floor_12",
@@ -4872,12 +4864,12 @@ mod retry_tests {
                 16,
             ),
             (
-                "contended_cpu_16_two_peers_floor_8",
+                "contended_cpu_16_two_peers_floor_12",
                 DownstreamOutcome::Contended,
                 Some(16),
                 12,
                 2,
-                8,
+                12,
             ),
         ];
 
@@ -5587,5 +5579,37 @@ mod retry_tests {
             assert_eq!(st.tenants["atl1"].downstream_cap, Some(4));
         }
         drop(ap);
+    }
+
+    #[test]
+    fn admission_multitenant_2_4_8_16_32_demand_scaling_table() {
+        let policy = crate::resource_policy::AdmissionScalingPolicy::default();
+        for parallelism in [4u32, 8, 16, 32] {
+            let mut prev_cap = u32::MAX;
+            let mut prev_contended = u32::MAX;
+            for total_tenants in [2u32, 4, 8, 16, 32] {
+                let other = total_tenants - 1;
+                let (cap_low, cont_low) = policy.floor_caps(Some(parallelism), other, other);
+                let (cap_high, cont_high) =
+                    policy.floor_caps(Some(parallelism), other, other.saturating_mul(2));
+                assert!(cap_low >= 1 && cont_low >= cap_low);
+                assert!(cap_high == cap_low && cont_high >= cap_high);
+                assert!(
+                    cap_low <= prev_cap && cont_low <= prev_contended,
+                    "floors must decay monotonically as tenant count rises (p={parallelism}, n={total_tenants})"
+                );
+                assert!(
+                    cont_high <= cont_low,
+                    "higher peer demand must never raise contended floor (p={parallelism}, n={total_tenants})"
+                );
+                prev_cap = cap_low;
+                prev_contended = cont_low;
+            }
+        }
+        // Fallback when downstream CPU parallelism is unknown.
+        assert_eq!(
+            policy.floor_caps(None, 3, 6),
+            (policy.fallback_floor, policy.fallback_floor)
+        );
     }
 }
