@@ -854,20 +854,52 @@ pub(in crate::api) async fn write_mutations_sharded(
                 async move {
                     let mut committed_keys = Vec::new();
                     for (chunk_write_id, chunk, bytes, chunk_keys, _) in chunks {
-                        if let Err(err) = Box::pin(api.write_raw_with_freshness_guard(
-                            principal,
-                            &shard_id,
-                            &chunk_write_id,
-                            chunk,
-                            bytes,
-                            fresh_server_id,
-                            min_fence_epoch,
-                            Some(Arc::clone(&guard)),
-                            Some(Arc::clone(&fguard)),
-                            Some(shard_freshness_fence.clone()),
-                        ))
-                        .await
+                        const SHARD_CAPACITY_RETRY_DELAYS_MS: [u64; 4] = [50, 100, 200, 400];
+                        let mut shard_res = Ok(());
+                        for (attempt, delay_ms) in SHARD_CAPACITY_RETRY_DELAYS_MS
+                            .iter()
+                            .copied()
+                            .map(Some)
+                            .chain(std::iter::once(None))
+                            .enumerate()
                         {
+                            let chunk_payload = chunk.clone();
+                            match Box::pin(api.write_raw_with_freshness_guard(
+                                principal,
+                                &shard_id,
+                                &chunk_write_id,
+                                chunk_payload,
+                                bytes,
+                                fresh_server_id && attempt == 0,
+                                min_fence_epoch,
+                                Some(Arc::clone(&guard)),
+                                Some(Arc::clone(&fguard)),
+                                Some(shard_freshness_fence.clone()),
+                            ))
+                            .await
+                            {
+                                Ok(()) => {
+                                    shard_res = Ok(());
+                                    break;
+                                }
+                                Err(err)
+                                    if delay_ms.is_some()
+                                        && is_retryable_shard_write_capacity(
+                                            err.error.as_ref(),
+                                        ) =>
+                                {
+                                    if let Some(delay) = delay_ms {
+                                        tokio::time::sleep(std::time::Duration::from_millis(delay))
+                                            .await;
+                                    }
+                                }
+                                Err(err) => {
+                                    shard_res = Err(err);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Err(err) = shard_res {
                             return (committed_keys, Some(err));
                         }
                         committed_keys.extend(chunk_keys);
@@ -1181,5 +1213,70 @@ async fn read_shard_list_page(
         _ => Err(crate::api::invalid(
             "segmentCount and segmentIndex must both be specified together",
         )),
+    }
+}
+
+fn is_retryable_shard_write_capacity(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Capacity(reason)
+            if reason == s3v_commit::CUT_MEMBER_CAPACITY
+                || reason == crate::metadata::WAL_BATCH_CAPACITY
+                || reason == crate::metadata::WAL_BYTE_CAPACITY
+                || reason == s3v_commit::SLOT_CONTROL_CONTENTION
+                || reason == "slot request contention"
+    )
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn is_retryable_shard_write_capacity_table() {
+        let cases = [
+            (
+                "cut_member_capacity",
+                Error::Capacity(s3v_commit::CUT_MEMBER_CAPACITY.into()),
+                true,
+            ),
+            (
+                "wal_batch_capacity",
+                Error::Capacity(crate::metadata::WAL_BATCH_CAPACITY.into()),
+                true,
+            ),
+            (
+                "wal_byte_capacity",
+                Error::Capacity(crate::metadata::WAL_BYTE_CAPACITY.into()),
+                true,
+            ),
+            (
+                "slot_control_contention",
+                Error::Capacity(s3v_commit::SLOT_CONTROL_CONTENTION.into()),
+                true,
+            ),
+            (
+                "slot_request_contention",
+                Error::Capacity("slot request contention".into()),
+                true,
+            ),
+            (
+                "unrelated_capacity",
+                Error::Capacity("concurrent operations".into()),
+                false,
+            ),
+            ("fenced", Error::Fenced, false),
+            ("unknown_outcome", Error::UnknownOutcome, false),
+            ("invalid", Error::Invalid("bad".into()), false),
+            ("not_found", Error::NotFound, false),
+            ("dependency", Error::Dependency("down".into()), false),
+        ];
+        for (name, err, expected) in cases {
+            assert_eq!(
+                is_retryable_shard_write_capacity(&err),
+                expected,
+                "case={name}"
+            );
+        }
     }
 }

@@ -140,7 +140,7 @@ mod decoded_value_tests;
 mod text_search;
 mod write;
 
-const PROACTIVE_COMPACTION_WAL_BATCHES: usize = 192;
+const PROACTIVE_COMPACTION_WAL_BATCHES: usize = 128;
 const PROACTIVE_WAL_DEBT_BYTES_PER_BATCH: u64 = 64 * 1024;
 const PROACTIVE_WAL_UNINDEXED_BYTES: u64 = MAX_TAIL_BYTES / 4;
 const PROACTIVE_WAL_AGE_DEBT_SECS: u64 = 15;
@@ -252,6 +252,7 @@ pub struct Engine {
     operations: Semaphore,
     max_operations: usize,
     background: Arc<Semaphore>,
+    max_background_operations: usize,
     cpu: Arc<Semaphore>,
     _cpu_fairness: s3v_query::snapshot::CpuFairnessRegistration,
     cpu_soft_parallelism: Option<usize>,
@@ -378,6 +379,7 @@ impl Engine {
             reuse_publication_base: false,
             reuse_writer_schema: false,
             background: Arc::new(Semaphore::new(limits.background_operations)),
+            max_background_operations: limits.background_operations,
             background_cpu: cpu.clone(),
             cpu,
             _cpu_fairness: cpu_fairness,
@@ -502,6 +504,10 @@ impl Engine {
         Ok(())
     }
 
+    pub(crate) fn background_limit(&self) -> usize {
+        self.max_background_operations
+    }
+
     pub(crate) fn set_dirty_compaction_min_batches(&self, min_batches: usize) {
         self.dirty_compaction
             .min_batches
@@ -594,35 +600,66 @@ impl Engine {
         }
         let now = tokio::time::Instant::now();
         let threshold = min_batches.max(1);
-        let mut ready = Vec::new();
+        let mut ready_urgent = Vec::new();
+        let mut ready_normal = Vec::new();
+        let mut remaining_order = std::collections::VecDeque::new();
         let mut state = self.dirty_compaction.state.lock();
         let scan_len = state.order.len();
         for _ in 0..scan_len {
-            if ready.len() >= max_items {
-                break;
-            }
             let Some(id) = state.order.pop_front() else {
                 break;
             };
-            let ready_flush = state.entries.get(&id).and_then(|entry| {
+            let ready_class = state.entries.get(&id).and_then(|entry| {
                 let not_delayed = entry.not_before.is_none_or(|t| t <= now);
                 if allowed_tenant(&id.tenant) && not_delayed {
                     let aged = now.saturating_duration_since(entry.first_dirty_at) >= flush_age;
-                    if entry.urgent || entry.ready_on_retry || entry.writes >= threshold || aged {
-                        return Some(entry.urgent || aged);
+                    if entry.urgent {
+                        return Some((true, true));
+                    }
+                    if entry.ready_on_retry || entry.writes >= threshold || aged {
+                        return Some((false, aged));
                     }
                 }
                 None
             });
-            if let Some(force_flush) = ready_flush {
-                if let Some(entry) = state.entries.remove(&id) {
-                    ready.push(ReadyDirtyShard {
-                        id,
-                        force_flush,
-                        retries: entry.retries,
-                    });
+            match ready_class {
+                Some((true, force_flush)) if ready_urgent.len() < max_items => {
+                    if let Some(entry) = state.entries.remove(&id) {
+                        ready_urgent.push(ReadyDirtyShard {
+                            id,
+                            force_flush,
+                            retries: entry.retries,
+                        });
+                    }
                 }
-            } else if state.entries.contains_key(&id) {
+                Some((false, force_flush)) => {
+                    // Defer popping until we know whether urgent shards fill max_items.
+                    if let Some(entry) = state.entries.get(&id) {
+                        ready_normal.push((id.clone(), force_flush, entry.retries));
+                    }
+                    remaining_order.push_back(id);
+                }
+                _ => {
+                    if state.entries.contains_key(&id) {
+                        remaining_order.push_back(id);
+                    }
+                }
+            }
+        }
+        let mut ready = ready_urgent;
+        let normal_budget = max_items.saturating_sub(ready.len());
+        let mut selected_normal = std::collections::HashSet::with_capacity(normal_budget);
+        for (id, force_flush, retries) in ready_normal.into_iter().take(normal_budget) {
+            state.entries.remove(&id);
+            selected_normal.insert(id.clone());
+            ready.push(ReadyDirtyShard {
+                id,
+                force_flush,
+                retries,
+            });
+        }
+        for id in remaining_order {
+            if !selected_normal.contains(&id) && state.entries.contains_key(&id) {
                 state.order.push_back(id);
             }
         }
@@ -1688,6 +1725,57 @@ mod dirty_compaction_tests {
         }
         let queued = engine.dirty_compaction.state.lock().entries.len();
         assert_eq!(queued, MAX_DIRTY_COMPACTION_SHARDS);
+    }
+
+    #[tokio::test]
+    async fn dirty_compaction_queue_prioritizes_urgent_shards_before_non_urgent_fifo() {
+        tokio::time::pause();
+        let engine = test_engine();
+        engine.set_dirty_compaction_min_batches(1);
+
+        let n1 = shard_id("t1", "normal-1");
+        let n2 = shard_id("t1", "normal-2");
+        let u1 = shard_id("t1", "urgent-1");
+        let u2 = shard_id("t1", "urgent-2");
+        engine.record_dirty_compaction_shard(&n1, false);
+        engine.record_dirty_compaction_shard(&n2, false);
+        engine.record_dirty_compaction_shard(&u1, true);
+        engine.record_dirty_compaction_shard(&u2, true);
+
+        let first =
+            engine.take_ready_dirty_compaction_shards(2, 1, Duration::from_secs(30), |_| true);
+        assert_eq!(
+            first,
+            vec![
+                ReadyDirtyShard {
+                    id: u1,
+                    force_flush: true,
+                    retries: 0,
+                },
+                ReadyDirtyShard {
+                    id: u2,
+                    force_flush: true,
+                    retries: 0,
+                },
+            ]
+        );
+        let second =
+            engine.take_ready_dirty_compaction_shards(2, 1, Duration::from_secs(30), |_| true);
+        assert_eq!(
+            second,
+            vec![
+                ReadyDirtyShard {
+                    id: n1,
+                    force_flush: false,
+                    retries: 0,
+                },
+                ReadyDirtyShard {
+                    id: n2,
+                    force_flush: false,
+                    retries: 0,
+                },
+            ]
+        );
     }
 
     #[test]

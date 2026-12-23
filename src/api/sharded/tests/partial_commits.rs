@@ -107,14 +107,14 @@ async fn sharded_write_escalates_partial_commit_capacity_to_unknown_outcome() {
             "partial_commit_escalates_to_unknown",
             Case::PartialCommit,
             true,
-            2,
+            6,
         ),
-        ("all_fail_preserves_capacity", Case::AllFail, false, 2),
+        ("all_fail_preserves_capacity", Case::AllFail, false, 10),
         (
             "single_shard_preserves_capacity",
             Case::SingleShardFail,
             false,
-            1,
+            5,
         ),
     ] {
         let store: Arc<dyn object_store::ObjectStore> =
@@ -204,6 +204,172 @@ async fn sharded_write_escalates_partial_commit_capacity_to_unknown_outcome() {
             "{name}: stream must drain all in-flight shard writes"
         );
     }
+}
+
+#[tokio::test]
+async fn sharded_write_retries_transient_compaction_capacity_and_succeeds() {
+    use crate::catalog::{Catalog, MemoryCatalog};
+    use crate::metadata::{CommitRequest, Metadata};
+    use crate::model::{
+        CommitToken, Document, FORMAT_VERSION, IndexSchema, Metric, Snapshot, WriterToken,
+    };
+
+    struct TransientCutCapacityMetadata {
+        inner: Arc<crate::metadata::memory::MemoryMetadata>,
+        flaky_shard: String,
+        flaky_failures_left: std::sync::atomic::AtomicUsize,
+        commit_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Metadata for TransientCutCapacityMetadata {
+        fn freshness_write_fence(
+            &self,
+            tenant: &str,
+            bucket: &str,
+            name: &str,
+        ) -> Option<Arc<tokio::sync::RwLock<()>>> {
+            self.inner.freshness_write_fence(tenant, bucket, name)
+        }
+        async fn create_index(&self, id: &IndexId, schema: &IndexSchema) -> Result<()> {
+            self.inner.create_index(id, schema).await
+        }
+        async fn schema(&self, id: &IndexId) -> Result<IndexSchema> {
+            self.inner.schema(id).await
+        }
+        async fn claim_writer(&self, id: &IndexId, owner: &str) -> Result<WriterToken> {
+            self.inner.claim_writer(id, owner).await
+        }
+        async fn ensure_api_writer(&self, id: &IndexId, owner: &str) -> Result<WriterToken> {
+            self.inner.ensure_api_writer(id, owner).await
+        }
+        async fn assigned_api_writer(
+            &self,
+            id: &IndexId,
+            expected: &WriterToken,
+            successor: &str,
+        ) -> Result<WriterToken> {
+            self.inner
+                .assigned_api_writer(id, expected, successor)
+                .await
+        }
+        async fn claim_writer_for_fence_epochs(
+            &self,
+            id: &IndexId,
+            owner: &str,
+            required: s3v_commit::WriterFenceEpochs,
+        ) -> Result<WriterToken> {
+            self.inner
+                .claim_writer_for_fence_epochs(id, owner, required)
+                .await
+        }
+        async fn lookup_request(
+            &self,
+            id: &IndexId,
+            request_id: &str,
+            digest: &str,
+        ) -> Result<Option<CommitToken>> {
+            self.inner.lookup_request(id, request_id, digest).await
+        }
+        async fn commit(&self, request: CommitRequest<'_>) -> Result<CommitToken> {
+            self.commit_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if request.id.index == self.flaky_shard
+                && self
+                    .flaky_failures_left
+                    .fetch_update(
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                        |n| n.checked_sub(1),
+                    )
+                    .is_ok()
+            {
+                return Err(Error::Capacity(s3v_commit::CUT_MEMBER_CAPACITY.into()));
+            }
+            self.inner.commit(request).await
+        }
+        async fn snapshot(&self, id: &IndexId) -> Result<Snapshot> {
+            self.inner.snapshot(id).await
+        }
+    }
+
+    fn key_for_shard(target: usize, shards: usize) -> String {
+        (0..20_000)
+            .map(|i| format!("retry-{i}"))
+            .find(|k| s3v_format::shard_for_key(k, shards) == target)
+            .expect("key hashing to target shard")
+    }
+
+    fn upsert_for(key: String) -> Mutation {
+        Mutation::Upsert {
+            document: Document {
+                key,
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                metadata: BTreeMap::new(),
+                text: None,
+            },
+        }
+    }
+
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let blobs: Arc<dyn crate::storage::BlobStore> =
+        Arc::new(crate::storage::ObjectStoreBlob::new(store.clone()));
+    let inner = Arc::new(crate::metadata::memory::MemoryMetadata::default());
+    let catalog_store = Arc::new(MemoryCatalog::new(inner.clone()));
+    let principal = Principal::local("tenant-retry".into()).unwrap();
+    let schema = IndexSchema {
+        version: FORMAT_VERSION,
+        dimension: 4,
+        metric: Metric::Cosine,
+    };
+    catalog_store
+        .create_bucket(principal.tenant(), "bucket")
+        .await
+        .unwrap();
+    let record = catalog_store
+        .create_sharded_index(principal.tenant(), "bucket", "idx", &schema, Vec::new(), 4)
+        .await
+        .unwrap();
+    let shards = record.effective_shards().to_vec();
+    let commit_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wrapped: Arc<dyn Metadata> = Arc::new(TransientCutCapacityMetadata {
+        inner: inner.clone(),
+        flaky_shard: shards[1].index.clone(),
+        flaky_failures_left: std::sync::atomic::AtomicUsize::new(2),
+        commit_calls: commit_calls.clone(),
+    });
+    let engine = Arc::new(Engine::new(wrapped, blobs));
+    let api = Arc::new(
+        Api::new(
+            engine,
+            catalog_store,
+            crate::api::ApiConfig {
+                region: "us-east-1".into(),
+                account_id: "000000000000".into(),
+                writer_owner: "w-retry".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let key0 = key_for_shard(0, 4);
+    let key1 = key_for_shard(1, 4);
+    super::write_mutations_sharded(
+        &api,
+        &principal,
+        &record,
+        "retry-write-1",
+        vec![upsert_for(key0.clone()), upsert_for(key1.clone())],
+        true,
+        true,
+    )
+    .await
+    .expect("transient cut member capacity must succeed via bounded shard retry");
+
+    assert_eq!(commit_calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    let s0 = inner.snapshot(&shards[0]).await.unwrap();
+    let s1 = inner.snapshot(&shards[1]).await.unwrap();
+    assert_eq!(s0.cursor, 1);
+    assert_eq!(s1.cursor, 1);
 }
 
 #[tokio::test]

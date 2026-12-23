@@ -261,10 +261,14 @@ pub(crate) fn capacity_resource(reason: &str) -> &'static str {
         "centroid page scratch" => "centroid_page_scratch",
         "decoded WAL batch bytes" => "decoded_wal_batch_bytes",
         "Stage B page budget" => "stage_b_page_budget",
-        "concurrent operations" => "engine_operations",
+        "concurrent operations" => "concurrent_operations",
         "object coordination operations" => "conditional_operations",
         "object coordination size" => "conditional_size",
+        s3v_commit::CUT_MEMBER_CAPACITY => "cut_member_capacity",
+        crate::metadata::WAL_BATCH_CAPACITY => "wal_batch_capacity",
+        crate::metadata::WAL_BYTE_CAPACITY => "wal_byte_capacity",
         s3v_commit::SLOT_CONTROL_CONTENTION => "slot_control_contention",
+        "slot request contention" => "slot_request_contention",
         _ => "other_capacity",
     }
 }
@@ -479,6 +483,15 @@ mod tests {
             ("Stage B page budget", "stage_b_page_budget"),
             ("WAL fetch admission", "wal_fetch_admission"),
             ("CPU operations", "engine_cpu"),
+            (s3v_commit::CUT_MEMBER_CAPACITY, "cut_member_capacity"),
+            (crate::metadata::WAL_BATCH_CAPACITY, "wal_batch_capacity"),
+            (crate::metadata::WAL_BYTE_CAPACITY, "wal_byte_capacity"),
+            (
+                s3v_commit::SLOT_CONTROL_CONTENTION,
+                "slot_control_contention",
+            ),
+            ("slot request contention", "slot_request_contention"),
+            ("concurrent operations", "concurrent_operations"),
         ];
 
         let metrics = Metrics::default();
@@ -529,5 +542,26 @@ mod tests {
         }
         assert!(text.contains("s3search_search_capacity_rejections_total{resource=\"other\"} 1\n"));
         assert!(!text.contains("unmapped synthetic reason"));
+
+        for (reason, expected) in [
+            (s3v_commit::CUT_MEMBER_CAPACITY, "cut_member_capacity"),
+            (crate::metadata::WAL_BATCH_CAPACITY, "wal_batch_capacity"),
+            (crate::metadata::WAL_BYTE_CAPACITY, "wal_byte_capacity"),
+            (
+                s3v_commit::SLOT_CONTROL_CONTENTION,
+                "slot_control_contention",
+            ),
+            ("slot request contention", "slot_request_contention"),
+            ("concurrent operations", "concurrent_operations"),
+        ] {
+            metrics.observe_write_capacity_rejection(capacity_resource(reason));
+            let rendered = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+            assert!(
+                rendered.contains(&format!(
+                    "s3search_api_write_capacity_rejections_total{{resource=\"{expected}\"}} 1\n"
+                )),
+                "missing write capacity rejection series for {expected} in:\n{rendered}"
+            );
+        }
     }
 }

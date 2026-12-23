@@ -15,7 +15,8 @@ use super::{
     readiness_with_resolver, recovery_cli, require_slot_protocol, required, resolve_bucket_pool,
     resolve_cell_placement_with_file, resolve_default_index_shards,
     resolve_global_tree_shard_probes, resolve_provider_store_settings,
-    resolve_tenant_bucket_pools_with_file, resolve_wal_metadata_settings, tenant_storage,
+    resolve_tenant_bucket_pools_with_file, resolve_wal_metadata_settings,
+    resolve_worker_threads_with_resolver, tenant_storage,
     tenant_storage::{BucketOpenRequest, BucketStoreOpener, StaticCredentialsOpener},
     watch_bearer_tokens_file, watch_bucket_pools_file, watch_cell_placements_file,
     watch_credentials_file, watch_encryption_config_file, writer_lease, writer_routes_file,
@@ -993,6 +994,9 @@ pub(super) async fn run_with_role_and_protocol_args(
                 .min(settings.wfq.shared_foreground_concurrency / (initial_tenants.len() as u32));
             let mut wfq = settings.wfq;
             wfq.default_reserved_concurrency = safe_res;
+            let downstream_cpu = resolve_worker_threads_with_resolver(&resolver)?
+                .unwrap_or(cpu_tasks)
+                .clamp(1, u32::MAX as usize) as u32;
             let admission = crate::admission::LocalAdmission::new(
                 crate::admission::AdmissionConfig {
                     cell: region.clone(),
@@ -1007,7 +1011,9 @@ pub(super) async fn run_with_role_and_protocol_args(
             )
             .map_err(|e| Error::Invalid(format!("invalid local admission config: {e}")))?
             .with_wfq(wfq)
-            .map_err(|e| Error::Invalid(format!("invalid WFQ admission config: {e}")))?;
+            .map_err(|e| Error::Invalid(format!("invalid WFQ admission config: {e}")))?
+            .with_downstream_cpu_parallelism(downstream_cpu)
+            .map_err(|e| Error::Invalid(format!("invalid downstream CPU parallelism: {e}")))?;
             let admission = match settings.per_credential_concurrency {
                 Some(limit) => admission
                     .with_per_credential_concurrency(limit)
@@ -2122,6 +2128,9 @@ async fn drain_dirty_compaction_shards(
         RetryTransient,
         Stopped,
     }
+    let dirty_concurrency = engine
+        .background_limit()
+        .clamp(DIRTY_COMPACTION_CONCURRENCY, 8);
     let mut work = stream::iter(eligible_batch)
         .map(|item| async move {
             if *stopped.borrow() {
@@ -2199,7 +2208,7 @@ async fn drain_dirty_compaction_shards(
                 }
             }
         })
-        .buffer_unordered(DIRTY_COMPACTION_CONCURRENCY);
+        .buffer_unordered(dirty_concurrency);
     while let Some((item, outcome)) = work.next().await {
         match outcome {
             Outcome::Done => processed += 1,

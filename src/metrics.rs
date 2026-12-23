@@ -177,6 +177,7 @@ pub struct MetricsInner {
     centroid_query_routes: IntCounterVec,
     pub(super) conditional_operation_rejections: IntCounterVec,
     pub(super) search_capacity_rejections: IntCounterVec,
+    pub(super) write_capacity_rejections: IntCounterVec,
     search_phase_selection: Histogram,
     search_phase_execution: Histogram,
     search_phase_finalization: Histogram,
@@ -983,6 +984,17 @@ impl Default for MetricsInner {
         registry
             .register(Box::new(search_capacity_rejections.clone()))
             .expect("unique static metric name");
+        let write_capacity_rejections = IntCounterVec::new(
+            Opts::new(
+                "s3search_api_write_capacity_rejections_total",
+                "Write API capacity errors by bounded resource label.",
+            ),
+            &["resource"],
+        )
+        .expect("static metric descriptor");
+        registry
+            .register(Box::new(write_capacity_rejections.clone()))
+            .expect("unique static metric name");
         let search_phase_duration = HistogramVec::new(
             HistogramOpts::new(
                 "s3search_search_phase_duration_seconds",
@@ -1592,6 +1604,7 @@ impl Default for MetricsInner {
             centroid_query_routes,
             conditional_operation_rejections,
             search_capacity_rejections,
+            write_capacity_rejections,
             search_phase_selection,
             search_phase_execution,
             search_phase_finalization,
@@ -2304,6 +2317,11 @@ impl Metrics {
     pub(crate) fn observe_index_write_rejection(&self, reason: &'static str) {
         self.index_write_rejections
             .with_label_values(&[reason])
+            .inc();
+    }
+    pub(crate) fn observe_write_capacity_rejection(&self, resource: &'static str) {
+        self.write_capacity_rejections
+            .with_label_values(&[resource])
             .inc();
     }
 

@@ -255,6 +255,7 @@ struct State {
     per_credential_foreground_concurrency: Option<u32>,
     wfq: Option<WfqState>,
     local_static_reserved_target: Option<u32>,
+    downstream_cpu_parallelism: Option<u32>,
 }
 impl State {
     fn recalculate_local_static_reservations(&mut self) {
@@ -351,6 +352,7 @@ impl Tenant {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_downstream_feedback(
         &mut self,
         outcome: DownstreamOutcome,
@@ -359,6 +361,7 @@ impl Tenant {
         default_reserved: u32,
         fg_ceiling: u32,
         other_tenants_active: bool,
+        downstream_cpu_parallelism: Option<u32>,
     ) {
         let tenant_reserved = self.reserved_concurrency.unwrap_or(default_reserved).max(1);
         let ttl = if other_tenants_active {
@@ -366,7 +369,10 @@ impl Tenant {
         } else {
             hold.saturating_mul(4).max(Duration::from_millis(500))
         };
-        let floor = tenant_reserved.clamp(1, 4);
+        let cpu_floor_cap = downstream_cpu_parallelism
+            .map(|p| (p / 2).max(1))
+            .unwrap_or(4);
+        let floor = tenant_reserved.clamp(1, cpu_floor_cap);
         match outcome {
             DownstreamOutcome::None => {
                 // Bounded liveness under continuous non-success traffic (404/500/503):
@@ -658,6 +664,7 @@ impl AdmissionPermit {
                                 .last_active_at
                                 .is_some_and(|ts| now.saturating_sub(ts) < peer_hold))
                 });
+                let downstream_cpu_parallelism = state.downstream_cpu_parallelism;
                 if let Some(tenant) = state.tenants.get_mut(&self.tenant) {
                     tenant.apply_downstream_feedback(
                         downstream_outcome,
@@ -666,6 +673,7 @@ impl AdmissionPermit {
                         default_reserved,
                         fg_ceiling,
                         other_tenants_active,
+                        downstream_cpu_parallelism,
                     );
                 }
             }
@@ -1009,6 +1017,7 @@ impl LocalAdmission {
                     per_credential_foreground_concurrency: None,
                     wfq: None,
                     local_static_reserved_target: None,
+                    downstream_cpu_parallelism: None,
                 }),
             }),
         })
@@ -1025,6 +1034,21 @@ impl LocalAdmission {
             .lock()
             .map_err(|_| AdmissionError::StateUnavailable)?;
         state.per_credential_foreground_concurrency = Some(limit);
+        drop(state);
+        Ok(self)
+    }
+    /// Align the downstream AIMD contention/capacity clamp floor with downstream CPU
+    /// parallelism (`floor = tenant_reserved.clamp(1, (parallelism / 2).max(1))`).
+    pub fn with_downstream_cpu_parallelism(self, parallelism: u32) -> AdmissionResult<Self> {
+        if parallelism == 0 {
+            return Err(AdmissionError::InvalidInput);
+        }
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| AdmissionError::StateUnavailable)?;
+        state.downstream_cpu_parallelism = Some(parallelism);
         drop(state);
         Ok(self)
     }
@@ -4730,6 +4754,93 @@ mod retry_tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn downstream_cpu_parallelism_scales_aimd_floor_table() {
+        let cases = [
+            ("none_defaults_to_4", None, 12u32, 4u32),
+            ("cpu_4_floor_2", Some(4u32), 12, 2),
+            ("cpu_8_floor_4", Some(8), 12, 4),
+            ("cpu_16_floor_8", Some(16), 12, 8),
+            ("cpu_16_clamped_by_reserved", Some(16), 3, 3),
+            ("cpu_1_floor_1", Some(1), 12, 1),
+        ];
+
+        for (name, parallelism, reserved, expected_floor) in cases {
+            let clock = Arc::new(Clock::default());
+            clock.0.store(1_000, Ordering::Relaxed);
+            let mut admission = LocalAdmission::new(
+                AdmissionConfig {
+                    cell: "atl1".into(),
+                    process: uuid::Uuid::new_v4().to_string(),
+                    tenants: vec!["noisy".into(), "quiet".into()],
+                    tenant_foreground_concurrency: 24,
+                    tenant_maintenance_concurrency: 1,
+                    refresh_concurrency: 1,
+                    clock_uncertainty: Duration::from_secs(1),
+                },
+                clock,
+            )
+            .unwrap()
+            .with_wfq(WfqConfig {
+                shared_foreground_concurrency: 32,
+                default_reserved_concurrency: reserved,
+                reclaim_hold: Duration::from_millis(50),
+                ..WfqConfig::default()
+            })
+            .unwrap();
+            if let Some(p) = parallelism {
+                admission = admission.with_downstream_cpu_parallelism(p).unwrap();
+            }
+            let local_cfg = LocalStaticPolicyConfig {
+                tenant_foreground_concurrency: 24,
+                default_reserved_concurrency: reserved,
+                query_units_per_window: 1_000,
+                query_burst: 1_000,
+                ..LocalStaticPolicyConfig::default()
+            };
+            admission
+                .mark_tenants_local_static(&["noisy".into(), "quiet".into()])
+                .unwrap();
+            admission
+                .sync_tenants_with_local_policy(["noisy".into(), "quiet".into()], &local_cfg)
+                .unwrap();
+
+            let mut permits: Vec<_> = (0..20)
+                .map(|_| {
+                    admission
+                        .admit_estimated("noisy", Some("k1"), BudgetClass::Query, 1)
+                        .unwrap()
+                })
+                .collect();
+            for _ in 0..8 {
+                permits
+                    .pop()
+                    .unwrap()
+                    .reconcile_actual_with_downstream_outcome(1, DownstreamOutcome::Capacity);
+            }
+            let cap = admission.inner.state.lock().unwrap().tenants["noisy"].downstream_cap;
+            assert_eq!(cap, Some(expected_floor), "case={name}");
+            drop(permits);
+        }
+
+        // Reject zero parallelism.
+        let invalid = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "atl1".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["t1".into()],
+                tenant_foreground_concurrency: 8,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 1,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            Arc::new(Clock::default()),
+        )
+        .unwrap()
+        .with_downstream_cpu_parallelism(0);
+        assert!(matches!(invalid, Err(AdmissionError::InvalidInput)));
     }
 
     #[test]

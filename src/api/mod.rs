@@ -2221,7 +2221,10 @@ pub(super) fn read_catalog_failure(
 }
 
 fn write_failure_ref(engine: &Engine, stage: &'static str, error: &Error) -> Failure {
-    if matches!(error, Error::Capacity(_)) {
+    if let Error::Capacity(reason) = error {
+        engine
+            .metrics()
+            .observe_write_capacity_rejection(crate::metrics::capacity_resource(reason));
         return write_rejection(engine, "engine_capacity");
     }
     // Capture the first integrity failure per process without logging
