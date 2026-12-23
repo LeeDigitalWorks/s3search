@@ -22,7 +22,7 @@ use super::{
 use crate::{
     Error, Result,
     catalog::IndexRecord,
-    metadata::{Metadata, SeedBulkManifestRequest},
+    metadata::{Metadata, PublishManifestRequest, SeedBulkManifestRequest},
     metrics::Metrics,
     model::{
         Document, FORMAT_VERSION, IndexId, IndexSchema, ManifestRef, Metric, ObjectRef,
@@ -213,6 +213,7 @@ pub struct BulkLoadConfig {
     pub writer_owner: String,
     pub hierarchical_options: HierarchicalTrainingOptions,
     pub write_l0_filter_hints: bool,
+    pub repair_existing: bool,
 }
 
 impl Default for BulkLoadConfig {
@@ -231,6 +232,7 @@ impl Default for BulkLoadConfig {
             writer_owner: DEFAULT_BULK_WRITER_OWNER.to_owned(),
             hierarchical_options: HierarchicalTrainingOptions::default(),
             write_l0_filter_hints: false,
+            repair_existing: false,
         }
     }
 }
@@ -1638,6 +1640,7 @@ fn stream_input_records(
 enum PreExistingState {
     Empty,
     AlreadySeededGen1(ManifestRef),
+    RepairExisting(ManifestRef),
 }
 
 enum ShardIngestSink {
@@ -1645,8 +1648,12 @@ enum ShardIngestSink {
     Direct {
         runs: RunAccumulator,
         reservoir: ReservoirSampler,
+        repair_existing: Option<ManifestRef>,
     },
-    RawSpill(EncryptedStreamWriter),
+    RawSpill {
+        writer: EncryptedStreamWriter,
+        repair_existing: Option<ManifestRef>,
+    },
 }
 
 /// Bulk-load shards `[shard_start, shard_end)` of `record` using strictly bounded RAM.
@@ -1695,11 +1702,16 @@ pub async fn bulk_load_shards(
             pre_states.push(PreExistingState::Empty);
         } else if snap.wal.is_empty()
             && let Some(manifest) = snap.manifest
-            && manifest.generation == 1
             && manifest.indexed_through == snap.cursor
             && snap.cursor > 0
         {
-            pre_states.push(PreExistingState::AlreadySeededGen1(manifest));
+            if config.repair_existing {
+                pre_states.push(PreExistingState::RepairExisting(manifest));
+            } else if manifest.generation == 1 {
+                pre_states.push(PreExistingState::AlreadySeededGen1(manifest));
+            } else {
+                return Err(Error::GenerationConflict);
+            }
         } else {
             return Err(Error::GenerationConflict);
         }
@@ -1723,7 +1735,10 @@ pub async fn bulk_load_shards(
         let max_packed_bytes_bound =
             (MAX_TREE_PACKED_RECORD_PAGES as u128).saturating_mul(MAX_BATCH_BYTES as u128);
         for (idx, pre) in pre_states.iter().enumerate() {
-            if matches!(pre, PreExistingState::Empty) {
+            if matches!(
+                pre,
+                PreExistingState::Empty | PreExistingState::RepairExisting(_)
+            ) {
                 let shard_usize = (shard_start as usize) + idx;
                 let local_count = base_per_shard + usize::from(shard_usize < extra);
                 if (local_count as u128).saturating_mul(min_doc_bytes) > max_packed_bytes_bound {
@@ -1785,7 +1800,16 @@ pub async fn bulk_load_shards(
                         l0_centers: None,
                     });
                 }
-                PreExistingState::Empty => {
+                PreExistingState::Empty | PreExistingState::RepairExisting(_) => {
+                    let repair_expected_generation = match pre {
+                        PreExistingState::RepairExisting(existing) => {
+                            if local_count as u64 != existing.indexed_through {
+                                return Err(Error::GenerationConflict);
+                            }
+                            Some(existing.generation)
+                        }
+                        _ => None,
+                    };
                     let centers = generate_shard_cluster_centers(
                         config.seed,
                         shard_usize,
@@ -1856,6 +1880,7 @@ pub async fn bulk_load_shards(
                         local_count,
                         approx_canonical_bytes,
                         samples,
+                        repair_expected_generation,
                     )
                     .await?;
                     total_records_loaded += res.records_loaded;
@@ -1889,7 +1914,13 @@ pub async fn bulk_load_shards(
             PreExistingState::AlreadySeededGen1(manifest) => {
                 sinks.push(ShardIngestSink::AlreadySeeded(manifest, 0));
             }
-            PreExistingState::Empty if assigned_count == 1 => {
+            PreExistingState::Empty | PreExistingState::RepairExisting(_)
+                if assigned_count == 1 =>
+            {
+                let repair_existing = match pre {
+                    PreExistingState::RepairExisting(manifest) => Some(manifest),
+                    _ => None,
+                };
                 let runs = RunAccumulator::new(
                     guard.path().to_path_buf(),
                     Arc::clone(&cipher),
@@ -1897,19 +1928,26 @@ pub async fn bulk_load_shards(
                     config.sort_run_bytes,
                 );
                 let reservoir = ReservoirSampler::new(res_cap, config.seed ^ shard_ord as u64);
-                sinks.push(ShardIngestSink::Direct { runs, reservoir });
+                sinks.push(ShardIngestSink::Direct {
+                    runs,
+                    reservoir,
+                    repair_existing,
+                });
             }
-            PreExistingState::Empty => {
+            PreExistingState::Empty | PreExistingState::RepairExisting(_) => {
+                let repair_existing = match pre {
+                    PreExistingState::RepairExisting(manifest) => Some(manifest),
+                    _ => None,
+                };
                 let stream_id = next_stream_id;
                 next_stream_id = next_stream_id
                     .checked_add(1)
                     .ok_or_else(|| Error::Capacity("bulk spill stream id overflow".into()))?;
                 let path = guard.path().join(format!("shard_raw_{shard_ord}.spill"));
-                sinks.push(ShardIngestSink::RawSpill(EncryptedStreamWriter::new(
-                    path,
-                    stream_id,
-                    Arc::clone(&cipher),
-                )));
+                sinks.push(ShardIngestSink::RawSpill {
+                    writer: EncryptedStreamWriter::new(path, stream_id, Arc::clone(&cipher)),
+                    repair_existing,
+                });
             }
         }
     }
@@ -1929,11 +1967,13 @@ pub async fn bulk_load_shards(
                     *count += 1;
                     Ok(())
                 }
-                ShardIngestSink::Direct { runs, reservoir } => {
+                ShardIngestSink::Direct {
+                    runs, reservoir, ..
+                } => {
                     reservoir.observe(&doc.vector);
                     runs.push(doc, &mut next_stream_id)
                 }
-                ShardIngestSink::RawSpill(writer) => {
+                ShardIngestSink::RawSpill { writer, .. } => {
                     let versioned = VersionedDocument {
                         sequence: 1,
                         document: doc,
@@ -1969,12 +2009,24 @@ pub async fn bulk_load_shards(
                     l0_centers: None,
                 });
             }
-            ShardIngestSink::Direct { runs, reservoir } => {
+            ShardIngestSink::Direct {
+                runs,
+                reservoir,
+                repair_existing,
+            } => {
                 let (source, unique_count, approx_canonical_bytes, _) = runs.into_sorted_source(
                     guard.path(),
                     Arc::clone(&cipher),
                     &mut next_stream_id,
                 )?;
+                let repair_expected_generation = if let Some(existing) = repair_existing {
+                    if unique_count as u64 != existing.indexed_through {
+                        return Err(Error::GenerationConflict);
+                    }
+                    Some(existing.generation)
+                } else {
+                    None
+                };
                 let res = seed_single_shard(
                     store,
                     metadata,
@@ -1989,12 +2041,16 @@ pub async fn bulk_load_shards(
                     unique_count,
                     approx_canonical_bytes,
                     reservoir.finish(),
+                    repair_expected_generation,
                 )
                 .await?;
                 total_records_loaded += res.records_loaded;
                 results.push(res);
             }
-            ShardIngestSink::RawSpill(writer) => {
+            ShardIngestSink::RawSpill {
+                writer,
+                repair_existing,
+            } => {
                 let raw_meta = writer.finish()?;
                 let mut runs = RunAccumulator::new(
                     guard.path().to_path_buf(),
@@ -2018,6 +2074,14 @@ pub async fn bulk_load_shards(
                     Arc::clone(&cipher),
                     &mut next_stream_id,
                 )?;
+                let repair_expected_generation = if let Some(existing) = repair_existing {
+                    if unique_count as u64 != existing.indexed_through {
+                        return Err(Error::GenerationConflict);
+                    }
+                    Some(existing.generation)
+                } else {
+                    None
+                };
                 let res = seed_single_shard(
                     store,
                     metadata,
@@ -2032,6 +2096,7 @@ pub async fn bulk_load_shards(
                     unique_count,
                     approx_canonical_bytes,
                     reservoir.finish(),
+                    repair_expected_generation,
                 )
                 .await?;
                 total_records_loaded += res.records_loaded;
@@ -2068,6 +2133,7 @@ async fn seed_single_shard(
     unique_count: usize,
     approx_canonical_bytes: u64,
     samples: Vec<Vec<f32>>,
+    repair_expected_generation: Option<u64>,
 ) -> Result<BulkShardSeedResult> {
     if unique_count == 0 {
         return Ok(BulkShardSeedResult {
@@ -2629,6 +2695,36 @@ async fn seed_single_shard(
     let writer = metadata
         .claim_writer(shard_id, &config.writer_owner)
         .await?;
+    if let Some(expected_generation) = repair_expected_generation {
+        let next_generation = expected_generation
+            .checked_add(1)
+            .ok_or_else(|| Error::Capacity("manifest generation overflow".into()))?;
+        let proposed = ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: next_generation,
+            indexed_through: cursor,
+            object: manifest_obj,
+        };
+        let published = metadata
+            .publish_manifest(PublishManifestRequest {
+                id: shard_id,
+                writer: &writer,
+                expected_generation,
+                manifest: &proposed,
+            })
+            .await?;
+        return Ok(BulkShardSeedResult {
+            shard_ordinal,
+            shard_id: shard_id.clone(),
+            records_loaded: cursor,
+            pages_written: page_count,
+            l0_clusters,
+            already_seeded: false,
+            skipped_empty: false,
+            manifest: Some(published),
+            l0_centers: Some(sampled_l0_f32),
+        });
+    }
     let proposed = ManifestRef {
         format_version: FORMAT_VERSION,
         generation: 1,
@@ -4059,5 +4155,225 @@ mod tests {
             .await
             .unwrap();
         assert!(fail_snap.manifest.is_none());
+    }
+
+    #[tokio::test]
+    async fn bulk_load_repair_existing_publishes_next_generation_with_fresh_checkpoint() {
+        let backend = Arc::new(InMemory::new());
+        let store = Arc::new(ObjectStoreBlob::new(backend.clone()).with_conditional_blobs());
+        let metadata =
+            Arc::new(ObjectMetadata::new(backend.clone(), "bulk-repair-gen", None).unwrap());
+        let catalog = MemoryCatalog::new(metadata.clone());
+        let tenant = "tenant-repair";
+        let bucket = "bucket-repair";
+        catalog.create_bucket(tenant, bucket).await.unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 16,
+            metric: Metric::Cosine,
+        };
+        let record = catalog
+            .create_sharded_index_with_routing(
+                tenant,
+                bucket,
+                "idx-repair",
+                &schema,
+                Vec::new(),
+                2,
+                ShardRouting::HashTag,
+            )
+            .await
+            .unwrap();
+
+        let cfg = BulkLoadConfig {
+            encoding: BulkEncoding::RaBitQ,
+            placement: BulkPlacement::ClusterAffinity,
+            local_rerank: true,
+            seed: 42,
+            ..BulkLoadConfig::default()
+        };
+        let input = BulkInputSource::Synthetic { count: 128 };
+        let initial = bulk_load_shards(
+            store.as_ref(),
+            metadata.as_ref(),
+            &record,
+            0,
+            1,
+            &input,
+            &cfg,
+            Arc::new(Semaphore::new(2)),
+            Arc::new(Metrics::default()),
+        )
+        .await
+        .unwrap();
+        let gen1 = initial.shards[0].manifest.clone().unwrap();
+        assert_eq!(gen1.generation, 1);
+        assert_eq!(gen1.indexed_through, 64);
+
+        // Without repair_existing, re-running skips the already seeded shard.
+        let skipped = bulk_load_shards(
+            store.as_ref(),
+            metadata.as_ref(),
+            &record,
+            0,
+            1,
+            &input,
+            &cfg,
+            Arc::new(Semaphore::new(2)),
+            Arc::new(Metrics::default()),
+        )
+        .await
+        .unwrap();
+        assert!(skipped.shards[0].already_seeded);
+        assert_eq!(skipped.shards[0].manifest.as_ref().unwrap().generation, 1);
+
+        // With repair_existing: true, writes a fresh checkpoint and publishes generation 2.
+        let repair_cfg = BulkLoadConfig {
+            repair_existing: true,
+            ..cfg.clone()
+        };
+        let repaired = bulk_load_shards(
+            store.as_ref(),
+            metadata.as_ref(),
+            &record,
+            0,
+            1,
+            &input,
+            &repair_cfg,
+            Arc::new(Semaphore::new(2)),
+            Arc::new(Metrics::default()),
+        )
+        .await
+        .unwrap();
+        assert!(!repaired.shards[0].already_seeded);
+        assert!(repaired.shards[0].pages_written > 0);
+        assert_eq!(repaired.shards[0].records_loaded, 64);
+        let gen2 = repaired.shards[0].manifest.clone().unwrap();
+        assert_eq!(gen2.generation, 2);
+        assert_eq!(gen2.indexed_through, gen1.indexed_through);
+        assert_ne!(gen2.object.key, gen1.object.key);
+
+        let shard0 = &record.effective_shards()[0];
+        let snap = metadata.snapshot(shard0).await.unwrap();
+        assert_eq!(snap.manifest.as_ref().unwrap().generation, 2);
+        let (docs, _) = super::super::load_checkpoint(
+            store.as_ref(),
+            shard0,
+            &schema,
+            gen2.indexed_through,
+            &gen2.object,
+        )
+        .await
+        .unwrap();
+        assert_eq!(docs.len(), 64);
+    }
+
+    #[tokio::test]
+    async fn bulk_load_repair_existing_rejects_count_mismatch_and_non_empty_wal() {
+        let backend = Arc::new(InMemory::new());
+        let store = Arc::new(ObjectStoreBlob::new(backend.clone()).with_conditional_blobs());
+        let metadata =
+            Arc::new(ObjectMetadata::new(backend.clone(), "bulk-repair-reject", None).unwrap());
+        let catalog = MemoryCatalog::new(metadata.clone());
+        let tenant = "tenant-repair-reject";
+        let bucket = "bucket-repair-reject";
+        catalog.create_bucket(tenant, bucket).await.unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 16,
+            metric: Metric::Cosine,
+        };
+        let record = catalog
+            .create_sharded_index_with_routing(
+                tenant,
+                bucket,
+                "idx-repair-reject",
+                &schema,
+                Vec::new(),
+                2,
+                ShardRouting::HashTag,
+            )
+            .await
+            .unwrap();
+
+        let cfg = BulkLoadConfig {
+            encoding: BulkEncoding::RaBitQ,
+            placement: BulkPlacement::ClusterAffinity,
+            local_rerank: true,
+            seed: 42,
+            ..BulkLoadConfig::default()
+        };
+        bulk_load_shards(
+            store.as_ref(),
+            metadata.as_ref(),
+            &record,
+            0,
+            1,
+            &BulkInputSource::Synthetic { count: 64 },
+            &cfg,
+            Arc::new(Semaphore::new(2)),
+            Arc::new(Metrics::default()),
+        )
+        .await
+        .unwrap();
+
+        let repair_cfg = BulkLoadConfig {
+            repair_existing: true,
+            ..cfg.clone()
+        };
+        // Count mismatch (64 existing docs vs 128/2=64? Use 128 total -> 64/shard, so 100 -> 50/shard).
+        let mismatch = bulk_load_shards(
+            store.as_ref(),
+            metadata.as_ref(),
+            &record,
+            0,
+            1,
+            &BulkInputSource::Synthetic { count: 100 },
+            &repair_cfg,
+            Arc::new(Semaphore::new(2)),
+            Arc::new(Metrics::default()),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(mismatch, Error::GenerationConflict));
+
+        // Non-empty WAL must also reject repair_existing.
+        let shard0 = &record.effective_shards()[0];
+        let writer = metadata.claim_writer(shard0, "wal-writer").await.unwrap();
+        let doc = Document {
+            key: "s0__extra".into(),
+            vector: generate_synthetic_vector(1, 0, 16, Metric::Cosine),
+            metadata: BTreeMap::new(),
+            text: None,
+        };
+        let batch = crate::model::WalBatch {
+            format_version: FORMAT_VERSION,
+            index: shard0.clone(),
+            schema_version: schema.version,
+            request_id: "req-wal-1".into(),
+            mutations: vec![crate::model::Mutation::Upsert { document: doc }],
+        };
+        let encoded = Bytes::from(serde_json::to_vec(&batch).unwrap());
+        let digest = crate::storage::checksum(&encoded);
+        metadata
+            .commit_slot(shard0, &writer, &batch, &digest, &[])
+            .await
+            .unwrap()
+            .expect("slot commit supported by ObjectMetadata");
+
+        let wal_err = bulk_load_shards(
+            store.as_ref(),
+            metadata.as_ref(),
+            &record,
+            0,
+            1,
+            &BulkInputSource::Synthetic { count: 64 },
+            &repair_cfg,
+            Arc::new(Semaphore::new(2)),
+            Arc::new(Metrics::default()),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(wal_err, Error::GenerationConflict));
     }
 }

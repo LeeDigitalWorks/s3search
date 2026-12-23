@@ -54,6 +54,7 @@ Options:
   --build-global-tree                Build and publish GlobalReadTree after seeding shards
   --global-tree-l0-clusters <N>      GlobalReadTree L0 clusters (default: 64)
   --global-tree-multi-assign <N>     GlobalReadTree shard multi-assign factor (default: 2)
+  --repair-existing                  Re-upload a fresh checkpoint and publish generation+1 for an existing empty-WAL shard with matching doc count
   -h, --help                         Show this help message
 ";
 
@@ -90,6 +91,7 @@ pub(super) struct BulkLoadArgs {
     pub(super) build_global_tree: bool,
     pub(super) global_tree_l0_clusters: usize,
     pub(super) global_tree_multi_assign: usize,
+    pub(super) repair_existing: bool,
 }
 
 fn parse_metric_flag(raw: &str) -> Result<Metric> {
@@ -211,6 +213,7 @@ pub(super) fn parse_bulk_load_args(
     let mut build_global_tree = false;
     let mut global_tree_l0_clusters = DEFAULT_GLOBAL_TREE_L0_CLUSTERS;
     let mut global_tree_multi_assign = DEFAULT_GLOBAL_TREE_MULTI_ASSIGN;
+    let mut repair_existing = false;
 
     let mut iter = args[idx + 1..].iter();
     while let Some(flag_os) = iter.next() {
@@ -227,6 +230,16 @@ pub(super) fn parse_bulk_load_args(
         if let Some(raw) = flag.strip_prefix("--build-global-tree=") {
             build_global_tree = raw.parse::<bool>().map_err(|_| {
                 Error::Invalid("--build-global-tree=<bool> must be true or false".into())
+            })?;
+            continue;
+        }
+        if flag == "--repair-existing" {
+            repair_existing = true;
+            continue;
+        }
+        if let Some(raw) = flag.strip_prefix("--repair-existing=") {
+            repair_existing = raw.parse::<bool>().map_err(|_| {
+                Error::Invalid("--repair-existing=<bool> must be true or false".into())
             })?;
             continue;
         }
@@ -426,6 +439,7 @@ pub(super) fn parse_bulk_load_args(
         build_global_tree,
         global_tree_l0_clusters,
         global_tree_multi_assign,
+        repair_existing,
     }))))
 }
 
@@ -679,6 +693,7 @@ pub(super) async fn execute_bulk_load(action: BulkLoadAction) -> Result<String> 
         spill_dir,
         writer_owner,
         hierarchical_options: hier_opts,
+        repair_existing: cmd.repair_existing,
         ..BulkLoadConfig::default()
     };
 
@@ -828,6 +843,66 @@ mod tests {
         assert_eq!(parsed.seed, 42);
         assert_eq!(parsed.batch_size, 512);
         assert!(parsed.build_global_tree);
+        assert!(!parsed.repair_existing);
+    }
+
+    #[test]
+    fn parse_bulk_load_args_supports_repair_existing_flag() {
+        let base = vec![
+            OsString::from("bulk-load"),
+            OsString::from("--index"),
+            OsString::from("docs"),
+            OsString::from("--input"),
+            OsString::from("synthetic"),
+            OsString::from("--count"),
+            OsString::from("10"),
+        ];
+
+        let BulkLoadAction::Run(default_parsed) = parse_bulk_load_args(&base, RuntimeRole::Api)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected Run action");
+        };
+        assert!(!default_parsed.repair_existing);
+
+        let mut bare = base.clone();
+        bare.push(OsString::from("--repair-existing"));
+        let BulkLoadAction::Run(bare_parsed) = parse_bulk_load_args(&bare, RuntimeRole::Api)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected Run action");
+        };
+        assert!(bare_parsed.repair_existing);
+
+        let mut eq_true = base.clone();
+        eq_true.push(OsString::from("--repair-existing=true"));
+        let BulkLoadAction::Run(eq_true_parsed) = parse_bulk_load_args(&eq_true, RuntimeRole::Api)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected Run action");
+        };
+        assert!(eq_true_parsed.repair_existing);
+
+        let mut eq_false = base.clone();
+        eq_false.push(OsString::from("--repair-existing=false"));
+        let BulkLoadAction::Run(eq_false_parsed) =
+            parse_bulk_load_args(&eq_false, RuntimeRole::Api)
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected Run action");
+        };
+        assert!(!eq_false_parsed.repair_existing);
+
+        let mut bogus = base;
+        bogus.push(OsString::from("--repair-existing=bogus"));
+        assert!(matches!(
+            parse_bulk_load_args(&bogus, RuntimeRole::Api),
+            Err(Error::Invalid(_))
+        ));
     }
 
     #[test]
