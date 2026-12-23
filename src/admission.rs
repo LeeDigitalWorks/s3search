@@ -367,6 +367,12 @@ impl Tenant {
             hold.saturating_mul(4).max(Duration::from_millis(500))
         };
         let floor = tenant_reserved.clamp(1, 4);
+        // Hard downstream exhaustion (e.g. storage_pending 429 storms) clamps down to `floor`
+        // (1..=4). Soft multi-tenant CPU/IO queue waits (`Contended`) keep a higher floor of
+        // half the tenant's reserved concurrency (min `floor`, max 8) so benign large-corpus
+        // tenants can overlap I/O with scoring instead of stalling at 4 req/pod while CPU
+        // fairness protects peers independently.
+        let contended_floor = (tenant_reserved / 2).clamp(floor, 8);
         match outcome {
             DownstreamOutcome::None => {
                 // Bounded liveness under continuous non-success traffic (404/500/503):
@@ -424,16 +430,16 @@ impl Tenant {
                             .downstream_cap_last_decrease_at
                             .is_none_or(|ts| now >= ts.saturating_add(hold))
                         {
-                            let next_cap = (prev / 2).min(tenant_reserved).max(floor);
+                            let next_cap = (prev / 2).min(tenant_reserved).max(contended_floor);
                             self.downstream_cap = Some(next_cap);
                             self.downstream_cap_last_decrease_at = Some(now);
                         }
                     }
                     None => {
-                        if active <= floor {
+                        if active <= contended_floor {
                             return;
                         }
-                        let next_cap = (active / 2).min(tenant_reserved).max(floor);
+                        let next_cap = (active / 2).min(tenant_reserved).max(contended_floor);
                         self.downstream_cap = Some(next_cap);
                         self.downstream_cap_expires_at = Some(now.saturating_add(ttl));
                         self.downstream_cap_last_step_at = Some(now);
@@ -5279,5 +5285,76 @@ mod retry_tests {
             assert_eq!(st.tenants["noisy"].downstream_cap, None);
         }
         drop(none_permits);
+    }
+
+    #[test]
+    fn contended_floor_respects_half_reserved_while_capacity_clamps_to_four() {
+        let clock = Arc::new(Clock::default());
+        clock.0.store(1_000, Ordering::Relaxed);
+        let admission = LocalAdmission::new(
+            AdmissionConfig {
+                cell: "atl1".into(),
+                process: uuid::Uuid::new_v4().to_string(),
+                tenants: vec!["atl1".into(), "quiet".into()],
+                tenant_foreground_concurrency: 48,
+                tenant_maintenance_concurrency: 1,
+                refresh_concurrency: 1,
+                clock_uncertainty: Duration::from_secs(1),
+            },
+            clock.clone(),
+        )
+        .unwrap()
+        .with_wfq(WfqConfig {
+            shared_foreground_concurrency: 64,
+            default_reserved_concurrency: 16,
+            reclaim_hold: Duration::from_millis(100),
+            ..WfqConfig::default()
+        })
+        .unwrap();
+        let local_cfg = LocalStaticPolicyConfig {
+            tenant_foreground_concurrency: 48,
+            default_reserved_concurrency: 16,
+            query_units_per_window: 10_000,
+            query_burst: 10_000,
+            ..LocalStaticPolicyConfig::default()
+        };
+        admission
+            .mark_tenants_local_static(&["atl1".into(), "quiet".into()])
+            .unwrap();
+        admission
+            .sync_tenants_with_local_policy(["atl1".into(), "quiet".into()], &local_cfg)
+            .unwrap();
+
+        let _quiet_p = admission
+            .admit_estimated("quiet", Some("q1"), BudgetClass::Query, 1)
+            .unwrap();
+
+        // Repeated soft Contended events clamp active=24 -> 12 -> 8 (half of reserved=16), never 4.
+        let mut ap: Vec<_> = (0..25)
+            .map(|_| {
+                admission
+                    .admit_estimated("atl1", Some("a1"), BudgetClass::Query, 1)
+                    .unwrap()
+            })
+            .collect();
+        for expected in [12u32, 8u32, 8u32] {
+            ap.pop()
+                .unwrap()
+                .reconcile_actual_with_downstream_outcome(1, DownstreamOutcome::Contended);
+            let st = admission.inner.state.lock().unwrap();
+            assert_eq!(st.tenants["atl1"].downstream_cap, Some(expected));
+            drop(st);
+            clock.0.fetch_add(150, Ordering::Relaxed);
+        }
+
+        // Hard Capacity (e.g. storage_pending 429 storm) still clamps strictly to floor=4.
+        ap.pop()
+            .unwrap()
+            .reconcile_actual_with_downstream_outcome(1, DownstreamOutcome::Capacity);
+        {
+            let st = admission.inner.state.lock().unwrap();
+            assert_eq!(st.tenants["atl1"].downstream_cap, Some(4));
+        }
+        drop(ap);
     }
 }

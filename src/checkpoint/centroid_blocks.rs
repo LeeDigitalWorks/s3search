@@ -1495,12 +1495,12 @@ async fn fetch_selected_columnar_rows(
             preloaded_vecs[pos] = Some(vec_bytes);
         }
     } else {
-        let mut meta_offsets_slice = store
-            .get_plaintext_ranges_with_descriptor(
-                target,
-                &[shift_range(header.metadata_offsets_range(), base_offset)?],
-            )
-            .await?;
+        let meta_offsets_range = shift_range(header.metadata_offsets_range(), base_offset)?;
+        let meta_offsets_ranges = [meta_offsets_range];
+        let (mut meta_offsets_slice, fetched_vecs) = tokio::try_join!(
+            store.get_plaintext_ranges_with_descriptor(target, &meta_offsets_ranges),
+            fetch_ranges_chunked(store, target, &vec_ranges),
+        )?;
         let meta_offsets = meta_offsets_slice
             .pop()
             .ok_or_else(|| corrupt("missing columnar metadata_offsets slice"))?;
@@ -1511,7 +1511,6 @@ async fn fetch_selected_columnar_rows(
                     .map_err(Error::from)?,
             );
         }
-        let fetched_vecs = fetch_ranges_chunked(store, target, &vec_ranges).await?;
         for (pos, vec_bytes) in missing_vec_positions.into_iter().zip(fetched_vecs) {
             preloaded_vecs[pos] = Some(vec_bytes);
         }

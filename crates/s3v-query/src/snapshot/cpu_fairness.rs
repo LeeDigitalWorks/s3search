@@ -29,7 +29,7 @@ const CPU_UTIL_TAU_SECS: f64 = 1.0;
 
 /// Minimum actual wait duration under active multi-tenant saturation before
 /// signaling admission AIMD backoff (`DownstreamOutcome::Contended`).
-const CPU_CONTENTION_MARK_WAIT: Duration = Duration::from_millis(15);
+const CPU_CONTENTION_MARK_WAIT: Duration = Duration::from_millis(5);
 
 /// Evict idle tenant entries only when the map is at high cardinality.
 const TENANT_CPU_EVICT_AFTER: Duration = Duration::from_secs(60);
@@ -406,10 +406,16 @@ impl TenantCpuFairness {
         }
         let (uncontended_pool, contended_pool) = self.pools();
         // Work conservation when every held peer is currently idle and low-utilization:
-        // keep 2 contended cores + burst/arrival headroom free for instant quiet arrival
-        // instead of pinning the active tenant at static fair_cap.
+        // allow only a non-saturated caller to burst above static fair_cap while keeping
+        // 2 contended cores + burst/arrival headroom free for instant quiet arrival.
+        // Once the caller itself is saturated, hold it at fair_cap so a noisy flood cannot
+        // occupy 6/8 cores across a quiet peer's inter-arrival gaps.
         if !other_active_or_waiting && !any_idle_peer_high_util {
-            let idle_hold_cap = contended_pool.saturating_sub(2).max(fair_cap);
+            let idle_hold_cap = if caller_saturated {
+                fair_cap
+            } else {
+                contended_pool.saturating_sub(2).max(fair_cap)
+            };
             return CapDecision {
                 cap: idle_hold_cap,
                 earliest_wake,
@@ -1332,7 +1338,9 @@ mod tests {
         drop(single_wait);
         drop(single_slots);
 
-        // 2. Idle low-util peer in TENANT_CPU_HOLD: noisy waits 25ms against idle_hold_cap=6 -> false.
+        // 2. Idle low-util peer in TENANT_CPU_HOLD: noisy starts unsaturated (can grab 6),
+        // then becomes saturated after 800ms -> clamped back to fair_cap=4, still false
+        // because peer is idle & low-util.
         let fairness_idle = Arc::new(TenantCpuFairness::new(16, 8));
         drop(fairness_idle.try_acquire(&quiet).unwrap().unwrap());
         let mut idle_noisy_slots = Vec::new();
@@ -1349,6 +1357,7 @@ mod tests {
             Some(CpuFairAcquireError::TenantCapacity)
         );
         tokio::time::advance(Duration::from_millis(800)).await;
+        idle_noisy_slots.truncate(4);
         let idle_flag = Arc::new(AtomicBool::new(false));
         let f_idle = Arc::clone(&fairness_idle);
         let n_idle = Arc::clone(&noisy);
@@ -1366,7 +1375,7 @@ mod tests {
         );
         drop(idle_noisy_slots);
 
-        // 3. Active peer, noisy saturated: short wait (<15ms) -> false; sustained wait (>=15ms) -> true.
+        // 3. Active peer, noisy saturated: short wait (<5ms) -> false; sustained wait (>=5ms) -> true.
         let fairness_act = Arc::new(TenantCpuFairness::new(16, 8));
         let quiet_hold = fairness_act
             .try_acquire_with_burst(&quiet)
@@ -1391,12 +1400,12 @@ mod tests {
             async move { f_s.acquire_wait(&n_s, Duration::from_secs(1)).await },
         ));
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(5)).await;
+        tokio::time::advance(Duration::from_millis(2)).await;
         drop(n_slots.pop().unwrap());
         let granted_short = wait_short.await.unwrap().unwrap().unwrap();
         assert!(
             !short_flag.load(Ordering::Relaxed),
-            "brief (<15ms) multi-tenant wait must leave contention flag false"
+            "brief (<5ms) multi-tenant wait must leave contention flag false"
         );
         n_slots.push(granted_short);
 
@@ -1408,12 +1417,12 @@ mod tests {
             async move { f_l.acquire_wait(&n_l, Duration::from_secs(1)).await },
         ));
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(20)).await;
+        tokio::time::advance(Duration::from_millis(10)).await;
         n_slots.pop();
         drop(wait_long.await.unwrap().unwrap().unwrap());
         assert!(
             long_flag.load(Ordering::Relaxed),
-            "sustained (>=15ms) wait by saturated tenant against active peer must set contention flag true"
+            "sustained (>=5ms) wait by saturated tenant against active peer must set contention flag true"
         );
 
         // 4. Low-utilization quiet waiting 25ms while noisy is active -> false.
