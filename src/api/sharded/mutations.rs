@@ -854,8 +854,9 @@ pub(in crate::api) async fn write_mutations_sharded(
                 async move {
                     let mut committed_keys = Vec::new();
                     for (chunk_write_id, chunk, bytes, chunk_keys, _) in chunks {
-                        const SHARD_CAPACITY_RETRY_DELAYS_MS: [u64; 10] =
-                            [50, 100, 200, 400, 800, 1200, 1500, 2000, 2000, 2000];
+                        const SHARD_CAPACITY_RETRY_DELAYS_MS: [u64; 12] = [
+                            50, 100, 200, 400, 800, 1200, 1500, 2000, 2000, 2000, 2000, 2000,
+                        ];
                         let mut shard_res = Ok(());
                         for (attempt, delay_ms) in SHARD_CAPACITY_RETRY_DELAYS_MS
                             .iter()
