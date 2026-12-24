@@ -2215,8 +2215,11 @@ async fn drain_dirty_compaction_shards(
             Outcome::Behind => {
                 processed += 1;
                 if !*stopped.borrow() {
-                    any_behind = true;
-                    engine.record_dirty_compaction_shard(&item.id, true);
+                    // Re-enqueue non-urgently so a single concurrent write during a build
+                    // re-evaluates `CompactionPolicy` debt instead of forcing an immediate
+                    // second checkpoint (`Behind -> urgent -> force_flush` feedback loop).
+                    let ready_now = engine.record_dirty_compaction_shard(&item.id, false);
+                    any_behind |= ready_now;
                 }
             }
             Outcome::RetryTransient => {
@@ -2243,6 +2246,13 @@ async fn drain_dirty_compaction_shards(
     (processed, any_behind)
 }
 
+/// Derives the periodic dirty-shard flush age from the engine's centralized
+/// `CompactionPolicy` (`small_wal_age_limit`) so dirty-shard draining waits
+/// for the policy age threshold instead of a shorter hardcoded timer.
+fn effective_dirty_flush_interval(engine: &Engine) -> Duration {
+    engine.resource_policy().compaction.small_wal_age_limit
+}
+
 async fn run_indexing(
     engine: &Engine,
     catalog: &ObjectCatalog,
@@ -2258,20 +2268,22 @@ async fn run_indexing(
         MaintenanceRoster::Directory { index_interval, .. } => *index_interval,
         MaintenanceRoster::Static(_) => MAINTENANCE_INTERVAL,
     };
-    let flush_interval = Duration::from_secs(30);
+    let flush_interval = effective_dirty_flush_interval(engine);
     let mut next_flush = tokio::time::Instant::now() + flush_interval;
     let mut flushing = false;
     let mut next_catalog_sweep = tokio::time::Instant::now();
     while !*stopped.borrow() {
-        let cadence = CheckpointCadence {
+        // The dirty-shard fast path never inherits the catalog sweep's `flush` flag;
+        // it always evaluates `CompactionPolicy::should_checkpoint` (and `observe_wal_debt_age`).
+        let dirty_cadence = CheckpointCadence {
             min_batches,
-            flush: flushing,
+            flush: false,
         };
         let (processed, any_behind) = drain_dirty_compaction_shards(
             engine,
             tenants,
             writer_owner,
-            cadence,
+            dirty_cadence,
             flush_interval,
             &stopped,
         )
@@ -2280,8 +2292,9 @@ async fn run_indexing(
             return;
         }
         if tokio::time::Instant::now() >= next_catalog_sweep {
-            // Apply a due flush to every page in the sweep, including pages
-            // that happen to contain only foreign directory keys.
+            // Apply a slow full-catalog wrap flush at `flush_interval` (180s policy
+            // small_wal_age_limit) so >2,048 low-debt shards cannot starve forever if
+            // the WAL debt LRU evicts their first-seen timestamps.
             if after.is_none() && tokio::time::Instant::now() >= next_flush {
                 flushing = true;
             }
@@ -2776,6 +2789,249 @@ mod tests {
             Some(&first_manifest.object.key),
             "age-dequeued shard must publish a forced checkpoint"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dirty_compaction_drain_respects_policy_small_wal_age_limit_before_flushing() {
+        use crate::metadata::object::ObjectMetadata;
+        use crate::model::{FORMAT_VERSION, IndexId, IndexSchema, Metric, Mutation};
+        use crate::storage::ObjectStoreBlob;
+        use object_store::ObjectStore;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let namespace = "dirty-policy-flush".to_string();
+        let metadata = Arc::new(
+            ObjectMetadata::new(store.clone(), &namespace, None)
+                .unwrap()
+                .with_checkpoint_retention_store(Arc::new(ObjectStoreBlob::new(store.clone()))),
+        );
+        let engine = Engine::new(metadata.clone(), Arc::new(ObjectStoreBlob::new(store)))
+            .with_vector_only_checkpoints(true);
+        let flush_interval = effective_dirty_flush_interval(&engine);
+        assert_eq!(flush_interval, Duration::from_secs(180));
+        engine.set_dirty_compaction_min_batches(4);
+
+        let id = IndexId {
+            tenant: "tenant-policy-age".into(),
+            index: "idx-0".into(),
+        };
+        let principal = Principal::local(id.tenant.clone()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        engine.create_index(&principal, &id, &schema).await.unwrap();
+        let writer = engine.claim_writer(&principal, &id, "w-p").await.unwrap();
+
+        let put_one = |seq: u32| {
+            let engine = &engine;
+            let principal = &principal;
+            let id = &id;
+            let writer = &writer;
+            async move {
+                engine
+                    .apply(
+                        principal,
+                        id,
+                        writer,
+                        &format!("w-p-{seq}"),
+                        vec![Mutation::Upsert {
+                            document: crate::model::Document {
+                                key: format!("k-{seq}"),
+                                vector: vec![seq as f32, 1.0],
+                                metadata: Default::default(),
+                                text: None,
+                            },
+                        }],
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+
+        for seq in 0..4u32 {
+            put_one(seq).await;
+        }
+        let roster = MaintenanceRoster::Static(["tenant-policy-age".into()].into_iter().collect());
+        let (_stop, stopped) = watch::channel(false);
+        let (p1, _) = drain_dirty_compaction_shards(
+            &engine,
+            &roster,
+            "w-p",
+            CheckpointCadence {
+                min_batches: 4,
+                flush: false,
+            },
+            flush_interval,
+            &stopped,
+        )
+        .await;
+        assert_eq!(p1, 1);
+
+        // A single trickle write must NOT flush at t=31s (old hardcoded flush_interval).
+        put_one(100).await;
+        tokio::time::advance(Duration::from_secs(31)).await;
+        let (p_early, _) = drain_dirty_compaction_shards(
+            &engine,
+            &roster,
+            "w-p",
+            CheckpointCadence {
+                min_batches: 4,
+                flush: false,
+            },
+            flush_interval,
+            &stopped,
+        )
+        .await;
+        assert_eq!(
+            p_early, 0,
+            "trickle batch must wait for policy small_wal_age_limit (180s), not 30s"
+        );
+
+        // Once small_wal_age_limit elapses, drain flushes cleanly.
+        tokio::time::advance(Duration::from_secs(150)).await;
+        let (p_due, _) = drain_dirty_compaction_shards(
+            &engine,
+            &roster,
+            "w-p",
+            CheckpointCadence {
+                min_batches: 4,
+                flush: false,
+            },
+            flush_interval,
+            &stopped,
+        )
+        .await;
+        assert_eq!(p_due, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dirty_compaction_behind_does_not_force_immediate_recompaction() {
+        use crate::metadata::object::ObjectMetadata;
+        use crate::model::{FORMAT_VERSION, IndexId, IndexSchema, Metric, Mutation};
+        use crate::storage::ObjectStoreBlob;
+        use object_store::ObjectStore;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let namespace = "dirty-behind-no-force".to_string();
+        let metadata = Arc::new(
+            ObjectMetadata::new(store.clone(), &namespace, None)
+                .unwrap()
+                .with_checkpoint_retention_store(Arc::new(ObjectStoreBlob::new(store.clone()))),
+        );
+        let engine = Engine::new(metadata.clone(), Arc::new(ObjectStoreBlob::new(store)))
+            .with_vector_only_checkpoints(true);
+        let flush_interval = effective_dirty_flush_interval(&engine);
+        engine.set_dirty_compaction_min_batches(4);
+
+        let id = IndexId {
+            tenant: "tenant-behind".into(),
+            index: "idx-0".into(),
+        };
+        let principal = Principal::local(id.tenant.clone()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        };
+        engine.create_index(&principal, &id, &schema).await.unwrap();
+        let writer = engine.claim_writer(&principal, &id, "w-b").await.unwrap();
+        engine
+            .apply(
+                &principal,
+                &id,
+                &writer,
+                "w-b-seed",
+                vec![Mutation::Upsert {
+                    document: crate::model::Document {
+                        key: "seed".into(),
+                        vector: vec![1.0, 0.0],
+                        metadata: Default::default(),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        // Seed initial checkpoint by advancing past flush_interval so the single batch is eligible.
+        let roster = MaintenanceRoster::Static(["tenant-behind".into()].into_iter().collect());
+        let (_stop, stopped) = watch::channel(false);
+        tokio::time::advance(flush_interval).await;
+        let (p0, _) = drain_dirty_compaction_shards(
+            &engine,
+            &roster,
+            "w-b",
+            CheckpointCadence {
+                min_batches: 4,
+                flush: true,
+            },
+            flush_interval,
+            &stopped,
+        )
+        .await;
+        assert_eq!(p0, 1);
+
+        // Simulate one write arriving while the checkpoint was building: the Behind path
+        // records the shard non-urgently and must NOT force an immediate second checkpoint.
+        engine
+            .apply(
+                &principal,
+                &id,
+                &writer,
+                "w-b-1",
+                vec![Mutation::Upsert {
+                    document: crate::model::Document {
+                        key: "late-1".into(),
+                        vector: vec![0.0, 1.0],
+                        metadata: Default::default(),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        let ready_now = engine.record_dirty_compaction_shard(&id, false);
+        assert!(
+            !ready_now,
+            "single behind write below min_batches=4 must not be urgent"
+        );
+        let (p_imm, _) = drain_dirty_compaction_shards(
+            &engine,
+            &roster,
+            "w-b",
+            CheckpointCadence {
+                min_batches: 4,
+                flush: false,
+            },
+            flush_interval,
+            &stopped,
+        )
+        .await;
+        assert_eq!(
+            p_imm, 0,
+            "behind shard below debt threshold must wait for debt or age"
+        );
+
+        // Genuine capacity urgency (`urgent = true`) still forces immediate compaction.
+        let urgent_ready = engine.record_dirty_compaction_shard(&id, true);
+        assert!(
+            urgent_ready,
+            "capacity urgency must wake worker immediately"
+        );
+        let (p_urg, _) = drain_dirty_compaction_shards(
+            &engine,
+            &roster,
+            "w-b",
+            CheckpointCadence {
+                min_batches: 4,
+                flush: false,
+            },
+            flush_interval,
+            &stopped,
+        )
+        .await;
+        assert_eq!(p_urg, 1, "urgent capacity shard must compact immediately");
     }
 
     #[tokio::test]

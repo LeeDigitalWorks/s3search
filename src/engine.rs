@@ -319,6 +319,22 @@ pub struct Engine {
     queue_delay_ewma: Arc<s3v_query::snapshot::QueueDelayEwma>,
     pub(crate) cell_placement: Option<Arc<crate::cell_placement::CellPlacementFence>>,
 }
+fn evict_oldest_non_urgent(state: &mut DirtyCompactionState) -> bool {
+    let Some(pos) = state
+        .order
+        .iter()
+        .position(|id| state.entries.get(id).is_some_and(|e| !e.urgent))
+    else {
+        return false;
+    };
+    if let Some(evicted) = state.order.remove(pos) {
+        state.entries.remove(&evicted);
+        true
+    } else {
+        false
+    }
+}
+
 impl Engine {
     pub fn new(metadata: Arc<dyn Metadata>, blobs: Arc<dyn BlobStore>) -> Self {
         Self::with_metrics(metadata, blobs, Arc::new(Metrics::default()))
@@ -525,9 +541,9 @@ impl Engine {
             .store(min_batches.max(1), Ordering::Relaxed);
     }
 
-    pub(crate) fn record_dirty_compaction_shard(&self, id: &IndexId, urgent: bool) {
+    pub(crate) fn record_dirty_compaction_shard(&self, id: &IndexId, urgent: bool) -> bool {
         if self.delegated_maintenance.contains(id) {
-            return;
+            return false;
         }
         let min_batches = self.dirty_compaction.min_batches.load(Ordering::Relaxed);
         let should_notify = {
@@ -538,7 +554,9 @@ impl Engine {
                 entry.not_before = None;
                 entry.retries = 0;
                 entry.urgent || entry.writes >= min_batches
-            } else if state.entries.len() < MAX_DIRTY_COMPACTION_SHARDS {
+            } else if state.entries.len() < MAX_DIRTY_COMPACTION_SHARDS
+                || (urgent && evict_oldest_non_urgent(&mut state))
+            {
                 state.order.push_back(id.clone());
                 state.entries.insert(
                     id.clone(),
@@ -559,6 +577,7 @@ impl Engine {
         if should_notify {
             self.dirty_compaction.notify.notify_one();
         }
+        should_notify
     }
 
     pub(crate) fn requeue_dirty_compaction_shard(
@@ -579,7 +598,9 @@ impl Engine {
             entry.urgent |= force_flush;
             entry.ready_on_retry = true;
             entry.not_before = None;
-        } else if state.entries.len() < MAX_DIRTY_COMPACTION_SHARDS {
+        } else if state.entries.len() < MAX_DIRTY_COMPACTION_SHARDS
+            || (force_flush && evict_oldest_non_urgent(&mut state))
+        {
             state.order.push_back(id.clone());
             state.entries.insert(
                 id.clone(),
@@ -1744,6 +1765,49 @@ mod dirty_compaction_tests {
         }
         let queued = engine.dirty_compaction.state.lock().entries.len();
         assert_eq!(queued, MAX_DIRTY_COMPACTION_SHARDS);
+    }
+
+    #[tokio::test]
+    async fn dirty_compaction_urgent_evicts_oldest_non_urgent_when_full() {
+        tokio::time::pause();
+        let engine = test_engine();
+        engine.set_dirty_compaction_min_batches(4);
+
+        for i in 0..MAX_DIRTY_COMPACTION_SHARDS {
+            engine.record_dirty_compaction_shard(&shard_id("t1", &format!("nu-{i:05}")), false);
+        }
+        assert_eq!(
+            engine.dirty_compaction.state.lock().entries.len(),
+            MAX_DIRTY_COMPACTION_SHARDS
+        );
+
+        let dropped = shard_id("t1", "non-urgent-overflow");
+        assert!(!engine.record_dirty_compaction_shard(&dropped, false));
+        {
+            let state = engine.dirty_compaction.state.lock();
+            assert_eq!(state.entries.len(), MAX_DIRTY_COMPACTION_SHARDS);
+            assert!(!state.entries.contains_key(&dropped));
+            assert!(state.entries.contains_key(&shard_id("t1", "nu-00000")));
+        }
+
+        let urgent = shard_id("t1", "urgent-overflow");
+        assert!(engine.record_dirty_compaction_shard(&urgent, true));
+        {
+            let state = engine.dirty_compaction.state.lock();
+            assert_eq!(state.entries.len(), MAX_DIRTY_COMPACTION_SHARDS);
+            assert!(!state.entries.contains_key(&shard_id("t1", "nu-00000")));
+            assert!(state.entries.contains_key(&shard_id("t1", "nu-00001")));
+            assert!(state.entries.get(&urgent).is_some_and(|e| e.urgent));
+        }
+
+        let urgent_requeue = shard_id("t1", "urgent-requeue");
+        engine.requeue_dirty_compaction_shard(&urgent_requeue, true, Duration::ZERO, 1);
+        {
+            let state = engine.dirty_compaction.state.lock();
+            assert_eq!(state.entries.len(), MAX_DIRTY_COMPACTION_SHARDS);
+            assert!(!state.entries.contains_key(&shard_id("t1", "nu-00001")));
+            assert!(state.entries.get(&urgent_requeue).is_some_and(|e| e.urgent));
+        }
     }
 
     #[tokio::test]

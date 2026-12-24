@@ -2396,13 +2396,14 @@ pub(super) async fn build_and_publish_global_read_tree_with_prior_centers(
     .await
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GlobalTreeOrphanScanReport {
     pub scanned: usize,
     pub deleted: usize,
     pub skipped_young: usize,
     pub skipped_protected: usize,
     pub truncated: bool,
+    pub next_after: Option<String>,
 }
 
 async fn read_active_global_tree_prefix(
@@ -2465,8 +2466,29 @@ pub async fn scan_global_tree_orphans(
     max_listed: usize,
     max_deletes: usize,
 ) -> Result<GlobalTreeOrphanScanReport> {
+    scan_global_tree_orphans_from(
+        blobs,
+        tenant,
+        logical_index,
+        now_ms,
+        max_listed,
+        max_deletes,
+        None,
+    )
+    .await
+}
+
+pub async fn scan_global_tree_orphans_from(
+    blobs: &crate::storage::ObjectStoreBlob,
+    tenant: &str,
+    logical_index: &str,
+    now_ms: u64,
+    max_listed: usize,
+    max_deletes: usize,
+    initial_after: Option<&str>,
+) -> Result<GlobalTreeOrphanScanReport> {
     const DEFAULT_GLOBAL_TREE_LIST_PAGE: usize = 256;
-    scan_global_tree_orphans_with_page_size(
+    scan_global_tree_orphans_with_page_size_from(
         blobs,
         tenant,
         logical_index,
@@ -2474,10 +2496,12 @@ pub async fn scan_global_tree_orphans(
         max_listed,
         max_deletes,
         DEFAULT_GLOBAL_TREE_LIST_PAGE,
+        initial_after,
     )
     .await
 }
 
+#[cfg(test)]
 pub(super) async fn scan_global_tree_orphans_with_page_size(
     blobs: &crate::storage::ObjectStoreBlob,
     tenant: &str,
@@ -2486,6 +2510,30 @@ pub(super) async fn scan_global_tree_orphans_with_page_size(
     max_listed: usize,
     max_deletes: usize,
     page_size: usize,
+) -> Result<GlobalTreeOrphanScanReport> {
+    scan_global_tree_orphans_with_page_size_from(
+        blobs,
+        tenant,
+        logical_index,
+        now_ms,
+        max_listed,
+        max_deletes,
+        page_size,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn scan_global_tree_orphans_with_page_size_from(
+    blobs: &crate::storage::ObjectStoreBlob,
+    tenant: &str,
+    logical_index: &str,
+    now_ms: u64,
+    max_listed: usize,
+    max_deletes: usize,
+    page_size: usize,
+    initial_after: Option<&str>,
 ) -> Result<GlobalTreeOrphanScanReport> {
     s3v_format::layout::validate_resource_id(tenant)?;
     s3v_format::layout::validate_resource_id(logical_index)?;
@@ -2498,12 +2546,17 @@ pub(super) async fn scan_global_tree_orphans_with_page_size(
     let initial_active = read_active_global_tree_prefix(blobs, &base_prefix, &head_key).await?;
     let mut remaining_budget = max_listed.max(1);
     let page_limit = page_size.max(1);
-    let mut after: Option<object_store::path::Path> = None;
+    let mut after: Option<object_store::path::Path> = initial_after
+        .map(object_store::path::Path::parse)
+        .transpose()
+        .map_err(|_| corrupt("invalid global read tree listing cursor path"))?;
+    let mut last_completed_key: Option<String> = initial_after.map(ToOwned::to_owned);
     let mut report = GlobalTreeOrphanScanReport::default();
 
     loop {
         if remaining_budget == 0 {
             report.truncated = true;
+            report.next_after = last_completed_key;
             break;
         }
         let batch_limit = remaining_budget.min(page_limit);
@@ -2512,6 +2565,7 @@ pub(super) async fn scan_global_tree_orphans_with_page_size(
             .await?;
         remaining_budget = remaining_budget.saturating_sub(page.entries.len());
         if page.entries.is_empty() {
+            report.next_after = None;
             break;
         }
 
@@ -2528,11 +2582,10 @@ pub(super) async fn scan_global_tree_orphans_with_page_size(
             None
         };
 
-        let mut last_key: Option<String> = None;
         for row in page.entries {
             let key = row.location.to_string();
             if !key.starts_with(&exact_prefix) {
-                last_key = Some(key);
+                last_completed_key = Some(key);
                 continue;
             }
             report.scanned += 1;
@@ -2546,7 +2599,7 @@ pub(super) async fn scan_global_tree_orphans_with_page_size(
                 || s3v_format::layout::validate_global_read_tree_key(&key).is_err()
             {
                 report.skipped_protected += 1;
-                last_key = Some(key);
+                last_completed_key = Some(key);
                 continue;
             }
             let last_modified_ms: u64 = row
@@ -2558,24 +2611,27 @@ pub(super) async fn scan_global_tree_orphans_with_page_size(
                 || now_ms - last_modified_ms < crate::storage::ORPHAN_GRACE_MS
             {
                 report.skipped_young += 1;
-                last_key = Some(key);
+                last_completed_key = Some(key);
                 continue;
             }
             if report.deleted >= max_deletes {
+                // Stop before this undeleted candidate so the next pass resumes here.
                 report.truncated = true;
+                report.next_after = last_completed_key;
                 return Ok(report);
             }
             blobs
                 .delete_global_tree_orphan(tenant, logical_index, &key, now_ms, last_modified_ms)
                 .await?;
             report.deleted += 1;
-            last_key = Some(key);
+            last_completed_key = Some(key);
         }
 
         if !page.has_more {
+            report.next_after = None;
             break;
         }
-        after = last_key
+        after = last_completed_key
             .as_deref()
             .map(object_store::path::Path::parse)
             .transpose()

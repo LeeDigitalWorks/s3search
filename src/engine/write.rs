@@ -662,13 +662,15 @@ impl Engine {
         .map_err(|_| Error::UnknownOutcome)?
         .map_err(Into::into);
         match &result {
-            Ok(_) => self.record_dirty_compaction_shard(id, false),
+            Ok(_) => {
+                let _ = self.record_dirty_compaction_shard(id, false);
+            }
             Err(Error::Capacity(reason))
                 if reason == crate::metadata::WAL_BATCH_CAPACITY
                     || reason == crate::metadata::WAL_BYTE_CAPACITY
                     || reason == s3v_commit::CUT_MEMBER_CAPACITY =>
             {
-                self.record_dirty_compaction_shard(id, true);
+                let _ = self.record_dirty_compaction_shard(id, true);
             }
             Err(_) => {}
         }

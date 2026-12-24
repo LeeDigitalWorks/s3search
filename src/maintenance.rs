@@ -467,51 +467,81 @@ impl MaintenanceScheduler {
                                 let orphan_scanner = orphan_scanner.clone();
                                 let scan_global_tree_here =
                                     scan_global_tree && shard_pos + 1 == shards.len();
+                                enum ActiveItemOutcome {
+                                    Succeeded { behind: bool },
+                                    OrphanTimedOut,
+                                }
                                 let operation = async {
                                     match work {
                                         ActiveWork::Index {
                                             writer_owner,
                                             cadence,
-                                        } => context
-                                            .engine
-                                            .open_worker_cycle_observed(
-                                                context.principal,
-                                                shard_id,
-                                                writer_owner,
-                                                Some(cadence),
-                                            )
-                                            .await
-                                            .map(|(_, behind)| behind),
-                                        ActiveWork::Delete => {
-                                            let drained = context
+                                        } => {
+                                            let effective_cadence = if revisiting {
+                                                CheckpointCadence {
+                                                    min_batches: cadence.min_batches,
+                                                    flush: false,
+                                                }
+                                            } else {
+                                                cadence
+                                            };
+                                            context
                                                 .engine
-                                                .drain_pending_batch(
+                                                .open_worker_cycle_observed(
                                                     context.principal,
                                                     shard_id,
-                                                    false,
+                                                    writer_owner,
+                                                    Some(effective_cadence),
+                                                )
+                                                .await
+                                                .map(|(_, behind)| ActiveItemOutcome::Succeeded {
+                                                    behind,
+                                                })
+                                        }
+                                        ActiveWork::Delete => {
+                                            let margin = context
+                                                .engine
+                                                .resource_policy()
+                                                .maintenance
+                                                .safety_margin_for(budget.item_timeout);
+                                            let soft_deadline = item_deadline
+                                                .checked_sub(margin)
+                                                .unwrap_or(item_deadline);
+                                            let drain = context
+                                                .engine
+                                                .drain_active_cleanup_batch_with_deadline(
+                                                    context.principal,
+                                                    shard_id,
                                                     Some(stopped),
+                                                    soft_deadline,
                                                 )
                                                 .await?;
-                                            // Only scan for orphans once retirement tickets are clear
-                                            // and enough item deadline remains so ticket drains are never
-                                            // delayed or timed out by orphan prefix scans.
-                                            if drained == 0
+                                            if drain.deferred_grace {
+                                                crate::read_trace::event("cleanup_grace_deferred");
+                                            }
+                                            if drain.hit_soft_deadline {
+                                                crate::read_trace::event("cleanup_soft_deadline");
+                                            }
+                                            // Only scan for orphans when the ticket queue is actually
+                                            // clear (not merely drained == 0 due to deferral or deadline).
+                                            if drain.queue_clear
                                                 && !*stopped.borrow()
-                                                && item_deadline
+                                                && soft_deadline
                                                     .saturating_duration_since(Instant::now())
                                                     >= Duration::from_secs(6)
                                                 && let Some(scanner) = &orphan_scanner
                                                 && let Some(now_ms) = orphan_scan_clock_ms(shard_id)
                                             {
                                                 match scanner
-                                                    .scan_index_with_stop(
+                                                    .scan_index_with_deadline(
                                                         shard_id,
                                                         now_ms,
                                                         Some(stopped),
+                                                        soft_deadline,
                                                     )
                                                     .await
                                                 {
-                                                    Ok(scan) => {
+                                                    Ok(Some(scan)) => {
                                                         if scan.deleted > 0 || scan.truncated {
                                                             eprintln!(
                                                                 "orphan cleanup {} ({}): scanned={} candidates={} deleted={} skipped_young={} skipped_protected={} truncated={}",
@@ -525,6 +555,19 @@ impl MaintenanceScheduler {
                                                                 scan.truncated
                                                             );
                                                         }
+                                                    }
+                                                    Ok(None) => {
+                                                        crate::observability::emit_operational_log(
+                                                            "warn",
+                                                            "orphan_cleanup_soft_deadline",
+                                                            "orphan shard scan reached soft deadline",
+                                                            serde_json::json!({
+                                                                "scope": "shard",
+                                                            }),
+                                                        );
+                                                        return Ok(
+                                                            ActiveItemOutcome::OrphanTimedOut,
+                                                        );
                                                     }
                                                     Err(
                                                         Error::RecoveryProtected
@@ -540,17 +583,19 @@ impl MaintenanceScheduler {
                                                 }
                                                 if scan_global_tree_here
                                                     && !*stopped.borrow()
-                                                    && item_deadline
+                                                    && soft_deadline
                                                         .saturating_duration_since(Instant::now())
                                                         >= Duration::from_secs(3)
                                                 {
                                                     match scanner
-                                                        .scan_global_tree_orphans(
-                                                            logical_id, now_ms,
+                                                        .scan_global_tree_orphans_with_deadline(
+                                                            logical_id,
+                                                            now_ms,
+                                                            soft_deadline,
                                                         )
                                                         .await
                                                     {
-                                                        Ok(tree_scan) => {
+                                                        Ok(Some(tree_scan)) => {
                                                             if tree_scan.deleted > 0
                                                                 || tree_scan.truncated
                                                             {
@@ -566,6 +611,19 @@ impl MaintenanceScheduler {
                                                                 );
                                                             }
                                                         }
+                                                        Ok(None) => {
+                                                            crate::observability::emit_operational_log(
+                                                                "warn",
+                                                                "orphan_cleanup_soft_deadline",
+                                                                "global tree orphan scan reached soft deadline",
+                                                                serde_json::json!({
+                                                                    "scope": "global_tree",
+                                                                }),
+                                                            );
+                                                            return Ok(
+                                                                ActiveItemOutcome::OrphanTimedOut,
+                                                            );
+                                                        }
                                                         Err(
                                                             Error::RecoveryProtected
                                                             | Error::GenerationConflict
@@ -580,7 +638,7 @@ impl MaintenanceScheduler {
                                                     }
                                                 }
                                             }
-                                            Ok(false)
+                                            Ok(ActiveItemOutcome::Succeeded { behind: false })
                                         }
                                     }
                                 };
@@ -601,7 +659,11 @@ impl MaintenanceScheduler {
                                     break;
                                 };
                                 match result {
-                                    Ok(behind) => {
+                                    Ok(ActiveItemOutcome::OrphanTimedOut) => {
+                                        report.timed_out += 1;
+                                        crate::read_trace::event("active_item_timeout");
+                                    }
+                                    Ok(ActiveItemOutcome::Succeeded { behind }) => {
                                         report.succeeded += 1;
                                         context.engine.observe_maintenance_item_success(kind);
                                         #[cfg(test)]
@@ -1103,6 +1165,7 @@ pub(crate) struct OrphanScanner {
     max_deletes_per_scan: usize,
     scan_timeout: Duration,
     cursors: parking_lot::Mutex<std::collections::HashMap<IndexId, OrphanScanCursor>>,
+    global_tree_cursors: parking_lot::Mutex<std::collections::HashMap<IndexId, String>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1131,6 +1194,7 @@ impl OrphanScanner {
             max_deletes_per_scan: 256,
             scan_timeout: Duration::from_secs(30),
             cursors: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            global_tree_cursors: parking_lot::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -1153,24 +1217,76 @@ impl OrphanScanner {
         cursors.insert(id.clone(), cursor);
     }
 
+    #[cfg(test)]
     pub(crate) async fn scan_global_tree_orphans(
         &self,
         logical_id: &IndexId,
         now_ms: u64,
     ) -> crate::Result<crate::checkpoint::global_read_tree::GlobalTreeOrphanScanReport> {
-        tokio::time::timeout(
-            self.scan_timeout,
-            crate::checkpoint::global_read_tree::scan_global_tree_orphans(
+        self.scan_global_tree_orphans_with_deadline(
+            logical_id,
+            now_ms,
+            Instant::now() + self.scan_timeout,
+        )
+        .await?
+        .ok_or_else(|| Error::Dependency("global tree orphan scan deadline exceeded".into()))
+    }
+
+    pub(crate) async fn scan_global_tree_orphans_with_deadline(
+        &self,
+        logical_id: &IndexId,
+        now_ms: u64,
+        deadline: Instant,
+    ) -> crate::Result<Option<crate::checkpoint::global_read_tree::GlobalTreeOrphanScanReport>>
+    {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let effective_timeout = self.scan_timeout.min(remaining);
+        if effective_timeout.is_zero() {
+            return Ok(None);
+        }
+        let initial_after = self.global_tree_cursors.lock().get(logical_id).cloned();
+        let report = match tokio::time::timeout(
+            effective_timeout,
+            crate::checkpoint::global_read_tree::scan_global_tree_orphans_from(
                 self.blobs.as_ref(),
                 &logical_id.tenant,
                 &logical_id.index,
                 now_ms,
                 self.max_listed_per_prefix,
                 self.max_deletes_per_scan,
+                initial_after.as_deref(),
             ),
         )
         .await
-        .map_err(|_| Error::Dependency("global tree orphan scan deadline exceeded".into()))?
+        {
+            Ok(Ok(report)) => report,
+            Ok(Err(err)) => {
+                // Reset cursor on scan failure so a persistent error cannot strand the scanner.
+                self.global_tree_cursors.lock().remove(logical_id);
+                return Err(err);
+            }
+            Err(_) => {
+                // Reset cursor on timeout so subsequent passes do not stay wedged at one prefix.
+                self.global_tree_cursors.lock().remove(logical_id);
+                return Ok(None);
+            }
+        };
+        let mut cursors = self.global_tree_cursors.lock();
+        match &report.next_after {
+            Some(next) => {
+                if !cursors.contains_key(logical_id)
+                    && cursors.len() >= MAX_ORPHAN_SCAN_CURSORS
+                    && let Some(victim) = cursors.keys().next().cloned()
+                {
+                    cursors.remove(&victim);
+                }
+                cursors.insert(logical_id.clone(), next.clone());
+            }
+            None => {
+                cursors.remove(logical_id);
+            }
+        }
+        Ok(Some(report))
     }
 
     pub(crate) fn with_max_listed_per_prefix(mut self, max: usize) -> Self {
@@ -1206,14 +1322,34 @@ impl OrphanScanner {
         now_ms: u64,
         stopped: Option<&watch::Receiver<bool>>,
     ) -> crate::Result<OrphanScanReport> {
+        self.scan_index_with_deadline(id, now_ms, stopped, Instant::now() + self.scan_timeout)
+            .await?
+            .ok_or_else(|| Error::Dependency("orphan scan deadline exceeded".into()))
+    }
+
+    pub(crate) async fn scan_index_with_deadline(
+        &self,
+        id: &IndexId,
+        now_ms: u64,
+        stopped: Option<&watch::Receiver<bool>>,
+        deadline: Instant,
+    ) -> crate::Result<Option<OrphanScanReport>> {
         s3v_format::layout::validate_index_id(id)?;
         s3v_format::layout::validate_coordination_namespace(&self.namespace)?;
-        tokio::time::timeout(
-            self.scan_timeout,
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let effective_timeout = self.scan_timeout.min(remaining);
+        if effective_timeout.is_zero() {
+            return Ok(None);
+        }
+        match tokio::time::timeout(
+            effective_timeout,
             self.scan_index_inner(id, now_ms, stopped),
         )
         .await
-        .map_err(|_| Error::Dependency("orphan scan deadline exceeded".into()))?
+        {
+            Ok(res) => res.map(Some),
+            Err(_) => Ok(None),
+        }
     }
 
     async fn evaluate_and_delete_page_entry(

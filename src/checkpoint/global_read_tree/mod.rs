@@ -17,6 +17,7 @@ pub use self::{
         build_and_publish_global_read_tree_from_representatives_with_partition_map,
         build_and_publish_global_read_tree_with_partition_map,
         build_and_publish_global_read_tree_with_partition_map_and_budget, scan_global_tree_orphans,
+        scan_global_tree_orphans_from,
     },
     routing::{DEFAULT_ROUTE_DISTANCE_RATIO, LoadedGlobalReadTree, load_global_read_tree},
 };

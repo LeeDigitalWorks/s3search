@@ -6374,3 +6374,444 @@ async fn accelerated_trickle_compaction_amplification_and_retirement_drain() {
         "expected zero retirement timeout observations, saw: {timeout_line:?}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn active_cleanup_defers_young_retirement_ticket_with_zero_timeouts() {
+    let fixture = Fixture::new("active_cleanup_defer_young").await;
+    let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+    let blobs = Arc::new(ObjectStoreBlob::new(fixture.store.clone()));
+    let metadata = Arc::new(
+        ObjectMetadata::new(fixture.store.clone(), &fixture.namespace, None)
+            .unwrap()
+            .with_clock(clock.clone())
+            .with_prompt_retirement_grace(true)
+            .with_checkpoint_retention_store(blobs.clone()),
+    );
+    let completions = Arc::new(CompletionMetadata {
+        inner: metadata.clone(),
+        blocked: std::sync::Mutex::new(None),
+        create_hook: std::sync::Mutex::new(None),
+    });
+    let catalog = Arc::new(
+        s3v_catalog::ObjectCatalog::new(
+            fixture.store.clone(),
+            &fixture.namespace,
+            None,
+            completions,
+        )
+        .unwrap()
+        .with_clock(clock.clone()),
+    );
+    let principal = Principal::local("tenant".into()).unwrap();
+    catalog
+        .create_bucket("tenant", "cleanup-bucket")
+        .await
+        .unwrap();
+    let record = catalog
+        .create_index("tenant", "cleanup-bucket", "young-ticket-idx", &schema())
+        .await
+        .unwrap();
+    let metrics = Arc::new(crate::metrics::Metrics::default());
+    let engine = Engine::with_metrics(metadata.clone(), blobs.clone(), metrics.clone())
+        .with_vector_only_checkpoints(true);
+    let writer = engine
+        .claim_writer(&principal, &record.id, "cleanup-writer")
+        .await
+        .unwrap();
+    engine
+        .apply(
+            &principal,
+            &record.id,
+            &writer,
+            "cleanup-seed-1",
+            vec![Mutation::Upsert {
+                document: crate::model::Document {
+                    key: "doc-1".into(),
+                    vector: vec![1.0, 0.0],
+                    metadata: Default::default(),
+                    text: None,
+                },
+            }],
+        )
+        .await
+        .unwrap();
+    engine
+        .checkpoint(&principal, &record.id, &writer, 0)
+        .await
+        .unwrap();
+    let ticket = engine
+        .compact(&principal, &record.id, &uuid::Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    let grace_deadline = metadata
+        .retirement_grace(&record.id, &ticket.ticket_id)
+        .await
+        .unwrap();
+    assert!(
+        grace_deadline > clock.0.load(Ordering::SeqCst),
+        "test requires an active unelapsed grace period"
+    );
+
+    let mut scheduler = MaintenanceScheduler::default();
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    scheduler
+        .maintain_active(
+            &engine,
+            catalog.as_ref(),
+            &principal,
+            ActiveWork::Delete,
+            &stop_rx,
+        )
+        .await
+        .expect("active cleanup must defer young tickets cleanly instead of timing out");
+
+    let rendered = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+    let timeout_count = rendered
+        .lines()
+        .find(|line| {
+            line.starts_with(
+                "s3search_maintenance_item_observations_total{kind=\"cleanup\",outcome=\"timeout\"} ",
+            )
+        })
+        .and_then(|line| line.rsplit(' ').next())
+        .unwrap_or("0");
+    let succeeded_count: u64 = rendered
+        .lines()
+        .find(|line| {
+            line.starts_with(
+                "s3search_maintenance_item_observations_total{kind=\"cleanup\",outcome=\"succeeded\"} ",
+            )
+        })
+        .and_then(|line| line.rsplit(' ').next())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    assert_eq!(
+        timeout_count, "0",
+        "expected zero cleanup timeout observations, rendered={rendered}"
+    );
+    assert!(
+        succeeded_count >= 1,
+        "expected >= 1 cleanup success observation, got {succeeded_count}"
+    );
+
+    // Structured drain outcome must distinguish deferral from an empty queue.
+    let soft = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deferred = engine
+        .drain_active_cleanup_batch_with_deadline(&principal, &record.id, Some(&stop_rx), soft)
+        .await
+        .unwrap();
+    assert!(!deferred.queue_clear);
+    assert!(deferred.deferred_grace);
+    assert_eq!(deferred.drained, 0);
+
+    clock.0.fetch_max(grace_deadline, Ordering::SeqCst);
+    let drained = engine
+        .drain_active_cleanup_batch_with_deadline(&principal, &record.id, Some(&stop_rx), soft)
+        .await
+        .unwrap();
+    assert!(drained.queue_clear);
+    assert!(!drained.deferred_grace);
+    assert_eq!(drained.drained, 1);
+}
+
+#[tokio::test]
+async fn global_tree_orphan_scanner_resumes_cursor_past_protected_prefix() {
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
+    };
+
+    #[derive(Debug)]
+    struct AgedStore {
+        inner: Arc<object_store::memory::InMemory>,
+        shift: Duration,
+    }
+    impl AgedStore {
+        fn shift_meta(&self, mut meta: ObjectMeta) -> ObjectMeta {
+            meta.last_modified -= self.shift;
+            meta
+        }
+    }
+    impl std::fmt::Display for AgedStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "AgedStore")
+        }
+    }
+    #[async_trait]
+    impl ObjectStore for AgedStore {
+        async fn put_opts(
+            &self,
+            l: &Path,
+            p: PutPayload,
+            o: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            l: &Path,
+            o: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &Path, o: GetOptions) -> object_store::Result<GetResult> {
+            let mut res = self.inner.get_opts(l, o).await?;
+            res.meta = self.shift_meta(res.meta);
+            Ok(res)
+        }
+        fn delete_stream(
+            &self,
+            locs: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locs)
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            let shift = self.shift;
+            futures::StreamExt::boxed(futures::StreamExt::map(
+                self.inner.list(prefix),
+                move |item| {
+                    item.map(|mut meta| {
+                        meta.last_modified -= shift;
+                        meta
+                    })
+                },
+            ))
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            let mut res = self.inner.list_with_delimiter(prefix).await?;
+            res.objects = res
+                .objects
+                .into_iter()
+                .map(|m| self.shift_meta(m))
+                .collect();
+            Ok(res)
+        }
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            opts: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+    }
+
+    let inner = Arc::new(object_store::memory::InMemory::new());
+    let store = Arc::new(AgedStore {
+        inner,
+        shift: Duration::from_secs(24 * 60 * 60),
+    });
+    let blobs = Arc::new(ObjectStoreBlob::new(store.clone()));
+    let check_store = store.clone();
+    let metadata = Arc::new(ObjectMetadata::new(store, "gt-cursor-ns", None).unwrap());
+    let logical_id = IndexId {
+        tenant: "tenant".into(),
+        index: "logical-gt".into(),
+    };
+    let base = "v1/tenants/tenant/global-trees/logical-gt";
+    for protected in ["000-keep-1", "000-keep-2", "000-keep-3"] {
+        blobs
+            .put(&format!("{base}/{protected}"), Bytes::from_static(b"keep"))
+            .await
+            .unwrap();
+    }
+    let orphan_key = format!("{base}/ffffffff-ffff-4fff-8fff-ffffffffffff/manifest");
+    blobs
+        .put(&orphan_key, Bytes::from_static(b"stale"))
+        .await
+        .unwrap();
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let scanner = OrphanScanner::new(blobs.clone(), metadata, "gt-cursor-ns")
+        .unwrap()
+        .with_max_listed_per_prefix(2)
+        .with_max_deletes_per_scan(10);
+
+    let pass1 = scanner
+        .scan_global_tree_orphans(&logical_id, now_ms)
+        .await
+        .unwrap();
+    assert!(pass1.truncated, "pass 1 must truncate at max_listed=2");
+    assert_eq!(pass1.deleted, 0);
+    assert!(pass1.next_after.is_some());
+    let orphan_path = Path::from(orphan_key.as_str());
+    assert!(check_store.head(&orphan_path).await.is_ok());
+
+    let pass2 = scanner
+        .scan_global_tree_orphans(&logical_id, now_ms)
+        .await
+        .unwrap();
+    assert_eq!(
+        pass2.deleted, 1,
+        "pass 2 must resume past protected prefix and delete orphan: {pass2:?}"
+    );
+    assert!(
+        check_store.head(&orphan_path).await.is_err(),
+        "orphan must be deleted"
+    );
+}
+
+#[tokio::test]
+async fn global_tree_orphan_scanner_clears_cursor_on_error_and_surfaces_inner_timeout() {
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
+    };
+
+    #[derive(Debug)]
+    struct FailingListStore {
+        fail: std::sync::atomic::AtomicBool,
+        delay: std::sync::atomic::AtomicBool,
+    }
+    impl std::fmt::Display for FailingListStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FailingListStore")
+        }
+    }
+    #[async_trait]
+    impl ObjectStore for FailingListStore {
+        async fn put_opts(
+            &self,
+            _: &Path,
+            _: PutPayload,
+            _: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            unimplemented!()
+        }
+        async fn put_multipart_opts(
+            &self,
+            _: &Path,
+            _: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            unimplemented!()
+        }
+        async fn get_opts(&self, _: &Path, _: GetOptions) -> object_store::Result<GetResult> {
+            if self.delay.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            Err(object_store::Error::Generic {
+                store: "FailingListStore",
+                source: "injected get failure".into(),
+            })
+        }
+        fn delete_stream(
+            &self,
+            locs: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            locs
+        }
+        fn list(
+            &self,
+            _: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            if self.delay.load(std::sync::atomic::Ordering::SeqCst) {
+                return futures::StreamExt::boxed(futures::stream::once(async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Err(object_store::Error::Generic {
+                        store: "FailingListStore",
+                        source: "delayed".into(),
+                    })
+                }));
+            }
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return futures::StreamExt::boxed(futures::stream::once(async {
+                    Err(object_store::Error::Generic {
+                        store: "FailingListStore",
+                        source: "injected list failure".into(),
+                    })
+                }));
+            }
+            futures::StreamExt::boxed(futures::stream::empty())
+        }
+        async fn list_with_delimiter(&self, _: Option<&Path>) -> object_store::Result<ListResult> {
+            if self.delay.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(object_store::Error::Generic {
+                    store: "FailingListStore",
+                    source: "injected list_with_delimiter failure".into(),
+                });
+            }
+            Ok(ListResult {
+                common_prefixes: vec![],
+                objects: vec![],
+                extensions: Default::default(),
+            })
+        }
+        async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> object_store::Result<()> {
+            unimplemented!()
+        }
+    }
+
+    let raw_store = Arc::new(FailingListStore {
+        fail: std::sync::atomic::AtomicBool::new(true),
+        delay: std::sync::atomic::AtomicBool::new(false),
+    });
+    let store: Arc<dyn ObjectStore> = raw_store.clone();
+    let blobs = Arc::new(ObjectStoreBlob::new(store.clone()));
+    let metadata = Arc::new(ObjectMetadata::new(store, "gt-err-ns", None).unwrap());
+    let logical_id = IndexId {
+        tenant: "tenant".into(),
+        index: "logical-gt-err".into(),
+    };
+    let scanner = OrphanScanner::new(blobs, metadata, "gt-err-ns")
+        .unwrap()
+        .with_scan_timeout(Duration::from_millis(50));
+
+    // Seed cursor, then trigger scan error: cursor must be cleared.
+    scanner
+        .global_tree_cursors
+        .lock()
+        .insert(logical_id.clone(), "v1/tenants/tenant/stale-cursor".into());
+    let err = scanner
+        .scan_global_tree_orphans_with_deadline(
+            &logical_id,
+            1_000_000,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+    assert!(err.is_err(), "expected list failure to propagate");
+    assert!(
+        !scanner.global_tree_cursors.lock().contains_key(&logical_id),
+        "cursor must be cleared on scan error"
+    );
+
+    // Seed cursor, then trigger inner scan_timeout (shorter than caller deadline):
+    // must return Ok(None) (not Err(Dependency)) and clear the cursor.
+    raw_store
+        .fail
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    raw_store
+        .delay
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    scanner
+        .global_tree_cursors
+        .lock()
+        .insert(logical_id.clone(), "v1/tenants/tenant/stale-cursor".into());
+    let timed_out = scanner
+        .scan_global_tree_orphans_with_deadline(
+            &logical_id,
+            1_000_000,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert!(
+        timed_out.is_none(),
+        "inner scan_timeout must return Ok(None) so ActiveWork::Delete counts OrphanTimedOut"
+    );
+    assert!(
+        !scanner.global_tree_cursors.lock().contains_key(&logical_id),
+        "cursor must be cleared on inner timeout"
+    );
+}

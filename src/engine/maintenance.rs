@@ -16,6 +16,16 @@ use std::{
     time::Duration,
 };
 
+/// Structured outcome of an active cleanup ticket-drain attempt so callers
+/// never confuse deferral or soft-deadline expiry with an empty ticket queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveCleanupDrain {
+    pub drained: usize,
+    pub queue_clear: bool,
+    pub deferred_grace: bool,
+    pub hit_soft_deadline: bool,
+}
+
 impl Engine {
     pub(crate) fn with_checkpoint_failure_recovery(mut self, enabled: bool) -> Self {
         self.deferred_failures = enabled.then(|| {
@@ -1221,6 +1231,7 @@ impl Engine {
         result.map(|()| true)
     }
 
+    #[cfg(test)]
     pub(crate) async fn drain_pending_batch(
         &self,
         principal: &Principal,
@@ -1230,6 +1241,7 @@ impl Engine {
     ) -> Result<usize> {
         self.drain_pending_batch_with_grace_limit(principal, id, closed, stopped, None, None)
             .await
+            .map(|drain| drain.drained)
     }
 
     /// Drains already-ready retirement tickets without blocking dirty-shard compaction
@@ -1252,6 +1264,28 @@ impl Engine {
             Some(deadline),
         )
         .await
+        .map(|drain| drain.drained)
+    }
+
+    /// Drains already-ready retirement tickets without blocking active cleanup
+    /// on young tickets whose grace deadline has not yet elapsed, and stops
+    /// cooperatively at `soft_deadline` before the outer `item_timeout` fires.
+    pub(crate) async fn drain_active_cleanup_batch_with_deadline(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        stopped: Option<&tokio::sync::watch::Receiver<bool>>,
+        soft_deadline: tokio::time::Instant,
+    ) -> Result<ActiveCleanupDrain> {
+        self.drain_pending_batch_with_grace_limit(
+            principal,
+            id,
+            false,
+            stopped,
+            Some(Duration::ZERO),
+            Some(soft_deadline),
+        )
+        .await
     }
 
     async fn drain_pending_batch_with_grace_limit(
@@ -1262,7 +1296,7 @@ impl Engine {
         stopped: Option<&tokio::sync::watch::Receiver<bool>>,
         grace_wait_limit: Option<Duration>,
         batch_deadline: Option<tokio::time::Instant>,
-    ) -> Result<usize> {
+    ) -> Result<ActiveCleanupDrain> {
         let _timing = crate::read_trace::phase("drain_pending_tickets");
         principal.authorize(id)?;
         let meta_timeout = batch_deadline
@@ -1272,7 +1306,12 @@ impl Engine {
             })
             .unwrap_or(Duration::from_secs(30));
         if meta_timeout.is_zero() {
-            return Ok(0);
+            return Ok(ActiveCleanupDrain {
+                drained: 0,
+                queue_clear: false,
+                deferred_grace: false,
+                hit_soft_deadline: true,
+            });
         }
         let view = {
             let _permit = self.admit()?;
@@ -1289,12 +1328,23 @@ impl Engine {
             .map_err(|_| Error::Dependency("cleanup metadata deadline exceeded".into()))??
         };
         let Some(mut view) = view else {
-            return Ok(0);
+            return Ok(ActiveCleanupDrain {
+                drained: 0,
+                queue_clear: false,
+                deferred_grace: false,
+                hit_soft_deadline: false,
+            });
         };
         const TICKETS_PER_CYCLE: usize = 16;
-        let limit = view.pending_tickets.len().min(TICKETS_PER_CYCLE);
-        if view.pending_tickets.is_empty() {
-            return Ok(0);
+        let total_pending = view.pending_tickets.len();
+        let limit = total_pending.min(TICKETS_PER_CYCLE);
+        if total_pending == 0 {
+            return Ok(ActiveCleanupDrain {
+                drained: 0,
+                queue_clear: true,
+                deferred_grace: false,
+                hit_soft_deadline: false,
+            });
         }
         view.pending_tickets.sort_by_key(|ticket| ticket.revision);
         let _background = self
@@ -1305,27 +1355,46 @@ impl Engine {
         tokio::time::timeout(Duration::from_secs(900), async {
             // All selected tickets were already durable before the grace
             // interval starts. Later tickets wait for a subsequent cycle.
-            // `batch_deadline` is checked strictly between tickets so already
-            // started DELETEs and durable progress updates always finish cleanly.
+            // `batch_deadline` is checked between deletion waves and between
+            // tickets so durable progress updates complete before the outer timeout.
             let mut drained = 0;
+            let mut deferred_grace = false;
+            let mut hit_soft_deadline = false;
             for ticket in view.pending_tickets.iter().take(limit) {
-                if batch_deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
-                    || stopped.is_some_and(|stopped| *stopped.borrow())
-                    || !self
-                        .drain_retirement_ticket_with_grace_limit(
-                            id,
-                            &ticket.ticket_id,
-                            stopped,
-                            grace_wait_limit,
-                            batch_deadline,
-                        )
-                        .await?
+                if batch_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                    hit_soft_deadline = true;
+                    break;
+                }
+                if stopped.is_some_and(|stopped| *stopped.borrow()) {
+                    break;
+                }
+                if !self
+                    .drain_retirement_ticket_with_grace_limit(
+                        id,
+                        &ticket.ticket_id,
+                        stopped,
+                        grace_wait_limit,
+                        batch_deadline,
+                    )
+                    .await?
                 {
+                    if batch_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                        hit_soft_deadline = true;
+                    } else if stopped.is_some_and(|s| *s.borrow()) {
+                        // Cooperative shutdown stop, not a grace deferral.
+                    } else if grace_wait_limit.is_some() {
+                        deferred_grace = true;
+                    }
                     break;
                 }
                 drained += 1;
             }
-            Ok(drained)
+            Ok(ActiveCleanupDrain {
+                drained,
+                queue_clear: drained == total_pending,
+                deferred_grace,
+                hit_soft_deadline,
+            })
         })
         .await
         .map_err(|_| Error::UnknownOutcome)?
@@ -1528,8 +1597,8 @@ impl Engine {
                 )
                 .await;
             match (planning, deletion) {
-                (Err(Error::Capacity(message)), Ok(drained))
-                    if drained > 0 && message == "pending retirement tickets" => {}
+                (Err(Error::Capacity(message)), Ok(drain))
+                    if drain.drained > 0 && message == "pending retirement tickets" => {}
                 (planning, deletion) => {
                     planning?;
                     deletion?;
