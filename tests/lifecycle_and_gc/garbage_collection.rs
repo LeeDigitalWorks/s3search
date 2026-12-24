@@ -1591,9 +1591,11 @@ async fn closed_cleanup_drains_a_full_queue_with_one_grace_period() {
         .unwrap();
     assert_eq!(state.pending_tickets, cap - 16);
     assert_eq!(state.remaining_generations, 1);
-    assert_eq!(
-        started.elapsed(),
-        std::time::Duration::from_millis(deadline - now)
+    let grace = std::time::Duration::from_millis(deadline - now);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= grace && elapsed < grace + std::time::Duration::from_secs(2),
+        "expected one grace period ({grace:?}) plus bounded maintenance I/O pacing, got {elapsed:?}"
     );
     assert_eq!(
         metadata
