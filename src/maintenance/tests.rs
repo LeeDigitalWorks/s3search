@@ -5649,6 +5649,8 @@ async fn dirty_compaction_inline_drains_pending_retirement_tickets() {
 struct CountingGetObjectStore {
     inner: Arc<dyn object_store::ObjectStore>,
     get_calls: AtomicU64,
+    put_calls: AtomicU64,
+    put_bytes: AtomicU64,
 }
 
 impl CountingGetObjectStore {
@@ -5656,11 +5658,21 @@ impl CountingGetObjectStore {
         Self {
             inner,
             get_calls: AtomicU64::new(0),
+            put_calls: AtomicU64::new(0),
+            put_bytes: AtomicU64::new(0),
         }
     }
 
     fn take_gets(&self) -> u64 {
         self.get_calls.swap(0, Ordering::SeqCst)
+    }
+
+    fn take_puts(&self) -> u64 {
+        self.put_calls.swap(0, Ordering::SeqCst)
+    }
+
+    fn take_put_bytes(&self) -> u64 {
+        self.put_bytes.swap(0, Ordering::SeqCst)
     }
 }
 
@@ -5678,7 +5690,11 @@ impl object_store::ObjectStore for CountingGetObjectStore {
         payload: object_store::PutPayload,
         opts: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
-        self.inner.put_opts(location, payload, opts).await
+        let len = payload.content_length() as u64;
+        let res = self.inner.put_opts(location, payload, opts).await?;
+        self.put_calls.fetch_add(1, Ordering::SeqCst);
+        self.put_bytes.fetch_add(len, Ordering::SeqCst);
+        Ok(res)
     }
 
     async fn put_multipart_opts(
@@ -6029,4 +6045,332 @@ async fn retired_worker_cycle_stops_cleanly_at_soft_deadline_without_cancelling(
         .await
         .expect("generous soft deadline must finish cleanly");
     assert!(done.pending_tickets == 0 || !done.completed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn accelerated_trickle_compaction_amplification_and_retirement_drain() {
+    use crate::resource_policy::ResourcePolicy;
+
+    async fn run_trickle_scenario(
+        label: &str,
+        small_wal_age_limit: Duration,
+    ) -> (usize, u64, u64, usize) {
+        let fixture = Fixture::new(label).await;
+        let counted = Arc::new(CountingGetObjectStore::new(fixture.store.clone()));
+        let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+        let blobs = Arc::new(ObjectStoreBlob::new(counted.clone()));
+        let metadata = Arc::new(
+            ObjectMetadata::new(counted.clone(), &fixture.namespace, None)
+                .unwrap()
+                .with_clock(clock.clone())
+                .with_prompt_retirement_grace(true)
+                .with_checkpoint_retention_store(blobs.clone()),
+        );
+        let id = fixture.id.clone();
+        let principal = Principal::local(id.tenant.clone()).unwrap();
+        let mut policy = ResourcePolicy::default();
+        policy.compaction.small_wal_age_limit = small_wal_age_limit;
+        let engine = Engine::new(metadata.clone(), blobs.clone())
+            .with_vector_only_checkpoints(true)
+            .with_resource_policy(policy);
+        let s = schema();
+        engine.create_index(&principal, &id, &s).await.unwrap();
+        let writer = engine
+            .claim_writer(&principal, &id, "trickle-amp-writer")
+            .await
+            .unwrap();
+
+        // Seed initial document and materialize the baseline checkpoint (step 0).
+        engine
+            .apply(
+                &principal,
+                &id,
+                &writer,
+                "trickle-seed-0",
+                vec![Mutation::Upsert {
+                    document: crate::model::Document {
+                        key: "seed-doc-0".into(),
+                        vector: vec![1.0, 0.0],
+                        metadata: Default::default(),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        let seed_tick = engine
+            .open_worker_cycle_observed(
+                &principal,
+                &id,
+                "trickle-amp-writer",
+                Some(CheckpointCadence {
+                    min_batches: 16,
+                    flush: true,
+                }),
+            )
+            .await
+            .unwrap()
+            .0
+            .unwrap();
+        assert!(seed_tick.manifest.is_some());
+
+        // Reset counters after seed so we measure only the 40 trickle steps.
+        let _ = counted.take_puts();
+        let _ = counted.take_put_bytes();
+
+        let cadence = CheckpointCadence {
+            min_batches: 16,
+            flush: false,
+        };
+        let mut compactions = 0usize;
+        for step in 1..=40u64 {
+            engine
+                .apply(
+                    &principal,
+                    &id,
+                    &writer,
+                    &format!("trickle-write-{step}"),
+                    vec![Mutation::Upsert {
+                        document: crate::model::Document {
+                            key: format!("trickle-doc-{step}"),
+                            vector: vec![1.0, (step as f32) * 0.01],
+                            metadata: Default::default(),
+                            text: None,
+                        },
+                    }],
+                )
+                .await
+                .unwrap();
+
+            let existing = metadata.lifecycle_view(&id).await.unwrap();
+            for ticket in &existing.pending_tickets {
+                let deadline = metadata
+                    .retirement_grace(&id, &ticket.ticket_id)
+                    .await
+                    .unwrap();
+                clock.0.fetch_max(deadline, Ordering::SeqCst);
+            }
+
+            tokio::time::advance(Duration::from_secs(16)).await;
+
+            let (tick, _) = engine
+                .open_worker_cycle_observed(&principal, &id, "trickle-amp-writer", Some(cadence))
+                .await
+                .unwrap();
+            if tick.and_then(|t| t.manifest).is_some() {
+                compactions += 1;
+            }
+        }
+
+        let put_calls = counted.take_puts();
+        let put_bytes = counted.take_put_bytes();
+        let final_view = metadata.lifecycle_view(&id).await.unwrap();
+
+        let early = engine
+            .search(&principal, &id, &[1.0, 0.0], 5, None)
+            .await
+            .unwrap();
+        assert!(
+            !early.hits.is_empty(),
+            "{label}: early document must remain searchable"
+        );
+        let latest = engine
+            .search(&principal, &id, &[1.0, 0.40], 5, None)
+            .await
+            .unwrap();
+        assert!(
+            !latest.hits.is_empty(),
+            "{label}: latest document must be searchable"
+        );
+
+        (
+            compactions,
+            put_calls,
+            put_bytes,
+            final_view.pending_tickets.len(),
+        )
+    }
+
+    // Part A: Compaction amplification A/B reproduction (legacy 15s vs Wave 36G 180s).
+    let (legacy_compactions, legacy_puts, legacy_put_bytes, legacy_pending) =
+        run_trickle_scenario("accel_amp_legacy_15s", Duration::from_secs(15)).await;
+    let (wave36g_compactions, wave36g_puts, wave36g_put_bytes, wave36g_pending) =
+        run_trickle_scenario(
+            "accel_amp_wave36g_180s",
+            crate::resource_policy::CompactionPolicy::default().small_wal_age_limit,
+        )
+        .await;
+    eprintln!(
+        "trickle A/B: legacy=(compactions={legacy_compactions}, puts={legacy_puts}, bytes={legacy_put_bytes}, pending={legacy_pending}) wave36g=(compactions={wave36g_compactions}, puts={wave36g_puts}, bytes={wave36g_put_bytes}, pending={wave36g_pending})"
+    );
+
+    assert!(
+        legacy_compactions >= 18,
+        "legacy 15s policy must reproduce continuous trickle compaction loop, got {legacy_compactions}"
+    );
+    assert!(
+        wave36g_compactions >= 1,
+        "Wave 36G policy must still compact eventually under trickle load"
+    );
+    assert!(
+        wave36g_compactions <= legacy_compactions / 4,
+        "expected Wave 36G compactions ({wave36g_compactions}) <= legacy/4 ({legacy_compactions}/4)"
+    );
+    assert!(
+        wave36g_put_bytes * 2 < legacy_put_bytes,
+        "expected Wave 36G put_bytes ({wave36g_put_bytes}) * 2 < legacy ({legacy_put_bytes})"
+    );
+    assert!(
+        wave36g_puts * 2 < legacy_puts,
+        "expected Wave 36G puts ({wave36g_puts}) * 2 < legacy ({legacy_puts})"
+    );
+    assert!(
+        legacy_pending <= 8 && wave36g_pending <= 8,
+        "pending_tickets exceeded bound: legacy={legacy_pending} wave36g={wave36g_pending}"
+    );
+
+    // Part B: Multi-pass retirement drain over 2 indexes with real retained checkpoints
+    // using default MaintenanceBudget (30s/90s so effective_retirement_budget activates).
+    let fixture = Fixture::new("accel_retirement_drain_zero_timeout").await;
+    let clock = Arc::new(ManualClock(AtomicU64::new(1_000)));
+    let blobs = Arc::new(ObjectStoreBlob::new(fixture.store.clone()));
+    let metadata = Arc::new(
+        ObjectMetadata::new(fixture.store.clone(), &fixture.namespace, None)
+            .unwrap()
+            .with_clock(clock.clone())
+            .with_prompt_retirement_grace(true)
+            .with_checkpoint_retention_store(blobs.clone()),
+    );
+    let completions = Arc::new(CompletionMetadata {
+        inner: metadata.clone(),
+        blocked: std::sync::Mutex::new(None),
+        create_hook: std::sync::Mutex::new(None),
+    });
+    let catalog = Arc::new(
+        s3v_catalog::ObjectCatalog::new(
+            fixture.store.clone(),
+            &fixture.namespace,
+            None,
+            completions,
+        )
+        .unwrap()
+        .with_clock(clock.clone()),
+    );
+    let principal = Principal::local("tenant".into()).unwrap();
+    catalog
+        .create_bucket("tenant", "maintenance")
+        .await
+        .unwrap();
+    let metrics = Arc::new(crate::metrics::Metrics::default());
+    let engine = Engine::with_metrics(metadata.clone(), blobs.clone(), metrics.clone())
+        .with_vector_only_checkpoints(true);
+    let mut records = Vec::new();
+    for number in 0..2 {
+        let record = catalog
+            .create_index(
+                "tenant",
+                "maintenance",
+                &format!("drain-{number:02}"),
+                &schema(),
+            )
+            .await
+            .unwrap();
+        let writer = engine
+            .claim_writer(&principal, &record.id, "drain-writer")
+            .await
+            .unwrap();
+        engine
+            .apply(
+                &principal,
+                &record.id,
+                &writer,
+                &format!("drain-write-{number}"),
+                vec![Mutation::Upsert {
+                    document: crate::model::Document {
+                        key: format!("drain-doc-{number}"),
+                        vector: vec![1.0, 0.0],
+                        metadata: Default::default(),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+        let tick = engine
+            .open_worker_cycle(
+                &principal,
+                &record.id,
+                "drain-writer",
+                Some(CheckpointCadence {
+                    min_batches: 1,
+                    flush: false,
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tick.manifest.unwrap().indexed_through, 1);
+        catalog
+            .guarded_delete_index("tenant", "maintenance", &record.name, &record.id)
+            .await
+            .unwrap();
+        records.push(record);
+    }
+
+    for record in &records {
+        let view = Metadata::retired_lifecycle_view(metadata.as_ref(), &record.id)
+            .await
+            .unwrap();
+        for ticket in &view.pending_tickets {
+            let deadline = metadata
+                .retirement_grace(&record.id, &ticket.ticket_id)
+                .await
+                .unwrap();
+            clock.0.fetch_max(deadline, Ordering::SeqCst);
+        }
+    }
+
+    let mut scheduler = MaintenanceScheduler::default();
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    for _ in 0..8 {
+        if retired_ids(catalog.as_ref()).await.is_empty() {
+            break;
+        }
+        scheduler
+            .maintain_retired(&engine, catalog.as_ref(), &principal, &stop_rx)
+            .await
+            .expect("retirement pass must succeed without timeout");
+        for record in &records {
+            if let Ok(view) = Metadata::retired_lifecycle_view(metadata.as_ref(), &record.id).await
+            {
+                for ticket in &view.pending_tickets {
+                    if let Ok(deadline) = metadata
+                        .retirement_grace(&record.id, &ticket.ticket_id)
+                        .await
+                    {
+                        clock.0.fetch_max(deadline, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        retired_ids(catalog.as_ref()).await.is_empty(),
+        "both retired indexes with real checkpoints must drain cleanly within 8 passes"
+    );
+    let rendered = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+    let timeout_line = rendered
+        .lines()
+        .find(|line| {
+            line.starts_with(
+                "s3search_maintenance_item_observations_total{kind=\"retirement\",outcome=\"timeout\"} ",
+            )
+        });
+    let timeout_count = timeout_line
+        .and_then(|line| line.rsplit(' ').next())
+        .unwrap_or("0");
+    assert_eq!(
+        timeout_count, "0",
+        "expected zero retirement timeout observations, saw: {timeout_line:?}"
+    );
 }

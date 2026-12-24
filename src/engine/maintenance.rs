@@ -1055,7 +1055,7 @@ impl Engine {
         ticket_id: &str,
         stopped: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<bool> {
-        self.drain_retirement_ticket_with_grace_limit(id, ticket_id, stopped, None)
+        self.drain_retirement_ticket_with_grace_limit(id, ticket_id, stopped, None, None)
             .await
     }
 
@@ -1065,6 +1065,7 @@ impl Engine {
         ticket_id: &str,
         stopped: Option<&tokio::sync::watch::Receiver<bool>>,
         grace_wait_limit: Option<Duration>,
+        batch_deadline: Option<tokio::time::Instant>,
     ) -> Result<bool> {
         let ticket = self.metadata.retirement_ticket(id, ticket_id).await?;
         lifecycle::validate_retirement_ticket(id, &ticket)?;
@@ -1139,7 +1140,9 @@ impl Engine {
             let batch_end = (batch_start + batch_size).min(ticket.objects.len());
             let mut deleted_in_batch = 0usize;
             while position < batch_end {
-                if stopped.is_some_and(|stop| *stop.borrow()) {
+                if stopped.is_some_and(|stop| *stop.borrow())
+                    || batch_deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
+                {
                     if deleted_in_batch > 0 {
                         let _ = self
                             .advance_retirement_batch(
@@ -1314,6 +1317,7 @@ impl Engine {
                             &ticket.ticket_id,
                             stopped,
                             grace_wait_limit,
+                            batch_deadline,
                         )
                         .await?
                 {
@@ -1509,13 +1513,17 @@ impl Engine {
             // Full queues and planning failures still permit the oldest authorized ticket to drain.
             // Pass `soft_deadline` so draining stops cleanly between tickets before the outer
             // maintenance item_timeout fires, preserving durable progress without cancelling.
+            // Pass `grace_wait_limit = Some(Duration::ZERO)` when `soft_deadline` is set so
+            // young tickets durably initialize grace and defer cleanly instead of blocking
+            // until the outer `item_timeout` cancels the cycle (root cause of the 97%
+            // retirement timeout loop observed on `1.5.78`).
             let deletion = self
                 .drain_pending_batch_with_grace_limit(
                     principal,
                     id,
                     true,
                     stopped,
-                    None,
+                    soft_deadline.map(|_| Duration::ZERO),
                     soft_deadline,
                 )
                 .await;
