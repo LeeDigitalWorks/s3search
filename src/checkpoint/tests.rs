@@ -5348,22 +5348,26 @@ async fn incremental_hierarchical_l1_update_enforces_total_leaf_page_limit_inclu
         id.index,
         uuid::Uuid::new_v4()
     );
-    let (probe_dir, _) = hierarchical_ivf::apply_incremental_l1_updates_with_page_limit(
-        &mixed_store,
-        &id,
-        &schema,
-        base_cursor + 1,
-        base_cursor,
-        &probe_prefix,
-        &base_dir,
-        cpu.clone(),
-        old_vectors.clone(),
-        new_docs.clone(),
-        s3v_format::layout::MAX_HIERARCHICAL_TOTAL_PAGES,
-    )
-    .await
-    .unwrap()
-    .expect("incremental update must succeed under default limit");
+    let hierarchical_ivf::IncrementalL1Outcome::Applied(probe_boxed) =
+        hierarchical_ivf::apply_incremental_l1_updates_with_page_limit(
+            &mixed_store,
+            &id,
+            &schema,
+            base_cursor + 1,
+            base_cursor,
+            &probe_prefix,
+            &base_dir,
+            cpu.clone(),
+            old_vectors.clone(),
+            new_docs.clone(),
+            s3v_format::layout::MAX_HIERARCHICAL_TOTAL_PAGES,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("incremental update must succeed under default limit");
+    };
+    let (probe_dir, _) = *probe_boxed;
 
     let mut expected_total_leaf_pages = 0usize;
     for l0 in 0..probe_dir.l0_count {
@@ -5397,9 +5401,10 @@ async fn incremental_hierarchical_l1_update_enforces_total_leaf_page_limit_inclu
         )
         .await
         .unwrap();
-        let (exact_dir, _) = exact_res.unwrap_or_else(|| {
-            panic!("{mode}: incremental update at exact total leaf page limit must succeed")
-        });
+        let hierarchical_ivf::IncrementalL1Outcome::Applied(exact_boxed) = exact_res else {
+            panic!("{mode}: incremental update at exact total leaf page limit must succeed");
+        };
+        let (exact_dir, _) = *exact_boxed;
         assert_eq!(exact_dir.l1_partition_leaf_counts.len(), base_dir.l0_count);
         assert_eq!(
             exact_dir
@@ -5847,22 +5852,26 @@ async fn legacy_incremental_update_streams_reused_directories_with_bounded_concu
         id.index,
         uuid::Uuid::new_v4()
     );
-    let (updated_dir, _) = hierarchical_ivf::apply_incremental_l1_updates_with_page_limit(
-        &tracking_ok,
-        &id,
-        &schema,
-        base_cursor + 1,
-        base_cursor,
-        &ok_prefix,
-        &legacy_dir,
-        cpu,
-        old_vectors,
-        new_docs,
-        s3v_format::layout::MAX_HIERARCHICAL_TOTAL_PAGES,
-    )
-    .await
-    .unwrap()
-    .expect("incremental update must succeed under normal limit");
+    let hierarchical_ivf::IncrementalL1Outcome::Applied(updated_boxed) =
+        hierarchical_ivf::apply_incremental_l1_updates_with_page_limit(
+            &tracking_ok,
+            &id,
+            &schema,
+            base_cursor + 1,
+            base_cursor,
+            &ok_prefix,
+            &legacy_dir,
+            cpu,
+            old_vectors,
+            new_docs,
+            s3v_format::layout::MAX_HIERARCHICAL_TOTAL_PAGES,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("incremental update must succeed under normal limit");
+    };
+    let (updated_dir, _) = *updated_boxed;
     assert_eq!(
         updated_dir.l1_partition_leaf_counts.len(),
         legacy_dir.l0_count

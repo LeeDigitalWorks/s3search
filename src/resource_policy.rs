@@ -349,12 +349,71 @@ impl AdmissionScalingPolicy {
     }
 }
 
+/// Adaptive background I/O byte-rate and request-rate policy (`Wave 36I.4`).
+///
+/// Throttles maintenance uploads, reads, and deletions down toward `min_*`
+/// under foreground pressure while guaranteeing minimum progress so compaction
+/// and cleanup debt cannot starve indefinitely.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaintenanceIoPolicy {
+    pub enabled: bool,
+    pub base_upload_bytes_per_sec: u64,
+    pub min_upload_bytes_per_sec: u64,
+    pub base_ops_per_sec: u64,
+    pub min_ops_per_sec: u64,
+    pub burst_window: Duration,
+}
+
+impl Default for MaintenanceIoPolicy {
+    fn default() -> Self {
+        Self::from_hardware(HardwareProfile::default())
+    }
+}
+
+impl MaintenanceIoPolicy {
+    pub fn from_hardware(hw: HardwareProfile) -> Self {
+        let scale = hw.background_ops_limit.clamp(1, 8) as u64;
+        let base_upload_bytes_per_sec = 16 * 1024 * 1024 * scale;
+        let min_upload_bytes_per_sec = (base_upload_bytes_per_sec / 8).max(4 * 1024 * 1024);
+        let base_ops_per_sec = 32 * scale;
+        let min_ops_per_sec = (base_ops_per_sec / 8).max(16);
+        Self {
+            enabled: true,
+            base_upload_bytes_per_sec,
+            min_upload_bytes_per_sec,
+            base_ops_per_sec,
+            min_ops_per_sec,
+            burst_window: Duration::from_secs(1),
+        }
+    }
+
+    /// Linearly interpolates `(bytes_per_sec, ops_per_sec)` between `base_*`
+    /// (`pressure_bps == 0`) and `min_*` (`pressure_bps >= 10_000`).
+    pub fn effective_rates(&self, pressure_bps: u32) -> (u64, u64) {
+        let p = u128::from(pressure_bps.min(10_000));
+        let lerp = |base: u64, min: u64| -> u64 {
+            let floor = min.min(base);
+            let span = u128::from(base.saturating_sub(floor));
+            let reduction = (span * p) / 10_000;
+            base.saturating_sub(reduction as u64).max(1)
+        };
+        (
+            lerp(
+                self.base_upload_bytes_per_sec,
+                self.min_upload_bytes_per_sec,
+            ),
+            lerp(self.base_ops_per_sec, self.min_ops_per_sec),
+        )
+    }
+}
+
 /// Unified typed resource policy derived from deployment hardware and limits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResourcePolicy {
     pub hardware: HardwareProfile,
     pub compaction: CompactionPolicy,
     pub maintenance: MaintenancePolicy,
+    pub maintenance_io: MaintenanceIoPolicy,
     pub write_retry: WriteRetryPolicy,
     pub cpu_fairness: CpuFairnessPolicy,
     pub admission: AdmissionScalingPolicy,
@@ -373,6 +432,7 @@ impl ResourcePolicy {
             hardware,
             compaction: CompactionPolicy::from_hardware(hardware),
             maintenance: MaintenancePolicy::from_hardware(hardware),
+            maintenance_io: MaintenanceIoPolicy::from_hardware(hardware),
             write_retry: WriteRetryPolicy::from_hardware(hardware),
             cpu_fairness: CpuFairnessPolicy::from_memory_budget(mem_budget),
             admission: AdmissionScalingPolicy::default(),
@@ -480,7 +540,57 @@ mod tests {
                         .safety_margin_for(p.maintenance.retirement_item_timeout),
                 "case={name}"
             );
+            let (b0, o0) = p.maintenance_io.effective_rates(0);
+            let (b50, o50) = p.maintenance_io.effective_rates(5_000);
+            let (b100, o100) = p.maintenance_io.effective_rates(10_000);
+            assert_eq!(b0, p.maintenance_io.base_upload_bytes_per_sec, "{name}");
+            assert_eq!(o0, p.maintenance_io.base_ops_per_sec, "{name}");
+            assert!(
+                b100 >= p.maintenance_io.min_upload_bytes_per_sec.min(b0)
+                    && b100 <= b50
+                    && b50 <= b0,
+                "case={name}: bytes rates must decrease monotonically within bounds"
+            );
+            assert!(
+                o100 >= p.maintenance_io.min_ops_per_sec.min(o0) && o100 <= o50 && o50 <= o0,
+                "case={name}: op rates must decrease monotonically within bounds"
+            );
         }
+    }
+
+    #[test]
+    fn maintenance_io_policy_interpolation_table() {
+        let policy = MaintenanceIoPolicy {
+            enabled: true,
+            base_upload_bytes_per_sec: 100 * 1024 * 1024,
+            min_upload_bytes_per_sec: 20 * 1024 * 1024,
+            base_ops_per_sec: 200,
+            min_ops_per_sec: 40,
+            burst_window: Duration::from_secs(1),
+        };
+        let cases = [
+            ("idle", 0, 100 * 1024 * 1024, 200),
+            ("half_pressure", 5_000, 60 * 1024 * 1024, 120),
+            ("full_pressure", 10_000, 20 * 1024 * 1024, 40),
+            ("clamped_above_max", 25_000, 20 * 1024 * 1024, 40),
+        ];
+        for (name, bps, exp_bytes, exp_ops) in cases {
+            assert_eq!(
+                policy.effective_rates(bps),
+                (exp_bytes, exp_ops),
+                "case={name}"
+            );
+        }
+        // Degenerate min > base or zero rates must remain safe and >= 1.
+        let degenerate = MaintenanceIoPolicy {
+            enabled: true,
+            base_upload_bytes_per_sec: 0,
+            min_upload_bytes_per_sec: 1024,
+            base_ops_per_sec: 10,
+            min_ops_per_sec: 50,
+            burst_window: Duration::from_secs(1),
+        };
+        assert_eq!(degenerate.effective_rates(10_000), (1, 10));
     }
 
     #[test]

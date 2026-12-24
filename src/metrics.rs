@@ -1,8 +1,8 @@
 //! Process-local fixed-cardinality metrics; scraping performs no storage I/O.
 use crate::{Error, Result};
 use prometheus::{
-    Encoder, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
-    IntGaugeVec, Opts, Registry, TextEncoder,
+    CounterVec, Encoder, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec,
+    IntGauge, IntGaugeVec, Opts, Registry, TextEncoder,
 };
 use s3v_commit::ReaderPinOperation;
 use s3v_objstore::{ConditionalOperationBudget, ImmutableIoBudget};
@@ -125,6 +125,14 @@ pub struct MetricsInner {
     deleted_objects: IntCounter,
     checkpoint_uploaded_objects: IntCounter,
     checkpoint_uploaded_bytes: IntCounter,
+    checkpoint_builds: IntCounterVec,
+    checkpoint_logical_wal_bytes: IntCounterVec,
+    checkpoint_physical_upload_bytes: IntCounterVec,
+    checkpoint_physical_upload_objects: IntCounterVec,
+    maintenance_io_ops: IntCounterVec,
+    maintenance_io_bytes: IntCounterVec,
+    maintenance_io_throttled: IntCounterVec,
+    maintenance_io_throttle_wait_seconds: CounterVec,
     checkpoint_storage_reads: IntCounterVec,
     checkpoint_storage_read_object: IntCounter,
     checkpoint_storage_read_disk: IntCounter,
@@ -387,6 +395,94 @@ impl Default for MetricsInner {
             .expect("unique metric");
         registry
             .register(Box::new(checkpoint_uploaded_bytes.clone()))
+            .expect("unique metric");
+        let checkpoint_builds = IntCounterVec::new(
+            Opts::new(
+                "s3search_checkpoint_builds_total",
+                "Completed checkpoint builds by mode and incremental fallback reason.",
+            ),
+            &["mode", "fallback_reason"],
+        )
+        .expect("static metric descriptor");
+        let checkpoint_logical_wal_bytes = IntCounterVec::new(
+            Opts::new(
+                "s3search_checkpoint_logical_wal_bytes_total",
+                "Unindexed WAL batch bytes covered by completed checkpoint builds, by mode.",
+            ),
+            &["mode"],
+        )
+        .expect("static metric descriptor");
+        let checkpoint_physical_upload_bytes = IntCounterVec::new(
+            Opts::new(
+                "s3search_checkpoint_physical_upload_bytes_total",
+                "Encoded physical bytes uploaded during completed checkpoint builds, by mode.",
+            ),
+            &["mode"],
+        )
+        .expect("static metric descriptor");
+        let checkpoint_physical_upload_objects = IntCounterVec::new(
+            Opts::new(
+                "s3search_checkpoint_physical_upload_objects_total",
+                "Physical objects uploaded during completed checkpoint builds, by mode.",
+            ),
+            &["mode"],
+        )
+        .expect("static metric descriptor");
+        let maintenance_io_ops = IntCounterVec::new(
+            Opts::new(
+                "s3search_maintenance_io_ops_total",
+                "Background maintenance storage operations admitted by the rate limiter.",
+            ),
+            &["kind"],
+        )
+        .expect("static metric descriptor");
+        let maintenance_io_bytes = IntCounterVec::new(
+            Opts::new(
+                "s3search_maintenance_io_bytes_total",
+                "Background maintenance storage bytes admitted by the rate limiter.",
+            ),
+            &["kind"],
+        )
+        .expect("static metric descriptor");
+        let maintenance_io_throttled = IntCounterVec::new(
+            Opts::new(
+                "s3search_maintenance_io_throttled_total",
+                "Background maintenance storage requests delayed by the rate limiter.",
+            ),
+            &["kind"],
+        )
+        .expect("static metric descriptor");
+        let maintenance_io_throttle_wait_seconds = CounterVec::new(
+            Opts::new(
+                "s3search_maintenance_io_throttle_wait_seconds_total",
+                "Total sleep duration imposed by the background maintenance I/O rate limiter.",
+            ),
+            &["kind"],
+        )
+        .expect("static metric descriptor");
+        registry
+            .register(Box::new(checkpoint_builds.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(checkpoint_logical_wal_bytes.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(checkpoint_physical_upload_bytes.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(checkpoint_physical_upload_objects.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(maintenance_io_ops.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(maintenance_io_bytes.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(maintenance_io_throttled.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(maintenance_io_throttle_wait_seconds.clone()))
             .expect("unique metric");
         let checkpoint_storage_reads = IntCounterVec::new(
             Opts::new(
@@ -1552,6 +1648,14 @@ impl Default for MetricsInner {
             deleted_objects,
             checkpoint_uploaded_objects,
             checkpoint_uploaded_bytes,
+            checkpoint_builds,
+            checkpoint_logical_wal_bytes,
+            checkpoint_physical_upload_bytes,
+            checkpoint_physical_upload_objects,
+            maintenance_io_ops,
+            maintenance_io_bytes,
+            maintenance_io_throttled,
+            maintenance_io_throttle_wait_seconds,
             checkpoint_storage_reads,
             checkpoint_storage_read_object,
             checkpoint_storage_read_disk,
@@ -1858,6 +1962,51 @@ impl Metrics {
     pub(crate) fn observe_checkpoint_upload(&self, bytes: u64) {
         self.checkpoint_uploaded_objects.inc();
         self.checkpoint_uploaded_bytes.inc_by(bytes);
+    }
+
+    pub(crate) fn observe_checkpoint_build_attribution(
+        &self,
+        mode: &'static str,
+        fallback_reason: &'static str,
+        logical_wal_bytes: u64,
+        physical_upload_bytes: u64,
+        physical_upload_objects: u64,
+    ) {
+        self.checkpoint_builds
+            .with_label_values(&[mode, fallback_reason])
+            .inc();
+        self.checkpoint_logical_wal_bytes
+            .with_label_values(&[mode])
+            .inc_by(logical_wal_bytes);
+        self.checkpoint_physical_upload_bytes
+            .with_label_values(&[mode])
+            .inc_by(physical_upload_bytes);
+        self.checkpoint_physical_upload_objects
+            .with_label_values(&[mode])
+            .inc_by(physical_upload_objects);
+    }
+
+    pub(crate) fn observe_maintenance_io(
+        &self,
+        kind: &'static str,
+        ops: u64,
+        bytes: u64,
+        throttle_wait: Duration,
+    ) {
+        self.maintenance_io_ops
+            .with_label_values(&[kind])
+            .inc_by(ops);
+        self.maintenance_io_bytes
+            .with_label_values(&[kind])
+            .inc_by(bytes);
+        if !throttle_wait.is_zero() {
+            self.maintenance_io_throttled
+                .with_label_values(&[kind])
+                .inc();
+            self.maintenance_io_throttle_wait_seconds
+                .with_label_values(&[kind])
+                .inc_by(throttle_wait.as_secs_f64());
+        }
     }
 
     pub(crate) fn observe_checkpoint_storage_read(&self, source: &'static str, bytes: u64) {

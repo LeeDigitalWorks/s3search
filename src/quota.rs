@@ -166,6 +166,9 @@ pub struct ReservedBlobStore {
     id: crate::model::IndexId,
     class: UploadClass,
     pub(crate) checkpoint_outputs: Option<crate::read_trace::checkpoint_output::Accounting>,
+    uploaded_bytes: std::sync::atomic::AtomicU64,
+    uploaded_objects: std::sync::atomic::AtomicU64,
+    maintenance_io: Option<std::sync::Arc<crate::maintenance_io::MaintenanceIoLimiter>>,
 }
 impl ReservedBlobStore {
     pub fn new(
@@ -180,7 +183,32 @@ impl ReservedBlobStore {
             id,
             class,
             checkpoint_outputs: None,
+            uploaded_bytes: std::sync::atomic::AtomicU64::new(0),
+            uploaded_objects: std::sync::atomic::AtomicU64::new(0),
+            maintenance_io: None,
         }
+    }
+
+    /// Attaches the background maintenance I/O limiter only for `UploadClass::Maintenance`.
+    /// Foreground `UploadClass::Write` paths are never maintenance-throttled.
+    pub(crate) fn with_maintenance_io_limiter(
+        mut self,
+        limiter: std::sync::Arc<crate::maintenance_io::MaintenanceIoLimiter>,
+    ) -> Self {
+        if self.class == UploadClass::Maintenance {
+            self.maintenance_io = Some(limiter);
+        }
+        self
+    }
+
+    pub(crate) fn uploaded_bytes(&self) -> u64 {
+        self.uploaded_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn uploaded_objects(&self) -> u64 {
+        self.uploaded_objects
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) async fn prepare_upload(
@@ -248,6 +276,15 @@ impl ReservedBlobStore {
         #[cfg(test)]
         let reservation = crate::read_trace::posting_uploads::reservation(reservation);
         reservation.await?;
+        if let Some(limiter) = &self.maintenance_io {
+            limiter
+                .acquire(
+                    crate::maintenance_io::MaintenanceIoKind::Upload,
+                    1,
+                    intent.bytes,
+                )
+                .await;
+        }
         if let Some(trace) = &mut trace {
             trace.transferring();
         }
@@ -261,6 +298,12 @@ impl ReservedBlobStore {
                 range_descriptor: None,
             }
         };
+        self.uploaded_bytes.fetch_add(
+            uploaded.reference.bytes,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.uploaded_objects
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(trace) = &mut trace {
             trace.confirmed();
         }
@@ -280,6 +323,11 @@ impl crate::storage::BlobStore for ReservedBlobStore {
         self.put_reserved(key, bytes, true).await
     }
     async fn get(&self, reference: &crate::model::ObjectRef) -> Result<bytes::Bytes> {
+        if let Some(limiter) = &self.maintenance_io {
+            limiter
+                .acquire(crate::maintenance_io::MaintenanceIoKind::Read, 1, 0)
+                .await;
+        }
         self.inner.get(reference).await
     }
     async fn get_plaintext_ranges(
@@ -287,6 +335,11 @@ impl crate::storage::BlobStore for ReservedBlobStore {
         reference: &crate::model::ObjectRef,
         ranges: &[std::ops::Range<u64>],
     ) -> Result<Vec<bytes::Bytes>> {
+        if let Some(limiter) = &self.maintenance_io {
+            limiter
+                .acquire(crate::maintenance_io::MaintenanceIoKind::Read, 1, 0)
+                .await;
+        }
         self.inner.get_plaintext_ranges(reference, ranges).await
     }
     async fn get_plaintext_ranges_with_descriptor(
@@ -294,6 +347,11 @@ impl crate::storage::BlobStore for ReservedBlobStore {
         target: crate::storage::PlaintextRangeTarget<'_>,
         ranges: &[std::ops::Range<u64>],
     ) -> Result<Vec<bytes::Bytes>> {
+        if let Some(limiter) = &self.maintenance_io {
+            limiter
+                .acquire(crate::maintenance_io::MaintenanceIoKind::Read, 1, 0)
+                .await;
+        }
         self.inner
             .get_plaintext_ranges_with_descriptor(target, ranges)
             .await
@@ -306,6 +364,11 @@ impl crate::storage::BlobStore for ReservedBlobStore {
         id: &crate::model::IndexId,
         reference: &crate::model::ObjectRef,
     ) -> Result<()> {
+        if let Some(limiter) = &self.maintenance_io {
+            limiter
+                .acquire(crate::maintenance_io::MaintenanceIoKind::Delete, 1, 0)
+                .await;
+        }
         self.inner.delete(id, reference).await
     }
 }

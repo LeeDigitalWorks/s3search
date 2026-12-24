@@ -2132,6 +2132,11 @@ async fn fetch_reused_l1_dir(
     Ok((l0, payload))
 }
 
+pub(super) enum IncrementalL1Outcome {
+    Applied(Box<(HierarchicalIvfDirectory, Vec<Vec<f64>>)>),
+    Fallback(super::vector_only::IncrementalFallbackReason),
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_incremental_l1_updates(
     store: &dyn BlobStore,
@@ -2144,7 +2149,7 @@ pub(super) async fn apply_incremental_l1_updates(
     cpu: Arc<Semaphore>,
     old_vectors: std::collections::BTreeMap<String, Vec<f32>>,
     new_docs: std::collections::BTreeMap<String, VersionedDocument>,
-) -> Result<Option<(HierarchicalIvfDirectory, Vec<Vec<f64>>)>> {
+) -> Result<IncrementalL1Outcome> {
     apply_incremental_l1_updates_with_page_limit(
         store,
         id,
@@ -2174,13 +2179,15 @@ pub(super) async fn apply_incremental_l1_updates_with_page_limit(
     old_vectors: std::collections::BTreeMap<String, Vec<f32>>,
     new_docs: std::collections::BTreeMap<String, VersionedDocument>,
     max_total_leaf_pages: usize,
-) -> Result<Option<(HierarchicalIvfDirectory, Vec<Vec<f64>>)>> {
+) -> Result<IncrementalL1Outcome> {
     if !base_dir.local_rerank
         || base_dir.l0_count <= 1
         || base_through == 0
         || (old_vectors.is_empty() && new_docs.is_empty())
     {
-        return Ok(None);
+        return Ok(IncrementalL1Outcome::Fallback(
+            super::vector_only::IncrementalFallbackReason::BaseIneligible,
+        ));
     }
     let l0_centers = base_dir.hydrate_l0_centers(store, schema.dimension).await?;
     if l0_centers.len() != base_dir.l0_count {
@@ -2214,7 +2221,9 @@ pub(super) async fn apply_incremental_l1_updates_with_page_limit(
         || affected_l0s.len() == base_dir.l0_count
         || affected_l0s.len().saturating_mul(2) > base_dir.l0_count
     {
-        return Ok(None);
+        return Ok(IncrementalL1Outcome::Fallback(
+            super::vector_only::IncrementalFallbackReason::TooManyAffectedL0s,
+        ));
     }
 
     let mut reused_leaf_counts: Vec<Option<u32>> = vec![None; base_dir.l0_count];
@@ -2361,7 +2370,9 @@ pub(super) async fn apply_incremental_l1_updates_with_page_limit(
                 });
             }
             if removed_keys.len() != removes.len() {
-                return Ok(None);
+                return Ok(IncrementalL1Outcome::Fallback(
+                    super::vector_only::IncrementalFallbackReason::MissingRemovedKey,
+                ));
             }
         }
 
@@ -2382,7 +2393,9 @@ pub(super) async fn apply_incremental_l1_updates_with_page_limit(
             .filter(|(_, docs)| !docs.is_empty())
             .collect();
         if active_clusters.is_empty() {
-            return Ok(None);
+            return Ok(IncrementalL1Outcome::Fallback(
+                super::vector_only::IncrementalFallbackReason::PartitionEmptied,
+            ));
         }
 
         let split_schema = schema.clone();
@@ -2457,7 +2470,9 @@ pub(super) async fn apply_incremental_l1_updates_with_page_limit(
         l0_filter_hints,
     };
     new_dir.validate(id, schema, cursor, prefix, true)?;
-    Ok(Some((new_dir, l0_centers)))
+    Ok(IncrementalL1Outcome::Applied(Box::new((
+        new_dir, l0_centers,
+    ))))
 }
 
 #[cfg(test)]
@@ -2950,22 +2965,26 @@ mod tests {
                 text: None,
             },
         };
-        let (legacy_inc_dir, _) = apply_incremental_l1_updates_with_page_limit(
-            &store,
-            &id,
-            &schema,
-            cursor + 1,
-            cursor,
-            &legacy_inc_prefix,
-            &legacy_dir,
-            cpu.clone(),
-            std::collections::BTreeMap::from([(target_key.clone(), target_vec.clone())]),
-            std::collections::BTreeMap::from([(target_key.clone(), new_doc.clone())]),
-            MAX_HIERARCHICAL_TOTAL_PAGES,
-        )
-        .await
-        .unwrap()
-        .expect("legacy incremental build");
+        let IncrementalL1Outcome::Applied(legacy_inc_boxed) =
+            apply_incremental_l1_updates_with_page_limit(
+                &store,
+                &id,
+                &schema,
+                cursor + 1,
+                cursor,
+                &legacy_inc_prefix,
+                &legacy_dir,
+                cpu.clone(),
+                std::collections::BTreeMap::from([(target_key.clone(), target_vec.clone())]),
+                std::collections::BTreeMap::from([(target_key.clone(), new_doc.clone())]),
+                MAX_HIERARCHICAL_TOTAL_PAGES,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("legacy incremental build");
+        };
+        let (legacy_inc_dir, _) = *legacy_inc_boxed;
         assert!(legacy_inc_dir.l0_filter_hints.is_none());
 
         // Build checkpoint with write_l0_filter_hints = true.
@@ -3011,22 +3030,26 @@ mod tests {
 
         let touched_l0 = s3v_index::rank_centers(schema.metric, &l0_centers, &target_vec, 1)[0];
         let _ = store.take_gets();
-        let (inc_dir, _) = apply_incremental_l1_updates_with_page_limit(
-            &store,
-            &id,
-            &schema,
-            cursor + 1,
-            cursor,
-            &inc_prefix,
-            &dir_with_hints,
-            cpu.clone(),
-            std::collections::BTreeMap::from([(target_key.clone(), target_vec.clone())]),
-            std::collections::BTreeMap::from([(target_key.clone(), new_doc.clone())]),
-            MAX_HIERARCHICAL_TOTAL_PAGES,
-        )
-        .await
-        .unwrap()
-        .expect("incremental build with hints");
+        let IncrementalL1Outcome::Applied(inc_boxed) =
+            apply_incremental_l1_updates_with_page_limit(
+                &store,
+                &id,
+                &schema,
+                cursor + 1,
+                cursor,
+                &inc_prefix,
+                &dir_with_hints,
+                cpu.clone(),
+                std::collections::BTreeMap::from([(target_key.clone(), target_vec.clone())]),
+                std::collections::BTreeMap::from([(target_key.clone(), new_doc.clone())]),
+                MAX_HIERARCHICAL_TOTAL_PAGES,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("incremental build with hints");
+        };
+        let (inc_dir, _) = *inc_boxed;
         let gets = store.take_gets();
         let inc_hints_ref = inc_dir
             .l0_filter_hints

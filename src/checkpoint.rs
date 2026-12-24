@@ -143,8 +143,13 @@ use std::{
 };
 #[cfg(test)]
 pub(crate) use vector_only::save_vector_checkpoint;
+#[cfg(test)]
+pub(crate) use vector_only::save_vector_checkpoint_with_options;
 #[allow(unused_imports)]
-pub(crate) use vector_only::{CentroidBuild, ScaledBuild, save_vector_checkpoint_with_options};
+pub(crate) use vector_only::{
+    CentroidBuild, CheckpointBuildMode, CheckpointBuildOutcome, IncrementalFallbackReason,
+    ScaledBuild, VectorCheckpointOutcome, save_vector_checkpoint_with_options_observed,
+};
 
 pub const MAX_CANONICAL_BYTES: u64 = s3v_format::layout::MAX_CANONICAL_BYTES;
 pub const MAX_RECORD_PAGES: usize = s3v_format::layout::MAX_RECORD_PAGES;

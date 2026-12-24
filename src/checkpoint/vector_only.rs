@@ -119,16 +119,6 @@ fn matching_hierarchical_layout(
         .then_some((h_config.max_l1_delta_segments, expected_local_rerank))
 }
 
-fn matching_hierarchical_l1_target(
-    base_cp: &Checkpoint,
-    base_dir: &hierarchical_ivf::HierarchicalIvfDirectory,
-    schema: &IndexSchema,
-    centroids: Option<&CentroidBuild>,
-) -> Option<usize> {
-    let (max_deltas, _) = matching_hierarchical_layout(base_cp, base_dir, schema, centroids)?;
-    (max_deltas > 0).then_some(max_deltas.min(s3v_format::layout::MAX_L1_DELTA_SEGMENTS))
-}
-
 fn matching_incremental_l1_base(
     base_cp: &Checkpoint,
     base_dir: &hierarchical_ivf::HierarchicalIvfDirectory,
@@ -139,8 +129,120 @@ fn matching_incremental_l1_base(
         .is_some_and(|(_, local_rerank)| local_rerank && base_dir.local_rerank)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CheckpointBuildMode {
+    DeltaSegment,
+    IncrementalL1,
+    HierarchicalFull,
+    ScaledFlatReused,
+    ScaledFlatTrained,
+    CentroidBlocks,
+    PackedOnly,
+    LegacyFull,
+}
+
+impl CheckpointBuildMode {
+    pub(crate) const fn as_label(self) -> &'static str {
+        match self {
+            Self::DeltaSegment => "delta_segment",
+            Self::IncrementalL1 => "incremental_l1",
+            Self::HierarchicalFull => "hierarchical_full",
+            Self::ScaledFlatReused => "scaled_flat_reused",
+            Self::ScaledFlatTrained => "scaled_flat_trained",
+            Self::CentroidBlocks => "centroid_blocks",
+            Self::PackedOnly => "packed_only",
+            Self::LegacyFull => "legacy_full",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IncrementalFallbackReason {
+    None,
+    NoBaseManifest,
+    HasNewText,
+    BaseHasLexicalPack,
+    NonTreeBase,
+    ConfigMismatch,
+    DeltaLimitReached,
+    DeltasDisabled,
+    DeltaOverflow,
+    TooManyAffectedL0s,
+    MissingRemovedKey,
+    PartitionEmptied,
+    BaseIneligible,
+    EncodingCapacity,
+    NoRecordPageRanges,
+    NonVectorOnly,
+}
+
+impl IncrementalFallbackReason {
+    pub(crate) const fn as_label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::NoBaseManifest => "no_base_manifest",
+            Self::HasNewText => "has_new_text",
+            Self::BaseHasLexicalPack => "base_has_lexical_pack",
+            Self::NonTreeBase => "non_tree_base",
+            Self::ConfigMismatch => "config_mismatch",
+            Self::DeltaLimitReached => "delta_limit_reached",
+            Self::DeltasDisabled => "deltas_disabled",
+            Self::DeltaOverflow => "delta_overflow",
+            Self::TooManyAffectedL0s => "too_many_affected_l0s",
+            Self::MissingRemovedKey => "missing_removed_key",
+            Self::PartitionEmptied => "partition_emptied",
+            Self::BaseIneligible => "base_ineligible",
+            Self::EncodingCapacity => "encoding_capacity",
+            Self::NoRecordPageRanges => "no_record_page_ranges",
+            Self::NonVectorOnly => "non_vector_only",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CheckpointBuildOutcome {
+    pub(crate) object: ObjectRef,
+    pub(crate) mode: CheckpointBuildMode,
+    pub(crate) fallback_reason: IncrementalFallbackReason,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum VectorCheckpointOutcome {
+    Built(CheckpointBuildOutcome),
+    Skipped(IncrementalFallbackReason),
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn save_vector_checkpoint_with_options(
+    store: &dyn BlobStore,
+    id: &IndexId,
+    snapshot: &crate::model::Snapshot,
+    changed: &BTreeSet<String>,
+    upserts: BTreeMap<String, VersionedDocument>,
+    budget: &BuildPageBudget,
+    centroids: Option<CentroidBuild>,
+    tree_manifest: bool,
+) -> Result<Option<ObjectRef>> {
+    match save_vector_checkpoint_with_options_observed(
+        store,
+        id,
+        snapshot,
+        changed,
+        upserts,
+        budget,
+        centroids,
+        tree_manifest,
+    )
+    .await?
+    {
+        VectorCheckpointOutcome::Built(outcome) => Ok(Some(outcome.object)),
+        VectorCheckpointOutcome::Skipped(_) => Ok(None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn save_vector_checkpoint_with_options_observed(
     store: &dyn BlobStore,
     id: &IndexId,
     snapshot: &crate::model::Snapshot,
@@ -149,7 +251,7 @@ pub(crate) async fn save_vector_checkpoint_with_options(
     budget: &BuildPageBudget,
     centroids: Option<CentroidBuild>,
     tree_manifest: bool,
-) -> Result<Option<ObjectRef>> {
+) -> Result<VectorCheckpointOutcome> {
     let schema = &snapshot.schema;
     let cursor = snapshot.cursor;
     let prefix = new_prefix(id);
@@ -169,67 +271,113 @@ pub(crate) async fn save_vector_checkpoint_with_options(
                 .is_some_and(|packs| !packs.is_empty())
     });
 
+    let mut delta_skip_reason = if snapshot.manifest.is_none() {
+        IncrementalFallbackReason::NoBaseManifest
+    } else if has_new_text {
+        IncrementalFallbackReason::HasNewText
+    } else if base_has_lexical_pack {
+        IncrementalFallbackReason::BaseHasLexicalPack
+    } else {
+        IncrementalFallbackReason::None
+    };
+
     if !has_new_text
         && !base_has_lexical_pack
         && let (Some(base), Some(base_cp)) = (&snapshot.manifest, &base_checkpoint)
-        && base_cp.format_version == TREE_MANIFEST_VERSION
-        && base.indexed_through < cursor
-        && base_cp.record_directory.is_some()
-        && let Some(base_dir) = &base_cp.hierarchical_ivf
-        && let Some(max_allowed) =
-            matching_hierarchical_l1_target(base_cp, base_dir, schema, centroids.as_ref())
     {
-        let existing_deltas = base_cp.delta_segments.as_deref().unwrap_or(&[]);
-        if existing_deltas.len() < max_allowed
-            && let Some(new_seg) = super::delta_segments::build_and_upload_delta_segment(
-                store,
-                id,
-                schema,
-                &prefix,
-                existing_deltas.len(),
-                base.indexed_through,
-                cursor,
-                changed,
-                &upserts,
-                budget,
-            )
-            .await?
+        if base_cp.format_version != TREE_MANIFEST_VERSION
+            || base_cp.record_directory.is_none()
+            || base_cp.hierarchical_ivf.is_none()
         {
-            let mut next_deltas = existing_deltas.to_vec();
-            next_deltas.push(new_seg);
-            // Incremental rewrites can leave L1 partitions under newer prefixes than the
-            // base L0 centers while regenerating the sidecar at the incremental prefix.
-            // Delta checkpoints clone the directory without regenerating the sidecar, so
-            // omit it when prefixes are mixed instead of failing prefix validation.
-            let mut delta_dir = base_dir.clone();
-            if delta_dir.l0_filter_hints.is_some() && !delta_dir.has_uniform_sidecar_prefix() {
-                delta_dir.l0_filter_hints = None;
+            delta_skip_reason = IncrementalFallbackReason::NonTreeBase;
+        } else if base.indexed_through >= cursor {
+            delta_skip_reason = IncrementalFallbackReason::BaseIneligible;
+        } else if let Some(base_dir) = &base_cp.hierarchical_ivf {
+            match matching_hierarchical_layout(base_cp, base_dir, schema, centroids.as_ref()) {
+                None => {
+                    delta_skip_reason = IncrementalFallbackReason::ConfigMismatch;
+                }
+                Some((0, _)) => {
+                    delta_skip_reason = IncrementalFallbackReason::DeltasDisabled;
+                }
+                Some((max_deltas, _)) => {
+                    let max_allowed = max_deltas.min(s3v_format::layout::MAX_L1_DELTA_SEGMENTS);
+                    let existing_deltas = base_cp.delta_segments.as_deref().unwrap_or(&[]);
+                    if existing_deltas.len() >= max_allowed {
+                        delta_skip_reason = IncrementalFallbackReason::DeltaLimitReached;
+                    } else {
+                        match super::delta_segments::build_and_upload_delta_segment(
+                            store,
+                            id,
+                            schema,
+                            &prefix,
+                            existing_deltas.len(),
+                            base.indexed_through,
+                            cursor,
+                            changed,
+                            &upserts,
+                            budget,
+                        )
+                        .await?
+                        {
+                            super::delta_segments::DeltaSegmentOutcome::Built(new_seg) => {
+                                let mut next_deltas = existing_deltas.to_vec();
+                                next_deltas.push(new_seg);
+                                // Incremental rewrites can leave L1 partitions under newer prefixes than the
+                                // base L0 centers while regenerating the sidecar at the incremental prefix.
+                                // Delta checkpoints clone the directory without regenerating the sidecar, so
+                                // omit it when prefixes are mixed instead of failing prefix validation.
+                                let mut delta_dir = base_dir.clone();
+                                if delta_dir.l0_filter_hints.is_some()
+                                    && !delta_dir.has_uniform_sidecar_prefix()
+                                {
+                                    delta_dir.l0_filter_hints = None;
+                                }
+                                let mut delta_manifest = Checkpoint {
+                                    format_version: TREE_MANIFEST_VERSION,
+                                    index: id.clone(),
+                                    schema: schema.clone(),
+                                    indexed_through: cursor,
+                                    records_pages: vec![],
+                                    record_page_ranges: None,
+                                    page_watermarks: None,
+                                    text_files: vec![],
+                                    centroids: None,
+                                    scaled_flat: None,
+                                    lexical_pack: None,
+                                    record_directory: base_cp.record_directory.clone(),
+                                    centroid_directory: None,
+                                    lexical_packs: None,
+                                    hierarchical_ivf: Some(delta_dir),
+                                    delta_segments: Some(next_deltas),
+                                    l0_centers_cache: None,
+                                };
+                                tree_manifest::validate_root_shape(
+                                    &delta_manifest,
+                                    id,
+                                    schema,
+                                    cursor,
+                                    &prefix,
+                                )?;
+                                let bytes = encode_manifest_within_limit(&mut delta_manifest)?;
+                                let key = format!("{prefix}/manifest");
+                                let manifest = store.put(&key, Bytes::from(bytes)).await?;
+                                checked_reference(&manifest, &key)?;
+                                return Ok(VectorCheckpointOutcome::Built(
+                                    CheckpointBuildOutcome {
+                                        object: manifest,
+                                        mode: CheckpointBuildMode::DeltaSegment,
+                                        fallback_reason: IncrementalFallbackReason::None,
+                                    },
+                                ));
+                            }
+                            super::delta_segments::DeltaSegmentOutcome::Skipped(reason) => {
+                                delta_skip_reason = reason;
+                            }
+                        }
+                    }
+                }
             }
-            let mut delta_manifest = Checkpoint {
-                format_version: TREE_MANIFEST_VERSION,
-                index: id.clone(),
-                schema: schema.clone(),
-                indexed_through: cursor,
-                records_pages: vec![],
-                record_page_ranges: None,
-                page_watermarks: None,
-                text_files: vec![],
-                centroids: None,
-                scaled_flat: None,
-                lexical_pack: None,
-                record_directory: base_cp.record_directory.clone(),
-                centroid_directory: None,
-                lexical_packs: None,
-                hierarchical_ivf: Some(delta_dir),
-                delta_segments: Some(next_deltas),
-                l0_centers_cache: None,
-            };
-            tree_manifest::validate_root_shape(&delta_manifest, id, schema, cursor, &prefix)?;
-            let bytes = encode_manifest_within_limit(&mut delta_manifest)?;
-            let key = format!("{prefix}/manifest");
-            let manifest = store.put(&key, Bytes::from(bytes)).await?;
-            checked_reference(&manifest, &key)?;
-            return Ok(Some(manifest));
         }
     }
 
@@ -289,7 +437,9 @@ pub(crate) async fn save_vector_checkpoint_with_options(
     let mut pages = Vec::new();
     if let (Some(base), Some(checkpoint)) = (&snapshot.manifest, &base_checkpoint) {
         let Some(ranges) = &checkpoint.record_page_ranges else {
-            return Ok(None);
+            return Ok(VectorCheckpointOutcome::Skipped(
+                IncrementalFallbackReason::NoRecordPageRanges,
+            ));
         };
         let mut keys = changed.iter().peekable();
         for (ordinal, range) in ranges.iter().enumerate() {
@@ -363,7 +513,9 @@ pub(crate) async fn save_vector_checkpoint_with_options(
                 Err(error) if BuildPageBudget::is_budget_error(&error) => return Err(error),
                 Err(Error::Capacity(_)) => {
                     pages.truncate(previous_page_count);
-                    return Ok(None);
+                    return Ok(VectorCheckpointOutcome::Skipped(
+                        IncrementalFallbackReason::EncodingCapacity,
+                    ));
                 }
                 Err(error) => return Err(error),
             }
@@ -466,8 +618,10 @@ pub(crate) async fn save_vector_checkpoint_with_options(
     drop(page_writes);
     #[cfg(feature = "lexical-search")]
     let mut centroid_records_for_lexical: Option<BTreeMap<String, VersionedDocument>> = None;
+    let mut build_mode = CheckpointBuildMode::PackedOnly;
+    let mut fallback_reason = IncrementalFallbackReason::None;
     #[cfg(not(feature = "lexical-search"))]
-    let _ = (has_new_text, base_has_lexical_pack, any_reused_page);
+    let _ = any_reused_page;
     if let Some(CentroidBuild {
         cpu,
         encoding,
@@ -477,36 +631,64 @@ pub(crate) async fn save_vector_checkpoint_with_options(
     }) = centroids
     {
         let _upload = crate::read_trace::phase("checkpoint_write_postings");
-        let incremental_result = if collect_incremental_l1
-            && (!old_vectors.is_empty() || !new_docs.is_empty())
-            && let (Some(base), Some(base_cp)) = (&snapshot.manifest, &base_checkpoint)
-            && let Some(base_dir) = &base_cp.hierarchical_ivf
-        {
-            let base_watermark = base_cp
-                .delta_segments
-                .as_deref()
-                .and_then(|d| d.first())
-                .map_or(base.indexed_through, |d| d.base_through);
-            hierarchical_ivf::apply_incremental_l1_updates(
-                store,
-                id,
-                schema,
-                cursor,
-                base_watermark,
-                &prefix,
-                base_dir,
-                cpu.clone(),
-                old_vectors,
-                new_docs,
+        let incremental_outcome = if snapshot.manifest.is_none() {
+            hierarchical_ivf::IncrementalL1Outcome::Fallback(
+                IncrementalFallbackReason::NoBaseManifest,
             )
-            .await?
+        } else if has_new_text {
+            hierarchical_ivf::IncrementalL1Outcome::Fallback(IncrementalFallbackReason::HasNewText)
+        } else if base_has_lexical_pack {
+            hierarchical_ivf::IncrementalL1Outcome::Fallback(
+                IncrementalFallbackReason::BaseHasLexicalPack,
+            )
+        } else if let (Some(base), Some(base_cp)) = (&snapshot.manifest, &base_checkpoint) {
+            if let Some(base_dir) = &base_cp.hierarchical_ivf {
+                if !collect_incremental_l1 {
+                    hierarchical_ivf::IncrementalL1Outcome::Fallback(
+                        IncrementalFallbackReason::ConfigMismatch,
+                    )
+                } else if old_vectors.is_empty() && new_docs.is_empty() {
+                    hierarchical_ivf::IncrementalL1Outcome::Fallback(
+                        IncrementalFallbackReason::BaseIneligible,
+                    )
+                } else {
+                    let base_watermark = base_cp
+                        .delta_segments
+                        .as_deref()
+                        .and_then(|d| d.first())
+                        .map_or(base.indexed_through, |d| d.base_through);
+                    hierarchical_ivf::apply_incremental_l1_updates(
+                        store,
+                        id,
+                        schema,
+                        cursor,
+                        base_watermark,
+                        &prefix,
+                        base_dir,
+                        cpu.clone(),
+                        old_vectors,
+                        new_docs,
+                    )
+                    .await?
+                }
+            } else {
+                hierarchical_ivf::IncrementalL1Outcome::Fallback(
+                    IncrementalFallbackReason::NonTreeBase,
+                )
+            }
         } else {
-            None
+            hierarchical_ivf::IncrementalL1Outcome::Fallback(
+                IncrementalFallbackReason::NoBaseManifest,
+            )
         };
-        let built = match incremental_result {
-            Some(result) => Some(result),
-            None => {
-                hierarchical_ivf::build_hierarchical_ivf(
+        let (was_incremental, built) = match incremental_outcome {
+            hierarchical_ivf::IncrementalL1Outcome::Applied(result) => {
+                fallback_reason = delta_skip_reason;
+                (true, Some(*result))
+            }
+            hierarchical_ivf::IncrementalL1Outcome::Fallback(reason) => {
+                fallback_reason = reason;
+                let res = hierarchical_ivf::build_hierarchical_ivf(
                     store,
                     id,
                     schema,
@@ -518,10 +700,16 @@ pub(crate) async fn save_vector_checkpoint_with_options(
                     local_rerank,
                     config,
                 )
-                .await?
+                .await?;
+                (false, res)
             }
         };
         if let Some((directory, l0_centers)) = built {
+            build_mode = if was_incremental {
+                CheckpointBuildMode::IncrementalL1
+            } else {
+                CheckpointBuildMode::HierarchicalFull
+            };
             checkpoint.format_version = TREE_MANIFEST_VERSION;
             checkpoint.hierarchical_ivf = Some(directory);
             checkpoint.l0_centers_cache = Some(l0_centers);
@@ -536,30 +724,34 @@ pub(crate) async fn save_vector_checkpoint_with_options(
         let _upload = crate::read_trace::phase("checkpoint_write_postings");
         let canonical_pages = checkpoint.records_pages.len();
         let (clusters, directory) = match scaled {
-            ScaledBuild::Trained(postings) => match encoding {
-                Some(
-                    encoding @ (CompactEncoding::Int8
-                    | CompactEncoding::RaBitQ
-                    | CompactEncoding::ExRaBitQ2
-                    | CompactEncoding::ExRaBitQ4),
-                ) => {
-                    postings
-                        .upload_compact(
-                            store,
-                            id,
-                            schema,
-                            cursor,
-                            &prefix,
-                            canonical_pages,
-                            encoding,
-                            local_rerank,
-                            checkpoint.record_page_ranges.as_deref(),
-                        )
-                        .await?
+            ScaledBuild::Trained(postings) => {
+                build_mode = CheckpointBuildMode::ScaledFlatTrained;
+                match encoding {
+                    Some(
+                        encoding @ (CompactEncoding::Int8
+                        | CompactEncoding::RaBitQ
+                        | CompactEncoding::ExRaBitQ2
+                        | CompactEncoding::ExRaBitQ4),
+                    ) => {
+                        postings
+                            .upload_compact(
+                                store,
+                                id,
+                                schema,
+                                cursor,
+                                &prefix,
+                                canonical_pages,
+                                encoding,
+                                local_rerank,
+                                checkpoint.record_page_ranges.as_deref(),
+                            )
+                            .await?
+                    }
+                    _ => postings.upload(store, &prefix, canonical_pages).await?,
                 }
-                _ => postings.upload(store, &prefix, canonical_pages).await?,
-            },
+            }
             ScaledBuild::Reused(postings) => {
+                build_mode = CheckpointBuildMode::ScaledFlatReused;
                 postings.upload(store, &prefix, canonical_pages).await?
             }
         };
@@ -656,6 +848,7 @@ pub(crate) async fn save_vector_checkpoint_with_options(
             #[cfg(test)]
             let upload = crate::read_trace::posting_uploads::measure(upload);
             checkpoint.centroids = Some(upload.await?);
+            build_mode = CheckpointBuildMode::CentroidBlocks;
         }
     }
     #[cfg(feature = "lexical-search")]
@@ -821,7 +1014,11 @@ pub(crate) async fn save_vector_checkpoint_with_options(
     let key = format!("{prefix}/manifest");
     let manifest = store.put(&key, Bytes::from(bytes)).await?;
     checked_reference(&manifest, &key)?;
-    Ok(Some(manifest))
+    Ok(VectorCheckpointOutcome::Built(CheckpointBuildOutcome {
+        object: manifest,
+        mode: build_mode,
+        fallback_reason,
+    }))
 }
 
 #[cfg(feature = "lexical-search")]
@@ -1750,5 +1947,327 @@ mod delta_sidecar_tests {
             tampered_err.contains("prefix mismatch"),
             "mixed-prefix sidecar B on delta checkpoint C must remain rejected, got: {tampered_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_build_attribution_and_fallback_reasons() {
+        use crate::model::{Document, FORMAT_VERSION, IndexId, IndexSchema, Metric, Snapshot};
+        use crate::storage::ObjectStoreBlob;
+        use object_store::ObjectStore;
+
+        let mem: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let store = ObjectStoreBlob::new(mem);
+        let id = IndexId {
+            tenant: "t-attr".into(),
+            index: "idx-attr".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let mut records = BTreeMap::new();
+        let mut seq = 0u64;
+        for c in 0..4usize {
+            let center = [
+                if c == 0 { 1.0 } else { 0.0 },
+                if c == 1 { 1.0 } else { 0.0 },
+                if c == 2 { 1.0 } else { 0.0 },
+                if c == 3 { 1.0 } else { 0.0 },
+            ];
+            for j in 0..8usize {
+                seq += 1;
+                let key = format!("c{c}-d{j}");
+                records.insert(
+                    key.clone(),
+                    VersionedDocument {
+                        sequence: seq,
+                        document: Document {
+                            key,
+                            vector: vec![
+                                center[0] + (j as f32) * 0.01,
+                                center[1] + (j as f32) * 0.005,
+                                center[2] + (j as f32) * 0.002,
+                                center[3] + 0.01,
+                            ],
+                            metadata: BTreeMap::new(),
+                            text: None,
+                        },
+                    },
+                );
+            }
+        }
+        let metrics = Arc::new(Metrics::default());
+        let budget = BuildPageBudget::new(64 * 1024 * 1024, metrics.clone()).unwrap();
+        let training_budget =
+            BuildCentroidTrainingBudget::new(64 * 1024 * 1024, metrics.clone()).unwrap();
+        let build_cfg = |max_l1_delta_segments: usize| CentroidBuild {
+            cpu: Arc::new(tokio::sync::Semaphore::new(2)),
+            training_budget: training_budget.clone(),
+            encoding: Some(CompactEncoding::ExRaBitQ4),
+            local_rerank: true,
+            bundle_profile: None,
+            scaled: None,
+            hierarchical_ivf: Some(HierarchicalBuildConfig {
+                options: s3v_index::HierarchicalTrainingOptions {
+                    l0_clusters: 4,
+                    l1_per_l0: 2,
+                    target_posting_bytes: 256,
+                    samples_per_centroid: 16,
+                    max_distance_coordinates: 1_000_000,
+                    seed: 42,
+                    colocated_max_bytes: None,
+                },
+                spill_dir: None,
+                max_l1_delta_segments,
+                columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+                write_l0_filter_hints: false,
+            }),
+        };
+
+        // 1. Initial build -> hierarchical_full / no_base_manifest.
+        let cp1 = save_vector_checkpoint_with_options_observed(
+            &store,
+            &id,
+            &Snapshot {
+                schema: schema.clone(),
+                cursor: seq,
+                wal_floor: 0,
+                manifest: None,
+                slot_cut: None,
+                wal: vec![],
+            },
+            &BTreeSet::new(),
+            records,
+            &budget,
+            Some(build_cfg(1)),
+            true,
+        )
+        .await
+        .unwrap();
+        let VectorCheckpointOutcome::Built(cp1) = cp1 else {
+            panic!("expected cp1 built");
+        };
+        assert_eq!(cp1.mode, CheckpointBuildMode::HierarchicalFull);
+        assert_eq!(
+            cp1.fallback_reason,
+            IncrementalFallbackReason::NoBaseManifest
+        );
+        metrics.observe_checkpoint_build_attribution(
+            cp1.mode.as_label(),
+            cp1.fallback_reason.as_label(),
+            1000,
+            5000,
+            3,
+        );
+
+        let manifest1 = crate::model::ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: seq,
+            object: cp1.object,
+        };
+
+        // 2. Pure-vector follow-up -> delta_segment / none.
+        seq += 1;
+        let vec_key = "c0-new".to_string();
+        let vec_upsert = BTreeMap::from([(
+            vec_key.clone(),
+            VersionedDocument {
+                sequence: seq,
+                document: Document {
+                    key: vec_key.clone(),
+                    vector: vec![1.02, 0.01, 0.0, 0.01],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            },
+        )]);
+        let cp2 = save_vector_checkpoint_with_options_observed(
+            &store,
+            &id,
+            &Snapshot {
+                schema: schema.clone(),
+                cursor: seq,
+                wal_floor: 0,
+                manifest: Some(manifest1.clone()),
+                slot_cut: None,
+                wal: vec![],
+            },
+            &BTreeSet::from([vec_key]),
+            vec_upsert,
+            &budget,
+            Some(build_cfg(1)),
+            true,
+        )
+        .await
+        .unwrap();
+        let VectorCheckpointOutcome::Built(cp2) = cp2 else {
+            panic!("expected cp2 built");
+        };
+        assert_eq!(cp2.mode, CheckpointBuildMode::DeltaSegment);
+        assert_eq!(cp2.fallback_reason, IncrementalFallbackReason::None);
+
+        let manifest2 = crate::model::ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 2,
+            indexed_through: seq,
+            object: cp2.object,
+        };
+
+        // 3. Delta limit reached (max_l1_delta_segments=1) -> incremental_l1 / delta_limit_reached.
+        seq += 1;
+        let vec_key2 = "c0-new-2".to_string();
+        let vec_upsert2 = BTreeMap::from([(
+            vec_key2.clone(),
+            VersionedDocument {
+                sequence: seq,
+                document: Document {
+                    key: vec_key2.clone(),
+                    vector: vec![1.03, 0.02, 0.0, 0.01],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            },
+        )]);
+        let cp3 = save_vector_checkpoint_with_options_observed(
+            &store,
+            &id,
+            &Snapshot {
+                schema: schema.clone(),
+                cursor: seq,
+                wal_floor: 0,
+                manifest: Some(manifest2),
+                slot_cut: None,
+                wal: vec![],
+            },
+            &BTreeSet::from([vec_key2]),
+            vec_upsert2,
+            &budget,
+            Some(build_cfg(1)),
+            true,
+        )
+        .await
+        .unwrap();
+        let VectorCheckpointOutcome::Built(cp3) = cp3 else {
+            panic!("expected cp3 built");
+        };
+        assert_eq!(cp3.mode, CheckpointBuildMode::IncrementalL1);
+        assert_eq!(
+            cp3.fallback_reason,
+            IncrementalFallbackReason::DeltaLimitReached
+        );
+
+        let manifest3 = crate::model::ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 3,
+            indexed_through: seq,
+            object: cp3.object,
+        };
+
+        // 4. Text-bearing doc reproduces soak_24h.py L1 delta exclusion -> hierarchical_full / has_new_text.
+        seq += 1;
+        let text_key = "c0-text".to_string();
+        let text_upsert = BTreeMap::from([(
+            text_key.clone(),
+            VersionedDocument {
+                sequence: seq,
+                document: Document {
+                    key: text_key.clone(),
+                    vector: vec![1.04, 0.01, 0.0, 0.01],
+                    metadata: BTreeMap::new(),
+                    text: Some("soak doc 1".into()),
+                },
+            },
+        )]);
+        let cp4 = save_vector_checkpoint_with_options_observed(
+            &store,
+            &id,
+            &Snapshot {
+                schema: schema.clone(),
+                cursor: seq,
+                wal_floor: 0,
+                manifest: Some(manifest3),
+                slot_cut: None,
+                wal: vec![],
+            },
+            &BTreeSet::from([text_key]),
+            text_upsert,
+            &budget,
+            Some(build_cfg(1)),
+            true,
+        )
+        .await
+        .unwrap();
+        let VectorCheckpointOutcome::Built(cp4) = cp4 else {
+            panic!("expected cp4 built");
+        };
+        assert_eq!(cp4.mode, CheckpointBuildMode::HierarchicalFull);
+        assert_eq!(cp4.fallback_reason, IncrementalFallbackReason::HasNewText);
+
+        #[cfg(feature = "lexical-search")]
+        {
+            let manifest4 = crate::model::ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 4,
+                indexed_through: seq,
+                object: cp4.object,
+            };
+            seq += 1;
+            let vec_after_text = "c0-after-text".to_string();
+            let vec_after_upsert = BTreeMap::from([(
+                vec_after_text.clone(),
+                VersionedDocument {
+                    sequence: seq,
+                    document: Document {
+                        key: vec_after_text.clone(),
+                        vector: vec![1.05, 0.01, 0.0, 0.01],
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+            )]);
+            let cp5 = save_vector_checkpoint_with_options_observed(
+                &store,
+                &id,
+                &Snapshot {
+                    schema,
+                    cursor: seq,
+                    wal_floor: 0,
+                    manifest: Some(manifest4),
+                    slot_cut: None,
+                    wal: vec![],
+                },
+                &BTreeSet::from([vec_after_text]),
+                vec_after_upsert,
+                &budget,
+                Some(build_cfg(1)),
+                true,
+            )
+            .await
+            .unwrap();
+            let VectorCheckpointOutcome::Built(cp5) = cp5 else {
+                panic!("expected cp5 built");
+            };
+            assert_eq!(cp5.mode, CheckpointBuildMode::HierarchicalFull);
+            assert_eq!(
+                cp5.fallback_reason,
+                IncrementalFallbackReason::BaseHasLexicalPack
+            );
+        }
+
+        let rendered = metrics.render_prometheus_text().unwrap();
+        assert!(rendered.contains(
+            "s3search_checkpoint_builds_total{fallback_reason=\"no_base_manifest\",mode=\"hierarchical_full\"} 1"
+        ));
+        assert!(rendered.contains(
+            "s3search_checkpoint_logical_wal_bytes_total{mode=\"hierarchical_full\"} 1000"
+        ));
+        assert!(rendered.contains(
+            "s3search_checkpoint_physical_upload_bytes_total{mode=\"hierarchical_full\"} 5000"
+        ));
+        assert!(rendered.contains(
+            "s3search_checkpoint_physical_upload_objects_total{mode=\"hierarchical_full\"} 3"
+        ));
     }
 }

@@ -498,6 +498,11 @@ async fn load_delta_overlay_filtered(
     Ok((tombstones, upserts))
 }
 
+pub(super) enum DeltaSegmentOutcome {
+    Built(DeltaSegmentRef),
+    Skipped(super::vector_only::IncrementalFallbackReason),
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn build_and_upload_delta_segment(
     store: &dyn BlobStore,
@@ -510,9 +515,16 @@ pub(super) async fn build_and_upload_delta_segment(
     changed: &BTreeSet<String>,
     upserts: &BTreeMap<String, VersionedDocument>,
     budget: &BuildPageBudget,
-) -> Result<Option<DeltaSegmentRef>> {
-    if segment >= MAX_L1_DELTA_SEGMENTS || base_through >= through {
-        return Ok(None);
+) -> Result<DeltaSegmentOutcome> {
+    if segment >= MAX_L1_DELTA_SEGMENTS {
+        return Ok(DeltaSegmentOutcome::Skipped(
+            super::vector_only::IncrementalFallbackReason::DeltaLimitReached,
+        ));
+    }
+    if base_through >= through {
+        return Ok(DeltaSegmentOutcome::Skipped(
+            super::vector_only::IncrementalFallbackReason::BaseIneligible,
+        ));
     }
     let tombstone_keys: Vec<String> = changed
         .iter()
@@ -520,7 +532,9 @@ pub(super) async fn build_and_upload_delta_segment(
         .cloned()
         .collect();
     if upserts.is_empty() && tombstone_keys.is_empty() {
-        return Ok(None);
+        return Ok(DeltaSegmentOutcome::Skipped(
+            super::vector_only::IncrementalFallbackReason::BaseIneligible,
+        ));
     }
 
     let tombstone_bytes = if tombstone_keys.is_empty() {
@@ -534,7 +548,9 @@ pub(super) async fn build_and_upload_delta_segment(
             keys: tombstone_keys.clone(),
         })?;
         if encoded.len() > MAX_BATCH_BYTES {
-            return Ok(None);
+            return Ok(DeltaSegmentOutcome::Skipped(
+                super::vector_only::IncrementalFallbackReason::DeltaOverflow,
+            ));
         }
         Some(Bytes::from(encoded))
     };
@@ -554,7 +570,9 @@ pub(super) async fn build_and_upload_delta_segment(
     })
     .or_else(|err| if overflow { Ok(()) } else { Err(err) })?;
     if overflow {
-        return Ok(None);
+        return Ok(DeltaSegmentOutcome::Skipped(
+            super::vector_only::IncrementalFallbackReason::DeltaOverflow,
+        ));
     }
 
     let uploaded_pages: Vec<(usize, ObjectRef)> = futures::stream::iter(page_uploads)
@@ -587,7 +605,7 @@ pub(super) async fn build_and_upload_delta_segment(
         None
     };
 
-    Ok(Some(DeltaSegmentRef {
+    Ok(DeltaSegmentOutcome::Built(DeltaSegmentRef {
         segment,
         base_through,
         through,

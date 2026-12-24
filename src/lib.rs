@@ -28,6 +28,7 @@ pub use config::keys as key_config;
 pub mod kms;
 pub mod lifecycle;
 pub(crate) mod maintenance;
+pub(crate) mod maintenance_io;
 pub mod metadata;
 pub mod metering;
 pub mod metrics;

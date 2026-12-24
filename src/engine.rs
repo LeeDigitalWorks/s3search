@@ -244,8 +244,9 @@ pub struct Engine {
     reuse_writer_schema: bool,
     metadata: Arc<dyn Metadata>,
     blobs: Arc<dyn BlobStore>,
-    operations: Semaphore,
+    operations: Arc<Semaphore>,
     max_operations: usize,
+    maintenance_io_limiter: Arc<crate::maintenance_io::MaintenanceIoLimiter>,
     background: Arc<Semaphore>,
     cpu: Arc<Semaphore>,
     _cpu_fairness: s3v_query::snapshot::CpuFairnessRegistration,
@@ -390,12 +391,19 @@ impl Engine {
             soft_parallelism,
             resource_policy.cpu_fairness,
         );
+        let operations = Arc::new(Semaphore::new(limits.operations));
+        let maintenance_io_limiter = Arc::new(crate::maintenance_io::MaintenanceIoLimiter::new(
+            resource_policy.maintenance_io,
+            metrics.clone(),
+            Some((operations.clone(), limits.operations)),
+        ));
         let eviction_epochs = TenantEvictionEpochs::new();
         Ok(Self {
             metadata,
             blobs,
-            operations: Semaphore::new(limits.operations),
+            operations,
             max_operations: limits.operations,
+            maintenance_io_limiter,
             deferred_failures: None,
             reconcile_unconfirmed_jobs: false,
             reuse_publication_base: false,
@@ -527,8 +535,20 @@ impl Engine {
     }
 
     pub fn with_resource_policy(mut self, policy: crate::resource_policy::ResourcePolicy) -> Self {
+        self.maintenance_io_limiter = Arc::new(crate::maintenance_io::MaintenanceIoLimiter::new(
+            policy.maintenance_io,
+            self.metrics.clone(),
+            Some((self.operations.clone(), self.max_operations)),
+        ));
         self.resource_policy = policy;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn maintenance_io_limiter(
+        &self,
+    ) -> &Arc<crate::maintenance_io::MaintenanceIoLimiter> {
+        &self.maintenance_io_limiter
     }
 
     pub fn resource_policy(&self) -> &crate::resource_policy::ResourcePolicy {

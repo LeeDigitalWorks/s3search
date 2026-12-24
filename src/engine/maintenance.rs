@@ -26,6 +26,13 @@ pub(crate) struct ActiveCleanupDrain {
     pub hit_soft_deadline: bool,
 }
 
+enum TicketDrainOutcome {
+    Completed,
+    DeferredGrace,
+    HitSoftDeadline,
+    Stopped,
+}
+
 impl Engine {
     pub(crate) fn with_checkpoint_failure_recovery(mut self, enabled: bool) -> Self {
         self.deferred_failures = enabled.then(|| {
@@ -425,13 +432,21 @@ impl Engine {
                 "scaled flat training requires full-precision vector checkpoints".into(),
             ));
         }
+        let base_through = snapshot.manifest.as_ref().map_or(0, |m| m.indexed_through);
+        let logical_wal_bytes: u64 = snapshot
+            .wal
+            .iter()
+            .filter(|b| b.token.last_sequence > base_through)
+            .fold(0u64, |acc, b| acc.saturating_add(b.object.bytes));
         let mut reserved = crate::quota::ReservedBlobStore::new(
             self.blobs.clone(),
             self.metadata.clone(),
             id.clone(),
             crate::quota::UploadClass::Maintenance,
-        );
+        )
+        .with_maintenance_io_limiter(self.maintenance_io_limiter.clone());
         reserved.checkpoint_outputs = outputs;
+        let mut vector_skip_reason: Option<checkpoint::IncrementalFallbackReason> = None;
         if self.vector_only_checkpoints {
             if self.hierarchical_ivf.is_some() && self.scaled_flat_centroids.is_some() {
                 return Err(Error::Invalid(
@@ -481,7 +496,7 @@ impl Engine {
             } else {
                 self.build_centroid_blocks.then(|| self.centroid_build())
             };
-            if let Some(object) = checkpoint::save_vector_checkpoint_with_options(
+            match checkpoint::save_vector_checkpoint_with_options_observed(
                 &reserved,
                 id,
                 &snapshot,
@@ -494,7 +509,19 @@ impl Engine {
             .await
             .inspect_err(|e| crate::read_trace::checkpoint_error(id, "save_vector_checkpoint", e))?
             {
-                return Ok(object);
+                checkpoint::VectorCheckpointOutcome::Built(outcome) => {
+                    self.metrics.observe_checkpoint_build_attribution(
+                        outcome.mode.as_label(),
+                        outcome.fallback_reason.as_label(),
+                        logical_wal_bytes,
+                        reserved.uploaded_bytes(),
+                        reserved.uploaded_objects(),
+                    );
+                    return Ok(outcome.object);
+                }
+                checkpoint::VectorCheckpointOutcome::Skipped(reason) => {
+                    vector_skip_reason = Some(reason);
+                }
             }
             if self.scaled_flat_centroids.is_some() {
                 return Err(Error::Invalid(
@@ -537,19 +564,33 @@ impl Engine {
             format_version: FORMAT_VERSION,
             files: Vec::new(),
         };
-        self.save_engine_checkpoint(
-            &reserved,
-            id,
-            &schema,
-            cursor,
-            &records,
-            &archive,
-            base.as_ref().map(|manifest| checkpoint::ReusableBase {
-                manifest,
-                changed: Some(&changed),
-            }),
-        )
-        .await
+        let fallback_reason = if !self.vector_only_checkpoints {
+            checkpoint::IncrementalFallbackReason::NonVectorOnly
+        } else {
+            vector_skip_reason.unwrap_or(checkpoint::IncrementalFallbackReason::NoRecordPageRanges)
+        };
+        let object = self
+            .save_engine_checkpoint(
+                &reserved,
+                id,
+                &schema,
+                cursor,
+                &records,
+                &archive,
+                base.as_ref().map(|manifest| checkpoint::ReusableBase {
+                    manifest,
+                    changed: Some(&changed),
+                }),
+            )
+            .await?;
+        self.metrics.observe_checkpoint_build_attribution(
+            checkpoint::CheckpointBuildMode::LegacyFull.as_label(),
+            fallback_reason.as_label(),
+            logical_wal_bytes,
+            reserved.uploaded_bytes(),
+            reserved.uploaded_objects(),
+        );
+        Ok(object)
     }
 
     pub(super) async fn build_job_checkpoint(
@@ -1065,8 +1106,11 @@ impl Engine {
         ticket_id: &str,
         stopped: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<bool> {
-        self.drain_retirement_ticket_with_grace_limit(id, ticket_id, stopped, None, None)
-            .await
+        Ok(matches!(
+            self.drain_retirement_ticket_with_grace_limit(id, ticket_id, stopped, None, None)
+                .await?,
+            TicketDrainOutcome::Completed
+        ))
     }
 
     async fn drain_retirement_ticket_with_grace_limit(
@@ -1076,11 +1120,11 @@ impl Engine {
         stopped: Option<&tokio::sync::watch::Receiver<bool>>,
         grace_wait_limit: Option<Duration>,
         batch_deadline: Option<tokio::time::Instant>,
-    ) -> Result<bool> {
+    ) -> Result<TicketDrainOutcome> {
         let ticket = self.metadata.retirement_ticket(id, ticket_id).await?;
         lifecycle::validate_retirement_ticket(id, &ticket)?;
         if ticket.completed {
-            return Ok(true);
+            return Ok(TicketDrainOutcome::Completed);
         }
         let started = crate::read_trace::enabled().then(std::time::Instant::now);
         let record = |stage: &str, position: usize, error: Option<&Error>| {
@@ -1113,7 +1157,7 @@ impl Engine {
             {
                 crate::read_trace::event("retirement_grace_deferred");
                 record("grace_deferred", ticket.next_object, None);
-                return Ok(false);
+                return Ok(TicketDrainOutcome::DeferredGrace);
             }
             let wait = self.metadata.await_retirement_grace(id, ticket_id);
             match stopped {
@@ -1130,7 +1174,7 @@ impl Engine {
                         } => {
                             crate::read_trace::event("retirement_grace_interrupted");
                             record("interrupted_grace", ticket.next_object, None);
-                            return Ok(false);
+                            return Ok(TicketDrainOutcome::Stopped);
                         }
                         ready = wait => { ready.inspect_err(|e| record("grace_failed", ticket.next_object, Some(e)))?; }
                     }
@@ -1153,6 +1197,12 @@ impl Engine {
                 if stopped.is_some_and(|stop| *stop.borrow())
                     || batch_deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
                 {
+                    let reason = if batch_deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
+                    {
+                        TicketDrainOutcome::HitSoftDeadline
+                    } else {
+                        TicketDrainOutcome::Stopped
+                    };
                     if deleted_in_batch > 0 {
                         let _ = self
                             .advance_retirement_batch(
@@ -1166,9 +1216,34 @@ impl Engine {
                     }
                     crate::read_trace::event("retirement_drain_interrupted");
                     record("interrupted_drain", batch_start + deleted_in_batch, None);
-                    return Ok(false);
+                    return Ok(reason);
                 }
                 let wave_end = (position + concurrency).min(batch_end);
+                if !self
+                    .maintenance_io_limiter
+                    .acquire_with_deadline(
+                        crate::maintenance_io::MaintenanceIoKind::Delete,
+                        (wave_end - position) as u64,
+                        0,
+                        batch_deadline,
+                    )
+                    .await
+                {
+                    if deleted_in_batch > 0 {
+                        let _ = self
+                            .advance_retirement_batch(
+                                id,
+                                ticket_id,
+                                batch_start,
+                                batch_start + deleted_in_batch,
+                            )
+                            .await
+                            .inspect_err(|e| record("advance_failed", batch_start, Some(e)));
+                    }
+                    crate::read_trace::event("retirement_drain_interrupted");
+                    record("interrupted_drain", batch_start + deleted_in_batch, None);
+                    return Ok(TicketDrainOutcome::HitSoftDeadline);
+                }
                 let outcomes = futures::future::join_all(
                     ticket.objects[position..wave_end]
                         .iter()
@@ -1228,7 +1303,7 @@ impl Engine {
             Ok(()) => record("completed", ticket.objects.len(), None),
             Err(error) => record("completion_failed", ticket.objects.len(), Some(error)),
         }
-        result.map(|()| true)
+        result.map(|()| TicketDrainOutcome::Completed)
     }
 
     #[cfg(test)]
@@ -1368,7 +1443,7 @@ impl Engine {
                 if stopped.is_some_and(|stopped| *stopped.borrow()) {
                     break;
                 }
-                if !self
+                match self
                     .drain_retirement_ticket_with_grace_limit(
                         id,
                         &ticket.ticket_id,
@@ -1378,16 +1453,21 @@ impl Engine {
                     )
                     .await?
                 {
-                    if batch_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
-                        hit_soft_deadline = true;
-                    } else if stopped.is_some_and(|s| *s.borrow()) {
-                        // Cooperative shutdown stop, not a grace deferral.
-                    } else if grace_wait_limit.is_some() {
-                        deferred_grace = true;
+                    TicketDrainOutcome::Completed => {
+                        drained += 1;
                     }
-                    break;
+                    TicketDrainOutcome::DeferredGrace => {
+                        deferred_grace = true;
+                        break;
+                    }
+                    TicketDrainOutcome::HitSoftDeadline => {
+                        hit_soft_deadline = true;
+                        break;
+                    }
+                    TicketDrainOutcome::Stopped => {
+                        break;
+                    }
                 }
-                drained += 1;
             }
             Ok(ActiveCleanupDrain {
                 drained,

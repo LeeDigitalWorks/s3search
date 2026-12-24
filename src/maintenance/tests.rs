@@ -6815,3 +6815,137 @@ async fn global_tree_orphan_scanner_clears_cursor_on_error_and_surfaces_inner_ti
         "cursor must be cleared on inner timeout"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn maintenance_io_limiter_throttles_background_without_throttling_foreground_writes() {
+    use crate::engine::EngineLimits;
+    use crate::metrics::Metrics;
+    use crate::model::{Document, Mutation};
+    use crate::quota::{ReservedBlobStore, UploadClass};
+    use crate::resource_policy::{MaintenanceIoPolicy, ResourcePolicy};
+    use crate::storage::BlobStore;
+
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let blobs = Arc::new(ObjectStoreBlob::new(store.clone()));
+    let metadata = Arc::new(
+        ObjectMetadata::new(store, "maint-io-ns", None)
+            .unwrap()
+            .with_checkpoint_retention_store(blobs.clone()),
+    );
+    let metrics = Arc::new(Metrics::default());
+    let policy = ResourcePolicy {
+        maintenance_io: MaintenanceIoPolicy {
+            enabled: true,
+            base_upload_bytes_per_sec: 200,
+            min_upload_bytes_per_sec: 50,
+            base_ops_per_sec: 100,
+            min_ops_per_sec: 20,
+            burst_window: Duration::from_secs(1),
+        },
+        ..Default::default()
+    };
+    let engine = Engine::with_limits_and_metrics(
+        metadata.clone(),
+        blobs.clone(),
+        EngineLimits::default(),
+        metrics.clone(),
+    )
+    .unwrap()
+    .with_resource_policy(policy)
+    .with_vector_only_checkpoints(true);
+
+    let id = IndexId {
+        tenant: "tenant-io".into(),
+        index: "idx-io".into(),
+    };
+    let principal = Principal::local("tenant-io".to_string()).unwrap();
+    engine
+        .create_index(&principal, &id, &schema())
+        .await
+        .unwrap();
+
+    // Foreground write ReservedBlobStore ignores maintenance limiter even when attached.
+    let fg_store = ReservedBlobStore::new(
+        blobs.clone(),
+        metadata.clone(),
+        id.clone(),
+        UploadClass::Write,
+    )
+    .with_maintenance_io_limiter(engine.maintenance_io_limiter().clone());
+    let t_fg = Instant::now();
+    for _ in 0..5 {
+        let key = s3v_format::layout::wal_key(&id, uuid::Uuid::new_v4()).unwrap();
+        fg_store
+            .put(&key, Bytes::from(vec![b'x'; 2_000]))
+            .await
+            .unwrap();
+    }
+    assert_eq!(t_fg.elapsed(), Duration::ZERO);
+    assert_eq!(fg_store.uploaded_objects(), 5);
+    assert!(fg_store.uploaded_bytes() >= 10_000);
+
+    // Foreground apply is never maintenance-throttled.
+    let writer = engine.claim_writer(&principal, &id, "w-io").await.unwrap();
+    let t_apply = Instant::now();
+    engine
+        .apply(
+            &principal,
+            &id,
+            &writer,
+            "io-write-1",
+            vec![Mutation::Upsert {
+                document: Document {
+                    key: "doc-1".into(),
+                    vector: vec![1.0, 0.0],
+                    metadata: Default::default(),
+                    text: None,
+                },
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(t_apply.elapsed(), Duration::ZERO);
+
+    // Background checkpoint build runs through UploadClass::Maintenance and hits limiter.
+    let (_stop, stopped) = watch::channel(false);
+    let t_cp = Instant::now();
+    engine
+        .open_worker_cycle(
+            &principal,
+            &id,
+            "maintenance-io-writer",
+            Some(CheckpointCadence {
+                min_batches: 1,
+                flush: true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        t_cp.elapsed() > Duration::ZERO,
+        "background checkpoint upload must be paced by tight MaintenanceIoPolicy"
+    );
+
+    let rendered = metrics.render_prometheus_text().unwrap();
+    assert!(
+        rendered.contains("s3search_maintenance_io_throttled_total{kind=\"upload\"}"),
+        "expected upload throttle metric in:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("s3search_checkpoint_builds_total{"),
+        "expected checkpoint build attribution metric"
+    );
+    assert!(
+        rendered.contains("s3search_checkpoint_logical_wal_bytes_total{"),
+        "expected logical WAL bytes metric"
+    );
+    assert!(
+        rendered.contains("s3search_checkpoint_physical_upload_bytes_total{"),
+        "expected physical upload bytes metric"
+    );
+    assert!(
+        rendered.contains("s3search_checkpoint_physical_upload_objects_total{"),
+        "expected physical upload objects metric"
+    );
+    let _ = stopped;
+}
