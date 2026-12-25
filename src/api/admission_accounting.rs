@@ -4,10 +4,135 @@
 use super::{AdmissionWorkloadClass, deserialize_seq_len};
 use serde::Deserialize;
 use serde_json::Value;
+use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 tokio::task_local! {
     pub(in crate::api) static ACTIVE_WORK_ACCOUNTING: crate::admission::WorkAccountingHandle;
+}
+
+tokio::task_local! {
+    pub(crate) static ACTIVE_REQUEST_RESOURCES: Arc<RequestResourceUsage>;
+}
+
+/// Plain, copyable snapshot of observation-only per-request resource usage.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RequestResourceSnapshot {
+    pub(crate) cpu_permit_wait_us: u64,
+    pub(crate) io_acquisitions: u64,
+    pub(crate) io_wait_us: u64,
+    pub(crate) storage_read_bytes: u64,
+    pub(crate) lexical_delta_overlay_loads: u64,
+    pub(crate) result_empty: bool,
+}
+
+/// Lightweight, bounded, atomic per-request resource accumulator (observation-only).
+///
+/// Uses relaxed, saturating updates so concurrent subtasks inside one request scope
+/// can record resource costs with O(1) overhead and no wraparound or contention spikes.
+#[derive(Debug, Default)]
+pub(crate) struct RequestResourceUsage {
+    cpu_permit_wait_us: AtomicU64,
+    io_acquisitions: AtomicU64,
+    io_wait_us: AtomicU64,
+    storage_read_bytes: AtomicU64,
+    lexical_delta_overlay_loads: AtomicU64,
+    result_empty: AtomicBool,
+}
+
+#[inline]
+fn saturating_fetch_add(counter: &AtomicU64, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        Some(cur.saturating_add(delta))
+    });
+}
+
+impl RequestResourceUsage {
+    #[inline]
+    pub(crate) fn record_cpu_wait_us(&self, wait_us: u64) {
+        saturating_fetch_add(&self.cpu_permit_wait_us, wait_us);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn record_io_wait_us(&self, wait_us: u64) {
+        saturating_fetch_add(&self.io_acquisitions, 1);
+        saturating_fetch_add(&self.io_wait_us, wait_us);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn record_storage_read_bytes(&self, bytes: u64) {
+        saturating_fetch_add(&self.storage_read_bytes, bytes);
+    }
+
+    #[cfg_attr(not(feature = "lexical-search"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn record_lexical_delta_load(&self) {
+        saturating_fetch_add(&self.lexical_delta_overlay_loads, 1);
+    }
+
+    #[inline]
+    pub(crate) fn mark_result_empty(&self) {
+        self.result_empty.store(true, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn snapshot(&self) -> RequestResourceSnapshot {
+        RequestResourceSnapshot {
+            cpu_permit_wait_us: self.cpu_permit_wait_us.load(Ordering::Relaxed),
+            io_acquisitions: self.io_acquisitions.load(Ordering::Relaxed),
+            io_wait_us: self.io_wait_us.load(Ordering::Relaxed),
+            storage_read_bytes: self.storage_read_bytes.load(Ordering::Relaxed),
+            lexical_delta_overlay_loads: self.lexical_delta_overlay_loads.load(Ordering::Relaxed),
+            result_empty: self.result_empty.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Runs `fut` with `usage` installed as the active request resource accumulator.
+pub(crate) fn scope_active_request_resources<F: Future>(
+    usage: Arc<RequestResourceUsage>,
+    fut: F,
+) -> impl Future<Output = F::Output> {
+    ACTIVE_REQUEST_RESOURCES.scope(usage, fut)
+}
+
+/// Records CPU permit wait duration (microseconds) against the active request, if any.
+#[inline]
+pub(crate) fn record_active_request_cpu_wait_us(wait_us: u64) {
+    let _ = ACTIVE_REQUEST_RESOURCES.try_with(|usage| usage.record_cpu_wait_us(wait_us));
+}
+
+/// Records one IO acquisition and its wait duration (microseconds) against the active request, if any.
+#[cfg(test)]
+#[inline]
+pub(crate) fn record_active_request_io_wait_us(wait_us: u64) {
+    let _ = ACTIVE_REQUEST_RESOURCES.try_with(|usage| usage.record_io_wait_us(wait_us));
+}
+
+/// Records storage bytes read against the active request, if any.
+#[cfg(test)]
+#[inline]
+pub(crate) fn record_active_request_storage_read_bytes(bytes: u64) {
+    let _ = ACTIVE_REQUEST_RESOURCES.try_with(|usage| usage.record_storage_read_bytes(bytes));
+}
+
+/// Records one lexical delta overlay load against the active request, if any.
+#[cfg_attr(not(feature = "lexical-search"), allow(dead_code))]
+#[inline]
+pub(crate) fn record_active_request_lexical_delta_load() {
+    let _ = ACTIVE_REQUEST_RESOURCES.try_with(|usage| usage.record_lexical_delta_load());
+}
+
+/// Marks the active request's result set as empty, if any request scope is active.
+#[inline]
+pub(crate) fn mark_active_request_result_empty() {
+    let _ = ACTIVE_REQUEST_RESOURCES.try_with(|usage| usage.mark_result_empty());
 }
 
 #[cfg(test)]
@@ -27,6 +152,7 @@ pub(in crate::api) struct AdmissionReconcileGuard {
     metrics: Arc<crate::metrics::Metrics>,
     workload_label: &'static str,
     started_at: std::time::Instant,
+    resources: Arc<RequestResourceUsage>,
     reconciled: bool,
 }
 
@@ -49,6 +175,7 @@ impl AdmissionReconcileGuard {
             metrics,
             workload_label,
             started_at: std::time::Instant::now(),
+            resources: Arc::new(RequestResourceUsage::default()),
             reconciled: false,
         }
     }
@@ -59,6 +186,15 @@ impl AdmissionReconcileGuard {
 
     pub(in crate::api) fn work_handle(&self) -> crate::admission::WorkAccountingHandle {
         self.permit.work_handle()
+    }
+
+    pub(in crate::api) fn resource_handle(&self) -> Arc<RequestResourceUsage> {
+        Arc::clone(&self.resources)
+    }
+
+    #[cfg(test)]
+    pub(in crate::api) fn resource_snapshot(&self) -> RequestResourceSnapshot {
+        self.resources.snapshot()
     }
 
     pub(in crate::api) fn used_borrowed_slot(&self) -> bool {
@@ -73,10 +209,18 @@ impl AdmissionReconcileGuard {
     }
 
     pub(in crate::api) fn finish_with_downstream_outcome(
-        mut self,
+        self,
         actual_units: u64,
         downstream_outcome: crate::admission::DownstreamOutcome,
     ) {
+        let _ = self.finish_with_downstream_outcome_and_resources(actual_units, downstream_outcome);
+    }
+
+    pub(in crate::api) fn finish_with_downstream_outcome_and_resources(
+        mut self,
+        actual_units: u64,
+        downstream_outcome: crate::admission::DownstreamOutcome,
+    ) -> RequestResourceSnapshot {
         let summary = self
             .permit
             .reconcile_actual_with_downstream_outcome(actual_units, downstream_outcome);
@@ -90,6 +234,7 @@ impl AdmissionReconcileGuard {
             );
         }
         self.reconciled = true;
+        self.resources.snapshot()
     }
 }
 
@@ -515,6 +660,138 @@ mod tests {
         assert!(
             !rendered.contains("high-cardinality-sentinel"),
             "unexpected high-cardinality label leaked into metrics:\n{rendered}"
+        );
+        assert_eq!(controller.snapshot().unwrap().active_requests, 0);
+    }
+
+    #[tokio::test]
+    async fn request_resource_helpers_noop_outside_active_scope() {
+        record_active_request_cpu_wait_us(123);
+        record_active_request_io_wait_us(456);
+        record_active_request_storage_read_bytes(4096);
+        record_active_request_lexical_delta_load();
+        mark_active_request_result_empty();
+
+        // A nested scope created afterward must start clean.
+        let usage = Arc::new(RequestResourceUsage::default());
+        scope_active_request_resources(Arc::clone(&usage), async {}).await;
+        assert_eq!(usage.snapshot(), RequestResourceSnapshot::default());
+    }
+
+    #[tokio::test]
+    async fn request_resource_usage_accumulates_across_await_points_and_saturates() {
+        let usage = Arc::new(RequestResourceUsage::default());
+
+        scope_active_request_resources(Arc::clone(&usage), async {
+            record_active_request_cpu_wait_us(15);
+            record_active_request_io_wait_us(0);
+            tokio::task::yield_now().await;
+
+            record_active_request_cpu_wait_us(25);
+            record_active_request_io_wait_us(70);
+            record_active_request_storage_read_bytes(1024);
+            record_active_request_lexical_delta_load();
+            tokio::task::yield_now().await;
+
+            record_active_request_storage_read_bytes(2048);
+            record_active_request_lexical_delta_load();
+            mark_active_request_result_empty();
+        })
+        .await;
+
+        assert_eq!(
+            usage.snapshot(),
+            RequestResourceSnapshot {
+                cpu_permit_wait_us: 40,
+                io_acquisitions: 2,
+                io_wait_us: 70,
+                storage_read_bytes: 3072,
+                lexical_delta_overlay_loads: 2,
+                result_empty: true,
+            }
+        );
+
+        // Saturating arithmetic prevents u64 wraparound.
+        usage.record_cpu_wait_us(u64::MAX);
+        usage.record_cpu_wait_us(10);
+        usage.record_storage_read_bytes(u64::MAX);
+        usage.record_storage_read_bytes(1);
+        let snap = usage.snapshot();
+        assert_eq!(snap.cpu_permit_wait_us, u64::MAX);
+        assert_eq!(snap.storage_read_bytes, u64::MAX);
+    }
+
+    #[tokio::test]
+    async fn guard_returns_resource_snapshot_without_altering_reconciliation_or_drop() {
+        let metrics = Arc::new(Metrics::default());
+        let controller = test_controller();
+
+        let p_ok = controller
+            .admit_estimated("t1", Some("c1"), BudgetClass::Query, 5)
+            .unwrap();
+        let g_ok =
+            AdmissionReconcileGuard::new_with_workload(p_ok, Arc::clone(&metrics), "vector_query");
+        let handle = g_ok.resource_handle();
+        scope_active_request_resources(handle, async {
+            record_active_request_cpu_wait_us(50);
+            tokio::task::yield_now().await;
+            record_active_request_io_wait_us(120);
+            record_active_request_storage_read_bytes(8192);
+            record_active_request_lexical_delta_load();
+            mark_active_request_result_empty();
+        })
+        .await;
+
+        let expected = RequestResourceSnapshot {
+            cpu_permit_wait_us: 50,
+            io_acquisitions: 1,
+            io_wait_us: 120,
+            storage_read_bytes: 8192,
+            lexical_delta_overlay_loads: 1,
+            result_empty: true,
+        };
+        assert_eq!(g_ok.resource_snapshot(), expected);
+
+        let finished_snapshot = g_ok.finish_with_downstream_outcome_and_resources(
+            2,
+            crate::admission::DownstreamOutcome::None,
+        );
+        assert_eq!(finished_snapshot, expected);
+        // Observation-only: refund still matches estimate (5) - actual (2) = 3 => 20 - 2 = 18.
+        assert_eq!(
+            controller
+                .remaining_units("t1", BudgetClass::Query)
+                .unwrap(),
+            Some(18)
+        );
+
+        // Early drop after recording resources still cancels unreconciled exactly once.
+        let p_drop = controller
+            .admit_estimated("t1", Some("c1"), BudgetClass::Query, 3)
+            .unwrap();
+        let g_drop = AdmissionReconcileGuard::new_with_workload(
+            p_drop,
+            Arc::clone(&metrics),
+            "vector_query",
+        );
+        let drop_handle = g_drop.resource_handle();
+        scope_active_request_resources(Arc::clone(&drop_handle), async {
+            record_active_request_io_wait_us(10);
+        })
+        .await;
+        drop(g_drop);
+        assert_eq!(drop_handle.snapshot().io_acquisitions, 1);
+
+        let rendered = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+        assert!(
+            rendered.contains(r#"s3search_admission_reconcile_total{outcome="refund"} 1"#),
+            "expected single refund reconcile metric in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                r#"s3search_admission_reconcile_total{outcome="cancelled_unreconciled"} 1"#
+            ),
+            "expected single cancelled_unreconciled metric in:\n{rendered}"
         );
         assert_eq!(controller.snapshot().unwrap().active_requests, 0);
     }

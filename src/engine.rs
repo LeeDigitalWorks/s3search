@@ -23,7 +23,9 @@ use std::{
 pub(crate) use text_cache::PinnedIndexEpochGuard;
 use text_cache::TenantEvictionEpochs;
 #[cfg(feature = "lexical-search")]
-use text_cache::{BaseTextIndexCacheKey, TextIndexCache, TextIndexCacheKey};
+use text_cache::{
+    BaseTextIndexCacheKey, LexicalDeltaOverlayCache, TextIndexCache, TextIndexCacheKey,
+};
 use tokio::sync::{Notify, Semaphore};
 
 const MAX_DIRTY_COMPACTION_SHARDS: usize = 4_096;
@@ -287,6 +289,8 @@ pub struct Engine {
     text_index_cache: TextIndexCache<TextIndexCacheKey>,
     #[cfg(feature = "lexical-search")]
     base_text_index_cache: TextIndexCache<BaseTextIndexCacheKey>,
+    #[cfg(feature = "lexical-search")]
+    lexical_delta_overlay_cache: LexicalDeltaOverlayCache,
     #[cfg_attr(not(feature = "lexical-search"), allow(dead_code))]
     lexical_cache_dir: Option<std::path::PathBuf>,
     per_tenant_cache_budget: Option<usize>,
@@ -381,6 +385,8 @@ impl Engine {
             .map(usize::from)
             .unwrap_or(limits.cpu_tasks)
             .min(limits.cpu_tasks);
+        #[cfg(feature = "lexical-search")]
+        let lexical_delta_overlay_metrics = Arc::clone(&metrics);
         let resource_policy = crate::resource_policy::ResourcePolicy::from_hardware(
             crate::resource_policy::HardwareProfile {
                 cpu_cores: soft_parallelism,
@@ -469,6 +475,18 @@ impl Engine {
             text_index_cache: TextIndexCache::with_epochs(eviction_epochs.clone()),
             #[cfg(feature = "lexical-search")]
             base_text_index_cache: TextIndexCache::with_epochs(eviction_epochs.clone()),
+            #[cfg(feature = "lexical-search")]
+            lexical_delta_overlay_cache: {
+                let cache = LexicalDeltaOverlayCache::with_epochs(eviction_epochs.clone());
+                let report_cache = cache.clone();
+                lexical_delta_overlay_metrics.set_lexical_delta_overlay_reporter(Some(Arc::new(
+                    move || {
+                        let s = report_cache.stats();
+                        (s.resident_bytes, s.pinned_evicted_bytes, s.max_bytes)
+                    },
+                )));
+                cache
+            },
             eviction_epochs,
             lexical_cache_dir: None,
             per_tenant_cache_budget: None,
@@ -1604,6 +1622,8 @@ impl Engine {
         self.queue_delay_ewma.record_wait(wait);
         if !wait.is_zero() {
             self.metrics.observe_sharded_admission_wait(wait);
+            let wait_us = u64::try_from(wait.as_micros()).unwrap_or(u64::MAX);
+            crate::api::record_active_request_cpu_wait_us(wait_us);
         }
     }
 

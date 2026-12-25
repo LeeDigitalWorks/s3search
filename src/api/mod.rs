@@ -2788,16 +2788,20 @@ impl Api {
         };
         let run = ACTIVE_WORK_ACCOUNTING.scope(
             reconcile_guard.work_handle(),
-            self.dispatch_with_id(
-                principal,
-                operation,
-                body,
-                guard,
-                idempotency_key,
-                request_id,
+            scope_active_request_resources(
+                reconcile_guard.resource_handle(),
+                self.dispatch_with_id(
+                    principal,
+                    operation,
+                    body,
+                    guard,
+                    idempotency_key,
+                    request_id,
+                ),
             ),
         );
         let request_contended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let req_started = std::time::Instant::now();
         let response = s3v_objstore::with_io_tenant(
             Arc::clone(&io_tenant),
             s3v_objstore::with_io_contention_tracker(
@@ -2818,6 +2822,17 @@ impl Api {
             ),
         )
         .await;
+        let req_elapsed = req_started.elapsed();
+        if is_query
+            && (200..300).contains(&response.status)
+            && response
+                .body
+                .get("vectors")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(Vec::is_empty)
+        {
+            reconcile_guard.resource_handle().mark_result_empty();
+        }
         let actual_units = actual_s3v_work_units(
             operation,
             response.status,
@@ -2825,13 +2840,15 @@ impl Api {
             reconcile_guard.estimated_units(),
             body,
         );
-        reconcile_guard.finish_with_downstream_outcome(
+        let resources = reconcile_guard.finish_with_downstream_outcome_and_resources(
             actual_units,
             crate::admission::DownstreamOutcome::from_http_status_and_contention(
                 response.status,
                 request_contended.load(std::sync::atomic::Ordering::Relaxed),
             ),
         );
+        self.metrics()
+            .observe_request_resources(workload.label(), &resources, req_elapsed);
         response
     }
 
@@ -2867,17 +2884,21 @@ impl Api {
             };
             let run = ACTIVE_WORK_ACCOUNTING.scope(
                 reconcile_guard.work_handle(),
-                self.dispatch_wire_inner(
-                    principal,
-                    operation,
-                    body,
-                    guard,
-                    idempotency_key,
-                    request_id,
-                    Some(reconcile_guard.estimated_units()),
+                scope_active_request_resources(
+                    reconcile_guard.resource_handle(),
+                    self.dispatch_wire_inner(
+                        principal,
+                        operation,
+                        body,
+                        guard,
+                        idempotency_key,
+                        request_id,
+                        Some(reconcile_guard.estimated_units()),
+                    ),
                 ),
             );
             let request_contended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let req_started = std::time::Instant::now();
             let (wire_resp, actual_units) = s3v_objstore::with_io_tenant(
                 Arc::clone(&io_tenant),
                 s3v_objstore::with_io_contention_tracker(
@@ -2898,13 +2919,16 @@ impl Api {
                 ),
             )
             .await;
-            reconcile_guard.finish_with_downstream_outcome(
+            let req_elapsed = req_started.elapsed();
+            let resources = reconcile_guard.finish_with_downstream_outcome_and_resources(
                 actual_units.unwrap_or(1),
                 crate::admission::DownstreamOutcome::from_http_status_and_contention(
                     wire_resp.status,
                     request_contended.load(std::sync::atomic::Ordering::Relaxed),
                 ),
             );
+            self.metrics()
+                .observe_request_resources(workload.label(), &resources, req_elapsed);
             return wire_resp;
         }
         let run = self.dispatch_wire_inner(
@@ -2955,6 +2979,16 @@ impl Api {
             )
             .await;
             let actual = estimated_units.map(|est| {
+                if operation == "QueryVectors"
+                    && (200..300).contains(&resp.status)
+                    && resp
+                        .body
+                        .get("vectors")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(Vec::is_empty)
+                {
+                    admission_accounting::mark_active_request_result_empty();
+                }
                 actual_s3v_work_units(operation, resp.status, Some(&resp.body), est, body)
             });
             return (resp.into(), actual);
@@ -2971,8 +3005,17 @@ impl Api {
             .await;
         match result {
             Ok((resp_body, resource_id)) => {
-                let actual = estimated_units
-                    .map(|est| actual_s3v_work_units(operation, 200, Some(&resp_body), est, body));
+                let actual = estimated_units.map(|est| {
+                    if operation == "QueryVectors"
+                        && resp_body
+                            .get("vectors")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(Vec::is_empty)
+                    {
+                        admission_accounting::mark_active_request_result_empty();
+                    }
+                    actual_s3v_work_units(operation, 200, Some(&resp_body), est, body)
+                });
                 let wire = match serde_json::to_vec(&resp_body) {
                     Ok(bytes) if bytes.len() <= MAX_BATCH_BYTES => http::WireResponse {
                         status: 200,
@@ -6973,9 +7016,14 @@ pub(super) fn deserialize_seq_non_empty<'de, D: Deserializer<'de>>(
 
 #[cfg(test)]
 use admission_accounting::ACTUAL_S3V_WORK_UNITS_TEST_CALLS;
+#[cfg(feature = "lexical-search")]
+pub(crate) use admission_accounting::record_active_request_lexical_delta_load;
 pub(in crate::api) use admission_accounting::{
     ACTIVE_WORK_ACCOUNTING, AdmissionReconcileGuard, actual_s3v_work_units,
     charge_active_request_work, classify_s3v_operation, estimate_s3v_work_units,
+};
+pub(crate) use admission_accounting::{
+    RequestResourceSnapshot, record_active_request_cpu_wait_us, scope_active_request_resources,
 };
 pub(super) fn admission_response(
     error: crate::admission::AdmissionError,

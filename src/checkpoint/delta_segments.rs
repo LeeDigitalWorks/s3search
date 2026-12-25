@@ -212,6 +212,21 @@ pub(super) fn overlay_versioned_doc_bytes(map_key: &String, doc: &VersionedDocum
 }
 
 #[cfg(feature = "lexical-search")]
+pub(crate) fn lexical_delta_overlay_resident_bytes(
+    superseded: &BTreeSet<String>,
+    upserts: &BTreeMap<String, VersionedDocument>,
+) -> usize {
+    let mut total = 0_u64;
+    for key in superseded {
+        total = total.saturating_add(overlay_delete_entry_bytes(key));
+    }
+    for (key, doc) in upserts {
+        total = total.saturating_add(overlay_versioned_doc_bytes(key, doc));
+    }
+    usize::try_from(total).unwrap_or(usize::MAX)
+}
+
+#[cfg(feature = "lexical-search")]
 pub(super) async fn load_delta_overlay_budgeted(
     store: &dyn BlobStore,
     id: &IndexId,

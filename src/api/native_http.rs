@@ -542,20 +542,24 @@ async fn dispatch_inner(
             };
             let run = super::ACTIVE_WORK_ACCOUNTING.scope(
                 reconcile_guard.work_handle(),
-                Box::pin(execute_route(
-                    native,
-                    principal,
-                    authenticated.scope.as_ref(),
-                    route,
-                    RoutePayload {
-                        body: &body,
-                        content_type,
-                        idempotency_key,
-                    },
-                    request_id.clone(),
-                )),
+                super::scope_active_request_resources(
+                    reconcile_guard.resource_handle(),
+                    Box::pin(execute_route(
+                        native,
+                        principal,
+                        authenticated.scope.as_ref(),
+                        route,
+                        RoutePayload {
+                            body: &body,
+                            content_type,
+                            idempotency_key,
+                        },
+                        request_id.clone(),
+                    )),
+                ),
             );
             let request_contended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let request_started = std::time::Instant::now();
             let wire_res = s3v_objstore::with_io_tenant(
                 Arc::clone(&io_tenant),
                 s3v_objstore::with_io_contention_tracker(
@@ -576,6 +580,14 @@ async fn dispatch_inner(
                 ),
             )
             .await;
+            let request_elapsed = request_started.elapsed();
+            if work_kind == NativeWorkKind::Query
+                && (200..300).contains(&wire_res.status)
+                && serde_json::from_slice::<NativeQueryHitsLenPeek>(&wire_res.body)
+                    .is_ok_and(|peek| peek.hits == 0)
+            {
+                reconcile_guard.resource_handle().mark_result_empty();
+            }
             let actual_units = actual_native_work_units(
                 work_kind,
                 wire_res.status,
@@ -586,12 +598,17 @@ async fn dispatch_inner(
                 &body,
                 query_include_extra,
             );
-            reconcile_guard.finish_with_downstream_outcome(
+            let resources = reconcile_guard.finish_with_downstream_outcome_and_resources(
                 actual_units,
                 crate::admission::DownstreamOutcome::from_http_status_and_contention(
                     wire_res.status,
                     request_contended.load(std::sync::atomic::Ordering::Relaxed),
                 ),
+            );
+            serving.api().metrics().observe_request_resources(
+                workload.label(),
+                &resources,
+                request_elapsed,
             );
             wire_res
         } else {

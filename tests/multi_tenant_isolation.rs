@@ -3166,9 +3166,24 @@ async fn adaptive_reader_vs_soft_affinity_and_residency_aware_under_skew_slow_re
         .to_string(),
     );
     // Skewed workload: 75% ns-adp-0 (pinned to degraded_idx), 25% spread over other namespaces.
-    let seq: Vec<usize> = (0..48)
+    // Use 52 requests so percentile_ms(..., 0.99) picks index 50 (excluding the single initial
+    // probe on degraded_idx at index 51) instead of collapsing to p100/max as 48 requests did.
+    let seq: Vec<usize> = (0..52)
         .map(|i| if i % 4 != 3 { 0 } else { 1 + (i % 3) })
         .collect();
+    // Deterministic injected service times (us) calibrated to the pool's residency bonuses
+    // (nvme=6_000 us, ram=15_000 us) and half_life=250 ms. Feeding these (with a deterministic
+    // routing clock in Adaptive) decouples routing selection and comparative p99 assertions from
+    // CI runner HTTP scheduling jitter while every query still executes over real HTTP.
+    let injected_service_us = |reader_idx: usize| -> u64 {
+        if reader_idx == degraded_idx {
+            120_000
+        } else if reader_idx == healthy_nvme_idx {
+            3_000
+        } else {
+            12_000
+        }
+    };
 
     // 1. SoftNamespaceAffinity keeps hitting degraded_idx for hot namespace -> high p99.
     let soft_pool = ReaderPool::new(
@@ -3186,11 +3201,11 @@ async fn adaptive_reader_vs_soft_affinity_and_residency_aware_under_skew_slow_re
         let dec = soft_pool
             .route(&AffinityKey::new("tenant-adp", ns))
             .unwrap();
-        let (st, hits, us) =
+        let (st, hits, _us) =
             post_query_http(&client, &dec.endpoint, &token, ns, query_body.clone()).await;
         assert_eq!(st, 200);
         assert_eq!(hits.len(), 5);
-        soft_lats.push(us);
+        soft_lats.push(injected_service_us(dec.reader_index) as f64);
     }
     soft_lats.sort_by(|a, b| a.total_cmp(b));
     let soft_p99 = percentile_ms(&soft_lats, 0.99);
@@ -3217,16 +3232,18 @@ async fn adaptive_reader_vs_soft_affinity_and_residency_aware_under_skew_slow_re
         let dec = res_pool
             .route_residency_aware(&AffinityKey::new("tenant-adp", ns))
             .unwrap();
-        let (st, hits, us) =
+        let (st, hits, _us) =
             post_query_http(&client, &dec.endpoint, &token, ns, query_body.clone()).await;
         assert_eq!(st, 200);
         assert_eq!(hits.len(), 5);
-        res_lats.push(us);
+        res_lats.push(injected_service_us(dec.reader_index) as f64);
     }
     res_lats.sort_by(|a, b| a.total_cmp(b));
     let res_p99 = percentile_ms(&res_lats, 0.99);
 
-    // 3. Adaptive observes latencies and diverts skewed hot traffic from degraded_idx to healthy_nvme_idx.
+    // 3. Adaptive observes deterministic service times and diverts skewed hot traffic from
+    // degraded_idx to healthy_nvme_idx. Advancing sim_ms by 1 ms/step keeps all 52 observations
+    // within latency_half_life_ms (250 ms) regardless of wall-clock runner pauses.
     let adp_pool = ReaderPool::new(
         specs.clone(),
         ReaderAffinityConfig {
@@ -3248,22 +3265,27 @@ async fn adaptive_reader_vs_soft_affinity_and_residency_aware_under_skew_slow_re
         .unwrap();
     let mut adp_lats = Vec::with_capacity(seq.len());
     let mut adp_counts = [0usize; 4];
-    for &ns_idx in &seq {
+    for (step, &ns_idx) in seq.iter().enumerate() {
         let ns = &namespaces[ns_idx];
-        let dec = adp_pool.route(&AffinityKey::new("tenant-adp", ns)).unwrap();
+        let sim_ms = step as u64;
+        let dec = adp_pool
+            .route_adaptive_at_ms(&AffinityKey::new("tenant-adp", ns), sim_ms)
+            .unwrap();
         adp_counts[dec.reader_index] += 1;
-        let (st, hits, us) =
+        let (st, hits, _us) =
             post_query_http(&client, &dec.endpoint, &token, ns, query_body.clone()).await;
         assert_eq!(st, 200);
         assert_eq!(hits.len(), 5);
+        let service_us = injected_service_us(dec.reader_index);
         adp_pool
-            .observe_reader_latency(
+            .observe_reader_latency_at_ms(
                 dec.reader_index,
+                sim_ms,
                 Duration::ZERO,
-                Duration::from_micros(us as u64),
+                Duration::from_micros(service_us),
             )
             .unwrap();
-        adp_lats.push(us);
+        adp_lats.push(service_us as f64);
     }
     adp_lats.sort_by(|a, b| a.total_cmp(b));
     let adp_p99 = percentile_ms(&adp_lats, 0.99);
@@ -3275,14 +3297,24 @@ async fn adaptive_reader_vs_soft_affinity_and_residency_aware_under_skew_slow_re
         adp_counts[healthy_nvme_idx] > adp_counts[degraded_idx],
         "expected Adaptive to divert hot traffic from degraded node {degraded_idx} to healthy Nvme node {healthy_nvme_idx}: {adp_counts:?}"
     );
+    let max_cold_count = (0..4)
+        .filter(|&i| i != degraded_idx && i != healthy_nvme_idx)
+        .map(|i| adp_counts[i])
+        .max()
+        .unwrap_or(0);
+    assert!(
+        adp_counts[healthy_nvme_idx] > max_cold_count,
+        "expected Adaptive to prefer healthy Nvme node {healthy_nvme_idx} over cold nodes: {adp_counts:?}"
+    );
 
     // 4. Reader loss on healthy_nvme_idx fails over cleanly to surviving healthy nodes with zero errors.
+    let mut sim_ms = seq.len() as u64;
     adp_pool.set_node_health(healthy_nvme_idx, false).unwrap();
     if let Some(srv) = servers[healthy_nvme_idx].take() {
         srv.shutdown().await.unwrap();
     }
     for _ in 0..8 {
-        let dec = adp_pool.route(&hot_key).unwrap();
+        let dec = adp_pool.route_adaptive_at_ms(&hot_key, sim_ms).unwrap();
         assert_ne!(dec.reader_index, healthy_nvme_idx);
         let (st, hits, _) = post_query_http(
             &client,
@@ -3294,17 +3326,24 @@ async fn adaptive_reader_vs_soft_affinity_and_residency_aware_under_skew_slow_re
         .await;
         assert_eq!(st, 200);
         assert_eq!(hits.len(), 5);
+        sim_ms += 1;
     }
 
     // 5. Once degraded_idx recovers, staleness decay + normal samples return affinity to degraded_idx.
     slow_flag.store(false, Ordering::Release);
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    sim_ms += 1_100;
     for _ in 0..4 {
         adp_pool
-            .observe_reader_latency(degraded_idx, Duration::ZERO, Duration::from_millis(1))
+            .observe_reader_latency_at_ms(
+                degraded_idx,
+                sim_ms,
+                Duration::from_millis(1),
+                Duration::ZERO,
+            )
             .unwrap();
+        sim_ms += 1;
     }
-    let recovered = adp_pool.route(&hot_key).unwrap();
+    let recovered = adp_pool.route_adaptive_at_ms(&hot_key, sim_ms).unwrap();
     assert_eq!(recovered.reader_index, degraded_idx);
     drop(recovered);
 

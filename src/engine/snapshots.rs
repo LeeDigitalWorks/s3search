@@ -553,6 +553,8 @@ impl Engine {
                 let text_budget = (bytes / 4).clamp(32 * 1024 * 1024, 1024 * 1024 * 1024);
                 self.text_index_cache.set_max_bytes(text_budget);
                 self.base_text_index_cache.set_max_bytes(text_budget);
+                self.lexical_delta_overlay_cache
+                    .set_max_bytes((text_budget / 2).min(64 * 1024 * 1024));
             }
         } else {
             self.prewarm_tracker.invalidate_all();
@@ -564,6 +566,7 @@ impl Engine {
             {
                 self.text_index_cache.clear();
                 self.base_text_index_cache.clear();
+                self.lexical_delta_overlay_cache.clear();
             }
         }
         self
@@ -612,6 +615,7 @@ impl Engine {
             evicted
                 + self.text_index_cache.evict_tenant(tenant)
                 + self.base_text_index_cache.evict_tenant(tenant)
+                + self.lexical_delta_overlay_cache.evict_tenant(tenant)
         }
         #[cfg(not(feature = "lexical-search"))]
         {
@@ -705,7 +709,8 @@ impl Engine {
         #[cfg(feature = "lexical-search")]
         {
             evicted += self.text_index_cache.evict_indexes(&retired_set)
-                + self.base_text_index_cache.evict_indexes(&retired_set);
+                + self.base_text_index_cache.evict_indexes(&retired_set)
+                + self.lexical_delta_overlay_cache.evict_indexes(&retired_set);
         }
         if self.lexical_cache_dir.is_some() {
             crate::text::schedule_lexical_cache_fence();
@@ -1144,6 +1149,7 @@ impl Engine {
         {
             self.text_index_cache.clear();
             self.base_text_index_cache.clear();
+            self.lexical_delta_overlay_cache.clear();
         }
         self.with_centroid_probes(probes)
     }

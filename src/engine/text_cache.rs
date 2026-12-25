@@ -2,13 +2,17 @@ use super::Engine;
 use crate::model::IndexId;
 #[cfg(feature = "lexical-search")]
 use crate::{
-    model::{IndexSchema, ManifestRef, ObjectRef, Snapshot},
+    model::{IndexSchema, ManifestRef, ObjectRef, Snapshot, VersionedDocument},
     text::TextIndex,
 };
 #[cfg(feature = "lexical-search")]
 use sha2::{Digest, Sha256};
+#[cfg(feature = "lexical-search")]
+use std::collections::{BTreeMap, BTreeSet};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+#[cfg(feature = "lexical-search")]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const EVICTION_EPOCH_CACHE_ENTRIES: usize = 8_192;
 
@@ -545,6 +549,386 @@ impl<K: TenantScopedKey + Clone + Eq + std::hash::Hash> TextIndexCache<K> {
     }
 }
 
+#[cfg(feature = "lexical-search")]
+pub(crate) const LEXICAL_DELTA_OVERLAY_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(feature = "lexical-search")]
+const LEXICAL_DELTA_OVERLAY_CACHE_MAX_ENTRIES: usize = 256;
+
+/// Cache key scoped to one immutable lexical delta checkpoint manifest.
+/// Never key solely by `pack_identity`, because distinct delta generations share packs.
+#[cfg(feature = "lexical-search")]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LexicalDeltaOverlayKey {
+    pub(crate) index: IndexId,
+    pub(crate) schema: IndexSchema,
+    pub(crate) manifest: ManifestRef,
+}
+
+#[cfg(feature = "lexical-search")]
+impl TenantScopedKey for LexicalDeltaOverlayKey {
+    fn tenant(&self) -> &str {
+        &self.index.tenant
+    }
+
+    fn index_id(&self) -> &IndexId {
+        &self.index
+    }
+}
+
+/// Tracks bytes for an evicted overlay entry while in-flight readers still hold its `Arc`.
+#[cfg(feature = "lexical-search")]
+struct ResidentOverlayLease {
+    bytes: usize,
+    evicted: AtomicBool,
+    pinned_evicted_bytes: Arc<AtomicUsize>,
+}
+
+#[cfg(feature = "lexical-search")]
+impl ResidentOverlayLease {
+    fn new(bytes: usize, pinned_evicted_bytes: Arc<AtomicUsize>) -> Self {
+        Self {
+            bytes,
+            evicted: AtomicBool::new(false),
+            pinned_evicted_bytes,
+        }
+    }
+
+    fn mark_evicted(&self) {
+        self.pinned_evicted_bytes
+            .fetch_add(self.bytes, Ordering::AcqRel);
+        self.evicted.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(feature = "lexical-search")]
+impl Drop for ResidentOverlayLease {
+    fn drop(&mut self) {
+        if self.evicted.load(Ordering::Acquire) {
+            self.pinned_evicted_bytes
+                .fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Immutable decoded L1 delta overlay cached independently of `decoded_wal_batch_budget`.
+/// Never stores a transient `WalBatchReservation`.
+#[cfg(feature = "lexical-search")]
+pub(crate) struct CachedLexicalDeltaOverlay {
+    pub(crate) superseded: BTreeSet<String>,
+    pub(crate) upserts: BTreeMap<String, VersionedDocument>,
+    pub(crate) estimated_bytes: usize,
+    lease: Option<ResidentOverlayLease>,
+}
+
+#[cfg(feature = "lexical-search")]
+pub(crate) enum OverlayInsertResult {
+    Cached(Arc<CachedLexicalDeltaOverlay>),
+    Bypassed {
+        superseded: BTreeSet<String>,
+        upserts: BTreeMap<String, VersionedDocument>,
+    },
+}
+
+#[cfg(feature = "lexical-search")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LexicalDeltaOverlayStats {
+    pub(crate) entries: usize,
+    pub(crate) resident_bytes: usize,
+    pub(crate) pinned_evicted_bytes: usize,
+    pub(crate) max_bytes: usize,
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+    pub(crate) inserts: u64,
+    pub(crate) evictions: u64,
+    pub(crate) bypassed_oversized: u64,
+    pub(crate) bypassed_epoch_mismatch: u64,
+}
+
+#[cfg(feature = "lexical-search")]
+struct LexicalDeltaOverlayCacheState {
+    entries: lru::LruCache<LexicalDeltaOverlayKey, Arc<CachedLexicalDeltaOverlay>>,
+    resident_bytes: usize,
+    pinned_evicted_bytes: Arc<AtomicUsize>,
+    max_bytes: usize,
+    inflight: HashMap<LexicalDeltaOverlayKey, std::sync::Weak<tokio::sync::Mutex<()>>>,
+    hits: u64,
+    misses: u64,
+    inserts: u64,
+    evictions: u64,
+    bypassed_oversized: u64,
+    bypassed_epoch_mismatch: u64,
+}
+
+#[cfg(feature = "lexical-search")]
+impl LexicalDeltaOverlayCacheState {
+    fn detach_entry(
+        &mut self,
+        entry: Arc<CachedLexicalDeltaOverlay>,
+    ) -> Arc<CachedLexicalDeltaOverlay> {
+        self.resident_bytes = self.resident_bytes.saturating_sub(entry.estimated_bytes);
+        self.evictions = self.evictions.saturating_add(1);
+        // Only the cache can clone `entry` out of `entries`, and `state` is held here,
+        // so `strong_count > 1` iff at least one external reader holds a live clone.
+        if Arc::strong_count(&entry) > 1
+            && let Some(lease) = &entry.lease
+        {
+            lease.mark_evicted();
+        }
+        entry
+    }
+}
+
+/// Bounded LRU cache of immutable decoded lexical delta overlays with epoch fencing,
+/// per-key singleflight coordination, and resident vs. pinned-evicted byte accounting.
+#[cfg(feature = "lexical-search")]
+#[derive(Clone)]
+pub(crate) struct LexicalDeltaOverlayCache {
+    state: Arc<parking_lot::Mutex<LexicalDeltaOverlayCacheState>>,
+    epochs: TenantEvictionEpochs,
+}
+
+#[cfg(feature = "lexical-search")]
+impl LexicalDeltaOverlayCache {
+    pub(crate) fn with_epochs(epochs: TenantEvictionEpochs) -> Self {
+        Self::with_max_bytes(epochs, LEXICAL_DELTA_OVERLAY_CACHE_MAX_BYTES)
+    }
+
+    pub(crate) fn with_max_bytes(epochs: TenantEvictionEpochs, max_bytes: usize) -> Self {
+        Self {
+            state: Arc::new(parking_lot::Mutex::new(LexicalDeltaOverlayCacheState {
+                entries: lru::LruCache::new(
+                    std::num::NonZeroUsize::new(LEXICAL_DELTA_OVERLAY_CACHE_MAX_ENTRIES)
+                        .expect("lexical delta overlay cache entry cap must be non-zero"),
+                ),
+                resident_bytes: 0,
+                pinned_evicted_bytes: Arc::new(AtomicUsize::new(0)),
+                max_bytes,
+                inflight: HashMap::new(),
+                hits: 0,
+                misses: 0,
+                inserts: 0,
+                evictions: 0,
+                bypassed_oversized: 0,
+                bypassed_epoch_mismatch: 0,
+            })),
+            epochs,
+        }
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.state.lock().max_bytes > 0
+    }
+
+    pub(crate) fn set_max_bytes(&self, max_bytes: usize) {
+        let mut evicted = Vec::new();
+        {
+            let mut state = self.state.lock();
+            state.max_bytes = max_bytes;
+            while state.resident_bytes > state.max_bytes {
+                let Some((_, entry)) = state.entries.pop_lru() else {
+                    break;
+                };
+                evicted.push(state.detach_entry(entry));
+            }
+        }
+        drop(evicted);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pin_index_epoch(&self, id: &IndexId) -> (PinnedIndexEpochGuard, (u64, u64)) {
+        self.epochs.pin_index_epoch(id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_epoch_current(&self, id: &IndexId, expected_epoch: (u64, u64)) -> bool {
+        self.epochs.epoch_of_index(id) == expected_epoch
+    }
+
+    pub(crate) fn get(
+        &self,
+        key: &LexicalDeltaOverlayKey,
+    ) -> Option<Arc<CachedLexicalDeltaOverlay>> {
+        let mut state = self.state.lock();
+        if let Some(entry) = state.entries.get(key).cloned() {
+            state.hits = state.hits.saturating_add(1);
+            Some(entry)
+        } else {
+            state.misses = state.misses.saturating_add(1);
+            None
+        }
+    }
+
+    /// Double-check lookup after acquiring `inflight_gate`; increments `hits` on hit
+    /// without double-counting `misses` if still absent.
+    pub(crate) fn get_if_present(
+        &self,
+        key: &LexicalDeltaOverlayKey,
+    ) -> Option<Arc<CachedLexicalDeltaOverlay>> {
+        let mut state = self.state.lock();
+        if let Some(entry) = state.entries.get(key).cloned() {
+            state.hits = state.hits.saturating_add(1);
+            Some(entry)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn inflight_gate(
+        &self,
+        key: &LexicalDeltaOverlayKey,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let mut state = self.state.lock();
+        if let Some(gate) = state.inflight.get(key).and_then(std::sync::Weak::upgrade) {
+            return gate;
+        }
+        if state.inflight.len() >= INFLIGHT_TEXT_GATE_PRUNE_THRESHOLD {
+            state
+                .inflight
+                .retain(|_, existing| existing.strong_count() > 0);
+        }
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        state.inflight.insert(key.clone(), Arc::downgrade(&gate));
+        gate
+    }
+
+    pub(crate) fn insert_if_epoch(
+        &self,
+        key: LexicalDeltaOverlayKey,
+        superseded: BTreeSet<String>,
+        upserts: BTreeMap<String, VersionedDocument>,
+        estimated_bytes: usize,
+        expected_epoch: (u64, u64),
+    ) -> OverlayInsertResult {
+        self.insert_if_epoch_and(
+            key,
+            superseded,
+            upserts,
+            estimated_bytes,
+            expected_epoch,
+            || true,
+        )
+    }
+
+    pub(crate) fn insert_if_epoch_and(
+        &self,
+        key: LexicalDeltaOverlayKey,
+        superseded: BTreeSet<String>,
+        upserts: BTreeMap<String, VersionedDocument>,
+        estimated_bytes: usize,
+        expected_epoch: (u64, u64),
+        should_commit: impl FnOnce() -> bool,
+    ) -> OverlayInsertResult {
+        let mut evicted = Vec::new();
+        let outcome = {
+            let mut state = self.state.lock();
+            if state.max_bytes == 0 || estimated_bytes > state.max_bytes {
+                state.bypassed_oversized = state.bypassed_oversized.saturating_add(1);
+                OverlayInsertResult::Bypassed {
+                    superseded,
+                    upserts,
+                }
+            } else if self.epochs.epoch_of_index(key.index_id()) != expected_epoch
+                || !should_commit()
+            {
+                state.bypassed_epoch_mismatch = state.bypassed_epoch_mismatch.saturating_add(1);
+                OverlayInsertResult::Bypassed {
+                    superseded,
+                    upserts,
+                }
+            } else {
+                if let Some(prev) = state.entries.pop(&key) {
+                    evicted.push(state.detach_entry(prev));
+                }
+                let max_bytes = state.max_bytes;
+                while state.resident_bytes.saturating_add(estimated_bytes) > max_bytes
+                    || state.entries.len() >= LEXICAL_DELTA_OVERLAY_CACHE_MAX_ENTRIES
+                {
+                    let Some((_, victim)) = state.entries.pop_lru() else {
+                        break;
+                    };
+                    evicted.push(state.detach_entry(victim));
+                }
+                let lease = ResidentOverlayLease::new(
+                    estimated_bytes,
+                    Arc::clone(&state.pinned_evicted_bytes),
+                );
+                let entry = Arc::new(CachedLexicalDeltaOverlay {
+                    superseded,
+                    upserts,
+                    estimated_bytes,
+                    lease: Some(lease),
+                });
+                state.resident_bytes = state.resident_bytes.saturating_add(estimated_bytes);
+                state.inserts = state.inserts.saturating_add(1);
+                state.entries.put(key, Arc::clone(&entry));
+                OverlayInsertResult::Cached(entry)
+            }
+        };
+        drop(evicted);
+        outcome
+    }
+
+    fn evict_matching(&self, predicate: impl Fn(&LexicalDeltaOverlayKey) -> bool) -> usize {
+        let mut evicted = Vec::new();
+        {
+            let mut state = self.state.lock();
+            let keys: Vec<_> = state
+                .entries
+                .iter()
+                .filter(|&(k, _)| predicate(k))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in keys {
+                if let Some(entry) = state.entries.pop(&key) {
+                    evicted.push(state.detach_entry(entry));
+                }
+            }
+        }
+        let count = evicted.len();
+        drop(evicted);
+        count
+    }
+
+    pub(crate) fn evict_tenant(&self, tenant: &str) -> usize {
+        self.evict_matching(|key| key.tenant() == tenant)
+    }
+
+    pub(crate) fn evict_indexes(&self, ids: &HashSet<&IndexId>) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        self.evict_matching(|key| ids.contains(&key.index_id()))
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut evicted = Vec::new();
+        {
+            let mut state = self.state.lock();
+            while let Some((_, entry)) = state.entries.pop_lru() {
+                evicted.push(state.detach_entry(entry));
+            }
+            state.inflight.retain(|_, weak| weak.strong_count() > 0);
+        }
+        drop(evicted);
+    }
+
+    pub(crate) fn stats(&self) -> LexicalDeltaOverlayStats {
+        let state = self.state.lock();
+        LexicalDeltaOverlayStats {
+            entries: state.entries.len(),
+            resident_bytes: state.resident_bytes,
+            pinned_evicted_bytes: state.pinned_evicted_bytes.load(Ordering::Acquire),
+            max_bytes: state.max_bytes,
+            hits: state.hits,
+            misses: state.misses,
+            inserts: state.inserts,
+            evictions: state.evictions,
+            bypassed_oversized: state.bypassed_oversized,
+            bypassed_epoch_mismatch: state.bypassed_epoch_mismatch,
+        }
+    }
+}
+
 impl Engine {
     #[cfg(feature = "lexical-search")]
     pub(crate) fn active_lexical_cache_dir(&self) -> Option<&std::path::Path> {
@@ -774,5 +1158,185 @@ mod tests {
         assert!(cache.get(&k2).is_none());
         assert!(cache.get(&k3).is_some());
         assert_eq!(cache.state.lock().arc_accounting.len(), 1);
+    }
+
+    fn overlay_key(tenant: &str, generation: u64, sha: &str) -> LexicalDeltaOverlayKey {
+        LexicalDeltaOverlayKey {
+            index: IndexId {
+                tenant: tenant.into(),
+                index: "idx".into(),
+            },
+            schema: IndexSchema {
+                version: FORMAT_VERSION,
+                dimension: 2,
+                metric: Metric::Cosine,
+            },
+            manifest: ManifestRef {
+                format_version: 16,
+                generation,
+                indexed_through: generation * 10,
+                object: ObjectRef {
+                    key: format!("v1/tenants/{tenant}/indexes/idx/manifests/{generation}"),
+                    sha256: sha.into(),
+                    bytes: 128,
+                },
+            },
+        }
+    }
+
+    fn sample_overlay(tag: &str) -> (BTreeSet<String>, BTreeMap<String, VersionedDocument>) {
+        let doc_key = format!("doc-{tag}");
+        let superseded = BTreeSet::from([doc_key.clone()]);
+        let upserts = BTreeMap::from([(
+            doc_key.clone(),
+            VersionedDocument {
+                sequence: 1,
+                document: Document {
+                    key: doc_key,
+                    vector: vec![1.0, 0.0],
+                    metadata: BTreeMap::new(),
+                    text: Some(format!("overlay token {tag}")),
+                },
+            },
+        )]);
+        (superseded, upserts)
+    }
+
+    #[test]
+    fn lexical_delta_overlay_cache_tracks_pinned_evicted_bytes_until_last_reader_drops() {
+        let epochs = TenantEvictionEpochs::new();
+        let cache = LexicalDeltaOverlayCache::with_max_bytes(epochs.clone(), 100);
+        let k1 = overlay_key("tenant-a", 1, "sha-1");
+        let k2 = overlay_key("tenant-a", 2, "sha-2");
+        let (_pin, ep) = cache.pin_index_epoch(&k1.index);
+
+        let (sup1, ups1) = sample_overlay("gen1");
+        let reader_a = match cache.insert_if_epoch(k1.clone(), sup1, ups1, 80, ep) {
+            OverlayInsertResult::Cached(arc) => arc,
+            OverlayInsertResult::Bypassed { .. } => panic!("gen1 should fit"),
+        };
+        assert_eq!(cache.stats().resident_bytes, 80);
+        assert_eq!(cache.stats().pinned_evicted_bytes, 0);
+
+        // Inserting gen2 (80 bytes) evicts gen1 while Reader A still holds `Arc` to gen1.
+        let (sup2, ups2) = sample_overlay("gen2");
+        let reader_b = match cache.insert_if_epoch(k2.clone(), sup2, ups2, 80, ep) {
+            OverlayInsertResult::Cached(arc) => arc,
+            OverlayInsertResult::Bypassed { .. } => panic!("gen2 should evict gen1 and fit"),
+        };
+        let mid = cache.stats();
+        assert_eq!(mid.entries, 1);
+        assert_eq!(mid.resident_bytes, 80);
+        assert_eq!(mid.pinned_evicted_bytes, 80);
+        assert_eq!(mid.evictions, 1);
+        assert!(cache.get(&k1).is_none());
+        assert!(cache.get(&k2).is_some());
+
+        // Reader A still sees gen1 intact; Reader B sees gen2 intact.
+        assert!(reader_a.upserts.contains_key("doc-gen1"));
+        assert!(reader_b.upserts.contains_key("doc-gen2"));
+
+        // Dropping Reader A returns pinned_evicted_bytes strictly to 0.
+        drop(reader_a);
+        let after_a = cache.stats();
+        assert_eq!(after_a.resident_bytes, 80);
+        assert_eq!(after_a.pinned_evicted_bytes, 0);
+
+        // Evicting tenant while Reader B holds gen2 pins gen2 until Reader B drops.
+        assert_eq!(cache.evict_tenant("tenant-a"), 1);
+        assert_eq!(cache.stats().resident_bytes, 0);
+        assert_eq!(cache.stats().pinned_evicted_bytes, 80);
+        drop(reader_b);
+        assert_eq!(cache.stats().pinned_evicted_bytes, 0);
+        assert_eq!(cache.stats().entries, 0);
+    }
+
+    #[test]
+    fn lexical_delta_overlay_cache_zero_and_tiny_max_bytes_bypass_cleanly() {
+        let epochs = TenantEvictionEpochs::new();
+        let zero_cache = LexicalDeltaOverlayCache::with_max_bytes(epochs.clone(), 0);
+        let k1 = overlay_key("tenant-a", 1, "sha-1");
+        let (_pin, ep) = zero_cache.pin_index_epoch(&k1.index);
+        let (sup, ups) = sample_overlay("zero");
+        match zero_cache.insert_if_epoch(k1.clone(), sup, ups, 64, ep) {
+            OverlayInsertResult::Bypassed {
+                superseded,
+                upserts,
+            } => {
+                assert!(superseded.contains("doc-zero"));
+                assert!(upserts.contains_key("doc-zero"));
+            }
+            OverlayInsertResult::Cached(_) => panic!("max_bytes=0 must bypass"),
+        }
+        assert!(!zero_cache.is_enabled());
+        assert_eq!(zero_cache.stats().entries, 0);
+        assert_eq!(zero_cache.stats().resident_bytes, 0);
+        assert_eq!(zero_cache.stats().bypassed_oversized, 1);
+
+        let tiny_cache = LexicalDeltaOverlayCache::with_max_bytes(epochs, 32);
+        let (sup, ups) = sample_overlay("tiny");
+        match tiny_cache.insert_if_epoch(k1, sup, ups, 64, ep) {
+            OverlayInsertResult::Bypassed {
+                superseded,
+                upserts,
+            } => {
+                assert!(superseded.contains("doc-tiny"));
+                assert!(upserts.contains_key("doc-tiny"));
+            }
+            OverlayInsertResult::Cached(_) => panic!("oversized entry must bypass"),
+        }
+        assert_eq!(tiny_cache.stats().entries, 0);
+        assert_eq!(tiny_cache.stats().bypassed_oversized, 1);
+    }
+
+    #[test]
+    fn lexical_delta_overlay_cache_fences_stale_epoch_and_evicts_by_index_and_clear() {
+        let epochs = TenantEvictionEpochs::new();
+        let default_cache = LexicalDeltaOverlayCache::with_epochs(epochs.clone());
+        assert_eq!(
+            default_cache.stats().max_bytes,
+            LEXICAL_DELTA_OVERLAY_CACHE_MAX_BYTES
+        );
+        let cache = LexicalDeltaOverlayCache::with_max_bytes(epochs.clone(), 1024);
+        let k_a = overlay_key("tenant-a", 1, "sha-a");
+        let k_b = overlay_key("tenant-b", 1, "sha-b");
+        let (_pin, ep_a) = cache.pin_index_epoch(&k_a.index);
+        let (_pin_b, ep_b) = cache.pin_index_epoch(&k_b.index);
+        assert!(cache.is_epoch_current(&k_a.index, ep_a));
+
+        // Bump tenant-a mid-fill: insert with stale ep_a must bypass cleanly.
+        epochs.bump_tenant("tenant-a");
+        assert!(!cache.is_epoch_current(&k_a.index, ep_a));
+        let (sup_a, ups_a) = sample_overlay("stale");
+        assert!(matches!(
+            cache.insert_if_epoch(k_a.clone(), sup_a, ups_a, 64, ep_a),
+            OverlayInsertResult::Bypassed { .. }
+        ));
+        assert_eq!(cache.stats().bypassed_epoch_mismatch, 1);
+        assert_eq!(cache.stats().entries, 0);
+
+        // Fresh insert succeeds; evict_indexes removes only matching index; clear removes rest.
+        let ep_a_fresh = epochs.epoch_of_index(&k_a.index);
+        let (sup_a, ups_a) = sample_overlay("fresh-a");
+        let (sup_b, ups_b) = sample_overlay("fresh-b");
+        assert!(matches!(
+            cache.insert_if_epoch(k_a.clone(), sup_a, ups_a, 64, ep_a_fresh),
+            OverlayInsertResult::Cached(_)
+        ));
+        assert!(matches!(
+            cache.insert_if_epoch(k_b.clone(), sup_b, ups_b, 64, ep_b),
+            OverlayInsertResult::Cached(_)
+        ));
+        assert_eq!(cache.stats().entries, 2);
+
+        let retired = HashSet::from([&k_a.index]);
+        assert_eq!(cache.evict_indexes(&retired), 1);
+        assert!(cache.get(&k_a).is_none());
+        assert!(cache.get(&k_b).is_some());
+
+        cache.clear();
+        assert_eq!(cache.stats().entries, 0);
+        assert_eq!(cache.stats().resident_bytes, 0);
+        assert_eq!(cache.stats().pinned_evicted_bytes, 0);
     }
 }

@@ -528,6 +528,10 @@ impl Engine {
                         reserved.uploaded_bytes(),
                         reserved.uploaded_objects(),
                     );
+                    if outcome.delta_skip_reason != checkpoint::IncrementalFallbackReason::None {
+                        self.metrics
+                            .observe_checkpoint_delta_skip(outcome.delta_skip_reason.as_label());
+                    }
                     return Ok(outcome.object);
                 }
                 checkpoint::VectorCheckpointOutcome::Skipped(reason) => {

@@ -2069,6 +2069,9 @@ pub(crate) async fn load_lexical_packs_from_descriptor(
 }
 
 #[cfg(feature = "lexical-search")]
+pub(crate) use delta_segments::{DeltaSegmentRef, lexical_delta_overlay_resident_bytes};
+
+#[cfg(feature = "lexical-search")]
 pub(crate) async fn load_lexical_delta_overlay(
     store: &dyn BlobStore,
     id: &IndexId,

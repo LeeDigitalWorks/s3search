@@ -444,6 +444,55 @@ impl Collector for ProcessMemoryExtraCollector {
     }
 }
 
+pub(crate) type LexicalDeltaOverlayStatsReporter =
+    Arc<dyn Fn() -> (usize, usize, usize) + Send + Sync>;
+
+pub(super) struct LexicalDeltaOverlayCollector {
+    reporter: Arc<RwLock<Option<LexicalDeltaOverlayStatsReporter>>>,
+    state: IntGaugeVec,
+}
+
+impl LexicalDeltaOverlayCollector {
+    pub(super) fn new(reporter: Arc<RwLock<Option<LexicalDeltaOverlayStatsReporter>>>) -> Self {
+        let state = IntGaugeVec::new(
+            Opts::new(
+                "s3search_lexical_delta_overlay_bytes",
+                "Resident, pinned-evicted, and configured capacity bytes for the lexical delta overlay cache.",
+            ),
+            &["kind"],
+        )
+        .expect("static lexical delta overlay bytes descriptor");
+        for label in ["resident", "pinned_evicted", "capacity"] {
+            state.with_label_values(&[label]);
+        }
+        Self { reporter, state }
+    }
+}
+
+impl Collector for LexicalDeltaOverlayCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        self.state.desc()
+    }
+
+    fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+        let (resident, pinned_evicted, capacity) = self
+            .reporter
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned())
+            .map_or((0, 0, 0), |report| report());
+        fixed_label_gauge_samples(
+            &self.state,
+            "kind",
+            &[
+                ("resident", resident),
+                ("pinned_evicted", pinned_evicted),
+                ("capacity", capacity),
+            ],
+        )
+    }
+}
+
 pub(super) struct SnapshotCacheCollector {
     reporter: Arc<RwLock<Option<SnapshotCacheStatsReporter>>>,
     state: IntGaugeVec,
@@ -969,6 +1018,9 @@ pub(super) struct ShardedQueryTelemetry {
     admission_estimate_drift: IntCounterVec,
     admission_cost_ratio: HistogramVec,
     admission_request_duration: HistogramVec,
+    admission_request_cpu_wait: HistogramVec,
+    admission_request_lexical_delta_loads: IntCounterVec,
+    admission_empty_result_duration: HistogramVec,
 }
 
 impl ShardedQueryTelemetry {
@@ -1155,6 +1207,48 @@ impl ShardedQueryTelemetry {
             .register(Box::new(admission_request_duration.clone()))
             .expect("unique metric");
 
+        let admission_request_cpu_wait = HistogramVec::new(
+            HistogramOpts::new(
+                "s3search_admission_request_cpu_wait_seconds",
+                "Observation-only accumulated CPU permit wait seconds per admitted request by workload.",
+            )
+            .buckets(vec![
+                0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
+            ]),
+            &["workload"],
+        )
+        .expect("static admission request cpu wait descriptor");
+        registry
+            .register(Box::new(admission_request_cpu_wait.clone()))
+            .expect("unique metric");
+
+        let admission_request_lexical_delta_loads = IntCounterVec::new(
+            Opts::new(
+                "s3search_admission_request_lexical_delta_loads_total",
+                "Observation-only count of cold or bypassed lexical delta overlay loads during admitted requests by workload.",
+            ),
+            &["workload"],
+        )
+        .expect("static admission request lexical delta loads descriptor");
+        registry
+            .register(Box::new(admission_request_lexical_delta_loads.clone()))
+            .expect("unique metric");
+
+        let admission_empty_result_duration = HistogramVec::new(
+            HistogramOpts::new(
+                "s3search_admission_empty_result_duration_seconds",
+                "Observation-only elapsed duration of admitted requests that returned empty results by workload.",
+            )
+            .buckets(vec![
+                0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
+            ]),
+            &["workload"],
+        )
+        .expect("static admission empty result duration descriptor");
+        registry
+            .register(Box::new(admission_empty_result_duration.clone()))
+            .expect("unique metric");
+
         Self {
             admission_wait,
             plan,
@@ -1193,6 +1287,9 @@ impl ShardedQueryTelemetry {
             admission_estimate_drift,
             admission_cost_ratio,
             admission_request_duration,
+            admission_request_cpu_wait,
+            admission_request_lexical_delta_loads,
+            admission_empty_result_duration,
         }
     }
 
@@ -1370,6 +1467,29 @@ impl Metrics {
         tel.admission_request_duration
             .with_label_values(&[workload])
             .observe(duration.as_secs_f64());
+    }
+
+    pub(crate) fn observe_request_resources(
+        &self,
+        workload: &'static str,
+        resources: &crate::api::RequestResourceSnapshot,
+        duration: Duration,
+    ) {
+        let workload = sanitize_admission_workload_label(workload);
+        let tel = &self.inner.sharded_telemetry;
+        tel.admission_request_cpu_wait
+            .with_label_values(&[workload])
+            .observe(resources.cpu_permit_wait_us as f64 / 1_000_000.0);
+        if resources.lexical_delta_overlay_loads > 0 {
+            tel.admission_request_lexical_delta_loads
+                .with_label_values(&[workload])
+                .inc_by(resources.lexical_delta_overlay_loads);
+        }
+        if resources.result_empty {
+            tel.admission_empty_result_duration
+                .with_label_values(&[workload])
+                .observe(duration.as_secs_f64());
+        }
     }
 }
 

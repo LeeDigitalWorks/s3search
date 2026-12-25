@@ -508,6 +508,35 @@ impl TextIndex {
         }
     }
 
+    /// Zero-clone layered view over a shared cached delta overlay superseded set
+    /// plus request-local WAL deletes and upserts.
+    pub fn live_corpus_stats_layered(
+        &self,
+        superseded: &LayeredSuperseded<'_>,
+        live_tail: &LayeredTail<'_>,
+    ) -> ShardLexicalStats {
+        let base = self.corpus_stats();
+        let mut superseded_base_docs = count_superseded_members_layered(self, superseded);
+        for shard in &self.extra_shards {
+            superseded_base_docs = superseded_base_docs
+                .saturating_add(count_superseded_members_layered(shard, superseded));
+        }
+        let remaining_base_docs = base.doc_count.saturating_sub(superseded_base_docs);
+        let remaining_base_tokens = if superseded_base_docs == 0 {
+            base.total_tokens
+        } else if base.doc_count > 0 {
+            ((u128::from(base.total_tokens) * u128::from(remaining_base_docs))
+                / u128::from(base.doc_count)) as u64
+        } else {
+            0
+        };
+        let (tail_docs, tail_tokens) = count_document_tokens_iter(live_tail.values());
+        ShardLexicalStats {
+            doc_count: remaining_base_docs.saturating_add(tail_docs),
+            total_tokens: remaining_base_tokens.saturating_add(tail_tokens),
+        }
+    }
+
     pub fn export_lexical_docs(&self) -> Result<BTreeMap<String, LexicalDoc>> {
         let texts = self.stored_text_by_ordinal()?;
         let mut docs = BTreeMap::new();
@@ -1288,6 +1317,197 @@ impl TextIndex {
             live_tail,
         )
     }
+
+    pub fn search_excluding_layered_multi(
+        &self,
+        query_text: &str,
+        top_k: usize,
+        filter: Option<&Filter>,
+        excluded_keys: &LayeredSuperseded<'_>,
+    ) -> Result<Vec<TextHit>> {
+        validate_query(query_text, top_k, filter)?;
+        let shards = self.shard_refs();
+        let mut merged = Vec::new();
+        for shard in shards {
+            let shard_hits =
+                search_shard_excluding_layered(shard, query_text, top_k, filter, excluded_keys)?;
+            merged = merge_lexical_hits(merged, shard_hits, top_k);
+        }
+        Ok(merged)
+    }
+
+    pub fn search_weighted_fields_layered_multi(
+        &self,
+        query_text: &str,
+        text_fields: &BTreeMap<String, f64>,
+        top_k: usize,
+        filter: Option<&Filter>,
+        excluded_keys: &LayeredSuperseded<'_>,
+    ) -> Result<Vec<TextHit>> {
+        validate_query(query_text, top_k, filter)?;
+        validate_text_fields(text_fields)?;
+        let shards = self.shard_refs();
+        let mut merged = Vec::new();
+        for shard in shards {
+            let shard_hits = search_shard_weighted_fields_layered(
+                shard,
+                query_text,
+                text_fields,
+                top_k,
+                filter,
+                excluded_keys,
+            )?;
+            merged = merge_lexical_hits(merged, shard_hits, top_k);
+        }
+        Ok(merged)
+    }
+
+    pub fn score_tail_with_base_stats_layered_multi(
+        &self,
+        query_text: &str,
+        top_k: usize,
+        filter: Option<&Filter>,
+        superseded: &LayeredSuperseded<'_>,
+        live_tail: &LayeredTail<'_>,
+    ) -> Result<Vec<TextHit>> {
+        score_tail_across_shards_layered(
+            &self.shard_refs(),
+            query_text,
+            top_k,
+            filter,
+            superseded,
+            live_tail,
+        )
+    }
+
+    pub fn score_tail_weighted_fields_layered_multi(
+        &self,
+        query_text: &str,
+        text_fields: &BTreeMap<String, f64>,
+        top_k: usize,
+        filter: Option<&Filter>,
+        superseded: &LayeredSuperseded<'_>,
+        live_tail: &LayeredTail<'_>,
+    ) -> Result<Vec<TextHit>> {
+        score_tail_weighted_across_shards_layered(
+            &self.shard_refs(),
+            query_text,
+            text_fields,
+            top_k,
+            filter,
+            superseded,
+            live_tail,
+        )
+    }
+}
+
+/// Zero-clone union of a shared cached delta superseded set plus request-local
+/// WAL deletes and upserts. Precedence: any key present in any layer is
+/// excluded from base index scoring and corpus statistics.
+#[cfg(feature = "lexical-search")]
+#[derive(Clone, Copy)]
+pub struct LayeredSuperseded<'a> {
+    base_superseded: &'a BTreeSet<String>,
+    wal_superseded: &'a BTreeSet<String>,
+    wal_live_tail: &'a BTreeMap<String, VersionedDocument>,
+}
+
+#[cfg(feature = "lexical-search")]
+impl<'a> LayeredSuperseded<'a> {
+    pub fn new(
+        base_superseded: &'a BTreeSet<String>,
+        wal_superseded: &'a BTreeSet<String>,
+        wal_live_tail: &'a BTreeMap<String, VersionedDocument>,
+    ) -> Self {
+        Self {
+            base_superseded,
+            wal_superseded,
+            wal_live_tail,
+        }
+    }
+
+    pub fn contains(&self, key: &str) -> bool {
+        self.base_superseded.contains(key)
+            || self.wal_superseded.contains(key)
+            || self.wal_live_tail.contains_key(key)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.base_superseded.is_empty()
+            && self.wal_superseded.is_empty()
+            && self.wal_live_tail.is_empty()
+    }
+
+    fn approx_len(&self) -> usize {
+        self.base_superseded
+            .len()
+            .saturating_add(self.wal_superseded.len())
+            .saturating_add(self.wal_live_tail.len())
+    }
+
+    fn iter_keys(&self) -> impl Iterator<Item = &'a str> {
+        self.base_superseded
+            .iter()
+            .map(String::as_str)
+            .chain(self.wal_superseded.iter().map(String::as_str))
+            .chain(self.wal_live_tail.keys().map(String::as_str))
+    }
+}
+
+/// Zero-clone layered tail view over a shared cached delta upsert map with
+/// request-local WAL deletes and upserts. Precedence:
+/// `wal_live_tail` > `wal_superseded` (tombstone) > `base_tail`.
+#[cfg(feature = "lexical-search")]
+#[derive(Clone, Copy)]
+pub struct LayeredTail<'a> {
+    base_tail: &'a BTreeMap<String, VersionedDocument>,
+    wal_superseded: &'a BTreeSet<String>,
+    wal_live_tail: &'a BTreeMap<String, VersionedDocument>,
+}
+
+#[cfg(feature = "lexical-search")]
+impl<'a> LayeredTail<'a> {
+    pub fn new(
+        base_tail: &'a BTreeMap<String, VersionedDocument>,
+        wal_superseded: &'a BTreeSet<String>,
+        wal_live_tail: &'a BTreeMap<String, VersionedDocument>,
+    ) -> Self {
+        Self {
+            base_tail,
+            wal_superseded,
+            wal_live_tail,
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&'a VersionedDocument> {
+        if let Some(doc) = self.wal_live_tail.get(key) {
+            return Some(doc);
+        }
+        if self.wal_superseded.contains(key) {
+            return None;
+        }
+        self.base_tail.get(key)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.wal_live_tail.is_empty()
+            && !self
+                .base_tail
+                .keys()
+                .any(|key| !self.wal_superseded.contains(key))
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &'a VersionedDocument> {
+        let wal_superseded = self.wal_superseded;
+        let wal_live_tail = self.wal_live_tail;
+        self.base_tail
+            .iter()
+            .filter(move |(key, _)| {
+                !wal_superseded.contains(*key) && !wal_live_tail.contains_key(*key)
+            })
+            .map(|(_, doc)| doc)
+            .chain(self.wal_live_tail.values())
+    }
 }
 
 /// Multi-shard Tantivy wrapper executing BM25 queries across Format 16 `lexical_packs`
@@ -1773,6 +1993,578 @@ fn score_tail_weighted_across_shards(
     }
 
     let n_total = active_base.saturating_add(live_tail.len()).max(1) as f64;
+    const K1: f64 = 1.2;
+    const B: f64 = 0.75;
+    let avgdl: Vec<f64> = field_total_tokens
+        .iter()
+        .map(|&total| (total as f64 / n_total).max(1.0))
+        .collect();
+    let idfs: Vec<Vec<f64>> = field_df
+        .iter()
+        .map(|dfs| {
+            dfs.iter()
+                .map(|&df| (1.0 + ((n_total - df as f64 + 0.5) / (df as f64 + 0.5))).ln())
+                .collect()
+        })
+        .collect();
+
+    let mut tail_hits = Vec::new();
+    for doc in tail_docs {
+        if !doc.passes_filter || !s3v_query::snapshot::shard_owns_key(doc.key) {
+            continue;
+        }
+        let mut total_score = 0.0_f64;
+        let mut matched = false;
+        for (field_idx, &(_, weight)) in field_entries.iter().enumerate() {
+            let (doc_len, ref tfs) = doc.field_tfs[field_idx];
+            if doc_len == 0 {
+                continue;
+            }
+            let norm = K1 * (1.0 - B + B * (doc_len as f64 / avgdl[field_idx]));
+            for (term_idx, &tf) in tfs.iter().enumerate() {
+                if tf == 0 {
+                    continue;
+                }
+                matched = true;
+                let tf_f = tf as f64;
+                total_score +=
+                    weight * idfs[field_idx][term_idx] * (tf_f * (K1 + 1.0) / (tf_f + norm));
+            }
+        }
+        if matched {
+            tail_hits.push(TextHit {
+                key: doc.key.to_owned(),
+                score: total_score,
+                sequence: doc.sequence,
+            });
+        }
+    }
+    tail_hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.key.cmp(&b.key)));
+    tail_hits.truncate(top_k);
+    Ok(tail_hits)
+}
+
+#[cfg(feature = "lexical-search")]
+fn count_document_tokens_iter<'a>(
+    records: impl Iterator<Item = &'a VersionedDocument>,
+) -> (u64, u64) {
+    let mut analyzer = default_analyzer().ok();
+    let mut docs = 0u64;
+    let mut total = 0u64;
+    for record in records {
+        docs = docs.saturating_add(1);
+        if let (Some(text), Some(analyzer)) = (record.document.text.as_deref(), analyzer.as_mut()) {
+            let mut stream = analyzer.token_stream(text);
+            while stream.advance() {
+                total = total.saturating_add(1);
+            }
+        }
+    }
+    (docs, total)
+}
+
+#[cfg(feature = "lexical-search")]
+fn count_superseded_members_layered(shard: &TextIndex, superseded: &LayeredSuperseded<'_>) -> u64 {
+    if superseded.is_empty() || shard.members.is_empty() {
+        return 0;
+    }
+    if superseded.approx_len() <= shard.members.len() {
+        excluded_indices_for_shard_layered(shard, superseded).len() as u64
+    } else {
+        shard
+            .members
+            .iter()
+            .filter(|member| superseded.contains(&member.key))
+            .count() as u64
+    }
+}
+
+#[cfg(feature = "lexical-search")]
+fn excluded_indices_for_shard_layered(shard: &TextIndex, keys: &LayeredSuperseded<'_>) -> Vec<u32> {
+    let mut excluded: Vec<u32> = keys
+        .iter_keys()
+        .filter_map(|key| {
+            shard
+                .members
+                .binary_search_by(|member| member.key.as_str().cmp(key))
+                .ok()
+                .and_then(|idx| u32::try_from(idx).ok())
+        })
+        .collect();
+    excluded.sort_unstable();
+    excluded.dedup();
+    excluded
+}
+
+#[cfg(feature = "lexical-search")]
+struct LayeredMinHeapHit(TextHit);
+
+#[cfg(feature = "lexical-search")]
+impl PartialEq for LayeredMinHeapHit {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.score.total_cmp(&other.0.score) == std::cmp::Ordering::Equal
+            && self.0.key == other.0.key
+    }
+}
+
+#[cfg(feature = "lexical-search")]
+impl Eq for LayeredMinHeapHit {}
+
+#[cfg(feature = "lexical-search")]
+impl PartialOrd for LayeredMinHeapHit {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[cfg(feature = "lexical-search")]
+impl Ord for LayeredMinHeapHit {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .0
+            .score
+            .total_cmp(&self.0.score)
+            .then_with(|| self.0.key.cmp(&other.0.key))
+    }
+}
+
+#[cfg(feature = "lexical-search")]
+fn search_shard_excluding_layered(
+    shard: &TextIndex,
+    query_text: &str,
+    top_k: usize,
+    filter: Option<&Filter>,
+    excluded_keys: &LayeredSuperseded<'_>,
+) -> Result<Vec<TextHit>> {
+    use tantivy::query::{BooleanQuery, EnableScoring, Occur, Query, TermQuery};
+
+    let terms = analyzed_terms(query_text)?;
+    let searcher = shard.reader.searcher();
+    let clauses = terms
+        .iter()
+        .map(|term| {
+            (
+                Occur::Should,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(shard.text, term),
+                    IndexRecordOption::WithFreqs,
+                )) as Box<dyn Query>,
+            )
+        })
+        .collect();
+    let text_query = BooleanQuery::new(clauses);
+    let weight = text_query
+        .weight(EnableScoring::enabled_from_searcher(&searcher))
+        .map_err(|_| corrupt("Tantivy scoring failed"))?;
+    let skip_empty = excluded_keys.is_empty();
+    let mut heap: std::collections::BinaryHeap<LayeredMinHeapHit> =
+        std::collections::BinaryHeap::with_capacity(top_k);
+    for segment in searcher.segment_readers() {
+        let ordinals = segment
+            .fast_fields()
+            .u64("ordinal")
+            .map_err(|_| corrupt("Tantivy ordinal field missing"))?;
+        let mut bad = false;
+        weight
+            .for_each(segment, &mut |doc_id, score| {
+                let Some(position) = ordinals.first(doc_id) else {
+                    bad = true;
+                    return;
+                };
+                let Some(member) = usize::try_from(position)
+                    .ok()
+                    .and_then(|pos| shard.members.get(pos))
+                else {
+                    bad = true;
+                    return;
+                };
+                if !score.is_finite() || score < 0.0 {
+                    bad = true;
+                    return;
+                }
+                if (!skip_empty && excluded_keys.contains(&member.key))
+                    || !s3v_query::snapshot::shard_owns_key(&member.key)
+                    || filter.is_some_and(|f| !query::matches(f, &member.metadata))
+                {
+                    return;
+                }
+                let score = f64::from(score);
+                if heap.len() >= top_k
+                    && let Some(worst) = heap.peek()
+                {
+                    let beats_worst = score
+                        .total_cmp(&worst.0.score)
+                        .then_with(|| worst.0.key.as_str().cmp(member.key.as_str()));
+                    if beats_worst != std::cmp::Ordering::Greater {
+                        return;
+                    }
+                    heap.pop();
+                }
+                heap.push(LayeredMinHeapHit(TextHit {
+                    key: member.key.clone(),
+                    score,
+                    sequence: member.sequence,
+                }));
+            })
+            .map_err(|_| corrupt("Tantivy postings failed"))?;
+        if bad {
+            return Err(corrupt("invalid Tantivy scored document"));
+        }
+    }
+    let mut hits: Vec<TextHit> = heap.into_iter().map(|entry| entry.0).collect();
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.key.cmp(&b.key)));
+    Ok(hits)
+}
+
+#[cfg(feature = "lexical-search")]
+fn search_shard_weighted_fields_layered(
+    shard: &TextIndex,
+    query_text: &str,
+    text_fields: &BTreeMap<String, f64>,
+    top_k: usize,
+    filter: Option<&Filter>,
+    excluded_keys: &LayeredSuperseded<'_>,
+) -> Result<Vec<TextHit>> {
+    let term_list: Vec<String> = analyzed_terms(query_text)?.into_iter().collect();
+    let field_entries: Vec<(&str, f64)> = text_fields
+        .iter()
+        .map(|(name, &weight)| (name.as_str(), weight))
+        .collect();
+    let excluded_indices = excluded_indices_for_shard_layered(shard, excluded_keys);
+    let mut field_df = vec![vec![0u64; term_list.len()]; field_entries.len()];
+    let mut field_total_tokens = vec![0u64; field_entries.len()];
+    for (field_idx, (field_name, _)) in field_entries.iter().enumerate() {
+        if let Some(fp) = shard.field_postings.fields.get(*field_name) {
+            let excluded_tokens =
+                field_postings::sum_excluded_pairs(&fp.doc_lens, &excluded_indices);
+            field_total_tokens[field_idx] = fp.total_tokens.saturating_sub(excluded_tokens);
+            for (term_idx, term) in term_list.iter().enumerate() {
+                if let Some(postings) = fp.terms.get(term.as_str()) {
+                    let excluded_df =
+                        field_postings::count_excluded_pairs(postings, &excluded_indices);
+                    field_df[field_idx][term_idx] =
+                        (postings.len() as u64).saturating_sub(excluded_df);
+                }
+            }
+        }
+    }
+    let active_base = shard.members.len().saturating_sub(excluded_indices.len());
+    let n_total = active_base.max(1) as f64;
+    const K1: f64 = 1.2;
+    const B: f64 = 0.75;
+    let avgdl: Vec<f64> = field_total_tokens
+        .iter()
+        .map(|&total| (total as f64 / n_total).max(1.0))
+        .collect();
+    let idfs: Vec<Vec<f64>> = field_df
+        .iter()
+        .map(|dfs| {
+            dfs.iter()
+                .map(|&df| (1.0 + ((n_total - df as f64 + 0.5) / (df as f64 + 0.5))).ln())
+                .collect()
+        })
+        .collect();
+
+    let field_refs: Vec<Option<&FieldPostings>> = field_entries
+        .iter()
+        .map(|(name, _)| shard.field_postings.fields.get(*name))
+        .collect();
+    let mut per_doc: BTreeMap<u32, Vec<(usize, usize, u32)>> = BTreeMap::new();
+    for (field_idx, fp_opt) in field_refs.iter().enumerate() {
+        let Some(fp) = fp_opt else {
+            continue;
+        };
+        for (term_idx, term) in term_list.iter().enumerate() {
+            let Some(postings) = fp.terms.get(term.as_str()) else {
+                continue;
+            };
+            for &(doc_idx, tf) in postings {
+                if !excluded_indices.is_empty() && excluded_indices.binary_search(&doc_idx).is_ok()
+                {
+                    continue;
+                }
+                per_doc
+                    .entry(doc_idx)
+                    .or_default()
+                    .push((field_idx, term_idx, tf));
+            }
+        }
+    }
+
+    let mut heap: std::collections::BinaryHeap<LayeredMinHeapHit> =
+        std::collections::BinaryHeap::with_capacity(top_k);
+    for (doc_idx, matches) in per_doc {
+        let member = &shard.members[doc_idx as usize];
+        if !s3v_query::snapshot::shard_owns_key(&member.key)
+            || filter.is_some_and(|f| !query::matches(f, &member.metadata))
+        {
+            continue;
+        }
+        let mut total_score = 0.0_f64;
+        let mut cached_field: Option<(usize, f64)> = None;
+        for (field_idx, term_idx, tf) in matches {
+            let norm = match cached_field {
+                Some((prev_idx, prev_norm)) if prev_idx == field_idx => prev_norm,
+                _ => {
+                    let doc_len = field_refs[field_idx].map_or(0, |fp| {
+                        field_postings::lookup_doc_pair(&fp.doc_lens, doc_idx)
+                    });
+                    if doc_len == 0 {
+                        continue;
+                    }
+                    let norm = K1 * (1.0 - B + B * (f64::from(doc_len) / avgdl[field_idx]));
+                    cached_field = Some((field_idx, norm));
+                    norm
+                }
+            };
+            let tf_f = f64::from(tf);
+            total_score += field_entries[field_idx].1
+                * idfs[field_idx][term_idx]
+                * (tf_f * (K1 + 1.0) / (tf_f + norm));
+        }
+        if heap.len() >= top_k
+            && let Some(worst) = heap.peek()
+        {
+            let beats_worst = total_score
+                .total_cmp(&worst.0.score)
+                .then_with(|| worst.0.key.as_str().cmp(member.key.as_str()));
+            if beats_worst != std::cmp::Ordering::Greater {
+                continue;
+            }
+            heap.pop();
+        }
+        heap.push(LayeredMinHeapHit(TextHit {
+            key: member.key.clone(),
+            score: total_score,
+            sequence: member.sequence,
+        }));
+    }
+    let mut base_hits: Vec<TextHit> = heap.into_iter().map(|entry| entry.0).collect();
+    base_hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.key.cmp(&b.key)));
+    Ok(base_hits)
+}
+
+#[cfg(feature = "lexical-search")]
+fn score_tail_across_shards_layered(
+    shards: &[&TextIndex],
+    query_text: &str,
+    top_k: usize,
+    filter: Option<&Filter>,
+    superseded: &LayeredSuperseded<'_>,
+    live_tail: &LayeredTail<'_>,
+) -> Result<Vec<TextHit>> {
+    validate_query(query_text, top_k, filter)?;
+    if live_tail.is_empty() {
+        return Ok(Vec::new());
+    }
+    let term_list: Vec<String> = analyzed_terms(query_text)?.into_iter().collect();
+
+    let mut n_base = 0u64;
+    let mut superseded_in_base = 0u64;
+    let mut base_active_tokens = 0u64;
+    let mut active_base_df = vec![0u64; term_list.len()];
+    for shard in shards {
+        let searcher = shard.reader.searcher();
+        n_base = n_base.saturating_add(searcher.num_docs());
+        let excluded_indices = excluded_indices_for_shard_layered(shard, superseded);
+        superseded_in_base = superseded_in_base.saturating_add(excluded_indices.len() as u64);
+        let base_text_postings = shard.field_postings.fields.get("text");
+        let excluded_tokens = base_text_postings
+            .map_or(0, |fp| {
+                field_postings::sum_excluded_pairs(&fp.doc_lens, &excluded_indices)
+            })
+            .min(shard.total_tokens);
+        base_active_tokens =
+            base_active_tokens.saturating_add(shard.total_tokens.saturating_sub(excluded_tokens));
+        for (idx, term) in term_list.iter().enumerate() {
+            let base_df = searcher
+                .doc_freq(&Term::from_field_text(shard.text, term))
+                .map_err(|_| corrupt("Tantivy doc_freq failed"))?;
+            let excluded_df = base_text_postings
+                .and_then(|fp| fp.terms.get(term.as_str()))
+                .map_or(0, |postings| {
+                    field_postings::count_excluded_pairs(postings, &excluded_indices)
+                })
+                .min(base_df);
+            active_base_df[idx] =
+                active_base_df[idx].saturating_add(base_df.saturating_sub(excluded_df));
+        }
+    }
+
+    let mut analyzer = default_analyzer()?;
+    let mut tail_df = vec![0u64; term_list.len()];
+    let mut tail_total_tokens = 0u64;
+    struct TailDocStats<'a> {
+        record: &'a VersionedDocument,
+        doc_len: u64,
+        term_freqs: Vec<u64>,
+        passes_filter: bool,
+    }
+    let mut parsed_tail = Vec::new();
+    for record in live_tail.values() {
+        let mut doc_len = 0u64;
+        let mut tfs = vec![0u64; term_list.len()];
+        if let Some(text) = record.document.text.as_deref() {
+            let mut stream = analyzer.token_stream(text);
+            while stream.advance() {
+                doc_len = doc_len.saturating_add(1);
+                let tok = stream.token().text.as_str();
+                if let Ok(idx) = term_list.binary_search_by(|term| term.as_str().cmp(tok)) {
+                    if tfs[idx] == 0 {
+                        tail_df[idx] = tail_df[idx].saturating_add(1);
+                    }
+                    tfs[idx] = tfs[idx].saturating_add(1);
+                }
+            }
+        }
+        tail_total_tokens = tail_total_tokens.saturating_add(doc_len);
+        let passes_filter = filter.is_none_or(|f| query::matches(f, &record.document.metadata));
+        parsed_tail.push(TailDocStats {
+            record,
+            doc_len,
+            term_freqs: tfs,
+            passes_filter,
+        });
+    }
+
+    let n_total = n_base.saturating_sub(superseded_in_base) + parsed_tail.len() as u64;
+    let avgdl = ((base_active_tokens.saturating_add(tail_total_tokens)) as f64
+        / n_total.max(1) as f64)
+        .max(1.0);
+    const K1: f64 = 1.2;
+    const B: f64 = 0.75;
+    let idfs: Vec<f64> = active_base_df
+        .into_iter()
+        .zip(tail_df)
+        .map(|(base_df, t_df)| {
+            let df_total = base_df.saturating_add(t_df).min(n_total);
+            (1.0 + ((n_total as f64 - df_total as f64 + 0.5) / (df_total as f64 + 0.5))).ln()
+        })
+        .collect();
+
+    let mut hits = Vec::with_capacity(parsed_tail.len().min(top_k));
+    for doc in parsed_tail {
+        if !doc.passes_filter || !s3v_query::snapshot::shard_owns_key(&doc.record.document.key) {
+            continue;
+        }
+        let mut score = 0.0_f64;
+        let mut matched = false;
+        for (idx, &tf) in doc.term_freqs.iter().enumerate() {
+            if tf == 0 {
+                continue;
+            }
+            matched = true;
+            let tf_f = tf as f64;
+            let norm = K1 * (1.0 - B + B * (doc.doc_len as f64 / avgdl));
+            score += idfs[idx] * (tf_f * (K1 + 1.0) / (tf_f + norm));
+        }
+        if matched {
+            hits.push(TextHit {
+                key: doc.record.document.key.clone(),
+                score,
+                sequence: doc.record.sequence,
+            });
+        }
+    }
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.key.cmp(&b.key)));
+    hits.truncate(top_k);
+    Ok(hits)
+}
+
+#[cfg(feature = "lexical-search")]
+fn score_tail_weighted_across_shards_layered(
+    shards: &[&TextIndex],
+    query_text: &str,
+    text_fields: &BTreeMap<String, f64>,
+    top_k: usize,
+    filter: Option<&Filter>,
+    superseded: &LayeredSuperseded<'_>,
+    live_tail: &LayeredTail<'_>,
+) -> Result<Vec<TextHit>> {
+    validate_query(query_text, top_k, filter)?;
+    validate_text_fields(text_fields)?;
+    if live_tail.is_empty() {
+        return Ok(Vec::new());
+    }
+    let term_list: Vec<String> = analyzed_terms(query_text)?.into_iter().collect();
+    let field_entries: Vec<(&str, f64)> = text_fields
+        .iter()
+        .map(|(name, &weight)| (name.as_str(), weight))
+        .collect();
+
+    let mut active_base = 0usize;
+    let mut field_df = vec![vec![0u64; term_list.len()]; field_entries.len()];
+    let mut field_total_tokens = vec![0u64; field_entries.len()];
+    for shard in shards {
+        let excluded_indices = excluded_indices_for_shard_layered(shard, superseded);
+        active_base =
+            active_base.saturating_add(shard.members.len().saturating_sub(excluded_indices.len()));
+        for (field_idx, (field_name, _)) in field_entries.iter().enumerate() {
+            if let Some(fp) = shard.field_postings.fields.get(*field_name) {
+                let excluded_tokens =
+                    field_postings::sum_excluded_pairs(&fp.doc_lens, &excluded_indices);
+                field_total_tokens[field_idx] = field_total_tokens[field_idx]
+                    .saturating_add(fp.total_tokens.saturating_sub(excluded_tokens));
+                for (term_idx, term) in term_list.iter().enumerate() {
+                    if let Some(postings) = fp.terms.get(term.as_str()) {
+                        let excluded_df =
+                            field_postings::count_excluded_pairs(postings, &excluded_indices);
+                        field_df[field_idx][term_idx] = field_df[field_idx][term_idx]
+                            .saturating_add((postings.len() as u64).saturating_sub(excluded_df));
+                    }
+                }
+            }
+        }
+    }
+
+    struct TailDocEntry<'a> {
+        key: &'a str,
+        sequence: u64,
+        passes_filter: bool,
+        field_tfs: Vec<(u64, Vec<u64>)>,
+    }
+    let mut tail_docs = Vec::new();
+    let mut analyzer = default_analyzer()?;
+    for record in live_tail.values() {
+        let passes_filter = filter.is_none_or(|f| query::matches(f, &record.document.metadata));
+        let mut field_tfs = Vec::with_capacity(field_entries.len());
+        for (field_idx, (field_name, _)) in field_entries.iter().enumerate() {
+            let raw = if *field_name == "text" {
+                record.document.text.as_deref()
+            } else {
+                record
+                    .document
+                    .metadata
+                    .get(*field_name)
+                    .and_then(Value::as_str)
+            };
+            let mut len = 0u64;
+            let mut tfs = vec![0u64; term_list.len()];
+            if let Some(value) = raw {
+                let mut stream = analyzer.token_stream(value);
+                while stream.advance() {
+                    len = len.saturating_add(1);
+                    let tok = stream.token().text.as_str();
+                    if let Ok(idx) = term_list.binary_search_by(|term| term.as_str().cmp(tok)) {
+                        if tfs[idx] == 0 {
+                            field_df[field_idx][idx] = field_df[field_idx][idx].saturating_add(1);
+                        }
+                        tfs[idx] = tfs[idx].saturating_add(1);
+                    }
+                }
+            }
+            field_total_tokens[field_idx] = field_total_tokens[field_idx].saturating_add(len);
+            field_tfs.push((len, tfs));
+        }
+        tail_docs.push(TailDocEntry {
+            key: &record.document.key,
+            sequence: record.sequence,
+            passes_filter,
+            field_tfs,
+        });
+    }
+
+    let n_total = active_base.saturating_add(tail_docs.len()).max(1) as f64;
     const K1: f64 = 1.2;
     const B: f64 = 0.75;
     let avgdl: Vec<f64> = field_total_tokens

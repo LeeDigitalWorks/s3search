@@ -27,10 +27,11 @@ mod tests;
 
 use collectors::{
     AnnQueryWorkspaceCollector, ConditionalOperationCollector, DecodedValueCollector,
-    ImmutableIoCollector, ProcessMemoryCollector, ProcessMemoryExtraCollector,
-    READER_PIN_LOCK_WAIT, READER_PIN_ROOT_UPDATE, RegisteredImmutableIoCollector,
-    ShardedQueryTelemetry, SnapshotCacheCollector, SnapshotCacheOverheadCollector,
-    SnapshotCacheStatsReporter, reader_pin_operation_label,
+    ImmutableIoCollector, LexicalDeltaOverlayCollector, LexicalDeltaOverlayStatsReporter,
+    ProcessMemoryCollector, ProcessMemoryExtraCollector, READER_PIN_LOCK_WAIT,
+    READER_PIN_ROOT_UPDATE, RegisteredImmutableIoCollector, ShardedQueryTelemetry,
+    SnapshotCacheCollector, SnapshotCacheOverheadCollector, SnapshotCacheStatsReporter,
+    reader_pin_operation_label,
 };
 use filtered_queries::{FilteredQueryMetrics, FilteredQueryObservation};
 pub use filtered_queries::{
@@ -126,6 +127,11 @@ pub struct MetricsInner {
     checkpoint_uploaded_objects: IntCounter,
     checkpoint_uploaded_bytes: IntCounter,
     checkpoint_builds: IntCounterVec,
+    checkpoint_delta_skips: IntCounterVec,
+    lexical_delta_overlay_events: IntCounterVec,
+    #[cfg_attr(not(feature = "lexical-search"), allow(dead_code))]
+    lexical_delta_overlay_reporter: Arc<RwLock<Option<LexicalDeltaOverlayStatsReporter>>>,
+    lexical_delta_overlay_load_duration: Histogram,
     checkpoint_logical_wal_bytes: IntCounterVec,
     checkpoint_physical_upload_bytes: IntCounterVec,
     checkpoint_physical_upload_objects: IntCounterVec,
@@ -404,6 +410,33 @@ impl Default for MetricsInner {
             &["mode", "fallback_reason"],
         )
         .expect("static metric descriptor");
+        let checkpoint_delta_skips = IntCounterVec::new(
+            Opts::new(
+                "s3search_checkpoint_delta_skips_total",
+                "Checkpoint builds that skipped the L1 delta-segment path, by skip reason.",
+            ),
+            &["reason"],
+        )
+        .expect("static metric descriptor");
+        let lexical_delta_overlay_events = IntCounterVec::new(
+            Opts::new(
+                "s3search_lexical_delta_overlay_events_total",
+                "Lexical delta overlay resolution outcomes.",
+            ),
+            &["outcome"],
+        )
+        .expect("static metric descriptor");
+        let lexical_delta_overlay_reporter = Arc::new(RwLock::new(None));
+        let lexical_delta_overlay_load_duration = Histogram::with_opts(
+            HistogramOpts::new(
+                "s3search_lexical_delta_overlay_load_duration_seconds",
+                "Latency of cold or bypassed lexical delta overlay loads.",
+            )
+            .buckets(vec![
+                0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
+            ]),
+        )
+        .expect("static metric descriptor");
         let checkpoint_logical_wal_bytes = IntCounterVec::new(
             Opts::new(
                 "s3search_checkpoint_logical_wal_bytes_total",
@@ -462,6 +495,20 @@ impl Default for MetricsInner {
         .expect("static metric descriptor");
         registry
             .register(Box::new(checkpoint_builds.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(checkpoint_delta_skips.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(lexical_delta_overlay_events.clone()))
+            .expect("unique metric");
+        registry
+            .register(Box::new(LexicalDeltaOverlayCollector::new(
+                lexical_delta_overlay_reporter.clone(),
+            )))
+            .expect("unique metric");
+        registry
+            .register(Box::new(lexical_delta_overlay_load_duration.clone()))
             .expect("unique metric");
         registry
             .register(Box::new(checkpoint_logical_wal_bytes.clone()))
@@ -1649,6 +1696,10 @@ impl Default for MetricsInner {
             checkpoint_uploaded_objects,
             checkpoint_uploaded_bytes,
             checkpoint_builds,
+            checkpoint_delta_skips,
+            lexical_delta_overlay_events,
+            lexical_delta_overlay_reporter,
+            lexical_delta_overlay_load_duration,
             checkpoint_logical_wal_bytes,
             checkpoint_physical_upload_bytes,
             checkpoint_physical_upload_objects,
@@ -1984,6 +2035,37 @@ impl Metrics {
         self.checkpoint_physical_upload_objects
             .with_label_values(&[mode])
             .inc_by(physical_upload_objects);
+    }
+
+    pub(crate) fn observe_checkpoint_delta_skip(&self, reason: &'static str) {
+        self.checkpoint_delta_skips
+            .with_label_values(&[reason])
+            .inc();
+    }
+
+    #[cfg_attr(not(feature = "lexical-search"), allow(dead_code))]
+    pub(crate) fn observe_lexical_delta_overlay_event(
+        &self,
+        outcome: &'static str,
+        load_duration: Option<Duration>,
+    ) {
+        self.lexical_delta_overlay_events
+            .with_label_values(&[outcome])
+            .inc();
+        if let Some(duration) = load_duration {
+            self.lexical_delta_overlay_load_duration
+                .observe(duration.as_secs_f64());
+        }
+    }
+
+    #[cfg_attr(not(feature = "lexical-search"), allow(dead_code))]
+    pub(crate) fn set_lexical_delta_overlay_reporter(
+        &self,
+        reporter: Option<LexicalDeltaOverlayStatsReporter>,
+    ) {
+        if let Ok(mut attached) = self.lexical_delta_overlay_reporter.write() {
+            *attached = reporter;
+        }
     }
 
     pub(crate) fn observe_maintenance_io(
