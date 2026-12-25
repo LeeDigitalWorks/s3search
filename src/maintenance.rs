@@ -1369,8 +1369,8 @@ impl OrphanScanner {
         {
             Ok(Ok(report)) => Ok(Some(report)),
             Ok(Err(err)) => {
-                // Reset cursor on scan failure so a persistent error cannot strand the scanner.
-                self.cursors.lock().remove(id);
+                // Preserve cursor on transient list/read errors so the next pass retries
+                // from the exact same offset without restarting from prefix 0.
                 Err(err)
             }
             Err(_) => {

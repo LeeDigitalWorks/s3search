@@ -7630,14 +7630,15 @@ async fn orphan_scanner_clears_seeded_cursor_on_error_and_hard_timeout() {
         .unwrap()
         .with_scan_timeout(Duration::from_millis(50));
 
-    // Seed cursor, then trigger scan error: cursor must be cleared.
-    scanner.cursors.lock().insert(
-        id.clone(),
-        OrphanScanCursor {
-            prefix_idx: 1,
-            after_key: Some("v1/tenants/tenant/stale-cursor".into()),
-        },
-    );
+    // Seed cursor, then trigger scan error: cursor must be preserved for safe retry.
+    let seeded_err_cursor = OrphanScanCursor {
+        prefix_idx: 1,
+        after_key: Some("v1/tenants/tenant/stale-cursor".into()),
+    };
+    scanner
+        .cursors
+        .lock()
+        .insert(id.clone(), seeded_err_cursor.clone());
     let err = scanner
         .scan_index_with_deadline(
             &id,
@@ -7647,9 +7648,10 @@ async fn orphan_scanner_clears_seeded_cursor_on_error_and_hard_timeout() {
         )
         .await;
     assert!(err.is_err(), "expected list failure to propagate");
-    assert!(
-        !scanner.cursors.lock().contains_key(&id),
-        "shard cursor must be cleared on hard scan error"
+    assert_eq!(
+        scanner.load_cursor(&id),
+        seeded_err_cursor,
+        "shard cursor must be preserved on transient list/read error"
     );
 
     // Seed cursor, then trigger hard timeout: must return Ok(None) and clear cursor.

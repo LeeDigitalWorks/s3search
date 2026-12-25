@@ -1454,12 +1454,21 @@ impl Engine {
                 if stopped.is_some_and(|stopped| *stopped.borrow()) {
                     break;
                 }
+                // Once any ticket is still inside grace, probe remaining tickets
+                // with zero wait so WAL-first ordering never head-of-line blocks
+                // expired Manifests tickets behind a young WalCompaction ticket
+                // and inline drain never multiplies grace sleeps.
+                let ticket_grace_wait = if deferred_grace {
+                    Some(Duration::ZERO)
+                } else {
+                    grace_wait_limit
+                };
                 match self
                     .drain_retirement_ticket_with_grace_limit(
                         id,
                         &ticket.ticket_id,
                         stopped,
-                        grace_wait_limit,
+                        ticket_grace_wait,
                         batch_deadline,
                     )
                     .await?
@@ -1469,7 +1478,7 @@ impl Engine {
                     }
                     TicketDrainOutcome::DeferredGrace => {
                         deferred_grace = true;
-                        break;
+                        continue;
                     }
                     TicketDrainOutcome::HitSoftDeadline => {
                         hit_soft_deadline = true;
