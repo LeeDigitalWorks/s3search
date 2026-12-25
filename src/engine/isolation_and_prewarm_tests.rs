@@ -1286,7 +1286,9 @@ async fn eviction_epoch_fence_blocks_stale_eventual_and_lexical_cache_fills() {
             .await
             .unwrap();
         assert_eq!(fresh.hits[0].key, "doc-1");
-        assert_eq!(lex_engine.base_text_index_cache.len(), 1);
+        // Non-delta Format 16 manifests store both pack-identity and manifest-alias keys
+        // sharing one refcounted Arc<TextIndex> charge in base_text_index_cache.
+        assert_eq!(lex_engine.base_text_index_cache.len(), 2);
         assert_eq!(lex_engine.text_index_cache.len(), 1);
     }
 }

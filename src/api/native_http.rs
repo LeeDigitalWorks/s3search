@@ -489,7 +489,11 @@ async fn dispatch_inner(
             ) {
                 Ok(permit) => permit.map(|p| {
                     (
-                        super::AdmissionReconcileGuard::new(p, serving.api().metrics()),
+                        super::AdmissionReconcileGuard::new_with_workload(
+                            p,
+                            serving.api().metrics(),
+                            workload.label(),
+                        ),
                         workload,
                         work_kind,
                         query_include_extra,

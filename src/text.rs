@@ -1652,7 +1652,7 @@ fn score_tail_across_shards(
 
     let mut hits = Vec::with_capacity(parsed_tail.len().min(top_k));
     for doc in parsed_tail {
-        if !doc.passes_filter {
+        if !doc.passes_filter || !s3v_query::snapshot::shard_owns_key(&doc.record.document.key) {
             continue;
         }
         let mut score = 0.0_f64;
@@ -1790,7 +1790,7 @@ fn score_tail_weighted_across_shards(
 
     let mut tail_hits = Vec::new();
     for doc in tail_docs {
-        if !doc.passes_filter {
+        if !doc.passes_filter || !s3v_query::snapshot::shard_owns_key(doc.key) {
             continue;
         }
         let mut total_score = 0.0_f64;
@@ -2216,5 +2216,74 @@ mod multi_pack_tests {
             base.live_corpus_stats(&superseded, &high_seq_tail),
             expected
         );
+    }
+
+    #[test]
+    fn score_tail_across_shards_skips_unowned_keys_before_truncation() {
+        let s = schema();
+        let pack0 = BTreeMap::from([(
+            "owned-base".into(),
+            doc("owned-base", 1, "pro", "t", "alpha", vec![1.0, 0.0]),
+        )]);
+        let pack1 = BTreeMap::from([(
+            "other-base".into(),
+            doc("other-base", 2, "pro", "t", "beta", vec![0.0, 1.0]),
+        )]);
+        let multi = TextIndex::from_packs(vec![
+            TextIndex::build(&s, &pack0).unwrap(),
+            TextIndex::build(&s, &pack1).unwrap(),
+        ])
+        .unwrap();
+
+        let vpm = Arc::new(
+            s3v_format::VirtualPartitionMap::uniform(2, 64, s3v_format::ShardRouting::KeyHash)
+                .unwrap(),
+        );
+        let owned_key = (0..1000)
+            .map(|i| format!("owned-{i}"))
+            .find(|k| vpm.shard_for_key(k) == 0)
+            .unwrap();
+        let unowned_key = (0..1000)
+            .map(|i| format!("unowned-{i}"))
+            .find(|k| vpm.shard_for_key(k) == 1)
+            .unwrap();
+        let live_tail = BTreeMap::from([
+            (
+                unowned_key.clone(),
+                doc(
+                    &unowned_key,
+                    10,
+                    "pro",
+                    "t",
+                    "needle needle needle needle",
+                    vec![1.0, 0.0],
+                ),
+            ),
+            (
+                owned_key.clone(),
+                doc(&owned_key, 11, "pro", "t", "needle", vec![0.5, 0.5]),
+            ),
+        ]);
+        let empty = BTreeSet::new();
+        let weights = BTreeMap::from([("text".to_string(), 1.0)]);
+        let ownership = s3v_query::snapshot::ShardKeyOwnership::new(vpm, 0);
+
+        s3v_query::snapshot::with_shard_key_ownership_sync(Some(ownership), || {
+            let hits = multi
+                .score_tail_with_base_stats_multi("needle", 1, None, &empty, &live_tail)
+                .unwrap();
+            assert_eq!(
+                hits.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(),
+                vec![owned_key.as_str()]
+            );
+
+            let weighted = multi
+                .score_tail_weighted_fields_multi("needle", &weights, 1, None, &empty, &live_tail)
+                .unwrap();
+            assert_eq!(
+                weighted.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(),
+                vec![owned_key.as_str()]
+            );
+        });
     }
 }

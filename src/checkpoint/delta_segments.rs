@@ -158,6 +158,208 @@ pub(super) fn overlay_delete_entry_bytes(key: &String) -> u64 {
     (key.capacity() as u64).saturating_add((size_of::<String>() + 48) as u64)
 }
 
+#[cfg(feature = "lexical-search")]
+fn json_value_heap_bytes(value: &serde_json::Value) -> u64 {
+    let mut total = 0_u64;
+    let mut stack = vec![value];
+    while let Some(current) = stack.pop() {
+        match current {
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            }
+            serde_json::Value::String(s) => {
+                total = total.saturating_add(s.capacity() as u64);
+            }
+            serde_json::Value::Array(items) => {
+                total = total.saturating_add((items.capacity() as u64).saturating_mul(size_of::<
+                    serde_json::Value,
+                >(
+                )
+                    as u64));
+                stack.extend(items);
+            }
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    total = total.saturating_add(k.capacity() as u64).saturating_add(
+                        (size_of::<String>() + size_of::<serde_json::Value>() + 32) as u64,
+                    );
+                    stack.push(v);
+                }
+            }
+        }
+    }
+    total
+}
+
+#[cfg(feature = "lexical-search")]
+#[allow(clippy::ptr_arg)]
+pub(super) fn overlay_versioned_doc_bytes(map_key: &String, doc: &VersionedDocument) -> u64 {
+    let text_bytes = doc.document.text.as_ref().map_or(0_u64, |t| {
+        (t.capacity() as u64).saturating_add(size_of::<String>() as u64)
+    });
+    let meta_bytes = doc.document.metadata.iter().fold(0_u64, |acc, (k, v)| {
+        acc.saturating_add(k.capacity() as u64)
+            .saturating_add(json_value_heap_bytes(v))
+            .saturating_add((size_of::<String>() + size_of::<serde_json::Value>() + 48) as u64)
+    });
+    (map_key.capacity() as u64)
+        .saturating_add(doc.document.key.capacity() as u64)
+        .saturating_add(
+            (doc.document.vector.capacity() as u64).saturating_mul(size_of::<f32>() as u64),
+        )
+        .saturating_add(text_bytes)
+        .saturating_add(meta_bytes)
+        .saturating_add((size_of::<String>() + size_of::<VersionedDocument>() + 64) as u64)
+}
+
+#[cfg(feature = "lexical-search")]
+pub(super) async fn load_delta_overlay_budgeted(
+    store: &dyn BlobStore,
+    id: &IndexId,
+    schema: &IndexSchema,
+    segments: &[DeltaSegmentRef],
+    wal_budget: &SharedWalBatchBudget,
+) -> Result<(
+    BTreeSet<String>,
+    BTreeMap<String, VersionedDocument>,
+    WalBatchReservation,
+    WalBatchReservation,
+)> {
+    let mut tombstones: BTreeSet<String> = BTreeSet::new();
+    let mut upserts: BTreeMap<String, VersionedDocument> = BTreeMap::new();
+    let mut delta_res = wal_budget.try_reserve_bytes(0).map_err(Error::from)?;
+    let mut delta_bytes = 0_u64;
+    if segments.is_empty() {
+        let superseded_res = wal_budget.try_reserve_bytes(0).map_err(Error::from)?;
+        return Ok((tombstones, upserts, delta_res, superseded_res));
+    }
+
+    for seg in segments {
+        if seg.records_pages.len() != seg.record_page_ranges.len() {
+            return Err(corrupt("delta segment shape mismatch"));
+        }
+        let mut seg_records_seen = 0_u64;
+        for (reference, range) in seg.records_pages.iter().zip(&seg.record_page_ranges) {
+            let mut wire_res = wal_budget
+                .try_reserve_bytes(reference.bytes)
+                .map_err(Error::from)?;
+            let payload = store.get(reference).await?;
+            let actual_len = payload.len() as u64;
+            if actual_len > reference.bytes {
+                let extra = wal_budget
+                    .try_reserve_bytes(actual_len - reference.bytes)
+                    .map_err(Error::from)?;
+                wire_res.absorb(extra);
+            }
+            if range.plaintext_bytes() != actual_len {
+                return Err(corrupt("delta record page length mismatch"));
+            }
+            let stats = packed_vectors::inspect_packed_records(&payload, id, schema, seg.through)?;
+            let decode_bytes = record_page_decode_workspace_bytes(
+                &payload,
+                stats.record_count,
+                schema.dimension,
+                Some(stats.header_bytes),
+            );
+            let decode_res = wal_budget
+                .try_reserve_bytes(decode_bytes)
+                .map_err(Error::from)?;
+            let records = packed_vectors::decode_packed_records(&payload, id, schema, seg.through)?;
+            drop(payload);
+            drop(wire_res);
+            validate_decoded_delta_page(schema, seg.through, range, &records)?;
+            seg_records_seen = seg_records_seen
+                .checked_add(records.len() as u64)
+                .ok_or_else(|| corrupt("delta segment record count overflow"))?;
+
+            for record in records {
+                let key = record.document.key.clone();
+                let mut next_bytes = delta_bytes;
+                let retained_key = if let Some((prev_key, prev_doc)) = upserts.get_key_value(&key) {
+                    next_bytes =
+                        next_bytes.saturating_sub(overlay_versioned_doc_bytes(prev_key, prev_doc));
+                    prev_key
+                } else {
+                    &key
+                };
+                if let Some(prev_del) = tombstones.get(&key) {
+                    next_bytes = next_bytes.saturating_sub(overlay_delete_entry_bytes(prev_del));
+                }
+                next_bytes =
+                    next_bytes.saturating_add(overlay_versioned_doc_bytes(retained_key, &record));
+                adjust_wal_reservation(wal_budget, &mut delta_res, &mut delta_bytes, next_bytes)?;
+                tombstones.remove(&key);
+                upserts.insert(key, record);
+            }
+            drop(decode_res);
+        }
+        if seg_records_seen != seg.record_count {
+            return Err(corrupt("delta segment record count mismatch"));
+        }
+
+        if let Some(tomb_ref) = &seg.tombstones {
+            let mut wire_res = wal_budget
+                .try_reserve_bytes(tomb_ref.bytes)
+                .map_err(Error::from)?;
+            let payload = store.get(tomb_ref).await?;
+            let actual_len = payload.len() as u64;
+            if actual_len > tomb_ref.bytes {
+                let extra = wal_budget
+                    .try_reserve_bytes(actual_len - tomb_ref.bytes)
+                    .map_err(Error::from)?;
+                wire_res.absorb(extra);
+            }
+            let decode_bytes = tombstone_decode_workspace_bytes(&payload, seg.tombstone_count);
+            let decode_res = wal_budget
+                .try_reserve_bytes(decode_bytes)
+                .map_err(Error::from)?;
+            let parsed: TombstonePayload = decode(&payload)?;
+            drop(payload);
+            drop(wire_res);
+            validate_tombstone_payload(id, seg, &parsed)?;
+            for key in parsed.keys {
+                if tombstones.contains(&key) {
+                    if let Some((prev_key, prev_doc)) = upserts.get_key_value(&key) {
+                        let next_bytes = delta_bytes
+                            .saturating_sub(overlay_versioned_doc_bytes(prev_key, prev_doc));
+                        adjust_wal_reservation(
+                            wal_budget,
+                            &mut delta_res,
+                            &mut delta_bytes,
+                            next_bytes,
+                        )?;
+                        upserts.remove(&key);
+                    }
+                    continue;
+                }
+                let mut next_bytes = delta_bytes;
+                if let Some((prev_key, prev_doc)) = upserts.get_key_value(&key) {
+                    next_bytes =
+                        next_bytes.saturating_sub(overlay_versioned_doc_bytes(prev_key, prev_doc));
+                }
+                next_bytes = next_bytes.saturating_add(overlay_delete_entry_bytes(&key));
+                adjust_wal_reservation(wal_budget, &mut delta_res, &mut delta_bytes, next_bytes)?;
+                upserts.remove(&key);
+                tombstones.insert(key);
+            }
+            drop(decode_res);
+        }
+    }
+
+    let extra_superseded_bytes = upserts
+        .keys()
+        .filter(|key| !tombstones.contains(*key))
+        .fold(0_u64, |acc, key| {
+            acc.saturating_add(overlay_delete_entry_bytes(key))
+        });
+    let superseded_res = wal_budget
+        .try_reserve_bytes(extra_superseded_bytes)
+        .map_err(Error::from)?;
+    let mut superseded = tombstones;
+    superseded.extend(upserts.keys().cloned());
+
+    Ok((superseded, upserts, delta_res, superseded_res))
+}
+
 pub(super) fn overlay_retained_bytes(
     upserts: &BTreeMap<String, Vec<f32>>,
     deletes: &BTreeSet<String>,
@@ -615,4 +817,89 @@ pub(super) async fn build_and_upload_delta_segment(
         record_count: upserts.len() as u64,
         tombstone_count: tombstone_keys.len() as u64,
     }))
+}
+
+#[cfg(all(test, feature = "lexical-search"))]
+mod budgeted_overlay_tests {
+    use super::*;
+    use crate::{
+        metrics::Metrics,
+        model::{Document, Metric},
+        query::snapshot::decoded_wal_batch_budget,
+        storage::ObjectStoreBlob,
+    };
+    use object_store::memory::InMemory;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn load_delta_overlay_budgeted_rejects_undersized_budget_and_releases_on_drop() {
+        let store = ObjectStoreBlob::new(Arc::new(InMemory::new()));
+        let id = IndexId {
+            tenant: "t-budget".into(),
+            index: "i-budget".into(),
+        };
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let prefix = format!(
+            "v1/tenants/{}/indexes/{}/checkpoints/00000000-0000-4000-8000-000000000001",
+            id.tenant, id.index
+        );
+        let key = "doc-1".to_string();
+        let doc = VersionedDocument {
+            sequence: 2,
+            document: Document {
+                key: key.clone(),
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                metadata: BTreeMap::from([("tag".into(), serde_json::json!("alpha-beta-gamma"))]),
+                text: Some("hello budgeted delta overlay world".repeat(16)),
+            },
+        };
+        let changed = BTreeSet::from([key.clone(), "doc-del".to_string()]);
+        let upserts = BTreeMap::from([(key.clone(), doc)]);
+        let metrics = Arc::new(Metrics::default());
+        let build_budget = BuildPageBudget::new(1024 * 1024, metrics.clone()).unwrap();
+        let DeltaSegmentOutcome::Built(seg) = build_and_upload_delta_segment(
+            &store,
+            &id,
+            &schema,
+            &prefix,
+            0,
+            1,
+            2,
+            &changed,
+            &upserts,
+            &build_budget,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected delta segment built");
+        };
+
+        let tiny = decoded_wal_batch_budget(64, metrics.clone()).unwrap();
+        let err =
+            load_delta_overlay_budgeted(&store, &id, &schema, std::slice::from_ref(&seg), &tiny)
+                .await
+                .expect_err("undersized budget must fail");
+        assert!(matches!(err, Error::Capacity(_)), "got {err:?}");
+        assert_eq!(tiny.reserved_bytes(), 0);
+
+        let ample = decoded_wal_batch_budget(1024 * 1024, metrics).unwrap();
+        let (superseded, docs, delta_res, superseded_res) =
+            load_delta_overlay_budgeted(&store, &id, &schema, &[seg], &ample)
+                .await
+                .unwrap();
+        assert!(superseded.contains("doc-del"));
+        assert!(superseded.contains(&key));
+        assert!(docs.contains_key(&key));
+        let both_bytes = ample.reserved_bytes();
+        assert!(both_bytes > 0);
+        drop(superseded_res);
+        let docs_only_bytes = ample.reserved_bytes();
+        assert!(docs_only_bytes > 0 && docs_only_bytes < both_bytes);
+        drop(delta_res);
+        assert_eq!(ample.reserved_bytes(), 0);
+    }
 }

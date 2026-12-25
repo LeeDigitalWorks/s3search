@@ -1289,6 +1289,7 @@ fn configured_engine_resolved<E: EnvLookup>(
         0..=s3v_format::layout::MAX_L1_DELTA_SEGMENTS,
         idx.max_l1_delta_segments,
     )?;
+    let allow_text_delta_segments = resolver.flag("S3SEARCH_TEXT_DELTA_SEGMENTS", false)?;
     let checkpoint_spill_dir = resolver.optional_os(
         "S3SEARCH_CHECKPOINT_SPILL_DIR",
         idx.checkpoint_spill_dir.as_deref(),
@@ -1374,6 +1375,7 @@ fn configured_engine_resolved<E: EnvLookup>(
         .with_tree_manifest(tree_manifest)
         .with_hierarchical_l0_probes(hierarchical_l0_probes)?
         .with_max_l1_delta_segments(max_l1_delta_segments)?
+        .with_text_delta_segments(allow_text_delta_segments)
         .with_centroid_blocks(build_centroids)
         .with_reusable_checkpoint_pages(false)
         .with_compact_candidates(compact_encoding, rerank, local_rerank, bundle_profile)

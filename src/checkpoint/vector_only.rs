@@ -129,6 +129,45 @@ fn matching_incremental_l1_base(
         .is_some_and(|(_, local_rerank)| local_rerank && base_dir.local_rerank)
 }
 
+/// Minimum total tombstones across existing L1 deltas and the incoming batch to
+/// consolidate unconditionally instead of appending another delta segment.
+const DELTA_VACUUM_MIN_TOMBSTONES: u64 = 64;
+/// Minimum total tombstones required before applying the density ratio gate, so
+/// small delete churn (e.g. 1-7 docs) still uses cheap L1 delta segments.
+const DELTA_VACUUM_DENSITY_MIN_TOMBSTONES: u64 = 8;
+
+/// Returns `true` when existing L1 delta tombstones plus incoming deletes are
+/// dense or numerous enough that consolidating into canonical/L1 storage is
+/// preferable to appending another delta segment.
+fn assess_delta_tombstone_vacuum(
+    existing_deltas: &[delta_segments::DeltaSegmentRef],
+    incoming_upserts: usize,
+    incoming_changed: usize,
+) -> bool {
+    let incoming_deletes =
+        u64::try_from(incoming_changed.saturating_sub(incoming_upserts)).unwrap_or(u64::MAX);
+    if existing_deltas.is_empty() && incoming_deletes == 0 {
+        return false;
+    }
+    let incoming_upserts = u64::try_from(incoming_upserts).unwrap_or(u64::MAX);
+    let mut delta_records = 0_u64;
+    let mut delta_tombstones = 0_u64;
+    for seg in existing_deltas {
+        delta_records = delta_records.saturating_add(seg.record_count);
+        delta_tombstones = delta_tombstones.saturating_add(seg.tombstone_count);
+    }
+    let total_tombstones = delta_tombstones.saturating_add(incoming_deletes);
+    if total_tombstones >= DELTA_VACUUM_MIN_TOMBSTONES {
+        return true;
+    }
+    let total_mutations = delta_records
+        .saturating_add(delta_tombstones)
+        .saturating_add(incoming_upserts)
+        .saturating_add(incoming_deletes);
+    total_tombstones >= DELTA_VACUUM_DENSITY_MIN_TOMBSTONES
+        && u128::from(total_tombstones) * 2 >= u128::from(total_mutations)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CheckpointBuildMode {
     DeltaSegment,
@@ -167,6 +206,7 @@ pub(crate) enum IncrementalFallbackReason {
     DeltaLimitReached,
     DeltasDisabled,
     DeltaOverflow,
+    TombstoneVacuum,
     TooManyAffectedL0s,
     MissingRemovedKey,
     PartitionEmptied,
@@ -188,6 +228,7 @@ impl IncrementalFallbackReason {
             Self::DeltaLimitReached => "delta_limit_reached",
             Self::DeltasDisabled => "deltas_disabled",
             Self::DeltaOverflow => "delta_overflow",
+            Self::TombstoneVacuum => "tombstone_vacuum",
             Self::TooManyAffectedL0s => "too_many_affected_l0s",
             Self::MissingRemovedKey => "missing_removed_key",
             Self::PartitionEmptied => "partition_emptied",
@@ -271,18 +312,24 @@ pub(crate) async fn save_vector_checkpoint_with_options_observed(
                 .is_some_and(|packs| !packs.is_empty())
     });
 
+    let allow_text_deltas = centroids
+        .as_ref()
+        .and_then(|c| c.hierarchical_ivf.as_ref())
+        .is_some_and(|h| h.allow_text_delta_segments);
+    let first_text_transition = has_new_text && !base_has_lexical_pack;
+    let blocked_by_lexical_base = base_has_lexical_pack && !allow_text_deltas;
     let mut delta_skip_reason = if snapshot.manifest.is_none() {
         IncrementalFallbackReason::NoBaseManifest
-    } else if has_new_text {
+    } else if first_text_transition {
         IncrementalFallbackReason::HasNewText
-    } else if base_has_lexical_pack {
+    } else if blocked_by_lexical_base {
         IncrementalFallbackReason::BaseHasLexicalPack
     } else {
         IncrementalFallbackReason::None
     };
 
-    if !has_new_text
-        && !base_has_lexical_pack
+    if !first_text_transition
+        && !blocked_by_lexical_base
         && let (Some(base), Some(base_cp)) = (&snapshot.manifest, &base_checkpoint)
     {
         if base_cp.format_version != TREE_MANIFEST_VERSION
@@ -305,6 +352,12 @@ pub(crate) async fn save_vector_checkpoint_with_options_observed(
                     let existing_deltas = base_cp.delta_segments.as_deref().unwrap_or(&[]);
                     if existing_deltas.len() >= max_allowed {
                         delta_skip_reason = IncrementalFallbackReason::DeltaLimitReached;
+                    } else if assess_delta_tombstone_vacuum(
+                        existing_deltas,
+                        upserts.len(),
+                        changed.len(),
+                    ) {
+                        delta_skip_reason = IncrementalFallbackReason::TombstoneVacuum;
                     } else {
                         match super::delta_segments::build_and_upload_delta_segment(
                             store,
@@ -347,7 +400,7 @@ pub(crate) async fn save_vector_checkpoint_with_options_observed(
                                     lexical_pack: None,
                                     record_directory: base_cp.record_directory.clone(),
                                     centroid_directory: None,
-                                    lexical_packs: None,
+                                    lexical_packs: base_cp.lexical_packs.clone(),
                                     hierarchical_ivf: Some(delta_dir),
                                     delta_segments: Some(next_deltas),
                                     l0_centers_cache: None,
@@ -359,17 +412,25 @@ pub(crate) async fn save_vector_checkpoint_with_options_observed(
                                     cursor,
                                     &prefix,
                                 )?;
-                                let bytes = encode_manifest_within_limit(&mut delta_manifest)?;
-                                let key = format!("{prefix}/manifest");
-                                let manifest = store.put(&key, Bytes::from(bytes)).await?;
-                                checked_reference(&manifest, &key)?;
-                                return Ok(VectorCheckpointOutcome::Built(
-                                    CheckpointBuildOutcome {
-                                        object: manifest,
-                                        mode: CheckpointBuildMode::DeltaSegment,
-                                        fallback_reason: IncrementalFallbackReason::None,
-                                    },
-                                ));
+                                match encode_manifest_within_limit(&mut delta_manifest) {
+                                    Ok(bytes) => {
+                                        let key = format!("{prefix}/manifest");
+                                        let manifest = store.put(&key, Bytes::from(bytes)).await?;
+                                        checked_reference(&manifest, &key)?;
+                                        return Ok(VectorCheckpointOutcome::Built(
+                                            CheckpointBuildOutcome {
+                                                object: manifest,
+                                                mode: CheckpointBuildMode::DeltaSegment,
+                                                fallback_reason: IncrementalFallbackReason::None,
+                                            },
+                                        ));
+                                    }
+                                    Err(Error::Capacity(_)) => {
+                                        delta_skip_reason =
+                                            IncrementalFallbackReason::DeltaOverflow;
+                                    }
+                                    Err(err) => return Err(err),
+                                }
                             }
                             super::delta_segments::DeltaSegmentOutcome::Skipped(reason) => {
                                 delta_skip_reason = reason;
@@ -1666,6 +1727,7 @@ mod delta_sidecar_tests {
                 max_l1_delta_segments,
                 columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
                 write_l0_filter_hints: true,
+                allow_text_delta_segments: false,
             }),
         };
 
@@ -2028,6 +2090,7 @@ mod delta_sidecar_tests {
                 max_l1_delta_segments,
                 columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
                 write_l0_filter_hints: false,
+                allow_text_delta_segments: false,
             }),
         };
 
@@ -2229,6 +2292,8 @@ mod delta_sidecar_tests {
                 "cp4 lexical pack must contain {text_key}, got {keys4:?}"
             );
 
+            let manifest4_seq = seq;
+            let manifest4_obj = cp4.object.clone();
             let manifest4 = crate::model::ManifestRef {
                 format_version: FORMAT_VERSION,
                 generation: 4,
@@ -2249,6 +2314,45 @@ mod delta_sidecar_tests {
                     },
                 },
             )]);
+            // Default (allow_text_delta_segments=false): lexical base falls back to IncrementalL1 / BaseHasLexicalPack.
+            let cp5_disabled = save_vector_checkpoint_with_options_observed(
+                &store,
+                &id,
+                &Snapshot {
+                    schema: schema.clone(),
+                    cursor: seq,
+                    wal_floor: 0,
+                    manifest: Some(manifest4.clone()),
+                    slot_cut: None,
+                    wal: vec![],
+                },
+                &BTreeSet::from([vec_after_text.clone()]),
+                vec_after_upsert.clone(),
+                &budget,
+                Some(build_cfg(1)),
+                true,
+            )
+            .await
+            .unwrap();
+            let VectorCheckpointOutcome::Built(cp5_disabled) = cp5_disabled else {
+                panic!("expected cp5_disabled built");
+            };
+            assert_eq!(cp5_disabled.mode, CheckpointBuildMode::IncrementalL1);
+            assert_eq!(
+                cp5_disabled.fallback_reason,
+                IncrementalFallbackReason::BaseHasLexicalPack
+            );
+
+            // Opt-in (allow_text_delta_segments=true): text-bearing write on lexical base with
+            // max_l1_delta_segments=1 -> DeltaSegment reusing lexical_packs.
+            let make_allow_text_cfg = || {
+                let mut cfg = build_cfg(1);
+                cfg.hierarchical_ivf
+                    .as_mut()
+                    .unwrap()
+                    .allow_text_delta_segments = true;
+                cfg
+            };
             let cp5 = save_vector_checkpoint_with_options_observed(
                 &store,
                 &id,
@@ -2263,7 +2367,7 @@ mod delta_sidecar_tests {
                 &BTreeSet::from([vec_after_text.clone()]),
                 vec_after_upsert,
                 &budget,
-                Some(build_cfg(1)),
+                Some(make_allow_text_cfg()),
                 true,
             )
             .await
@@ -2271,25 +2375,23 @@ mod delta_sidecar_tests {
             let VectorCheckpointOutcome::Built(cp5) = cp5 else {
                 panic!("expected cp5 built");
             };
-            assert_eq!(cp5.mode, CheckpointBuildMode::IncrementalL1);
-            assert_eq!(cp5.fallback_reason, IncrementalFallbackReason::HasNewText);
+            assert_eq!(cp5.mode, CheckpointBuildMode::DeltaSegment);
+            assert_eq!(cp5.fallback_reason, IncrementalFallbackReason::None);
 
-            let packs5 = load_lexical_checkpoint_packs(&store, &id, &schema, seq, &cp5.object)
+            let cp4_raw = read_manifest(&store, &id, &schema, manifest4_seq, &manifest4_obj)
                 .await
-                .unwrap()
-                .expect("cp5 must preserve lexical packs");
-            let mut keys5 = BTreeSet::new();
-            for (members, _, _) in packs5 {
-                for m in members {
-                    keys5.insert(m.key);
-                }
-            }
-            assert!(
-                keys5.contains(&text_key) && keys5.contains(&vec_after_text),
-                "cp5 lexical pack must retain both docs, got {keys5:?}"
+                .unwrap();
+            let cp5_raw = read_manifest(&store, &id, &schema, seq, &cp5.object)
+                .await
+                .unwrap();
+            assert_eq!(
+                cp5_raw.lexical_packs.as_ref().unwrap()[0].pack.members,
+                cp4_raw.lexical_packs.as_ref().unwrap()[0].pack.members,
+                "cp5 text delta must reuse cp4 lexical_packs without rewriting them"
             );
+            assert_eq!(cp5_raw.delta_segments.as_ref().unwrap().len(), 1);
 
-            // Pure-vector write on lexical base -> incremental_l1 / base_has_lexical_pack.
+            // Second write on lexical delta base at max_l1_delta_segments=1 -> DeltaLimitReached consolidation.
             let manifest5 = crate::model::ManifestRef {
                 format_version: FORMAT_VERSION,
                 generation: 5,
@@ -2321,10 +2423,10 @@ mod delta_sidecar_tests {
                     slot_cut: None,
                     wal: vec![],
                 },
-                &BTreeSet::from([vec_only_on_lex]),
+                &BTreeSet::from([vec_only_on_lex.clone()]),
                 vec_only_upsert,
                 &budget,
-                Some(build_cfg(1)),
+                Some(make_allow_text_cfg()),
                 true,
             )
             .await
@@ -2335,7 +2437,30 @@ mod delta_sidecar_tests {
             assert_eq!(cp5b.mode, CheckpointBuildMode::IncrementalL1);
             assert_eq!(
                 cp5b.fallback_reason,
-                IncrementalFallbackReason::BaseHasLexicalPack
+                IncrementalFallbackReason::DeltaLimitReached
+            );
+            let cp5b_raw = read_manifest(&store, &id, &schema, seq, &cp5b.object)
+                .await
+                .unwrap();
+            assert!(
+                cp5b_raw.delta_segments.is_none(),
+                "cp5b consolidation must clear delta_segments"
+            );
+            let packs5b = load_lexical_checkpoint_packs(&store, &id, &schema, seq, &cp5b.object)
+                .await
+                .unwrap()
+                .expect("cp5b must persist consolidated lexical packs");
+            let mut keys5b = BTreeSet::new();
+            for (members, _, _) in packs5b {
+                for m in members {
+                    keys5b.insert(m.key);
+                }
+            }
+            assert!(
+                keys5b.contains(&text_key)
+                    && keys5b.contains(&vec_after_text)
+                    && keys5b.contains(&vec_only_on_lex),
+                "cp5b consolidated lexical pack must retain all docs, got {keys5b:?}"
             );
             (5u64, cp5b.object)
         };
@@ -2373,11 +2498,24 @@ mod delta_sidecar_tests {
                 },
             );
         }
-        let cp6 = save_vector_checkpoint_with_options_observed(
+        // First wide batch on consolidated cp5b with max_l1_delta_segments=1 -> DeltaSegment (avoids full rebuild!).
+        let make_wide_cfg = || {
+            #[allow(unused_mut)]
+            let mut cfg = build_cfg(1);
+            #[cfg(feature = "lexical-search")]
+            {
+                cfg.hierarchical_ivf
+                    .as_mut()
+                    .unwrap()
+                    .allow_text_delta_segments = true;
+            }
+            cfg
+        };
+        let cp6_delta = save_vector_checkpoint_with_options_observed(
             &store,
             &id,
             &Snapshot {
-                schema,
+                schema: schema.clone(),
                 cursor: seq,
                 wal_floor: 0,
                 manifest: Some(manifest_prev),
@@ -2387,7 +2525,62 @@ mod delta_sidecar_tests {
             &wide_changed,
             wide_upserts,
             &budget,
-            Some(build_cfg(1)),
+            Some(make_wide_cfg()),
+            true,
+        )
+        .await
+        .unwrap();
+        let VectorCheckpointOutcome::Built(cp6_delta) = cp6_delta else {
+            panic!("expected cp6_delta built");
+        };
+        assert_eq!(cp6_delta.mode, CheckpointBuildMode::DeltaSegment);
+        assert_eq!(cp6_delta.fallback_reason, IncrementalFallbackReason::None);
+
+        // Second wide batch at max_l1_delta_segments=1 consolidates -> HierarchicalFull / TooManyAffectedL0s.
+        let manifest_d = crate::model::ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: prev_gen + 1,
+            indexed_through: seq,
+            object: cp6_delta.object,
+        };
+        let mut wide_changed_2 = BTreeSet::new();
+        let mut wide_upserts_2 = BTreeMap::new();
+        for (c, vec_val) in [
+            (0usize, vec![1.10, 0.0, 0.0, 0.01]),
+            (1usize, vec![0.0, 1.10, 0.0, 0.01]),
+            (2usize, vec![0.0, 0.0, 1.10, 0.01]),
+        ] {
+            seq += 1;
+            let k = format!("c{c}-wide-2");
+            wide_changed_2.insert(k.clone());
+            wide_upserts_2.insert(
+                k.clone(),
+                VersionedDocument {
+                    sequence: seq,
+                    document: Document {
+                        key: k,
+                        vector: vec_val,
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+            );
+        }
+        let cp6 = save_vector_checkpoint_with_options_observed(
+            &store,
+            &id,
+            &Snapshot {
+                schema,
+                cursor: seq,
+                wal_floor: 0,
+                manifest: Some(manifest_d),
+                slot_cut: None,
+                wal: vec![],
+            },
+            &wide_changed_2,
+            wide_upserts_2,
+            &budget,
+            Some(make_wide_cfg()),
             true,
         )
         .await
@@ -2491,6 +2684,7 @@ mod delta_sidecar_tests {
                 max_l1_delta_segments: 2,
                 columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
                 write_l0_filter_hints: false,
+                allow_text_delta_segments: false,
             }),
         };
 
@@ -2680,5 +2874,395 @@ mod delta_sidecar_tests {
             }
         }
         assert_eq!(exported_with_text, BTreeSet::from([text_key]));
+    }
+
+    #[test]
+    fn validate_tree_lexical_packs_prefix_rules() {
+        let id = IndexId {
+            tenant: "tenant-lp".into(),
+            index: "idx-lp".into(),
+        };
+        let sha = "a".repeat(64);
+        let ckpt_cur = format!(
+            "v1/tenants/{}/indexes/{}/checkpoints/00000000-0000-4000-8000-000000000002",
+            id.tenant, id.index
+        );
+        let ckpt_old = format!(
+            "v1/tenants/{}/indexes/{}/checkpoints/00000000-0000-4000-8000-000000000001",
+            id.tenant, id.index
+        );
+        let ckpt_other_tenant =
+            "v1/tenants/other/indexes/idx-lp/checkpoints/00000000-0000-4000-8000-000000000001"
+                .to_string();
+        let make_pack = |prefix: &str, shard: usize| {
+            let sub = format!("lexical/packs/{shard}");
+            tree_manifest::LexicalShardPack {
+                shard,
+                pack: crate::checkpoint::LexicalCheckpointPack {
+                    members: ObjectRef {
+                        key: format!("{prefix}/{sub}/members"),
+                        sha256: sha.clone(),
+                        bytes: 1024,
+                    },
+                    members_bytes: None,
+                    members_sha256: None,
+                    members_extra_chunks: vec![],
+                    files: vec![crate::checkpoint::FileRef {
+                        name: "meta.json".into(),
+                        chunks: vec![ObjectRef {
+                            key: format!("{prefix}/{sub}/files/0/0"),
+                            sha256: sha.clone(),
+                            bytes: 1024,
+                        }],
+                        bytes: 1024,
+                        sha256: sha.clone(),
+                    }],
+                    doc_count: 1,
+                    total_tokens: 1,
+                },
+            }
+        };
+
+        // Reused prefix accepted when allow_reused_prefix == true and all shards match.
+        let reused_two = vec![make_pack(&ckpt_old, 0), make_pack(&ckpt_old, 1)];
+        assert!(
+            super::super::validate_tree_lexical_packs(&id, &ckpt_cur, true, &reused_two).is_ok()
+        );
+
+        // Reused prefix rejected when allow_reused_prefix == false.
+        assert!(
+            super::super::validate_tree_lexical_packs(&id, &ckpt_cur, false, &reused_two).is_err()
+        );
+
+        // Cross-tenant/cross-index prefix rejected even when allow_reused_prefix == true.
+        let cross = vec![make_pack(&ckpt_other_tenant, 0)];
+        assert!(super::super::validate_tree_lexical_packs(&id, &ckpt_cur, true, &cross).is_err());
+
+        // Mismatched prefix between shard 0 and shard 1 rejected.
+        let mixed = vec![make_pack(&ckpt_old, 0), make_pack(&ckpt_cur, 1)];
+        assert!(super::super::validate_tree_lexical_packs(&id, &ckpt_cur, true, &mixed).is_err());
+    }
+
+    #[test]
+    fn assess_delta_tombstone_vacuum_thresholds_and_overflow() {
+        let make_seg = |segment: usize, record_count: u64, tombstone_count: u64| {
+            delta_segments::DeltaSegmentRef {
+                segment,
+                base_through: 1,
+                through: 2,
+                records_pages: vec![],
+                record_page_ranges: vec![],
+                tombstones: None,
+                record_count,
+                tombstone_count,
+            }
+        };
+        let cases = [
+            ("empty_deltas_pure_upserts", vec![], 10usize, 10usize, false),
+            ("empty_deltas_small_delete_below_min", vec![], 0, 7, false),
+            (
+                "empty_deltas_exact_density_min_deletes_only",
+                vec![],
+                0,
+                8,
+                true,
+            ),
+            ("empty_deltas_at_half_density_boundary", vec![], 8, 16, true),
+            (
+                "empty_deltas_below_half_density_boundary",
+                vec![],
+                9,
+                17,
+                false,
+            ),
+            (
+                "existing_delta_low_density_below_count_limit",
+                vec![make_seg(0, 100, 4)],
+                0,
+                4,
+                false,
+            ),
+            (
+                "existing_delta_combined_at_density_threshold",
+                vec![make_seg(0, 4, 4)],
+                0,
+                4,
+                true,
+            ),
+            (
+                "existing_delta_below_absolute_count_limit",
+                vec![make_seg(0, 1000, 63)],
+                0,
+                0,
+                false,
+            ),
+            (
+                "existing_delta_at_absolute_count_limit",
+                vec![make_seg(0, 1000, 63)],
+                0,
+                1,
+                true,
+            ),
+            (
+                "overflow_safe_huge_records_below_count_limit",
+                vec![make_seg(0, u64::MAX, 8)],
+                0,
+                0,
+                false,
+            ),
+            (
+                "overflow_safe_huge_tombstones_across_segments",
+                vec![make_seg(0, 0, u64::MAX), make_seg(1, 0, u64::MAX)],
+                usize::MAX,
+                usize::MAX,
+                true,
+            ),
+            (
+                "overflow_safe_huge_upserts_zero_deletes",
+                vec![],
+                usize::MAX,
+                usize::MAX,
+                false,
+            ),
+            (
+                "changed_less_than_upserts_saturates_to_zero_deletes",
+                vec![],
+                10,
+                5,
+                false,
+            ),
+        ];
+        for (name, existing, upserts, changed, expected) in cases {
+            let actual = assess_delta_tombstone_vacuum(&existing, upserts, changed);
+            assert_eq!(actual, expected, "case {name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tombstone_heavy_batch_triggers_vacuum_and_preserves_live_keys() {
+        let store = ObjectStoreBlob::new(Arc::new(object_store::memory::InMemory::new()));
+        let id = IndexId {
+            tenant: "t-vacuum".into(),
+            index: "idx-vacuum".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Euclidean,
+        };
+        let anchors: [[f32; 4]; 4] = [
+            [10.0, 0.0, 0.0, 0.0],
+            [-10.0, 0.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0, 0.0],
+            [0.0, -10.0, 0.0, 0.0],
+        ];
+        let mut records = BTreeMap::new();
+        let mut seq = 0u64;
+        for (group, anchor) in anchors.iter().enumerate() {
+            for i in 0..16usize {
+                seq += 1;
+                let key = format!("doc-g{group}-{i:02}");
+                let mut vector = anchor.to_vec();
+                vector[0] += (i as f32) * 0.01;
+                vector[1] += ((i % 4) as f32) * 0.01;
+                records.insert(
+                    key.clone(),
+                    VersionedDocument {
+                        sequence: seq,
+                        document: Document {
+                            key,
+                            vector,
+                            metadata: BTreeMap::from([(
+                                "group".into(),
+                                serde_json::json!(group as i64),
+                            )]),
+                            text: None,
+                        },
+                    },
+                );
+            }
+        }
+
+        let metrics = Arc::new(Metrics::default());
+        let budget = BuildPageBudget::new(64 * 1024 * 1024, metrics.clone()).unwrap();
+        let training_budget = BuildCentroidTrainingBudget::new(64 * 1024 * 1024, metrics).unwrap();
+        let build_cfg = || CentroidBuild {
+            cpu: Arc::new(tokio::sync::Semaphore::new(2)),
+            training_budget: training_budget.clone(),
+            encoding: Some(CompactEncoding::ExRaBitQ4),
+            local_rerank: true,
+            bundle_profile: None,
+            scaled: None,
+            hierarchical_ivf: Some(HierarchicalBuildConfig {
+                options: s3v_index::HierarchicalTrainingOptions {
+                    l0_clusters: 4,
+                    l1_per_l0: 2,
+                    target_posting_bytes: 256,
+                    samples_per_centroid: 16,
+                    max_distance_coordinates: 1_000_000,
+                    seed: 42,
+                    colocated_max_bytes: None,
+                },
+                spill_dir: None,
+                max_l1_delta_segments: 4,
+                columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+                write_l0_filter_hints: false,
+                allow_text_delta_segments: false,
+            }),
+        };
+
+        // 1. Seed full hierarchical checkpoint (64 docs).
+        let VectorCheckpointOutcome::Built(cp1) = save_vector_checkpoint_with_options_observed(
+            &store,
+            &id,
+            &Snapshot {
+                schema: schema.clone(),
+                cursor: seq,
+                wal_floor: 0,
+                manifest: None,
+                slot_cut: None,
+                wal: vec![],
+            },
+            &BTreeSet::new(),
+            records.clone(),
+            &budget,
+            Some(build_cfg()),
+            true,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected cp1 built");
+        };
+        assert_eq!(cp1.mode, CheckpointBuildMode::HierarchicalFull);
+        let manifest1 = ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: seq,
+            object: cp1.object,
+        };
+
+        // 2. Append one pure-vector delta upsert in cluster 0 (below delta limit 4).
+        seq += 1;
+        let keep_key = "doc-delta-keep".to_string();
+        let keep_doc = VersionedDocument {
+            sequence: seq,
+            document: Document {
+                key: keep_key.clone(),
+                vector: vec![10.05, 0.02, 0.0, 0.0],
+                metadata: BTreeMap::from([("group".into(), serde_json::json!(0i64))]),
+                text: None,
+            },
+        };
+        records.insert(keep_key.clone(), keep_doc.clone());
+        let VectorCheckpointOutcome::Built(cp_delta) =
+            save_vector_checkpoint_with_options_observed(
+                &store,
+                &id,
+                &Snapshot {
+                    schema: schema.clone(),
+                    cursor: seq,
+                    wal_floor: 0,
+                    manifest: Some(manifest1),
+                    slot_cut: None,
+                    wal: vec![],
+                },
+                &BTreeSet::from([keep_key.clone()]),
+                BTreeMap::from([(keep_key.clone(), keep_doc)]),
+                &budget,
+                Some(build_cfg()),
+                true,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected cp_delta built");
+        };
+        assert_eq!(cp_delta.mode, CheckpointBuildMode::DeltaSegment);
+        let manifest_delta = ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 2,
+            indexed_through: seq,
+            object: cp_delta.object,
+        };
+
+        // 3. Delete 8 docs from cluster 0 with 0 upserts -> triggers TombstoneVacuum consolidation
+        //    (8 tombstones / 9 total mutations) even though delta chain length is only 1 < 4.
+        seq += 1;
+        let mut delete_keys = BTreeSet::new();
+        for i in 0..8usize {
+            let k = format!("doc-g0-{i:02}");
+            records.remove(&k);
+            delete_keys.insert(k);
+        }
+        let VectorCheckpointOutcome::Built(cp_vac) = save_vector_checkpoint_with_options_observed(
+            &store,
+            &id,
+            &Snapshot {
+                schema: schema.clone(),
+                cursor: seq,
+                wal_floor: 0,
+                manifest: Some(manifest_delta),
+                slot_cut: None,
+                wal: vec![],
+            },
+            &delete_keys,
+            BTreeMap::new(),
+            &budget,
+            Some(build_cfg()),
+            true,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected cp_vac built");
+        };
+        assert_eq!(cp_vac.mode, CheckpointBuildMode::IncrementalL1);
+        assert_eq!(
+            cp_vac.fallback_reason,
+            IncrementalFallbackReason::TombstoneVacuum
+        );
+        assert_eq!(cp_vac.fallback_reason.as_label(), "tombstone_vacuum");
+
+        let cp_vac_manifest = read_manifest(&store, &id, &schema, seq, &cp_vac.object)
+            .await
+            .unwrap();
+        assert!(
+            cp_vac_manifest.delta_segments.is_none(),
+            "tombstone vacuum must consolidate pending delta segments"
+        );
+        let (live_records, _) = read_record_pages(
+            &store,
+            &id,
+            &schema,
+            seq,
+            &cp_vac_manifest,
+            RecordSelection::All,
+        )
+        .await
+        .unwrap();
+        let expected_keys: BTreeSet<String> = records.keys().cloned().collect();
+        let actual_keys: BTreeSet<String> = live_records.keys().cloned().collect();
+        assert_eq!(actual_keys, expected_keys);
+        assert_eq!(actual_keys.len(), 57);
+        assert!(actual_keys.contains(&keep_key));
+
+        let g0_filter = s3v_filter::Filter::Eq {
+            field: "group".into(),
+            value: serde_json::json!(0i64),
+        };
+        let expected_g0 = exact_keys(&records, &g0_filter);
+        let actual_g0 = run_filtered_query(
+            &store,
+            &id,
+            &schema,
+            seq,
+            cp_vac.object,
+            &[10.0, 0.0, 0.0, 0.0],
+            &g0_filter,
+            cp_vac_manifest.hierarchical_ivf.as_ref().unwrap().l0_count,
+            records.len() + 4,
+        )
+        .await;
+        assert_eq!(actual_g0, expected_g0);
+        assert_eq!(actual_g0.len(), 9);
     }
 }

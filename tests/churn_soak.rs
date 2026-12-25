@@ -1552,6 +1552,7 @@ async fn fixed_size_continuous_mutation_amplification_and_stability() {
             .with_centroid_probes(8)
             .with_max_l1_delta_segments(2)
             .unwrap()
+            .with_text_delta_segments(true)
             .with_centroid_training_budget(64 * 1024 * 1024)
             .unwrap(),
         );
@@ -1683,6 +1684,18 @@ async fn fixed_size_continuous_mutation_amplification_and_stability() {
                 assert!(
                     unchanged >= 2,
                     "{label} round {round}: expected untouched L0 partitions to be reused (unchanged={unchanged})"
+                );
+            }
+            #[cfg(feature = "lexical-search")]
+            if with_text && round == 1 {
+                let lex_mid = engine
+                    .lexical_search(&principal, &id, &format!("token{round}"), 5, None)
+                    .await
+                    .unwrap();
+                assert!(
+                    lex_mid.hits.iter().any(|h| h.key == ins_key),
+                    "{label} round {round}: mid-churn delta lexical hit missing for {ins_key}: {:?}",
+                    lex_mid.hits
                 );
             }
             prev_l1_partitions = Some(l1_partitions);
@@ -1830,16 +1843,21 @@ async fn fixed_size_continuous_mutation_amplification_and_stability() {
     let (txt_metrics, txt_puts, txt_bytes, txt_q_gets) = run_fixed_size_workload(true).await;
     #[cfg(feature = "lexical-search")]
     {
-        let txt_inc = metric_counter_value(
+        let txt_deltas = metric_counter_value(
             &txt_metrics,
-            "s3search_checkpoint_builds_total{fallback_reason=\"has_new_text\",mode=\"incremental_l1\"}",
-        ) + metric_counter_value(
+            "s3search_checkpoint_builds_total{fallback_reason=\"none\",mode=\"delta_segment\"}",
+        );
+        let txt_rollovers = metric_counter_value(
             &txt_metrics,
-            "s3search_checkpoint_builds_total{fallback_reason=\"base_has_lexical_pack\",mode=\"incremental_l1\"}",
+            "s3search_checkpoint_builds_total{fallback_reason=\"delta_limit_reached\",mode=\"incremental_l1\"}",
         );
         assert!(
-            txt_inc >= 6,
-            "text-bearing churn must reuse L0/L1 partitions via incremental_l1 >= 6 times (got {txt_inc}):\n{txt_metrics}"
+            txt_deltas >= 4,
+            "text-bearing churn must emit delta_segment >= 4 times (got {txt_deltas}):\n{txt_metrics}"
+        );
+        assert!(
+            txt_rollovers >= 1,
+            "text-bearing churn must roll delta limit into incremental_l1 >= 1 time (got {txt_rollovers}):\n{txt_metrics}"
         );
     }
     #[cfg(not(feature = "lexical-search"))]

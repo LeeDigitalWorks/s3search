@@ -1916,19 +1916,146 @@ async fn load_one_lexical_pack(
 }
 
 #[cfg(feature = "lexical-search")]
-pub(crate) async fn load_lexical_checkpoint_packs(
+pub(crate) struct LexicalCheckpointDescriptor {
+    pub(crate) pack_identity: Option<ObjectRef>,
+    lexical_pack: Option<LexicalCheckpointPack>,
+    lexical_packs: Option<Vec<tree_manifest::LexicalShardPack>>,
+    pub(crate) delta_segments: Option<Vec<delta_segments::DeltaSegmentRef>>,
+}
+
+#[cfg(feature = "lexical-search")]
+impl LexicalCheckpointDescriptor {
+    pub(crate) fn has_deltas(&self) -> bool {
+        self.delta_segments.is_some()
+    }
+}
+
+#[cfg(feature = "lexical-search")]
+fn hash_len_prefixed_bytes(hasher: &mut sha2::Sha256, bytes: &[u8]) {
+    use sha2::Digest;
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+#[cfg(feature = "lexical-search")]
+fn hash_object_ref(hasher: &mut sha2::Sha256, reference: &ObjectRef, total_bytes: &mut u64) {
+    use sha2::Digest;
+    hash_len_prefixed_bytes(hasher, reference.key.as_bytes());
+    hash_len_prefixed_bytes(hasher, reference.sha256.as_bytes());
+    hasher.update(reference.bytes.to_le_bytes());
+    *total_bytes = total_bytes.saturating_add(reference.bytes);
+}
+
+#[cfg(feature = "lexical-search")]
+fn hash_lexical_pack(
+    hasher: &mut sha2::Sha256,
+    ordinal: u64,
+    pack: &LexicalCheckpointPack,
+    total_bytes: &mut u64,
+) {
+    use sha2::Digest;
+    hasher.update(ordinal.to_le_bytes());
+    hash_object_ref(hasher, &pack.members, total_bytes);
+    match pack.members_bytes {
+        Some(bytes) => {
+            hasher.update([1u8]);
+            hasher.update(bytes.to_le_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+    match &pack.members_sha256 {
+        Some(sha) => {
+            hasher.update([1u8]);
+            hash_len_prefixed_bytes(hasher, sha.as_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+    hasher.update((pack.members_extra_chunks.len() as u64).to_le_bytes());
+    for chunk in &pack.members_extra_chunks {
+        hash_object_ref(hasher, chunk, total_bytes);
+    }
+    hasher.update((pack.files.len() as u64).to_le_bytes());
+    for file in &pack.files {
+        hash_len_prefixed_bytes(hasher, file.name.as_bytes());
+        hasher.update(file.bytes.to_le_bytes());
+        hash_len_prefixed_bytes(hasher, file.sha256.as_bytes());
+        hasher.update((file.chunks.len() as u64).to_le_bytes());
+        for chunk in &file.chunks {
+            hash_object_ref(hasher, chunk, total_bytes);
+        }
+    }
+    hasher.update(pack.doc_count.to_le_bytes());
+    hasher.update(pack.total_tokens.to_le_bytes());
+}
+
+#[cfg(feature = "lexical-search")]
+pub(crate) fn lexical_pack_set_identity(
+    lexical_pack: Option<&LexicalCheckpointPack>,
+    lexical_packs: Option<&[tree_manifest::LexicalShardPack]>,
+) -> Option<ObjectRef> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut total_bytes = 0_u64;
+    if let Some(pack) = lexical_pack {
+        hasher.update(b"single-lexical-pack\0");
+        hasher.update(1_u64.to_le_bytes());
+        hash_lexical_pack(&mut hasher, 0, pack, &mut total_bytes);
+    } else {
+        let packs = lexical_packs.filter(|p| !p.is_empty())?;
+        hasher.update(b"sharded-lexical-packs\0");
+        hasher.update((packs.len() as u64).to_le_bytes());
+        for entry in packs {
+            hash_lexical_pack(
+                &mut hasher,
+                entry.shard as u64,
+                &entry.pack,
+                &mut total_bytes,
+            );
+        }
+    }
+    let hex = s3v_format::encode_hex_lower(&hasher.finalize());
+    Some(ObjectRef {
+        key: format!("lexical-pack-set:{hex}"),
+        sha256: hex,
+        bytes: total_bytes,
+    })
+}
+
+#[cfg(feature = "lexical-search")]
+pub(crate) async fn load_lexical_checkpoint_descriptor(
     store: &dyn BlobStore,
     id: &IndexId,
     schema: &IndexSchema,
     indexed_through: u64,
     reference: &ObjectRef,
-) -> Result<Option<Vec<(Vec<crate::text::LexicalMember>, u64, TextArchive)>>> {
+) -> Result<LexicalCheckpointDescriptor> {
     tokio::time::timeout(CHECKPOINT_DEADLINE, async {
         let checkpoint = read_manifest(store, id, schema, indexed_through, reference).await?;
-        if let Some(pack) = checkpoint.lexical_pack {
+        let pack_identity = lexical_pack_set_identity(
+            checkpoint.lexical_pack.as_ref(),
+            checkpoint.lexical_packs.as_deref(),
+        );
+        Ok(LexicalCheckpointDescriptor {
+            pack_identity,
+            lexical_pack: checkpoint.lexical_pack,
+            lexical_packs: checkpoint.lexical_packs,
+            delta_segments: checkpoint.delta_segments,
+        })
+    })
+    .await
+    .map_err(|_| Error::Dependency("lexical descriptor read deadline exceeded".into()))?
+}
+
+#[cfg(feature = "lexical-search")]
+pub(crate) async fn load_lexical_packs_from_descriptor(
+    store: &dyn BlobStore,
+    descriptor: LexicalCheckpointDescriptor,
+) -> Result<Option<Vec<(Vec<crate::text::LexicalMember>, u64, TextArchive)>>> {
+    tokio::time::timeout(CHECKPOINT_DEADLINE, async {
+        if let Some(pack) = descriptor.lexical_pack {
             return Ok(Some(vec![load_one_lexical_pack(store, pack).await?]));
         }
-        let Some(packs) = checkpoint.lexical_packs else {
+        let Some(packs) = descriptor.lexical_packs else {
             return Ok(None);
         };
         let mut loaded = Vec::with_capacity(packs.len());
@@ -1939,6 +2066,40 @@ pub(crate) async fn load_lexical_checkpoint_packs(
     })
     .await
     .map_err(|_| Error::Dependency("lexical pack read deadline exceeded".into()))?
+}
+
+#[cfg(feature = "lexical-search")]
+pub(crate) async fn load_lexical_delta_overlay(
+    store: &dyn BlobStore,
+    id: &IndexId,
+    schema: &IndexSchema,
+    deltas: &[delta_segments::DeltaSegmentRef],
+    wal_budget: &SharedWalBatchBudget,
+) -> Result<(
+    BTreeSet<String>,
+    BTreeMap<String, VersionedDocument>,
+    WalBatchReservation,
+    WalBatchReservation,
+)> {
+    tokio::time::timeout(
+        CHECKPOINT_DEADLINE,
+        delta_segments::load_delta_overlay_budgeted(store, id, schema, deltas, wal_budget),
+    )
+    .await
+    .map_err(|_| Error::Dependency("lexical delta overlay read deadline exceeded".into()))?
+}
+
+#[cfg(feature = "lexical-search")]
+pub(crate) async fn load_lexical_checkpoint_packs(
+    store: &dyn BlobStore,
+    id: &IndexId,
+    schema: &IndexSchema,
+    indexed_through: u64,
+    reference: &ObjectRef,
+) -> Result<Option<Vec<(Vec<crate::text::LexicalMember>, u64, TextArchive)>>> {
+    let descriptor =
+        load_lexical_checkpoint_descriptor(store, id, schema, indexed_through, reference).await?;
+    load_lexical_packs_from_descriptor(store, descriptor).await
 }
 
 /// Validate a checkpoint's metadata closure without fetching record/text payloads.
@@ -2289,22 +2450,54 @@ fn validate_checkpoint(
         validate_lexical_pack(pack, prefix, "lexical")?;
     }
     if let Some(packs) = &checkpoint.lexical_packs {
-        if checkpoint.format_version != TREE_MANIFEST_VERSION
-            || packs.is_empty()
-            || packs.len() > s3v_format::layout::MAX_LEXICAL_PACK_SHARDS
-        {
+        if checkpoint.format_version != TREE_MANIFEST_VERSION {
             return Err(corrupt("lexical_packs bounds invalid"));
         }
-        for (idx, entry) in packs.iter().enumerate() {
-            if entry.shard != idx {
-                return Err(corrupt("lexical_packs shard ordinal mismatch"));
-            }
-            validate_lexical_pack(
-                &entry.pack,
-                prefix,
-                &format!("lexical/packs/{}", entry.shard),
-            )?;
+        validate_tree_lexical_packs(id, prefix, checkpoint.delta_segments.is_some(), packs)?;
+    }
+    Ok(())
+}
+
+pub(super) fn validate_tree_lexical_packs(
+    id: &IndexId,
+    prefix: &str,
+    allow_reused_prefix: bool,
+    packs: &[tree_manifest::LexicalShardPack],
+) -> Result<()> {
+    if packs.is_empty() || packs.len() > s3v_format::layout::MAX_LEXICAL_PACK_SHARDS {
+        return Err(corrupt("tree manifest lexical_packs bounds invalid"));
+    }
+    let expected_tenant_prefix =
+        format!("v1/tenants/{}/indexes/{}/checkpoints/", id.tenant, id.index);
+    let packs_prefix = if allow_reused_prefix {
+        let first = &packs[0];
+        let Some(p) = first
+            .pack
+            .members
+            .key
+            .rsplit_once("/lexical/packs/0/members")
+            .map(|(p, _)| p)
+        else {
+            return Err(corrupt("tree manifest lexical_packs prefix invalid"));
+        };
+        if !p.starts_with(&expected_tenant_prefix)
+            || (p != prefix && crate::storage::deletion_path(id, &first.pack.members).is_err())
+        {
+            return Err(corrupt("tree manifest lexical_packs prefix invalid"));
         }
+        p
+    } else {
+        prefix
+    };
+    for (idx, entry) in packs.iter().enumerate() {
+        if entry.shard != idx {
+            return Err(corrupt("tree manifest lexical shard ordinal mismatch"));
+        }
+        validate_lexical_pack(
+            &entry.pack,
+            packs_prefix,
+            &format!("lexical/packs/{}", entry.shard),
+        )?;
     }
     Ok(())
 }
@@ -2595,6 +2788,62 @@ mod file_refs_budget_tests {
         assert_eq!(ok_res.bytes(), retained_bytes);
         drop(ok_res);
         assert_eq!(exact_budget.reserved_bytes(), 0);
+    }
+}
+
+#[cfg(all(test, feature = "lexical-search"))]
+mod lexical_pack_identity_tests {
+    use super::*;
+
+    fn sample_pack(shard: usize, digest_char: char) -> tree_manifest::LexicalShardPack {
+        let sha = std::iter::repeat_n(digest_char, 64).collect::<String>();
+        tree_manifest::LexicalShardPack {
+            shard,
+            pack: LexicalCheckpointPack {
+                files: vec![FileRef {
+                    name: "meta.json".into(),
+                    chunks: vec![ObjectRef {
+                        key: format!("p/lexical/packs/{shard}/files/0/0"),
+                        sha256: sha.clone(),
+                        bytes: 512,
+                    }],
+                    bytes: 512,
+                    sha256: sha.clone(),
+                }],
+                members: ObjectRef {
+                    key: format!("p/lexical/packs/{shard}/members"),
+                    sha256: sha.clone(),
+                    bytes: 256,
+                },
+                members_extra_chunks: vec![],
+                members_bytes: Some(256),
+                members_sha256: Some(sha),
+                doc_count: 1,
+                total_tokens: 4,
+            },
+        }
+    }
+
+    #[test]
+    fn lexical_pack_set_identity_covers_all_shards_and_digests() {
+        let two_a = vec![sample_pack(0, 'a'), sample_pack(1, 'b')];
+        let two_mutated = vec![sample_pack(0, 'a'), sample_pack(1, 'c')];
+        let only_zero = vec![sample_pack(0, 'a')];
+
+        let id_a = lexical_pack_set_identity(None, Some(&two_a)).unwrap();
+        let id_a_repeat = lexical_pack_set_identity(None, Some(&two_a)).unwrap();
+        let id_mutated = lexical_pack_set_identity(None, Some(&two_mutated)).unwrap();
+        let id_only_zero = lexical_pack_set_identity(None, Some(&only_zero)).unwrap();
+        let id_single = lexical_pack_set_identity(Some(&two_a[0].pack), None).unwrap();
+
+        assert!(id_a.key.starts_with("lexical-pack-set:"));
+        assert_eq!(id_a, id_a_repeat);
+        assert_eq!(id_a.bytes, 2 * (512 + 256));
+        assert_ne!(id_a.sha256, id_mutated.sha256);
+        assert_ne!(id_a.key, id_only_zero.key);
+        assert_ne!(id_single.key, id_only_zero.key);
+        assert!(lexical_pack_set_identity(None, None).is_none());
+        assert!(lexical_pack_set_identity(None, Some(&[])).is_none());
     }
 }
 

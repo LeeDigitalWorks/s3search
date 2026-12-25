@@ -58,11 +58,24 @@ fn score_incremental_lexical(
     Ok(text::merge_lexical_hits(base_hits, tail_hits, top_k))
 }
 
+struct BudgetedTailOverlay {
+    docs: BTreeMap<String, VersionedDocument>,
+    _reservation: Option<crate::query::snapshot::WalBatchReservation>,
+}
+
+impl std::ops::Deref for BudgetedTailOverlay {
+    type Target = BTreeMap<String, VersionedDocument>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.docs
+    }
+}
+
 type LexicalBranchOutput = (
     Vec<TextHit>,
     crate::text::ShardLexicalStats,
     Option<BTreeMap<String, VersionedDocument>>,
-    Option<Arc<BTreeMap<String, VersionedDocument>>>,
+    Option<Arc<BudgetedTailOverlay>>,
 );
 
 async fn open_lexical_pack_shards(
@@ -119,6 +132,24 @@ pub(super) enum BaseTextPackPrewarm {
     SkippedTransient,
 }
 
+fn pack_cache_key(
+    id: &IndexId,
+    schema: &IndexSchema,
+    manifest: &ManifestRef,
+    pack_identity: crate::model::ObjectRef,
+) -> BaseTextIndexCacheKey {
+    BaseTextIndexCacheKey {
+        index: id.clone(),
+        schema: schema.clone(),
+        manifest: ManifestRef {
+            format_version: manifest.format_version,
+            generation: 0,
+            indexed_through: 0,
+            object: pack_identity,
+        },
+    }
+}
+
 pub(super) async fn prewarm_base_text_index_pack(
     blobs: &dyn crate::storage::BlobStore,
     cpu: &Arc<tokio::sync::Semaphore>,
@@ -144,18 +175,36 @@ pub(super) async fn prewarm_base_text_index_pack(
             BaseTextPackPrewarm::SkippedTransient
         });
     }
-    if cache.has_inflight(&base_key) {
-        return Ok(BaseTextPackPrewarm::SkippedTransient);
-    }
-    let Some(packs) = crate::checkpoint::load_lexical_checkpoint_packs(
+    let descriptor = crate::checkpoint::load_lexical_checkpoint_descriptor(
         blobs,
         target.index,
         target.schema,
         target.manifest.indexed_through,
         &target.manifest.object,
     )
-    .await?
-    .filter(|packs| !packs.is_empty()) else {
+    .await?;
+    let Some(pack_identity) = descriptor.pack_identity.clone() else {
+        return Ok(BaseTextPackPrewarm::NotPresent);
+    };
+    let has_deltas = descriptor.has_deltas();
+    let p_key = pack_cache_key(target.index, target.schema, target.manifest, pack_identity);
+    if let Some(cached) = cache.get(&p_key) {
+        if !has_deltas && should_commit() {
+            cache.insert_if_epoch_and(base_key, cached, fill_epoch, || should_commit());
+        }
+        return Ok(if should_commit() {
+            BaseTextPackPrewarm::Warmed
+        } else {
+            BaseTextPackPrewarm::SkippedTransient
+        });
+    }
+    if cache.has_inflight(&p_key) {
+        return Ok(BaseTextPackPrewarm::SkippedTransient);
+    }
+    let Some(packs) = crate::checkpoint::load_lexical_packs_from_descriptor(blobs, descriptor)
+        .await?
+        .filter(|packs| !packs.is_empty())
+    else {
         return Ok(BaseTextPackPrewarm::NotPresent);
     };
     if !cache.is_epoch_current(target.index, fill_epoch) || !should_commit() {
@@ -184,19 +233,33 @@ pub(super) async fn prewarm_base_text_index_pack(
     else {
         return Ok(BaseTextPackPrewarm::SkippedTransient);
     };
-    if !cache.insert_if_epoch_and(base_key, base_index, fill_epoch, || should_commit()) {
+    if !cache.insert_if_epoch_and(p_key, base_index.clone(), fill_epoch, || should_commit()) {
         return Ok(BaseTextPackPrewarm::SkippedTransient);
+    }
+    if !has_deltas {
+        cache.insert_if_epoch_and(base_key, base_index, fill_epoch, || should_commit());
     }
     Ok(BaseTextPackPrewarm::Warmed)
 }
 
+type ResolvedBaseLexical = (
+    Arc<TextIndex>,
+    Option<BTreeMap<String, VersionedDocument>>,
+    Option<(
+        BTreeSet<String>,
+        BTreeMap<String, VersionedDocument>,
+        crate::query::snapshot::WalBatchReservation,
+        crate::query::snapshot::WalBatchReservation,
+    )>,
+);
+
 impl Engine {
-    async fn resolve_base_text_index(
+    async fn resolve_base_text_index_with_deltas(
         &self,
         id: &IndexId,
         schema: &IndexSchema,
         manifest: &ManifestRef,
-    ) -> Result<(Arc<TextIndex>, Option<BTreeMap<String, VersionedDocument>>)> {
+    ) -> Result<ResolvedBaseLexical> {
         let (_epoch_pin, fill_epoch) = self.base_text_index_cache.pin_index_epoch(id);
         let base_key = BaseTextIndexCacheKey {
             index: id.clone(),
@@ -204,49 +267,90 @@ impl Engine {
             manifest: manifest.clone(),
         };
         if let Some(cached) = self.base_text_index_cache.get(&base_key) {
-            return Ok((cached, None));
+            return Ok((cached, None, None));
         }
-        let gate = self.base_text_index_cache.inflight_gate(&base_key);
-        let _inflight = gate.lock().await;
-        if let Some(cached) = self.base_text_index_cache.get(&base_key) {
-            return Ok((cached, None));
-        }
-        if let Some(packs) = crate::checkpoint::load_lexical_checkpoint_packs(
+        let descriptor = crate::checkpoint::load_lexical_checkpoint_descriptor(
             self.blobs.as_ref(),
             id,
             schema,
             manifest.indexed_through,
             &manifest.object,
         )
-        .await?
-        .filter(|packs| !packs.is_empty())
-        {
-            let cpu = self.acquire_cpu_permit().await?;
-            let cache_dir = self
-                .base_text_index_cache
-                .is_epoch_current(id, fill_epoch)
-                .then(|| self.active_lexical_cache_dir())
-                .flatten()
-                .map(std::path::Path::to_path_buf);
-            let should_stage: Arc<dyn Fn() -> bool + Send + Sync> = {
-                let epochs = self.eviction_epochs.clone();
-                let index_id = id.clone();
-                Arc::new(move || epochs.epoch_of_index(&index_id) == fill_epoch)
+        .await?;
+        if let Some(pack_identity) = descriptor.pack_identity.clone() {
+            let p_key = pack_cache_key(id, schema, manifest, pack_identity);
+            let deltas = descriptor.delta_segments.clone();
+            let base_index = if let Some(cached) = self.base_text_index_cache.get(&p_key) {
+                cached
+            } else {
+                let gate = self.base_text_index_cache.inflight_gate(&p_key);
+                let _inflight = gate.lock().await;
+                if let Some(cached) = self.base_text_index_cache.get(&p_key) {
+                    cached
+                } else {
+                    let packs = crate::checkpoint::load_lexical_packs_from_descriptor(
+                        self.blobs.as_ref(),
+                        descriptor,
+                    )
+                    .await?
+                    .filter(|packs| !packs.is_empty())
+                    .ok_or_else(|| Error::Dependency("lexical pack missing".into()))?;
+                    let cpu = self.acquire_cpu_permit().await?;
+                    let cache_dir = self
+                        .base_text_index_cache
+                        .is_epoch_current(id, fill_epoch)
+                        .then(|| self.active_lexical_cache_dir())
+                        .flatten()
+                        .map(std::path::Path::to_path_buf);
+                    let should_stage: Arc<dyn Fn() -> bool + Send + Sync> = {
+                        let epochs = self.eviction_epochs.clone();
+                        let index_id = id.clone();
+                        Arc::new(move || epochs.epoch_of_index(&index_id) == fill_epoch)
+                    };
+                    let opened = open_lexical_pack_shards(
+                        cpu,
+                        schema,
+                        packs,
+                        cache_dir,
+                        id.tenant.clone(),
+                        should_stage,
+                        Arc::new(|| true),
+                    )
+                    .await?
+                    .ok_or_else(|| {
+                        Error::Dependency("lexical worker unexpectedly aborted".into())
+                    })?;
+                    self.base_text_index_cache
+                        .insert_if_epoch(p_key, opened.clone(), fill_epoch);
+                    opened
+                }
             };
-            let base_index = open_lexical_pack_shards(
-                cpu,
-                schema,
-                packs,
-                cache_dir,
-                id.tenant.clone(),
-                should_stage,
-                Arc::new(|| true),
-            )
-            .await?
-            .ok_or_else(|| Error::Dependency("lexical worker unexpectedly aborted".into()))?;
+            if let Some(deltas) = deltas {
+                let (delta_superseded, delta_upserts, delta_res, superseded_res) =
+                    crate::checkpoint::load_lexical_delta_overlay(
+                        self.blobs.as_ref(),
+                        id,
+                        schema,
+                        &deltas,
+                        &self.decoded_wal_batch_budget,
+                    )
+                    .await?;
+                // Do not insert raw base_index under manifest base_key when deltas are present.
+                return Ok((
+                    base_index,
+                    None,
+                    Some((delta_superseded, delta_upserts, delta_res, superseded_res)),
+                ));
+            }
             self.base_text_index_cache
                 .insert_if_epoch(base_key, base_index.clone(), fill_epoch);
-            return Ok((base_index, None));
+            return Ok((base_index, None, None));
+        }
+
+        let gate = self.base_text_index_cache.inflight_gate(&base_key);
+        let _inflight = gate.lock().await;
+        if let Some(cached) = self.base_text_index_cache.get(&base_key) {
+            return Ok((cached, None, None));
         }
         let (base_result, archive) = self
             .load_checkpoint_base_with_text(id, schema.clone(), manifest.clone())
@@ -265,7 +369,7 @@ impl Engine {
         .map_err(|_| Error::Dependency("lexical worker failed".into()))??;
         self.base_text_index_cache
             .insert_if_epoch(base_key, base_index.clone(), fill_epoch);
-        Ok((base_index, Some(base_records)))
+        Ok((base_index, Some(base_records), None))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -314,8 +418,39 @@ impl Engine {
         }
 
         if !has_wal_tail {
-            let (base_index, base_records) =
-                self.resolve_base_text_index(id, &schema, manifest).await?;
+            let (base_index, base_records, delta_overlay) = self
+                .resolve_base_text_index_with_deltas(id, &schema, manifest)
+                .await?;
+            if let Some((superseded, live_tail, delta_res, superseded_res)) = delta_overlay {
+                let tail_for_score = Arc::new(BudgetedTailOverlay {
+                    docs: live_tail,
+                    _reservation: Some(delta_res),
+                });
+                let tail_for_docs = tail_for_score.clone();
+                let cpu = self.acquire_cpu_permit().await?;
+                let ownership = crate::query::snapshot::current_shard_key_ownership();
+                let (hits, lexical_stats) = tokio::task::spawn_blocking(move || {
+                    let _permit = cpu;
+                    let _superseded_res = superseded_res;
+                    crate::query::snapshot::with_shard_key_ownership_sync(ownership, || {
+                        let hits = score_incremental_lexical(
+                            &base_index,
+                            &superseded,
+                            &tail_for_score,
+                            &query,
+                            top_k,
+                            filter_owned.as_ref(),
+                            text_fields_owned.as_ref(),
+                        )?;
+                        let lexical_stats =
+                            base_index.live_corpus_stats(&superseded, &tail_for_score);
+                        Ok::<_, Error>((hits, lexical_stats))
+                    })
+                })
+                .await
+                .map_err(|_| Error::Dependency("lexical worker failed".into()))??;
+                return Ok((hits, lexical_stats, None, Some(tail_for_docs)));
+            }
             if let Some(cache_key) = cache_key {
                 self.text_index_cache
                     .insert_if_epoch(cache_key, base_index.clone(), fill_epoch);
@@ -343,16 +478,32 @@ impl Engine {
             return Ok((hits, lexical_stats, base_records, None));
         }
 
-        let ((base_index, _), (superseded, live_tail)) = tokio::try_join!(
-            self.resolve_base_text_index(id, &schema, manifest),
+        let ((base_index, _, delta_overlay), (wal_superseded, wal_live_tail)) = tokio::try_join!(
+            self.resolve_base_text_index_with_deltas(id, &schema, manifest),
             self.load_wal_tail_overlay(id, snapshot.clone()),
         )?;
-        let tail_for_score = Arc::new(live_tail);
+        let (mut superseded, mut live_tail, delta_res, superseded_res) = match delta_overlay {
+            Some((sup, tail, res, sup_res)) => (sup, tail, Some(res), Some(sup_res)),
+            None => (BTreeSet::new(), BTreeMap::new(), None, None),
+        };
+        for key in &wal_superseded {
+            superseded.insert(key.clone());
+            live_tail.remove(key);
+        }
+        for (key, doc) in wal_live_tail {
+            superseded.insert(key.clone());
+            live_tail.insert(key, doc);
+        }
+        let tail_for_score = Arc::new(BudgetedTailOverlay {
+            docs: live_tail,
+            _reservation: delta_res,
+        });
         let tail_for_docs = tail_for_score.clone();
         let cpu = self.acquire_cpu_permit().await?;
         let ownership = crate::query::snapshot::current_shard_key_ownership();
         let (hits, lexical_stats) = tokio::task::spawn_blocking(move || {
             let _permit = cpu;
+            let _superseded_res = superseded_res;
             crate::query::snapshot::with_shard_key_ownership_sync(ownership, || {
                 let hits = score_incremental_lexical(
                     &base_index,
@@ -902,7 +1053,7 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::{
-        metadata::memory::MemoryMetadata,
+        metadata::{Metadata, memory::MemoryMetadata},
         model::{Document, IndexSchema, Metric, Mutation},
         storage::{BlobStore, ObjectStoreBlob},
     };
@@ -1572,6 +1723,16 @@ mod tests {
         let cached = engine.base_text_index_cache.get(&base_key).unwrap();
         assert!(cached.shard_count() >= 2);
         assert!(cached.is_disk_backed());
+        assert_eq!(
+            engine.base_text_index_cache.len(),
+            2,
+            "no-delta Format 16 manifest caches both p_key and base_key aliases"
+        );
+        assert_eq!(
+            engine.base_text_index_cache.used_bytes(),
+            cached.estimated_bytes(),
+            "aliased p_key and base_key sharing one Arc<TextIndex> must be charged once"
+        );
 
         // WAL overlay: delete doc-276 (tombstone) and supersede doc-005, plus add doc-wal.
         engine
@@ -1659,5 +1820,600 @@ mod tests {
             assert!(docs.contains_key("doc-275"));
             assert!(docs.contains_key("doc-wal"));
         }
+    }
+
+    #[tokio::test]
+    async fn lexical_and_hybrid_delta_segments_overlay_with_wal_precedence_and_pack_cache_reuse() {
+        let metadata = Arc::new(MemoryMetadata::new());
+        let blobs: Arc<dyn BlobStore> = Arc::new(ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let hier_opts = s3v_index::HierarchicalTrainingOptions {
+            target_posting_bytes: 16 * 1024,
+            l0_clusters: 4,
+            l1_per_l0: 4,
+            samples_per_centroid: 8,
+            max_distance_coordinates: 1_000_000,
+            seed: 19,
+            colocated_max_bytes: None,
+        };
+        let make_engine = |cache_bytes: usize| {
+            Engine::new(metadata.clone(), blobs.clone())
+                .with_vector_only_checkpoints(true)
+                .with_hierarchical_ivf(hier_opts)
+                .unwrap()
+                .with_hierarchical_l0_probes(2)
+                .unwrap()
+                .with_exrabitq4_compact_candidates(Some(64), true)
+                .with_centroid_probes(8)
+                .with_max_l1_delta_segments(2)
+                .unwrap()
+                .with_text_delta_segments(true)
+                .with_checkpoint_cache(cache_bytes)
+        };
+        let engine = make_engine(32 * 1024 * 1024);
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let p = Principal::local("tenant-lex-delta".into()).unwrap();
+        let id = IndexId {
+            tenant: "tenant-lex-delta".into(),
+            index: "idx".into(),
+        };
+        engine.create_index(&p, &id, &schema).await.unwrap();
+        let writer = engine.claim_writer(&p, &id, "writer").await.unwrap();
+
+        let doc = |key: &str, v: Vec<f32>, text: &str| Mutation::Upsert {
+            document: Document {
+                key: key.into(),
+                vector: v,
+                metadata: BTreeMap::from([("kind".into(), serde_json::json!("lex"))]),
+                text: Some(text.into()),
+            },
+        };
+
+        // Base checkpoint (gen 0): seed 24 docs including base_keep, delta_ow, delta_del, wal_ow_delta, wal_del_delta.
+        let mut seed = vec![
+            doc(
+                "base_keep",
+                vec![1.0, 0.0, 0.0, 0.0],
+                "basekeepalpha commonword",
+            ),
+            doc(
+                "delta_ow",
+                vec![0.99, 0.05, 0.0, 0.0],
+                "deltaowold commonword",
+            ),
+            doc(
+                "delta_del",
+                vec![0.98, 0.06, 0.0, 0.0],
+                "deltadelgone commonword",
+            ),
+            doc(
+                "wal_ow_delta",
+                vec![0.97, 0.07, 0.0, 0.0],
+                "walowoldbase commonword",
+            ),
+            doc(
+                "wal_del_delta",
+                vec![0.96, 0.08, 0.0, 0.0],
+                "waldeloldbase commonword",
+            ),
+        ];
+        for i in 0..19usize {
+            let axis = i % 4;
+            let mut v = vec![0.05; 4];
+            v[axis] = 1.0;
+            seed.push(doc(
+                &format!("bg-{i:02}"),
+                v,
+                &format!("background item {i} commonword"),
+            ));
+        }
+        engine
+            .apply(&p, &id, &writer, "seed-0", seed)
+            .await
+            .unwrap();
+        engine.checkpoint(&p, &id, &writer, 0).await.unwrap();
+        let base_manifest = metadata.snapshot(&id).await.unwrap().manifest.unwrap();
+        let base_desc = crate::checkpoint::load_lexical_checkpoint_descriptor(
+            blobs.as_ref(),
+            &id,
+            &schema,
+            base_manifest.indexed_through,
+            &base_manifest.object,
+        )
+        .await
+        .unwrap();
+        assert!(!base_desc.has_deltas());
+        let base_pack_id = base_desc.pack_identity.clone().expect("base pack identity");
+
+        // Delta checkpoint 1 (gen 1): overwrite delta_ow, delete delta_del, add delta_only + wal_ow_delta + wal_del_delta updates.
+        engine
+            .apply(
+                &p,
+                &id,
+                &writer,
+                "delta-1",
+                vec![
+                    doc(
+                        "delta_ow",
+                        vec![0.99, 0.05, 0.0, 0.0],
+                        "deltaownew commonword",
+                    ),
+                    Mutation::Delete {
+                        key: "delta_del".into(),
+                    },
+                    doc(
+                        "delta_only",
+                        vec![0.95, 0.09, 0.0, 0.0],
+                        "deltaonlyterm commonword",
+                    ),
+                    doc(
+                        "wal_ow_delta",
+                        vec![0.97, 0.07, 0.0, 0.0],
+                        "walowolddelta commonword",
+                    ),
+                    doc(
+                        "wal_del_delta",
+                        vec![0.96, 0.08, 0.0, 0.0],
+                        "waldelolddelta commonword",
+                    ),
+                ],
+            )
+            .await
+            .unwrap();
+        engine.checkpoint(&p, &id, &writer, 1).await.unwrap();
+        let delta_manifest_1 = metadata.snapshot(&id).await.unwrap().manifest.unwrap();
+        let delta_desc_1 = crate::checkpoint::load_lexical_checkpoint_descriptor(
+            blobs.as_ref(),
+            &id,
+            &schema,
+            delta_manifest_1.indexed_through,
+            &delta_manifest_1.object,
+        )
+        .await
+        .unwrap();
+        assert!(
+            delta_desc_1.has_deltas(),
+            "gen 1 must be a text delta checkpoint"
+        );
+        assert_eq!(delta_desc_1.pack_identity.as_ref(), Some(&base_pack_id));
+
+        // Verify delta-1 queries cache under pack_key ONLY (never raw base_index under delta_manifest_1).
+        let d1_res = engine
+            .lexical_search(&p, &id, "deltaownew", 5, None)
+            .await
+            .unwrap();
+        assert_eq!(d1_res.hits.len(), 1);
+        assert_eq!(d1_res.hits[0].key, "delta_ow");
+        let p_key = pack_cache_key(&id, &schema, &delta_manifest_1, base_pack_id.clone());
+        let d1_base_key = BaseTextIndexCacheKey {
+            index: id.clone(),
+            schema: schema.clone(),
+            manifest: delta_manifest_1.clone(),
+        };
+        assert!(engine.base_text_index_cache.get(&p_key).is_some());
+        assert!(
+            engine.base_text_index_cache.get(&d1_base_key).is_none(),
+            "delta manifest base_key must never cache raw un-overlaid lexical_packs"
+        );
+        // Delta checkpoint without WAL tail must NOT poison text_index_cache with raw base_index.
+        let d1_snap = metadata.snapshot(&id).await.unwrap();
+        let d1_tx_key = TextIndexCacheKey::for_snapshot(&id, &d1_snap);
+        assert!(
+            engine.text_index_cache.get(&d1_tx_key).is_none(),
+            "delta manifest must not cache raw base_index in text_index_cache"
+        );
+
+        // Delta checkpoint 2 (gen 2): second consecutive delta reuses same pack_key entry.
+        engine
+            .apply(
+                &p,
+                &id,
+                &writer,
+                "delta-2",
+                vec![doc(
+                    "delta_two",
+                    vec![0.94, 0.1, 0.0, 0.0],
+                    "deltatwoterm commonword",
+                )],
+            )
+            .await
+            .unwrap();
+        engine.checkpoint(&p, &id, &writer, 2).await.unwrap();
+        let delta_manifest_2 = metadata.snapshot(&id).await.unwrap().manifest.unwrap();
+        let delta_desc_2 = crate::checkpoint::load_lexical_checkpoint_descriptor(
+            blobs.as_ref(),
+            &id,
+            &schema,
+            delta_manifest_2.indexed_through,
+            &delta_manifest_2.object,
+        )
+        .await
+        .unwrap();
+        assert!(delta_desc_2.has_deltas());
+        assert_eq!(delta_desc_2.pack_identity.as_ref(), Some(&base_pack_id));
+
+        // WAL tail on top of delta checkpoint 2 covering all 6 (Base, Delta, WAL) transitions.
+        engine
+            .apply(
+                &p,
+                &id,
+                &writer,
+                "wal-over-delta",
+                vec![
+                    doc(
+                        "wal_ow_delta",
+                        vec![0.97, 0.07, 0.0, 0.0],
+                        "walowfinal commonword",
+                    ),
+                    Mutation::Delete {
+                        key: "wal_del_delta".into(),
+                    },
+                    doc(
+                        "wal_new",
+                        vec![0.93, 0.11, 0.0, 0.0],
+                        "walnewterm commonword",
+                    ),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let cold_engine = make_engine(0);
+        for (mode_label, eng) in [("warm", &engine), ("cold", &cold_engine)] {
+            for term in [
+                "deltaowold",
+                "deltadelgone",
+                "walowoldbase",
+                "walowolddelta",
+                "waldeloldbase",
+                "waldelolddelta",
+            ] {
+                let res = eng.lexical_search(&p, &id, term, 5, None).await.unwrap();
+                assert!(
+                    res.hits.is_empty(),
+                    "{mode_label}: stale/deleted term {term} leaked: {:?}",
+                    res.hits
+                );
+            }
+            for (term, expected_key) in [
+                ("basekeepalpha", "base_keep"),
+                ("deltaownew", "delta_ow"),
+                ("deltaonlyterm", "delta_only"),
+                ("deltatwoterm", "delta_two"),
+                ("walowfinal", "wal_ow_delta"),
+                ("walnewterm", "wal_new"),
+            ] {
+                let res = eng.lexical_search(&p, &id, term, 5, None).await.unwrap();
+                assert_eq!(
+                    res.hits.first().map(|h| h.key.as_str()),
+                    Some(expected_key),
+                    "{mode_label}: term {term} mismatch: {:?}",
+                    res.hits
+                );
+            }
+            // Hybrid search + want_docs parity.
+            let (hyb, hyb_docs) = eng
+                .hybrid_search_documents_with_fusion(
+                    &p,
+                    &id,
+                    crate::text::HybridSearchOptions {
+                        query_vector: &[0.97, 0.07, 0.0, 0.0],
+                        text_query: "walowfinal",
+                        top_k: 5,
+                        filter: None,
+                        fusion: crate::text::FusionStrategy::Rrf { k: 60 },
+                        text_fields: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(hyb.hits.iter().any(|h| h.key == "wal_ow_delta"));
+            assert_eq!(
+                hyb_docs["wal_ow_delta"].document.text.as_deref(),
+                Some("walowfinal commonword")
+            );
+            let hyb_del = eng
+                .hybrid_search_documents_with_fusion(
+                    &p,
+                    &id,
+                    crate::text::HybridSearchOptions {
+                        query_vector: &[0.98, 0.06, 0.0, 0.0],
+                        text_query: "deltadelgone",
+                        top_k: 5,
+                        filter: None,
+                        fusion: crate::text::FusionStrategy::Rrf { k: 60 },
+                        text_fields: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(hyb_del.0.hits.iter().all(|h| h.key != "delta_del"));
+            assert!(hyb_del.0.hits.iter().all(|h| h.key != "wal_del_delta"));
+        }
+
+        // Exact doc_count parity: 24 base + delta_only + delta_two + wal_new - delta_del - wal_del_delta = 25.
+        let warm_stats = engine
+            .lexical_search(&p, &id, "commonword", 10, None)
+            .await
+            .unwrap()
+            .lexical_stats;
+        let cold_stats = cold_engine
+            .lexical_search(&p, &id, "commonword", 10, None)
+            .await
+            .unwrap()
+            .lexical_stats;
+        assert_eq!(warm_stats.doc_count, 25, "warm stats={warm_stats:?}");
+        assert_eq!(cold_stats.doc_count, 25, "cold stats={cold_stats:?}");
+
+        // Consolidation checkpoint (gen 3, hits max_l1_delta_segments=2 -> DeltaLimitReached).
+        engine
+            .apply(
+                &p,
+                &id,
+                &writer,
+                "consolidate-3",
+                vec![doc(
+                    "cons_doc",
+                    vec![0.92, 0.12, 0.0, 0.0],
+                    "consolidatedterm commonword",
+                )],
+            )
+            .await
+            .unwrap();
+        engine.checkpoint(&p, &id, &writer, 3).await.unwrap();
+        let cons_manifest = metadata.snapshot(&id).await.unwrap().manifest.unwrap();
+        let cons_desc = crate::checkpoint::load_lexical_checkpoint_descriptor(
+            blobs.as_ref(),
+            &id,
+            &schema,
+            cons_manifest.indexed_through,
+            &cons_manifest.object,
+        )
+        .await
+        .unwrap();
+        assert!(!cons_desc.has_deltas(), "gen 3 must consolidate deltas");
+        let cons_res = engine
+            .lexical_search(&p, &id, "commonword", 10, None)
+            .await
+            .unwrap();
+        assert_eq!(cons_res.lexical_stats.doc_count, 26);
+        assert!(
+            engine
+                .lexical_search(&p, &id, "consolidatedterm", 5, None)
+                .await
+                .unwrap()
+                .hits
+                .iter()
+                .any(|h| h.key == "cons_doc")
+        );
+        assert!(
+            engine
+                .lexical_search(&p, &id, "deltaownew", 5, None)
+                .await
+                .unwrap()
+                .hits
+                .iter()
+                .any(|h| h.key == "delta_ow")
+        );
+        assert!(
+            engine
+                .lexical_search(&p, &id, "deltadelgone", 5, None)
+                .await
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+        assert!(
+            engine
+                .lexical_search(&p, &id, "waldelolddelta", 5, None)
+                .await
+                .unwrap()
+                .hits
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn delta_overlay_budget_stays_reserved_until_tail_overlay_drops_and_under_stalled_vector()
+    {
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::Notify;
+
+        struct GateStore {
+            inner: Arc<dyn BlobStore>,
+            arm: AtomicBool,
+            vector_entered: Arc<Notify>,
+            vector_release: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl BlobStore for GateStore {
+            async fn put(&self, key: &str, body: Bytes) -> Result<crate::model::ObjectRef> {
+                self.inner.put(key, body).await
+            }
+
+            async fn get(&self, reference: &crate::model::ObjectRef) -> Result<Bytes> {
+                if (reference.key.contains("/l1-postings/")
+                    || reference.key.contains("/l1-centers/")
+                    || reference.key.contains("/l0-centers"))
+                    && self.arm.swap(false, Ordering::SeqCst)
+                {
+                    self.vector_entered.notify_one();
+                    self.vector_release.notified().await;
+                }
+                self.inner.get(reference).await
+            }
+
+            async fn delete(
+                &self,
+                id: &IndexId,
+                reference: &crate::model::ObjectRef,
+            ) -> Result<()> {
+                self.inner.delete(id, reference).await
+            }
+        }
+
+        let vector_entered = Arc::new(Notify::new());
+        let vector_release = Arc::new(Notify::new());
+        let metadata = Arc::new(MemoryMetadata::new());
+        let inner_blobs: Arc<dyn BlobStore> = Arc::new(ObjectStoreBlob::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let blobs = Arc::new(GateStore {
+            inner: inner_blobs,
+            arm: AtomicBool::new(false),
+            vector_entered: vector_entered.clone(),
+            vector_release: vector_release.clone(),
+        });
+        let hier_opts = s3v_index::HierarchicalTrainingOptions {
+            target_posting_bytes: 16 * 1024,
+            l0_clusters: 4,
+            l1_per_l0: 4,
+            samples_per_centroid: 8,
+            max_distance_coordinates: 1_000_000,
+            seed: 23,
+            colocated_max_bytes: None,
+        };
+        let engine = Arc::new(
+            Engine::new(metadata.clone(), blobs.clone())
+                .with_vector_only_checkpoints(true)
+                .with_hierarchical_ivf(hier_opts)
+                .unwrap()
+                .with_hierarchical_l0_probes(2)
+                .unwrap()
+                .with_exrabitq4_compact_candidates(Some(64), true)
+                .with_centroid_probes(8)
+                .with_max_l1_delta_segments(2)
+                .unwrap()
+                .with_text_delta_segments(true)
+                .with_checkpoint_cache(32 * 1024 * 1024),
+        );
+        let schema = IndexSchema {
+            version: 1,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        let p = Principal::local("tenant-m3-life".into()).unwrap();
+        let id = IndexId {
+            tenant: "tenant-m3-life".into(),
+            index: "idx".into(),
+        };
+        engine.create_index(&p, &id, &schema).await.unwrap();
+        let writer = engine.claim_writer(&p, &id, "writer").await.unwrap();
+        let make_doc = |key: &str, v: Vec<f32>, text: &str| Mutation::Upsert {
+            document: Document {
+                key: key.into(),
+                vector: v,
+                metadata: BTreeMap::new(),
+                text: Some(text.into()),
+            },
+        };
+        let mut seed = Vec::new();
+        for i in 0..24 {
+            seed.push(make_doc(
+                &format!("base-{i}"),
+                vec![(i % 4 + 1) as f32, ((i / 4) % 4) as f32, 0.1, 0.0],
+                "sharedterm base",
+            ));
+        }
+        engine.apply(&p, &id, &writer, "seed", seed).await.unwrap();
+        engine.checkpoint(&p, &id, &writer, 0).await.unwrap();
+
+        engine
+            .apply(
+                &p,
+                &id,
+                &writer,
+                "delta-1",
+                vec![make_doc(
+                    "delta-doc",
+                    vec![1.0, 0.0, 0.1, 0.0],
+                    "sharedterm stalleddelta",
+                )],
+            )
+            .await
+            .unwrap();
+        engine.checkpoint(&p, &id, &writer, 1).await.unwrap();
+
+        // Warm lexical base pack without touching vector postings.
+        let warm = engine
+            .lexical_search(&p, &id, "stalleddelta", 5, None)
+            .await
+            .unwrap();
+        assert_eq!(warm.hits[0].key, "delta-doc");
+        assert_eq!(engine.decoded_wal_batch_budget().reserved_bytes(), 0);
+
+        // Direct lifecycle check: after lexical scoring finishes, reservation stays charged
+        // until the returned tail_docs Arc drops.
+        let snap = metadata.snapshot(&id).await.unwrap();
+        let manifest = snap.manifest.clone().unwrap();
+        let (_epoch_pin, fill_epoch) = engine.text_index_cache.pin_index_epoch(&id);
+        let (_hits, _stats, _base, tail_docs) = engine
+            .run_cached_or_incremental_lexical(
+                &id,
+                &snap,
+                &manifest,
+                None,
+                None,
+                fill_epoch,
+                "stalleddelta".into(),
+                5,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let held_bytes = engine.decoded_wal_batch_budget().reserved_bytes();
+        assert!(
+            tail_docs.is_some() && held_bytes > 0,
+            "delta overlay budget must remain reserved after scoring while tail_docs is alive"
+        );
+        drop(tail_docs);
+        assert_eq!(engine.decoded_wal_batch_budget().reserved_bytes(), 0);
+
+        // Hybrid stalled-vector check: stall vector posting GET after lexical completes.
+        blobs.arm.store(true, Ordering::SeqCst);
+        let eng_task = engine.clone();
+        let p_task = p.clone();
+        let id_task = id.clone();
+        let hybrid = tokio::spawn(async move {
+            eng_task
+                .hybrid_search_documents_with_fusion(
+                    &p_task,
+                    &id_task,
+                    crate::text::HybridSearchOptions {
+                        query_vector: &[1.0, 0.0, 0.1, 0.0],
+                        text_query: "stalleddelta",
+                        top_k: 5,
+                        filter: None,
+                        fusion: crate::text::FusionStrategy::Rrf { k: 60 },
+                        text_fields: None,
+                    },
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), vector_entered.notified())
+            .await
+            .expect("vector branch must hit gate");
+        // Wait up to 5s for the lexical branch to complete and hold its delta reservation.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while engine.decoded_wal_batch_budget().reserved_bytes() == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for lexical delta reservation during stalled vector branch"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(engine.decoded_wal_batch_budget().reserved_bytes() > 0);
+        vector_release.notify_one();
+        let (res, docs) = hybrid.await.unwrap().unwrap();
+        assert!(res.hits.iter().any(|h| h.key == "delta-doc"));
+        assert!(docs.contains_key("delta-doc"));
+        assert_eq!(engine.decoded_wal_batch_budget().reserved_bytes(), 0);
     }
 }
