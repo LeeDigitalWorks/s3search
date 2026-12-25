@@ -405,12 +405,11 @@ pub(crate) async fn save_vector_checkpoint_with_options_observed(
     let track_lexical = has_new_text || base_has_lexical_pack;
     #[cfg(not(feature = "lexical-search"))]
     let track_lexical = false;
-    let collect_incremental_l1 = !track_lexical
-        && base_checkpoint.as_ref().is_some_and(|base_cp| {
-            base_cp.hierarchical_ivf.as_ref().is_some_and(|base_dir| {
-                matching_incremental_l1_base(base_cp, base_dir, schema, centroids.as_ref())
-            })
-        });
+    let collect_incremental_l1 = base_checkpoint.as_ref().is_some_and(|base_cp| {
+        base_cp.hierarchical_ivf.as_ref().is_some_and(|base_dir| {
+            matching_incremental_l1_base(base_cp, base_dir, schema, centroids.as_ref())
+        })
+    });
     let mut old_vectors: BTreeMap<String, Vec<f32>> = BTreeMap::new();
     let mut new_docs: BTreeMap<String, VersionedDocument> = BTreeMap::new();
     #[cfg(feature = "lexical-search")]
@@ -634,12 +633,6 @@ pub(crate) async fn save_vector_checkpoint_with_options_observed(
         let incremental_outcome = if snapshot.manifest.is_none() {
             hierarchical_ivf::IncrementalL1Outcome::Fallback(
                 IncrementalFallbackReason::NoBaseManifest,
-            )
-        } else if has_new_text {
-            hierarchical_ivf::IncrementalL1Outcome::Fallback(IncrementalFallbackReason::HasNewText)
-        } else if base_has_lexical_pack {
-            hierarchical_ivf::IncrementalL1Outcome::Fallback(
-                IncrementalFallbackReason::BaseHasLexicalPack,
             )
         } else if let (Some(base), Some(base_cp)) = (&snapshot.manifest, &base_checkpoint) {
             if let Some(base_dir) = &base_cp.hierarchical_ivf {
@@ -884,6 +877,18 @@ pub(crate) async fn save_vector_checkpoint_with_options_observed(
                 changed: changed.clone(),
                 upserts: wal_upserts_snapshot.unwrap_or_default(),
             })
+        } else if has_new_text {
+            // One-time transition from a vector-only base with reused record pages to a
+            // lexical-bearing checkpoint: load all live records so no existing text is lost.
+            let (records, _) = crate::read_trace::time(
+                "checkpoint_lexical_source",
+                read_record_pages(store, id, schema, cursor, &checkpoint, RecordSelection::All),
+            )
+            .await?;
+            records
+                .values()
+                .any(|doc| doc.document.text.is_some())
+                .then_some(LexicalBuildSource::Records(records))
         } else {
             None
         };
@@ -2165,7 +2170,8 @@ mod delta_sidecar_tests {
             object: cp3.object,
         };
 
-        // 4. Text-bearing doc reproduces soak_24h.py L1 delta exclusion -> hierarchical_full / has_new_text.
+        // 4. Text-bearing doc skips pure-vector L1 delta (`has_new_text`) but now reuses
+        //    untouched L0/L1 partitions via incremental_l1 instead of full rebuild.
         seq += 1;
         let text_key = "c0-text".to_string();
         let text_upsert = BTreeMap::from([(
@@ -2191,7 +2197,7 @@ mod delta_sidecar_tests {
                 slot_cut: None,
                 wal: vec![],
             },
-            &BTreeSet::from([text_key]),
+            &BTreeSet::from([text_key.clone()]),
             text_upsert,
             &budget,
             Some(build_cfg(1)),
@@ -2202,16 +2208,31 @@ mod delta_sidecar_tests {
         let VectorCheckpointOutcome::Built(cp4) = cp4 else {
             panic!("expected cp4 built");
         };
-        assert_eq!(cp4.mode, CheckpointBuildMode::HierarchicalFull);
+        assert_eq!(cp4.mode, CheckpointBuildMode::IncrementalL1);
         assert_eq!(cp4.fallback_reason, IncrementalFallbackReason::HasNewText);
 
         #[cfg(feature = "lexical-search")]
-        {
+        let cp4_for_next = {
+            let packs4 = load_lexical_checkpoint_packs(&store, &id, &schema, seq, &cp4.object)
+                .await
+                .unwrap()
+                .expect("cp4 must persist lexical packs on first-text transition");
+            let mut keys4 = BTreeSet::new();
+            for (members, _, _) in packs4 {
+                for m in members {
+                    keys4.insert(m.key);
+                }
+            }
+            assert!(
+                keys4.contains(&text_key),
+                "cp4 lexical pack must contain {text_key}, got {keys4:?}"
+            );
+
             let manifest4 = crate::model::ManifestRef {
                 format_version: FORMAT_VERSION,
                 generation: 4,
                 indexed_through: seq,
-                object: cp4.object,
+                object: cp4.object.clone(),
             };
             seq += 1;
             let vec_after_text = "c0-after-text".to_string();
@@ -2223,7 +2244,7 @@ mod delta_sidecar_tests {
                         key: vec_after_text.clone(),
                         vector: vec![1.05, 0.01, 0.0, 0.01],
                         metadata: BTreeMap::new(),
-                        text: None,
+                        text: Some("soak doc 2".into()),
                     },
                 },
             )]);
@@ -2231,14 +2252,14 @@ mod delta_sidecar_tests {
                 &store,
                 &id,
                 &Snapshot {
-                    schema,
+                    schema: schema.clone(),
                     cursor: seq,
                     wal_floor: 0,
                     manifest: Some(manifest4),
                     slot_cut: None,
                     wal: vec![],
                 },
-                &BTreeSet::from([vec_after_text]),
+                &BTreeSet::from([vec_after_text.clone()]),
                 vec_after_upsert,
                 &budget,
                 Some(build_cfg(1)),
@@ -2249,12 +2270,135 @@ mod delta_sidecar_tests {
             let VectorCheckpointOutcome::Built(cp5) = cp5 else {
                 panic!("expected cp5 built");
             };
-            assert_eq!(cp5.mode, CheckpointBuildMode::HierarchicalFull);
+            assert_eq!(cp5.mode, CheckpointBuildMode::IncrementalL1);
+            assert_eq!(cp5.fallback_reason, IncrementalFallbackReason::HasNewText);
+
+            let packs5 = load_lexical_checkpoint_packs(&store, &id, &schema, seq, &cp5.object)
+                .await
+                .unwrap()
+                .expect("cp5 must preserve lexical packs");
+            let mut keys5 = BTreeSet::new();
+            for (members, _, _) in packs5 {
+                for m in members {
+                    keys5.insert(m.key);
+                }
+            }
+            assert!(
+                keys5.contains(&text_key) && keys5.contains(&vec_after_text),
+                "cp5 lexical pack must retain both docs, got {keys5:?}"
+            );
+
+            // Pure-vector write on lexical base -> incremental_l1 / base_has_lexical_pack.
+            let manifest5 = crate::model::ManifestRef {
+                format_version: FORMAT_VERSION,
+                generation: 5,
+                indexed_through: seq,
+                object: cp5.object,
+            };
+            seq += 1;
+            let vec_only_on_lex = "c0-vec-only-on-lex".to_string();
+            let vec_only_upsert = BTreeMap::from([(
+                vec_only_on_lex.clone(),
+                VersionedDocument {
+                    sequence: seq,
+                    document: Document {
+                        key: vec_only_on_lex.clone(),
+                        vector: vec![1.06, 0.01, 0.0, 0.01],
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+            )]);
+            let cp5b = save_vector_checkpoint_with_options_observed(
+                &store,
+                &id,
+                &Snapshot {
+                    schema: schema.clone(),
+                    cursor: seq,
+                    wal_floor: 0,
+                    manifest: Some(manifest5),
+                    slot_cut: None,
+                    wal: vec![],
+                },
+                &BTreeSet::from([vec_only_on_lex]),
+                vec_only_upsert,
+                &budget,
+                Some(build_cfg(1)),
+                true,
+            )
+            .await
+            .unwrap();
+            let VectorCheckpointOutcome::Built(cp5b) = cp5b else {
+                panic!("expected cp5b built");
+            };
+            assert_eq!(cp5b.mode, CheckpointBuildMode::IncrementalL1);
             assert_eq!(
-                cp5.fallback_reason,
+                cp5b.fallback_reason,
                 IncrementalFallbackReason::BaseHasLexicalPack
             );
+            (5u64, cp5b.object)
+        };
+        #[cfg(not(feature = "lexical-search"))]
+        let cp4_for_next = (4u64, cp4.object);
+
+        // 6. Mutating 3 of 4 L0 clusters in one checkpoint triggers hierarchical_full / too_many_affected_l0s.
+        let (prev_gen, prev_obj) = cp4_for_next;
+        let manifest_prev = crate::model::ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: prev_gen,
+            indexed_through: seq,
+            object: prev_obj,
+        };
+        let mut wide_changed = BTreeSet::new();
+        let mut wide_upserts = BTreeMap::new();
+        for (c, vec_val) in [
+            (0usize, vec![1.09, 0.0, 0.0, 0.01]),
+            (1usize, vec![0.0, 1.09, 0.0, 0.01]),
+            (2usize, vec![0.0, 0.0, 1.09, 0.01]),
+        ] {
+            seq += 1;
+            let k = format!("c{c}-wide");
+            wide_changed.insert(k.clone());
+            wide_upserts.insert(
+                k.clone(),
+                VersionedDocument {
+                    sequence: seq,
+                    document: Document {
+                        key: k,
+                        vector: vec_val,
+                        metadata: BTreeMap::new(),
+                        text: None,
+                    },
+                },
+            );
         }
+        let cp6 = save_vector_checkpoint_with_options_observed(
+            &store,
+            &id,
+            &Snapshot {
+                schema,
+                cursor: seq,
+                wal_floor: 0,
+                manifest: Some(manifest_prev),
+                slot_cut: None,
+                wal: vec![],
+            },
+            &wide_changed,
+            wide_upserts,
+            &budget,
+            Some(build_cfg(1)),
+            true,
+        )
+        .await
+        .unwrap();
+        let VectorCheckpointOutcome::Built(cp6) = cp6 else {
+            panic!("expected cp6 built");
+        };
+        assert_eq!(cp6.mode, CheckpointBuildMode::HierarchicalFull);
+        assert_eq!(
+            cp6.fallback_reason,
+            IncrementalFallbackReason::TooManyAffectedL0s
+        );
 
         let rendered = metrics.render_prometheus_text().unwrap();
         assert!(rendered.contains(
@@ -2269,5 +2413,271 @@ mod delta_sidecar_tests {
         assert!(rendered.contains(
             "s3search_checkpoint_physical_upload_objects_total{mode=\"hierarchical_full\"} 3"
         ));
+    }
+
+    #[cfg(feature = "lexical-search")]
+    #[tokio::test]
+    async fn first_text_transition_with_reused_pages_and_pending_delta() {
+        use crate::model::{Document, FORMAT_VERSION, IndexId, IndexSchema, Metric, Snapshot};
+        use crate::storage::ObjectStoreBlob;
+        use object_store::ObjectStore;
+
+        let mem: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let store = ObjectStoreBlob::new(mem);
+        let id = IndexId {
+            tenant: "t-lex-trans".into(),
+            index: "idx-lex-trans".into(),
+        };
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 4,
+            metric: Metric::Cosine,
+        };
+        // Seed 240 pure-vector docs with ~6 KiB metadata each (> 1 MiB -> >= 2 record pages).
+        let pad = "p".repeat(6 * 1024);
+        let mut records = BTreeMap::new();
+        let mut seq = 0u64;
+        for c in 0..4usize {
+            let center = [
+                if c == 0 { 1.0 } else { 0.0 },
+                if c == 1 { 1.0 } else { 0.0 },
+                if c == 2 { 1.0 } else { 0.0 },
+                if c == 3 { 1.0 } else { 0.0 },
+            ];
+            for j in 0..60usize {
+                seq += 1;
+                let key = format!("c{c}-d{j:03}");
+                records.insert(
+                    key.clone(),
+                    VersionedDocument {
+                        sequence: seq,
+                        document: Document {
+                            key,
+                            vector: vec![
+                                center[0] + (j as f32) * 0.001,
+                                center[1] + (j as f32) * 0.0005,
+                                center[2] + (j as f32) * 0.0002,
+                                center[3] + 0.01,
+                            ],
+                            metadata: BTreeMap::from([("pad".into(), serde_json::json!(pad))]),
+                            text: None,
+                        },
+                    },
+                );
+            }
+        }
+        let metrics = Arc::new(Metrics::default());
+        let budget = BuildPageBudget::new(64 * 1024 * 1024, metrics.clone()).unwrap();
+        let training_budget = BuildCentroidTrainingBudget::new(64 * 1024 * 1024, metrics).unwrap();
+        let cfg = CentroidBuild {
+            cpu: Arc::new(tokio::sync::Semaphore::new(2)),
+            training_budget,
+            encoding: Some(CompactEncoding::ExRaBitQ4),
+            local_rerank: true,
+            bundle_profile: None,
+            scaled: None,
+            hierarchical_ivf: Some(HierarchicalBuildConfig {
+                options: s3v_index::HierarchicalTrainingOptions {
+                    l0_clusters: 4,
+                    l1_per_l0: 2,
+                    target_posting_bytes: 256,
+                    samples_per_centroid: 16,
+                    max_distance_coordinates: 1_000_000,
+                    seed: 19,
+                    colocated_max_bytes: None,
+                },
+                spill_dir: None,
+                max_l1_delta_segments: 2,
+                columnar_rerank: Some(s3v_format::VectorStoragePrecision::F16),
+                write_l0_filter_hints: false,
+            }),
+        };
+
+        let VectorCheckpointOutcome::Built(cp1) = save_vector_checkpoint_with_options_observed(
+            &store,
+            &id,
+            &Snapshot {
+                schema: schema.clone(),
+                cursor: seq,
+                wal_floor: 0,
+                manifest: None,
+                slot_cut: None,
+                wal: vec![],
+            },
+            &BTreeSet::new(),
+            records,
+            &budget,
+            Some(CentroidBuild {
+                cpu: cfg.cpu.clone(),
+                training_budget: cfg.training_budget.clone(),
+                encoding: cfg.encoding,
+                local_rerank: cfg.local_rerank,
+                bundle_profile: cfg.bundle_profile,
+                scaled: None,
+                hierarchical_ivf: cfg.hierarchical_ivf.clone(),
+            }),
+            true,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected cp1 built");
+        };
+        let cp1_manifest = read_manifest(&store, &id, &schema, seq, &cp1.object)
+            .await
+            .unwrap();
+        assert!(
+            cp1_manifest.record_page_ranges.as_ref().unwrap().len() >= 2,
+            "fixture must produce >= 2 record pages to exercise any_reused_page branch"
+        );
+        let manifest1 = crate::model::ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 1,
+            indexed_through: seq,
+            object: cp1.object,
+        };
+
+        // Add a pending pure-vector delta segment on cluster 0.
+        seq += 1;
+        let delta_key = "c0-delta-vec".to_string();
+        let delta_upsert = BTreeMap::from([(
+            delta_key.clone(),
+            VersionedDocument {
+                sequence: seq,
+                document: Document {
+                    key: delta_key.clone(),
+                    vector: vec![1.05, 0.01, 0.0, 0.01],
+                    metadata: BTreeMap::new(),
+                    text: None,
+                },
+            },
+        )]);
+        let VectorCheckpointOutcome::Built(cp_delta) =
+            save_vector_checkpoint_with_options_observed(
+                &store,
+                &id,
+                &Snapshot {
+                    schema: schema.clone(),
+                    cursor: seq,
+                    wal_floor: 0,
+                    manifest: Some(manifest1),
+                    slot_cut: None,
+                    wal: vec![],
+                },
+                &BTreeSet::from([delta_key.clone()]),
+                delta_upsert,
+                &budget,
+                Some(CentroidBuild {
+                    cpu: cfg.cpu.clone(),
+                    training_budget: cfg.training_budget.clone(),
+                    encoding: cfg.encoding,
+                    local_rerank: cfg.local_rerank,
+                    bundle_profile: cfg.bundle_profile,
+                    scaled: None,
+                    hierarchical_ivf: cfg.hierarchical_ivf.clone(),
+                }),
+                true,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected cp_delta built");
+        };
+        assert_eq!(cp_delta.mode, CheckpointBuildMode::DeltaSegment);
+        let manifest_delta = crate::model::ManifestRef {
+            format_version: FORMAT_VERSION,
+            generation: 2,
+            indexed_through: seq,
+            object: cp_delta.object,
+        };
+
+        // Insert first text doc into cluster 0 ONLY -> page >= 1 reused (any_reused_page=true)
+        // AND pending delta consolidated AND lexical pack built from consolidated canonical pages.
+        seq += 1;
+        let text_key = "c0-first-text".to_string();
+        let text_upsert = BTreeMap::from([(
+            text_key.clone(),
+            VersionedDocument {
+                sequence: seq,
+                document: Document {
+                    key: text_key.clone(),
+                    vector: vec![1.06, 0.01, 0.0, 0.01],
+                    metadata: BTreeMap::new(),
+                    text: Some("first text transition token".into()),
+                },
+            },
+        )]);
+        let VectorCheckpointOutcome::Built(cp_text) = save_vector_checkpoint_with_options_observed(
+            &store,
+            &id,
+            &Snapshot {
+                schema: schema.clone(),
+                cursor: seq,
+                wal_floor: 0,
+                manifest: Some(manifest_delta),
+                slot_cut: None,
+                wal: vec![],
+            },
+            &BTreeSet::from([text_key.clone()]),
+            text_upsert,
+            &budget,
+            Some(cfg),
+            true,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected cp_text built");
+        };
+        assert_eq!(cp_text.mode, CheckpointBuildMode::IncrementalL1);
+        assert_eq!(
+            cp_text.fallback_reason,
+            IncrementalFallbackReason::HasNewText
+        );
+        let cp_text_manifest = read_manifest(&store, &id, &schema, seq, &cp_text.object)
+            .await
+            .unwrap();
+        assert!(
+            cp_text_manifest.delta_segments.is_none(),
+            "pending delta segment must be consolidated during first-text transition"
+        );
+        let (all_records, _) = read_record_pages(
+            &store,
+            &id,
+            &schema,
+            seq,
+            &cp_text_manifest,
+            RecordSelection::All,
+        )
+        .await
+        .unwrap();
+        assert_eq!(all_records.len(), 242, "240 base + 1 delta + 1 text");
+        assert!(all_records.contains_key(&delta_key));
+        assert!(all_records.contains_key(&text_key));
+        let packs = load_lexical_checkpoint_packs(&store, &id, &schema, seq, &cp_text.object)
+            .await
+            .unwrap()
+            .expect("lexical packs must be persisted on reused-page first-text transition");
+        let lex_keys: BTreeSet<String> = packs
+            .iter()
+            .flat_map(|(members, _, _)| members.iter().map(|m| m.key.clone()))
+            .collect();
+        assert_eq!(
+            lex_keys.len(),
+            242,
+            "lexical pack tracks all 242 live members"
+        );
+        assert!(lex_keys.contains(&delta_key));
+        assert!(lex_keys.contains(&text_key));
+        let mut exported_with_text = BTreeSet::new();
+        for (members, total_tokens, archive) in packs {
+            let idx =
+                crate::text::TextIndex::open_from_members(&schema, members, total_tokens, &archive)
+                    .unwrap();
+            for (k, doc) in idx.export_lexical_docs().unwrap() {
+                if doc.text.is_some() {
+                    exported_with_text.insert(k);
+                }
+            }
+        }
+        assert_eq!(exported_with_text, BTreeSet::from([text_key]));
     }
 }

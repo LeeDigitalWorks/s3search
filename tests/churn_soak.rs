@@ -70,6 +70,7 @@ const WRITER_OWNER: &str = "churn-writer-0";
 struct CountingStore {
     inner: Arc<dyn ObjectStore>,
     put_calls: Arc<AtomicUsize>,
+    put_bytes: Arc<AtomicUsize>,
     get_calls: Arc<AtomicUsize>,
     global_tree_put_calls: Arc<AtomicUsize>,
     global_tree_get_calls: Arc<AtomicUsize>,
@@ -93,6 +94,7 @@ impl CountingStore {
         Self {
             inner,
             put_calls: Arc::new(AtomicUsize::new(0)),
+            put_bytes: Arc::new(AtomicUsize::new(0)),
             get_calls: Arc::new(AtomicUsize::new(0)),
             global_tree_put_calls: Arc::new(AtomicUsize::new(0)),
             global_tree_get_calls: Arc::new(AtomicUsize::new(0)),
@@ -102,6 +104,7 @@ impl CountingStore {
 
     fn reset_counts(&self) {
         self.put_calls.store(0, Ordering::SeqCst);
+        self.put_bytes.store(0, Ordering::SeqCst);
         self.get_calls.store(0, Ordering::SeqCst);
         self.global_tree_put_calls.store(0, Ordering::SeqCst);
         self.global_tree_get_calls.store(0, Ordering::SeqCst);
@@ -109,6 +112,10 @@ impl CountingStore {
 
     fn puts(&self) -> usize {
         self.put_calls.load(Ordering::SeqCst)
+    }
+
+    fn put_bytes(&self) -> usize {
+        self.put_bytes.load(Ordering::SeqCst)
     }
 
     fn gets(&self) -> usize {
@@ -142,6 +149,8 @@ impl ObjectStore for CountingStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
+        self.put_bytes
+            .fetch_add(payload.content_length(), Ordering::SeqCst);
         self.record_put(location);
         self.inner.put_opts(location, payload, opts).await
     }
@@ -1473,5 +1482,401 @@ async fn sustained_eight_shard_churn_soak_preserves_l1_watermarks_global_tree_an
     assert!(
         mean_recall >= 0.85,
         "post-churn strong query mean recall@10 too low: {mean_recall:.3}"
+    );
+}
+
+#[tokio::test]
+async fn fixed_size_continuous_mutation_amplification_and_stability() {
+    use s3search::model::Mutation;
+
+    fn cluster_vector(cluster: usize, idx: usize, salt: f32) -> Vec<f32> {
+        let mut v = vec![0.0_f32; 16];
+        v[cluster * 4] = 1.0;
+        v[cluster * 4 + 1] = 0.05 * ((idx % 5) as f32) + salt * 0.001;
+        v[cluster * 4 + 2] = 0.02 * ((idx / 5) as f32);
+        v[cluster * 4 + 3] = 0.01;
+        v
+    }
+
+    fn metric_counter_value(rendered: &str, metric: &str) -> u64 {
+        rendered
+            .lines()
+            .find_map(|line| {
+                let rest = line.strip_prefix(metric)?;
+                rest.strip_prefix(' ')?.trim().parse::<u64>().ok()
+            })
+            .unwrap_or(0)
+    }
+
+    async fn run_fixed_size_workload(
+        with_text: bool,
+    ) -> (String, Vec<usize>, Vec<usize>, Vec<usize>) {
+        let label = if with_text { "text" } else { "vec" };
+        let mem: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let counting = CountingStore::new(mem);
+        let store: Arc<dyn ObjectStore> = Arc::new(counting.clone());
+        let blobs = Arc::new(ObjectStoreBlob::new(store.clone()));
+        let metadata = Arc::new(
+            ObjectMetadata::new(store, &format!("fixed-churn-{label}"), None)
+                .unwrap()
+                .with_checkpoint_retention_store(blobs.clone()),
+        );
+        let metrics = Arc::new(Metrics::default());
+        let hier_opts = HierarchicalTrainingOptions {
+            l0_clusters: 4,
+            l1_per_l0: 2,
+            target_posting_bytes: 256,
+            samples_per_centroid: 16,
+            max_distance_coordinates: 1_000_000,
+            seed: 7,
+            colocated_max_bytes: None,
+        };
+        let engine = Arc::new(
+            Engine::with_limits_and_metrics(
+                metadata.clone(),
+                blobs.clone(),
+                EngineLimits {
+                    operations: 64,
+                    cpu_tasks: 8,
+                    background_operations: 4,
+                },
+                metrics.clone(),
+            )
+            .unwrap()
+            .with_vector_only_checkpoints(true)
+            .with_hierarchical_ivf(hier_opts)
+            .unwrap()
+            .with_hierarchical_l0_probes(2)
+            .unwrap()
+            .with_exrabitq4_compact_candidates(Some(64), true)
+            .with_centroid_probes(8)
+            .with_max_l1_delta_segments(2)
+            .unwrap()
+            .with_centroid_training_budget(64 * 1024 * 1024)
+            .unwrap(),
+        );
+        let id = IndexId {
+            tenant: format!("fixed-tenant-{label}"),
+            index: format!("fixed-idx-{label}"),
+        };
+        let principal = Principal::local(id.tenant.clone()).unwrap();
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 16,
+            metric: Metric::Cosine,
+        };
+        engine.create_index(&principal, &id, &schema).await.unwrap();
+        let writer = engine
+            .claim_writer(&principal, &id, "fixed-writer")
+            .await
+            .unwrap();
+
+        // Seed fixed N = 64 docs across 4 L0 clusters (16 docs each).
+        let mut live: BTreeMap<String, Document> = BTreeMap::new();
+        let mut seed_mutations = Vec::new();
+        for c in 0..4usize {
+            for j in 0..16usize {
+                let key = format!("c{c}-doc-{j:02}");
+                let doc = Document {
+                    key: key.clone(),
+                    vector: cluster_vector(c, j, 0.0),
+                    metadata: BTreeMap::from([("cluster".into(), serde_json::json!(c as i64))]),
+                    text: with_text.then(|| format!("fixed soak cluster {c} doc {j}")),
+                };
+                live.insert(key, doc.clone());
+                seed_mutations.push(Mutation::Upsert { document: doc });
+            }
+        }
+        engine
+            .apply(&principal, &id, &writer, "seed-0", seed_mutations)
+            .await
+            .unwrap();
+        let mut cp_gen = 0u64;
+        engine
+            .checkpoint(&principal, &id, &writer, cp_gen)
+            .await
+            .unwrap();
+        cp_gen += 1;
+
+        let mut prev_l1_partitions: Option<Vec<ObjectRef>> = None;
+        let mut round_puts = Vec::new();
+        let mut round_bytes = Vec::new();
+        let mut round_query_gets = Vec::new();
+        let mut deleted_keys = BTreeSet::new();
+
+        for round in 1..=8usize {
+            // Mutate only cluster 0: overwrite 2 keys, delete 1 key, insert 1 replacement -> N stays 64.
+            let ow1 = format!("c0-doc-{:02}", (round * 2) % 10);
+            let ow2 = format!("c0-doc-{:02}", (round * 2 + 1) % 10);
+            let del_key = if round == 1 {
+                "c0-doc-10".to_string()
+            } else {
+                format!("c0-rep-{}", round - 1)
+            };
+            let ins_key = format!("c0-rep-{round}");
+            let mut muts = Vec::new();
+            for (k, salt) in [(ow1, round as f32), (ow2, round as f32 + 0.5)] {
+                let doc = Document {
+                    key: k.clone(),
+                    vector: cluster_vector(0, round % 10, salt),
+                    metadata: BTreeMap::from([
+                        ("cluster".into(), serde_json::json!(0i64)),
+                        ("round".into(), serde_json::json!(round as i64)),
+                    ]),
+                    text: with_text.then(|| format!("fixed updated round {round} key {k}")),
+                };
+                live.insert(k, doc.clone());
+                muts.push(Mutation::Upsert { document: doc });
+            }
+            live.remove(&del_key);
+            deleted_keys.insert(del_key.clone());
+            muts.push(Mutation::Delete { key: del_key });
+            let rep_doc = Document {
+                key: ins_key.clone(),
+                vector: cluster_vector(0, 12 + (round % 4), round as f32),
+                metadata: BTreeMap::from([
+                    ("cluster".into(), serde_json::json!(0i64)),
+                    ("round".into(), serde_json::json!(round as i64)),
+                ]),
+                text: with_text.then(|| format!("fixed replacement round {round} token{round}")),
+            };
+            live.insert(ins_key.clone(), rep_doc.clone());
+            muts.push(Mutation::Upsert { document: rep_doc });
+            assert_eq!(live.len(), 64, "{label} round {round}: live count drifted");
+
+            engine
+                .apply(&principal, &id, &writer, &format!("fixed-r{round}"), muts)
+                .await
+                .unwrap();
+
+            counting.reset_counts();
+            engine
+                .checkpoint(&principal, &id, &writer, cp_gen)
+                .await
+                .unwrap();
+            cp_gen += 1;
+            round_puts.push(counting.puts());
+            round_bytes.push(counting.put_bytes());
+
+            // Verify untouched L0 partitions stay identical across incremental rounds.
+            let snap = metadata.snapshot(&id).await.unwrap();
+            let manifest_ref = snap.manifest.expect("manifest present");
+            let mut l1_partitions = Vec::new();
+            let raw_manifest = blobs.get(&manifest_ref.object).await.unwrap();
+            let parsed_json: serde_json::Value = serde_json::from_slice(&raw_manifest).unwrap();
+            if let Some(parts) = parsed_json
+                .get("hierarchical_ivf")
+                .and_then(|h| h.get("l1_partitions"))
+                .and_then(|p| p.as_array())
+            {
+                for p in parts {
+                    l1_partitions.push(serde_json::from_value::<ObjectRef>(p.clone()).unwrap());
+                }
+            }
+            assert_eq!(l1_partitions.len(), 4, "{label} round {round}");
+            if let Some(prev) = &prev_l1_partitions {
+                let unchanged = l1_partitions
+                    .iter()
+                    .zip(prev.iter())
+                    .filter(|(a, b)| a == b)
+                    .count();
+                assert!(
+                    unchanged >= 2,
+                    "{label} round {round}: expected untouched L0 partitions to be reused (unchanged={unchanged})"
+                );
+            }
+            prev_l1_partitions = Some(l1_partitions);
+
+            // Cold-ish strong query GET tracking.
+            counting.reset_counts();
+            let q = cluster_vector(0, 12 + (round % 4), round as f32);
+            let search_res = engine.search(&principal, &id, &q, 10, None).await.unwrap();
+            round_query_gets.push(counting.gets());
+            assert!(
+                search_res.hits.iter().any(|h| h.key == ins_key),
+                "{label} round {round}: inserted replacement {ins_key} missing from search hits"
+            );
+            for h in &search_res.hits {
+                assert!(
+                    !deleted_keys.contains(&h.key),
+                    "{label} round {round}: deleted key {} resurrected",
+                    h.key
+                );
+            }
+        }
+
+        // Verify OrphanScanner protects 100% of live objects after churn.
+        let scanner = OrphanScanner::new(
+            blobs.clone(),
+            metadata.clone(),
+            format!("fixed-churn-{label}"),
+        )
+        .unwrap();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + ORPHAN_GRACE_MS
+            + 60_000;
+        let scan_report = scanner.scan_index(&id, now_ms).await.unwrap();
+        let final_manifest = metadata
+            .snapshot(&id)
+            .await
+            .unwrap()
+            .manifest
+            .expect("final manifest present");
+        let live_refs = s3search::checkpoint::checkpoint_references(
+            blobs.as_ref(),
+            &id,
+            &schema,
+            final_manifest.indexed_through,
+            &final_manifest.object,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !live_refs.is_empty(),
+            "{label}: expected non-empty live closure after orphan scan (report={scan_report:?})"
+        );
+        for live_ref in &live_refs {
+            assert!(
+                blobs.get(live_ref).await.is_ok(),
+                "{label}: live object {} missing after orphan scan (report={scan_report:?})",
+                live_ref.key
+            );
+        }
+
+        // Final parity: latest replacement visible, no deleted keys returned.
+        let final_q = cluster_vector(0, 12, 8.0);
+        let final_res = engine
+            .search(&principal, &id, &final_q, 10, None)
+            .await
+            .unwrap();
+        assert!(final_res.hits.iter().any(|h| h.key == "c0-rep-8"));
+        assert!(
+            final_res
+                .hits
+                .iter()
+                .all(|h| !deleted_keys.contains(&h.key))
+        );
+
+        #[cfg(feature = "lexical-search")]
+        if with_text {
+            let lex_res = engine
+                .lexical_search(&principal, &id, "token8", 5, None)
+                .await
+                .unwrap();
+            assert!(
+                lex_res.hits.iter().any(|h| h.key == "c0-rep-8"),
+                "{label}: latest lexical doc c0-rep-8 missing: {:?}",
+                lex_res.hits
+            );
+            let stale_res = engine
+                .lexical_search(&principal, &id, "token7", 5, None)
+                .await
+                .unwrap();
+            assert!(
+                stale_res.hits.iter().all(|h| h.key != "c0-rep-7"),
+                "{label}: deleted lexical doc c0-rep-7 leaked: {:?}",
+                stale_res.hits
+            );
+        }
+
+        let rendered = metrics.render_prometheus_text().unwrap();
+        (rendered, round_puts, round_bytes, round_query_gets)
+    }
+
+    // 1. Pure-vector fixed-size churn.
+    let (vec_metrics, vec_puts, vec_bytes, vec_q_gets) = run_fixed_size_workload(false).await;
+    assert!(
+        metric_counter_value(
+            &vec_metrics,
+            "s3search_checkpoint_builds_total{fallback_reason=\"none\",mode=\"delta_segment\"}"
+        ) >= 1,
+        "pure-vector churn must build delta segments:\n{vec_metrics}"
+    );
+    assert!(
+        metric_counter_value(
+            &vec_metrics,
+            "s3search_checkpoint_builds_total{fallback_reason=\"delta_limit_reached\",mode=\"incremental_l1\"}"
+        ) >= 1,
+        "pure-vector churn must roll delta limit into incremental_l1:\n{vec_metrics}"
+    );
+    assert_eq!(
+        metric_counter_value(
+            &vec_metrics,
+            "s3search_maintenance_item_observations_total{kind=\"retirement\",outcome=\"timeout\"}"
+        ),
+        0
+    );
+    let vec_early_bytes = vec_bytes[1..4].iter().sum::<usize>() as f64 / 3.0;
+    let vec_late_bytes = vec_bytes[4..8].iter().sum::<usize>() as f64 / 4.0;
+    let vec_early_puts = vec_puts[1..4].iter().sum::<usize>() as f64 / 3.0;
+    let vec_late_puts = vec_puts[4..8].iter().sum::<usize>() as f64 / 4.0;
+    assert!(
+        vec_late_bytes <= vec_early_bytes * 1.25 + 1.0,
+        "pure-vector upload bytes drifted: early={vec_early_bytes:.1}, late={vec_late_bytes:.1}, all={vec_bytes:?}"
+    );
+    assert!(
+        vec_late_puts <= vec_early_puts * 1.25 + 1.0,
+        "pure-vector PUT count drifted: early={vec_early_puts:.1}, late={vec_late_puts:.1}, all={vec_puts:?}"
+    );
+    assert!(
+        (vec_q_gets[7] as f64) <= (vec_q_gets[1] as f64) * 1.25 + 1.0,
+        "pure-vector query GETs drifted: all={vec_q_gets:?}"
+    );
+
+    // 2. Text-bearing fixed-size churn (proves incremental_l1 reuse works under lexical base).
+    let (txt_metrics, txt_puts, txt_bytes, txt_q_gets) = run_fixed_size_workload(true).await;
+    #[cfg(feature = "lexical-search")]
+    {
+        let txt_inc = metric_counter_value(
+            &txt_metrics,
+            "s3search_checkpoint_builds_total{fallback_reason=\"has_new_text\",mode=\"incremental_l1\"}",
+        ) + metric_counter_value(
+            &txt_metrics,
+            "s3search_checkpoint_builds_total{fallback_reason=\"base_has_lexical_pack\",mode=\"incremental_l1\"}",
+        );
+        assert!(
+            txt_inc >= 6,
+            "text-bearing churn must reuse L0/L1 partitions via incremental_l1 >= 6 times (got {txt_inc}):\n{txt_metrics}"
+        );
+    }
+    #[cfg(not(feature = "lexical-search"))]
+    {
+        let txt_inc = metric_counter_value(
+            &txt_metrics,
+            "s3search_checkpoint_builds_total{fallback_reason=\"has_new_text\",mode=\"incremental_l1\"}",
+        );
+        assert!(
+            txt_inc >= 6,
+            "text-bearing churn must reuse L0/L1 partitions via incremental_l1 >= 6 times (got {txt_inc}):\n{txt_metrics}"
+        );
+    }
+    assert_eq!(
+        metric_counter_value(
+            &txt_metrics,
+            "s3search_maintenance_item_observations_total{kind=\"retirement\",outcome=\"timeout\"}"
+        ),
+        0
+    );
+    let txt_early_bytes = txt_bytes[1..4].iter().sum::<usize>() as f64 / 3.0;
+    let txt_late_bytes = txt_bytes[4..8].iter().sum::<usize>() as f64 / 4.0;
+    let txt_early_puts = txt_puts[1..4].iter().sum::<usize>() as f64 / 3.0;
+    let txt_late_puts = txt_puts[4..8].iter().sum::<usize>() as f64 / 4.0;
+    assert!(
+        txt_late_bytes <= txt_early_bytes * 1.25 + 1.0,
+        "text-bearing upload bytes drifted: early={txt_early_bytes:.1}, late={txt_late_bytes:.1}, all={txt_bytes:?}"
+    );
+    assert!(
+        txt_late_puts <= txt_early_puts * 1.25 + 1.0,
+        "text-bearing PUT count drifted: early={txt_early_puts:.1}, late={txt_late_puts:.1}, all={txt_puts:?}"
+    );
+    assert!(
+        (txt_q_gets[7] as f64) <= (txt_q_gets[1] as f64) * 1.25 + 1.0,
+        "text-bearing query GETs drifted: all={txt_q_gets:?}"
+    );
+    eprintln!(
+        "fixed_size_churn summary: vec_bytes={vec_bytes:?} vec_puts={vec_puts:?} vec_q_gets={vec_q_gets:?} | txt_bytes={txt_bytes:?} txt_puts={txt_puts:?} txt_q_gets={txt_q_gets:?}"
     );
 }
