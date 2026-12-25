@@ -26,6 +26,16 @@ pub(crate) struct ActiveCleanupDrain {
     pub hit_soft_deadline: bool,
 }
 
+fn sort_pending_tickets_wal_first(tickets: &mut [RetirementTicket]) {
+    tickets.sort_by_key(|ticket| {
+        let kind_rank = match ticket.kind {
+            RetirementKind::WalCompaction => 0u8,
+            RetirementKind::Manifests => 1u8,
+        };
+        (kind_rank, ticket.revision)
+    });
+}
+
 enum TicketDrainOutcome {
     Completed,
     DeferredGrace,
@@ -1422,7 +1432,7 @@ impl Engine {
                 hit_soft_deadline: false,
             });
         }
-        view.pending_tickets.sort_by_key(|ticket| ticket.revision);
+        sort_pending_tickets_wal_first(&mut view.pending_tickets);
         let _background = self
             .background
             .try_acquire()
@@ -1513,16 +1523,23 @@ impl Engine {
     }
 
     pub async fn reap_readers(&self, principal: &Principal, id: &IndexId) -> Result<usize> {
+        self.reap_readers_with_timeout(principal, id, Duration::from_secs(30))
+            .await
+    }
+
+    async fn reap_readers_with_timeout(
+        &self,
+        principal: &Principal,
+        id: &IndexId,
+        timeout: Duration,
+    ) -> Result<usize> {
         let observation = self.metrics.start(Operation::ReapReaders);
         let result = async {
             principal.authorize(id)?;
             let _permit = self.admit()?;
-            tokio::time::timeout(
-                Duration::from_secs(30),
-                self.metadata.reap_expired_readers(id),
-            )
-            .await
-            .map_err(|_| Error::UnknownOutcome)?
+            tokio::time::timeout(timeout, self.metadata.reap_expired_readers(id))
+                .await
+                .map_err(|_| Error::UnknownOutcome)?
         }
         .await;
         observation.finish(&result);
@@ -1565,17 +1582,18 @@ impl Engine {
                 })
                 .unwrap_or(Duration::from_secs(30))
         };
+        let incomplete = || ResourceCleanup {
+            completed: false,
+            remaining_wal_batches: 0,
+            remaining_generations: 0,
+            pending_tickets: 1,
+            protected_pins: 0,
+        };
         let result = async {
             principal.authorize(id)?;
             let meta_budget = remaining_meta();
             if meta_budget.is_zero() {
-                return Ok(ResourceCleanup {
-                    completed: false,
-                    remaining_wal_batches: 0,
-                    remaining_generations: 0,
-                    pending_tickets: 1,
-                    protected_pins: 0,
-                });
+                return Ok(incomplete());
             }
             {
                 let _permit = self.admit()?;
@@ -1590,84 +1608,22 @@ impl Engine {
                 }
                 self.evict_index_cache(id);
             }
-            let plan_budget = remaining_meta();
-            if plan_budget.is_zero() {
-                return Ok(ResourceCleanup {
-                    completed: false,
-                    remaining_wal_batches: 0,
-                    remaining_generations: 0,
-                    pending_tickets: 1,
-                    protected_pins: 0,
-                });
+            let reap_budget = remaining_meta();
+            if reap_budget.is_zero() {
+                return Ok(incomplete());
             }
-            self.reap_readers(principal, id).await?;
-            let planning = async {
-                let _background = self
-                    .background
-                    .try_acquire()
-                    .map_err(|_| Error::Capacity("background operations".into()))?;
-                let _permit = self.admit()?;
-                let timeout = remaining_meta();
-                if timeout.is_zero() {
-                    return Ok(());
-                }
-                tokio::time::timeout(timeout, async {
-                    if self.metadata.resource_retirement(id).await?.is_none() {
-                        return Err(Error::Invalid("resource is not retired".into()));
-                    }
-                    let view = self.metadata.retired_lifecycle_view(id).await?;
-                    let (wal_through, mut closure) =
-                        crate::resource_lifecycle::plan_verified_closed_retirement(
-                            self.blobs.as_ref(),
-                            id,
-                            &view,
-                        )
-                        .await?;
-                    let wal_result = if wal_through > view.current.wal_floor {
-                        let result = self
-                            .metadata
-                            .retire_closed_wal(id, &uuid::Uuid::new_v4().to_string(), view.revision)
-                            .await
-                            .map(|_| ());
-                        // WAL retirement may change the revision and invalidate the proof.
-                        let view = self.metadata.retired_lifecycle_view(id).await?;
-                        closure = crate::resource_lifecycle::plan_verified_closed_retirement(
-                            self.blobs.as_ref(),
-                            id,
-                            &view,
-                        )
-                        .await?
-                        .1;
-                        result
-                    } else {
-                        Ok(())
-                    };
-                    let manifest_result = if let Some(closure) = closure {
-                        self.metadata
-                            .retire_verified_closed_manifest(
-                                &closure,
-                                &uuid::Uuid::new_v4().to_string(),
-                            )
-                            .await
-                            .map(|_| ())
-                    } else {
-                        Ok(())
-                    };
-                    wal_result?;
-                    manifest_result
-                })
-                .await
-                .map_err(|_| Error::UnknownOutcome)?
-            }
-            .await;
-            // Full queues and planning failures still permit the oldest authorized ticket to drain.
+            self.reap_readers_with_timeout(principal, id, reap_budget)
+                .await?;
+            // Drain already-queued pending tickets BEFORE manifest planning so ready
+            // tickets (WAL compaction ahead of manifests) reclaim capacity immediately
+            // without wasting manifest-tree GETs first.
             // Pass `soft_deadline` so draining stops cleanly between tickets before the outer
             // maintenance item_timeout fires, preserving durable progress without cancelling.
             // Pass `grace_wait_limit = Some(Duration::ZERO)` when `soft_deadline` is set so
             // young tickets durably initialize grace and defer cleanly instead of blocking
             // until the outer `item_timeout` cancels the cycle (root cause of the 97%
             // retirement timeout loop observed on `1.5.78`).
-            let deletion = self
+            let drain = self
                 .drain_pending_batch_with_grace_limit(
                     principal,
                     id,
@@ -1676,24 +1632,132 @@ impl Engine {
                     soft_deadline.map(|_| Duration::ZERO),
                     soft_deadline,
                 )
-                .await;
-            match (planning, deletion) {
-                (Err(Error::Capacity(message)), Ok(drain))
-                    if drain.drained > 0 && message == "pending retirement tickets" => {}
-                (planning, deletion) => {
-                    planning?;
-                    deletion?;
+                .await?;
+            if drain.hit_soft_deadline || stopped.is_some_and(|s| *s.borrow()) {
+                return Ok(incomplete());
+            }
+            let plan_budget = remaining_meta();
+            if plan_budget.is_zero() {
+                return Ok(incomplete());
+            }
+            enum PlanOutcome {
+                Continue,
+                EarlyReturn(ResourceCleanup),
+            }
+            let plan_outcome = async {
+                let _background = self
+                    .background
+                    .try_acquire()
+                    .map_err(|_| Error::Capacity("background operations".into()))?;
+                let _permit = self.admit()?;
+                let check_budget = remaining_meta();
+                if check_budget.is_zero() {
+                    return Ok(PlanOutcome::EarlyReturn(incomplete()));
                 }
+                let retired =
+                    tokio::time::timeout(check_budget, self.metadata.resource_retirement(id))
+                        .await
+                        .map_err(|_| {
+                            Error::Dependency("retired resource status deadline exceeded".into())
+                        })??;
+                if retired.is_none() {
+                    return Err(Error::Invalid("resource is not retired".into()));
+                }
+                let view_budget = remaining_meta();
+                if view_budget.is_zero() {
+                    return Ok(PlanOutcome::EarlyReturn(incomplete()));
+                }
+                let view =
+                    tokio::time::timeout(view_budget, self.metadata.retired_lifecycle_view(id))
+                        .await
+                        .map_err(|_| {
+                            Error::Dependency("retired resource status deadline exceeded".into())
+                        })??;
+                if view.pending_tickets.len() >= s3v_commit::MAX_PENDING_RETIREMENT_TICKETS {
+                    return Ok(PlanOutcome::EarlyReturn(ResourceCleanup {
+                        completed: false,
+                        remaining_wal_batches: view.current.wal.len(),
+                        remaining_generations: view.retained_manifests.len(),
+                        pending_tickets: view.pending_tickets.len(),
+                        protected_pins: view.pins.len(),
+                    }));
+                }
+                let (wal_through, closure) = match crate::resource_lifecycle::plan_verified_closed_retirement_with_deadline(
+                    self.blobs.as_ref(),
+                    id,
+                    &view,
+                    soft_deadline,
+                )
+                .await?
+                {
+                    crate::resource_lifecycle::ClosedRetirementPlanOutcome::Planned {
+                        wal_through,
+                        closure,
+                    } => (wal_through, closure),
+                    crate::resource_lifecycle::ClosedRetirementPlanOutcome::DeadlineExceeded => {
+                        return Ok(PlanOutcome::EarlyReturn(incomplete()));
+                    }
+                };
+                if wal_through > view.current.wal_floor {
+                    let write_budget = remaining_meta();
+                    if write_budget.is_zero() {
+                        return Ok(PlanOutcome::EarlyReturn(incomplete()));
+                    }
+                    // WAL-first, single-inspect: enqueue WAL retirement and finish this cycle
+                    // as incomplete without re-scanning all retained manifests a second time.
+                    match tokio::time::timeout(
+                        write_budget,
+                        self.metadata.retire_closed_wal(
+                            id,
+                            &uuid::Uuid::new_v4().to_string(),
+                            view.revision,
+                        ),
+                    )
+                    .await
+                    .map_err(|_| Error::UnknownOutcome)?
+                    {
+                        Ok(_) => return Ok(PlanOutcome::Continue),
+                        Err(Error::Capacity(message))
+                            if message == s3v_commit::PENDING_RETIREMENT_CAPACITY =>
+                        {
+                            return Ok(PlanOutcome::EarlyReturn(incomplete()));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                if let Some(closure) = closure {
+                    let write_budget = remaining_meta();
+                    if write_budget.is_zero() {
+                        return Ok(PlanOutcome::EarlyReturn(incomplete()));
+                    }
+                    match tokio::time::timeout(
+                        write_budget,
+                        self.metadata.retire_verified_closed_manifest(
+                            &closure,
+                            &uuid::Uuid::new_v4().to_string(),
+                        ),
+                    )
+                    .await
+                    .map_err(|_| Error::UnknownOutcome)?
+                    {
+                        Ok(_) => {}
+                        Err(Error::Capacity(message))
+                            if message == s3v_commit::PENDING_RETIREMENT_CAPACITY =>
+                        {
+                            return Ok(PlanOutcome::EarlyReturn(incomplete()));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                Ok::<_, Error>(PlanOutcome::Continue)
+            }
+            .await?;
+            if let PlanOutcome::EarlyReturn(cleanup) = plan_outcome {
+                return Ok(cleanup);
             }
             let view_budget = remaining_meta();
             if view_budget.is_zero() {
-                return Ok(ResourceCleanup {
-                    completed: false,
-                    remaining_wal_batches: 0,
-                    remaining_generations: 0,
-                    pending_tickets: 1,
-                    protected_pins: 0,
-                });
+                return Ok(incomplete());
             }
             let _permit = self.admit()?;
             let view = tokio::time::timeout(view_budget, self.metadata.retired_lifecycle_view(id))
@@ -2372,6 +2436,454 @@ mod tests {
             parse_deleted_total(&engine),
             4,
             "retry completion must bring total confirmed deleted objects to exactly 4"
+        );
+    }
+}
+
+#[cfg(test)]
+mod retirement_drain_order_tests {
+    use super::*;
+    use crate::metadata::{Metadata, object::ObjectMetadata};
+    use crate::storage::{BlobStore, ObjectStoreBlob};
+    use bytes::Bytes;
+    use parking_lot::Mutex;
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestClock(AtomicU64);
+
+    impl s3v_commit::Clock for TestClock {
+        fn now_ms(&self) -> s3v_commit::Result<u64> {
+            Ok(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    struct TrackingBlobStore {
+        inner: Arc<dyn BlobStore>,
+        manifest_keys: Mutex<BTreeSet<String>>,
+        manifest_get_delay: Mutex<Option<Duration>>,
+        events: Mutex<Vec<(&'static str, String)>>,
+    }
+
+    impl TrackingBlobStore {
+        fn new(inner: Arc<dyn BlobStore>) -> Self {
+            Self {
+                inner,
+                manifest_keys: Mutex::new(BTreeSet::new()),
+                manifest_get_delay: Mutex::new(None),
+                events: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn watch_manifest(&self, key: &str) {
+            self.manifest_keys.lock().insert(key.to_string());
+        }
+
+        fn set_manifest_get_delay(&self, delay: Option<Duration>) {
+            *self.manifest_get_delay.lock() = delay;
+        }
+
+        fn clear_events(&self) {
+            self.events.lock().clear();
+        }
+
+        fn events(&self) -> Vec<(&'static str, String)> {
+            self.events.lock().clone()
+        }
+
+        fn manifest_get_count(&self) -> usize {
+            self.events
+                .lock()
+                .iter()
+                .filter(|(kind, _)| *kind == "get_manifest")
+                .count()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for TrackingBlobStore {
+        async fn put(&self, key: &str, bytes: Bytes) -> Result<ObjectRef> {
+            self.inner.put(key, bytes).await
+        }
+
+        async fn get(&self, reference: &ObjectRef) -> Result<Bytes> {
+            let delay = {
+                let watched = self.manifest_keys.lock();
+                if watched.contains(&reference.key) {
+                    self.events
+                        .lock()
+                        .push(("get_manifest", reference.key.clone()));
+                    *self.manifest_get_delay.lock()
+                } else {
+                    None
+                }
+            };
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
+            self.inner.get(reference).await
+        }
+
+        async fn delete(&self, id: &IndexId, reference: &ObjectRef) -> Result<()> {
+            self.events.lock().push(("delete", reference.key.clone()));
+            self.inner.delete(id, reference).await
+        }
+    }
+
+    fn make_engine(
+        ns: &str,
+    ) -> (
+        Arc<ObjectMetadata>,
+        Arc<TrackingBlobStore>,
+        Arc<TestClock>,
+        Engine,
+        Principal,
+        IndexId,
+    ) {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let inner_blobs: Arc<dyn BlobStore> = Arc::new(ObjectStoreBlob::new(store.clone()));
+        let blobs = Arc::new(TrackingBlobStore::new(inner_blobs.clone()));
+        let clock = Arc::new(TestClock(AtomicU64::new(1_000_000)));
+        let metadata = Arc::new(
+            ObjectMetadata::new(store, ns, None)
+                .unwrap()
+                .with_clock(clock.clone())
+                .with_checkpoint_retention_store(inner_blobs),
+        );
+        let engine = Engine::new(metadata.clone(), blobs.clone());
+        let id = IndexId {
+            tenant: "tenant".into(),
+            index: "index".into(),
+        };
+        let principal = Principal::local(id.tenant.clone()).unwrap();
+        (metadata, blobs, clock, engine, principal, id)
+    }
+
+    fn test_schema() -> IndexSchema {
+        IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Euclidean,
+        }
+    }
+
+    async fn apply_doc(
+        engine: &Engine,
+        principal: &Principal,
+        id: &IndexId,
+        writer: &WriterToken,
+        seq: usize,
+    ) {
+        engine
+            .apply(
+                principal,
+                id,
+                writer,
+                &format!("req-{seq:04}"),
+                vec![Mutation::Upsert {
+                    document: Document {
+                        key: format!("doc-{seq:04}"),
+                        vector: vec![1.0, seq as f32],
+                        metadata: Default::default(),
+                        text: None,
+                    },
+                }],
+            )
+            .await
+            .unwrap();
+    }
+
+    fn synthetic_ticket(
+        kind: RetirementKind,
+        revision: u64,
+        ticket_id: &str,
+        id: &IndexId,
+    ) -> RetirementTicket {
+        RetirementTicket {
+            next_object: 0,
+            kind,
+            ticket_id: ticket_id.into(),
+            index: id.clone(),
+            revision,
+            wal_floor: 0,
+            generations: if kind == RetirementKind::Manifests {
+                vec![revision]
+            } else {
+                Vec::new()
+            },
+            objects: Vec::new(),
+            completed: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_pending_batch_prioritizes_wal_compaction_tickets_over_manifest_tickets() {
+        let (metadata, blobs, clock, engine, principal, id) =
+            make_engine("drain_wal_first_priority");
+
+        // Verify sorting contract across multiple tickets of both kinds.
+        let mut tickets = vec![
+            synthetic_ticket(RetirementKind::Manifests, 2, "m-2", &id),
+            synthetic_ticket(RetirementKind::WalCompaction, 9, "w-9", &id),
+            synthetic_ticket(RetirementKind::Manifests, 1, "m-1", &id),
+            synthetic_ticket(RetirementKind::WalCompaction, 5, "w-5", &id),
+        ];
+        sort_pending_tickets_wal_first(&mut tickets);
+        let ordered: Vec<_> = tickets
+            .iter()
+            .map(|t| (t.kind, t.revision, t.ticket_id.as_str()))
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                (RetirementKind::WalCompaction, 5, "w-5"),
+                (RetirementKind::WalCompaction, 9, "w-9"),
+                (RetirementKind::Manifests, 1, "m-1"),
+                (RetirementKind::Manifests, 2, "m-2"),
+            ]
+        );
+
+        // Verify end-to-end deletion order: newer WalCompaction ticket drains before
+        // older Manifests ticket.
+        engine
+            .create_index(&principal, &id, &test_schema())
+            .await
+            .unwrap();
+        let writer = engine
+            .claim_writer(&principal, &id, "writer")
+            .await
+            .unwrap();
+        apply_doc(&engine, &principal, &id, &writer, 0).await;
+        let gen1 = engine
+            .checkpoint(&principal, &id, &writer, 0)
+            .await
+            .unwrap();
+        apply_doc(&engine, &principal, &id, &writer, 1).await;
+        let _gen2 = engine
+            .checkpoint(&principal, &id, &writer, gen1.generation)
+            .await
+            .unwrap();
+        let manifest_ticket_id = uuid::Uuid::new_v4().to_string();
+        let manifest_ticket = engine
+            .retire_manifests(&principal, &id, &manifest_ticket_id, &[gen1.generation])
+            .await
+            .unwrap();
+        apply_doc(&engine, &principal, &id, &writer, 2).await;
+        metadata.retire_resource(&id).await.unwrap();
+        let rev = metadata.retired_lifecycle_view(&id).await.unwrap().revision;
+        let wal_ticket_id = uuid::Uuid::new_v4().to_string();
+        let wal_ticket = metadata
+            .retire_closed_wal(&id, &wal_ticket_id, rev)
+            .await
+            .unwrap();
+        assert!(wal_ticket.revision > manifest_ticket.revision);
+        assert_eq!(manifest_ticket.kind, RetirementKind::Manifests);
+        assert_eq!(wal_ticket.kind, RetirementKind::WalCompaction);
+
+        let manifest_grace = metadata
+            .retirement_grace(&id, &manifest_ticket_id)
+            .await
+            .unwrap();
+        let wal_grace = metadata
+            .retirement_grace(&id, &wal_ticket_id)
+            .await
+            .unwrap();
+        clock
+            .0
+            .store(manifest_grace.max(wal_grace), Ordering::SeqCst);
+
+        blobs.clear_events();
+        let drain = engine
+            .drain_pending_batch_with_grace_limit(
+                &principal,
+                &id,
+                true,
+                None,
+                Some(Duration::ZERO),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(drain.drained, 2);
+        assert!(drain.queue_clear);
+
+        let deleted_keys: Vec<_> = blobs
+            .events()
+            .into_iter()
+            .filter_map(|(kind, key)| (kind == "delete").then_some(key))
+            .collect();
+        let wal_keys: BTreeSet<_> = wal_ticket.objects.iter().map(|o| o.key.clone()).collect();
+        let manifest_keys: BTreeSet<_> = manifest_ticket
+            .objects
+            .iter()
+            .map(|o| o.key.clone())
+            .collect();
+        assert!(!wal_keys.is_empty());
+        assert!(!manifest_keys.is_empty());
+        let last_wal_pos = deleted_keys
+            .iter()
+            .rposition(|k| wal_keys.contains(k))
+            .expect("expected WAL ticket object deletions");
+        let first_manifest_pos = deleted_keys
+            .iter()
+            .position(|k| manifest_keys.contains(k))
+            .expect("expected manifest ticket object deletions");
+        assert!(
+            last_wal_pos < first_manifest_pos,
+            "all WalCompaction deletions ({last_wal_pos}) must run before Manifests deletions ({first_manifest_pos})"
+        );
+    }
+
+    #[tokio::test]
+    async fn retired_worker_cycle_drains_pending_tickets_before_manifest_planning_and_skips_double_inspect()
+     {
+        // Part A: single-inspect when WAL is retired, and drain runs before manifest planning.
+        let (metadata, blobs, clock, engine, principal, id) =
+            make_engine("drain_before_plan_single_inspect");
+        engine
+            .create_index(&principal, &id, &test_schema())
+            .await
+            .unwrap();
+        let writer = engine
+            .claim_writer(&principal, &id, "writer")
+            .await
+            .unwrap();
+        apply_doc(&engine, &principal, &id, &writer, 0).await;
+        let gen1 = engine
+            .checkpoint(&principal, &id, &writer, 0)
+            .await
+            .unwrap();
+        blobs.watch_manifest(&gen1.object.key);
+        apply_doc(&engine, &principal, &id, &writer, 1).await;
+        metadata.retire_resource(&id).await.unwrap();
+
+        blobs.clear_events();
+        let cycle1 = engine
+            .retired_worker_cycle_with_deadline(&principal, &id, None, None)
+            .await
+            .unwrap();
+        assert!(!cycle1.completed);
+        assert_eq!(cycle1.pending_tickets, 1);
+        assert_eq!(
+            blobs.manifest_get_count(),
+            1,
+            "WAL retirement cycle must inspect retained manifests at most once"
+        );
+
+        let view_after_cycle1 = metadata.retired_lifecycle_view(&id).await.unwrap();
+        let wal_ticket_id = view_after_cycle1.pending_tickets[0].ticket_id.clone();
+        let grace = metadata
+            .retirement_grace(&id, &wal_ticket_id)
+            .await
+            .unwrap();
+        clock.0.store(grace, Ordering::SeqCst);
+
+        blobs.clear_events();
+        let cycle2 = engine
+            .retired_worker_cycle_with_deadline(&principal, &id, None, None)
+            .await
+            .unwrap();
+        assert!(!cycle2.completed);
+        let events = blobs.events();
+        let first_delete = events
+            .iter()
+            .position(|(kind, _)| *kind == "delete")
+            .expect("expected pending WAL ticket deletion in cycle 2");
+        let first_manifest_get = events
+            .iter()
+            .position(|(kind, _)| *kind == "get_manifest")
+            .expect("expected manifest planning GET in cycle 2");
+        assert!(
+            first_delete < first_manifest_get,
+            "drain ({first_delete}) must execute before manifest planning ({first_manifest_get})"
+        );
+        assert_eq!(
+            blobs.manifest_get_count(),
+            1,
+            "manifest planning cycle must inspect retained manifests once"
+        );
+
+        // Part B: full young pending_tickets queue returns Ok(completed: false) without Error::Capacity or inspect.
+        let (full_metadata, full_blobs, _full_clock, full_engine, full_principal, full_id) =
+            make_engine("full_young_pending_tickets");
+        full_engine
+            .create_index(&full_principal, &full_id, &test_schema())
+            .await
+            .unwrap();
+        let full_writer = full_engine
+            .claim_writer(&full_principal, &full_id, "writer")
+            .await
+            .unwrap();
+        apply_doc(&full_engine, &full_principal, &full_id, &full_writer, 0).await;
+        let mut current = full_engine
+            .checkpoint(&full_principal, &full_id, &full_writer, 0)
+            .await
+            .unwrap();
+        for _ in 0..s3v_commit::MAX_PENDING_RETIREMENT_TICKETS {
+            let next = full_engine
+                .checkpoint(&full_principal, &full_id, &full_writer, current.generation)
+                .await
+                .unwrap();
+            let ticket_id = uuid::Uuid::new_v4().to_string();
+            full_engine
+                .retire_manifests(&full_principal, &full_id, &ticket_id, &[current.generation])
+                .await
+                .unwrap();
+            current = next;
+        }
+        full_blobs.watch_manifest(&current.object.key);
+        full_metadata.retire_resource(&full_id).await.unwrap();
+
+        full_blobs.clear_events();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let full_cycle = full_engine
+            .retired_worker_cycle_with_deadline(&full_principal, &full_id, None, Some(deadline))
+            .await
+            .expect("full young pending ticket queue must return Ok(incomplete), not Capacity");
+        assert!(!full_cycle.completed);
+        assert_eq!(
+            full_cycle.pending_tickets,
+            s3v_commit::MAX_PENDING_RETIREMENT_TICKETS
+        );
+        assert_eq!(
+            full_blobs.manifest_get_count(),
+            0,
+            "full pending queue must skip manifest inspect"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retired_worker_cycle_stops_cleanly_when_soft_deadline_expires_during_inspect() {
+        let (metadata, blobs, _clock, engine, principal, id) =
+            make_engine("soft_deadline_during_inspect");
+        engine
+            .create_index(&principal, &id, &test_schema())
+            .await
+            .unwrap();
+        let writer = engine
+            .claim_writer(&principal, &id, "writer")
+            .await
+            .unwrap();
+        apply_doc(&engine, &principal, &id, &writer, 0).await;
+        let gen1 = engine
+            .checkpoint(&principal, &id, &writer, 0)
+            .await
+            .unwrap();
+        blobs.watch_manifest(&gen1.object.key);
+        blobs.set_manifest_get_delay(Some(Duration::from_secs(5)));
+        metadata.retire_resource(&id).await.unwrap();
+
+        let started = tokio::time::Instant::now();
+        let soft_deadline = started + Duration::from_millis(200);
+        let res = engine
+            .retired_worker_cycle_with_deadline(&principal, &id, None, Some(soft_deadline))
+            .await
+            .expect("soft deadline expiry during inspect must return Ok(incomplete), not timeout");
+        let elapsed = started.elapsed();
+        assert!(!res.completed);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "must stop cleanly at soft_deadline (~200ms), not wait 5s/30s (elapsed={elapsed:?})"
         );
     }
 }

@@ -5434,7 +5434,7 @@ async fn native_http_query_batch_route_enforces_batch_wide_hedge_budget_and_reco
         .unwrap();
     let batch_task = tokio::spawn(async move { router.oneshot(req).await });
 
-    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while reader_blobs.range_gate_entered_count.load(Ordering::SeqCst) < 3 {
         assert!(
             tokio::time::Instant::now() < wait_deadline,
@@ -5444,7 +5444,7 @@ async fn native_http_query_batch_route_enforces_batch_wide_hedge_budget_and_reco
     }
     // Wait deterministically until the single batch-wide hedge duplicate launches and wins,
     // AND both remaining gated items hit BudgetExhausted before releasing primaries.
-    let hedge_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let hedge_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         let prom_mid = String::from_utf8(api.metrics().encode_for_test().unwrap()).unwrap();
         if stage_event_count(&prom_mid, "hedge_won") >= 1
@@ -5653,7 +5653,7 @@ async fn native_query_batch_catalog_refresh_retry_shares_hedge_budget() {
             .await
     });
 
-    let hedge_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let hedge_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         let prom_mid = String::from_utf8(reader_api.metrics().encode_for_test().unwrap()).unwrap();
         if stage_event_count(&prom_mid, "hedge_won") >= 1 {

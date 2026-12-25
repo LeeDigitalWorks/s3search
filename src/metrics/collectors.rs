@@ -966,6 +966,9 @@ pub(super) struct ShardedQueryTelemetry {
     reconcile_refunded_units: IntCounter,
     reconcile_overrun_units: IntCounter,
     reconcile_uncompensated_units: IntCounter,
+    admission_estimate_drift: IntCounterVec,
+    admission_cost_ratio: HistogramVec,
+    admission_request_duration: HistogramVec,
 }
 
 impl ShardedQueryTelemetry {
@@ -1112,6 +1115,46 @@ impl ShardedQueryTelemetry {
         let reconcile_overrun_units = reconcile_units.with_label_values(&["overrun"]);
         let reconcile_uncompensated_units = reconcile_units.with_label_values(&["uncompensated"]);
 
+        let admission_estimate_drift = IntCounterVec::new(
+            Opts::new(
+                "s3search_admission_estimate_drift_total",
+                "Observation-only count of measured vs estimated admission work unit drift by workload and direction.",
+            ),
+            &["workload", "direction"],
+        )
+        .expect("static admission estimate drift descriptor");
+        registry
+            .register(Box::new(admission_estimate_drift.clone()))
+            .expect("unique metric");
+
+        let admission_cost_ratio = HistogramVec::new(
+            HistogramOpts::new(
+                "s3search_admission_cost_ratio",
+                "Observation-only ratio of measured actual to estimated admission work units by workload.",
+            )
+            .buckets(vec![0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 4.0, 8.0]),
+            &["workload"],
+        )
+        .expect("static admission cost ratio descriptor");
+        registry
+            .register(Box::new(admission_cost_ratio.clone()))
+            .expect("unique metric");
+
+        let admission_request_duration = HistogramVec::new(
+            HistogramOpts::new(
+                "s3search_admission_request_duration_seconds",
+                "Observation-only duration of admitted requests from guard creation to reconciliation by workload.",
+            )
+            .buckets(vec![
+                0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
+            ]),
+            &["workload"],
+        )
+        .expect("static admission request duration descriptor");
+        registry
+            .register(Box::new(admission_request_duration.clone()))
+            .expect("unique metric");
+
         Self {
             admission_wait,
             plan,
@@ -1147,6 +1190,9 @@ impl ShardedQueryTelemetry {
             reconcile_refunded_units,
             reconcile_overrun_units,
             reconcile_uncompensated_units,
+            admission_estimate_drift,
+            admission_cost_ratio,
+            admission_request_duration,
         }
     }
 
@@ -1295,5 +1341,47 @@ impl Metrics {
             tel.reconcile_uncompensated_units
                 .inc_by(uncompensated_units);
         }
+    }
+
+    pub(crate) fn observe_admission_measured(
+        &self,
+        workload: &'static str,
+        estimated_units: u64,
+        actual_units: u64,
+        duration: Duration,
+    ) {
+        let workload = sanitize_admission_workload_label(workload);
+        let direction = if actual_units > estimated_units {
+            "underestimated"
+        } else if actual_units < estimated_units {
+            "overestimated"
+        } else {
+            "exact"
+        };
+        let tel = &self.inner.sharded_telemetry;
+        tel.admission_estimate_drift
+            .with_label_values(&[workload, direction])
+            .inc();
+        if estimated_units > 0 {
+            tel.admission_cost_ratio
+                .with_label_values(&[workload])
+                .observe(actual_units as f64 / estimated_units as f64);
+        }
+        tel.admission_request_duration
+            .with_label_values(&[workload])
+            .observe(duration.as_secs_f64());
+    }
+}
+
+fn sanitize_admission_workload_label(workload: &'static str) -> &'static str {
+    match workload {
+        "point_read"
+        | "vector_query"
+        | "filtered_or_hybrid_query"
+        | "batch_query"
+        | "mutation"
+        | "admin"
+        | "unknown" => workload,
+        _ => "unknown",
     }
 }

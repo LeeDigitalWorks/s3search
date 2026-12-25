@@ -6952,3 +6952,728 @@ async fn maintenance_io_limiter_throttles_background_without_throttling_foregrou
     );
     let _ = stopped;
 }
+
+#[tokio::test(start_paused = true)]
+async fn orphan_scanner_soft_deadline_persists_partial_shard_cursor() {
+    use crate::object_coordinator::TestStore;
+    use crate::storage::ORPHAN_GRACE_MS;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
+    };
+
+    #[derive(Debug)]
+    struct ClockAdvanceOnDeleteStore {
+        inner: Arc<TestStore>,
+        advance_next_delete: Arc<AtomicBool>,
+        advance_by: Duration,
+    }
+    impl std::fmt::Display for ClockAdvanceOnDeleteStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ClockAdvanceOnDeleteStore")
+        }
+    }
+    #[async_trait]
+    impl ObjectStore for ClockAdvanceOnDeleteStore {
+        async fn put_opts(
+            &self,
+            l: &Path,
+            p: PutPayload,
+            o: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            l: &Path,
+            o: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &Path, o: GetOptions) -> object_store::Result<GetResult> {
+            self.inner.get_opts(l, o).await
+        }
+        fn delete_stream(
+            &self,
+            locs: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            let inner = self.inner.delete_stream(locs);
+            let advance = self.advance_next_delete.clone();
+            let step = self.advance_by;
+            futures::StreamExt::boxed(futures::StreamExt::then(inner, move |item| {
+                let advance = advance.clone();
+                async move {
+                    if let Ok(ref path) = item
+                        && path.as_ref().contains("/checkpoints/")
+                        && advance
+                            .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    {
+                        tokio::time::advance(step).await;
+                    }
+                    item
+                }
+            }))
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, p: Option<&Path>) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(p).await
+        }
+        async fn copy_opts(&self, f: &Path, t: &Path, o: CopyOptions) -> object_store::Result<()> {
+            self.inner.copy_opts(f, t, o).await
+        }
+    }
+
+    let fixture = Fixture::new("orphan_soft_deadline_cursor").await;
+    let id = fixture.id.clone();
+    let base_blobs = Arc::new(ObjectStoreBlob::new(fixture.store.clone()));
+    let metadata =
+        Arc::new(ObjectMetadata::new(fixture.store.clone(), &fixture.namespace, None).unwrap());
+    let engine =
+        Engine::new(metadata.clone(), base_blobs.clone()).with_vector_only_checkpoints(true);
+    let principal = Principal::local(id.tenant.clone()).unwrap();
+    engine
+        .create_index(&principal, &id, &schema())
+        .await
+        .unwrap();
+
+    let orphan_uuid = "11111111-1111-4111-8111-111111111111";
+    let mut keys = Vec::new();
+    for i in 0..3 {
+        let key = format!(
+            "v1/tenants/{}/indexes/{}/checkpoints/{orphan_uuid}/packed-records/{i}",
+            id.tenant, id.index
+        );
+        base_blobs
+            .put(&key, Bytes::from_static(b"orphan"))
+            .await
+            .unwrap();
+        keys.push(key);
+    }
+    let last_meta = fixture
+        .store
+        .head(&Path::from(keys[2].as_str()))
+        .await
+        .unwrap();
+    let last_ms: u64 = last_meta
+        .last_modified
+        .timestamp_millis()
+        .try_into()
+        .unwrap();
+    let aged_now_ms = last_ms + ORPHAN_GRACE_MS + 60_000;
+
+    let advance_next_delete = Arc::new(AtomicBool::new(true));
+    let wrapped_store: Arc<dyn object_store::ObjectStore> = Arc::new(ClockAdvanceOnDeleteStore {
+        inner: fixture.store.clone(),
+        advance_next_delete: advance_next_delete.clone(),
+        advance_by: Duration::from_secs(8),
+    });
+    let wrapped_blobs = Arc::new(ObjectStoreBlob::new(wrapped_store));
+    let scanner = OrphanScanner::new(wrapped_blobs, metadata, &fixture.namespace)
+        .unwrap()
+        .with_scan_timeout(Duration::from_secs(10));
+    scanner.store_cursor(
+        &id,
+        OrphanScanCursor {
+            prefix_idx: 1,
+            after_key: None,
+        },
+    );
+
+    let pass1 = scanner
+        .scan_index_with_deadline(
+            &id,
+            aged_now_ms,
+            None,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .unwrap()
+        .expect("soft deadline must return Ok(Some(report)), not hard timeout Ok(None)");
+    assert!(
+        pass1.truncated,
+        "pass 1 must truncate at soft deadline: {pass1:?}"
+    );
+    assert_eq!(
+        pass1.deleted, 1,
+        "pass 1 must delete exactly 1 key before soft deadline"
+    );
+
+    let saved = scanner.load_cursor(&id);
+    assert_eq!(
+        saved.prefix_idx, 1,
+        "cursor must stay on PrefixKind::Checkpoints"
+    );
+    assert_eq!(
+        saved.after_key.as_deref(),
+        Some(keys[0].as_str()),
+        "cursor must preserve last deleted key instead of resetting to None"
+    );
+
+    let pass2 = scanner
+        .scan_index_with_deadline(
+            &id,
+            aged_now_ms,
+            None,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .unwrap()
+        .expect("pass 2 must complete cleanly");
+    assert!(!pass2.truncated, "pass 2 must finish scanning: {pass2:?}");
+    assert_eq!(
+        pass2.deleted, 2,
+        "pass 2 must delete the remaining 2 orphans"
+    );
+    assert_eq!(
+        scanner.load_cursor(&id),
+        OrphanScanCursor::default(),
+        "cursor must clear once full scan completes"
+    );
+    for key in &keys {
+        assert!(fixture.store.head(&Path::from(key.as_str())).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn orphan_scanner_caches_checkpoint_references_across_pages_in_single_pass() {
+    use crate::object_coordinator::TestStore;
+    use crate::storage::ORPHAN_GRACE_MS;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
+    };
+
+    #[derive(Debug)]
+    struct ManifestGetCountingStore {
+        inner: Arc<TestStore>,
+        manifest_key: String,
+        checkpoint_list_prefix: String,
+        manifest_gets: Arc<AtomicU64>,
+        checkpoint_lists: Arc<AtomicU64>,
+    }
+    impl std::fmt::Display for ManifestGetCountingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ManifestGetCountingStore")
+        }
+    }
+    #[async_trait]
+    impl ObjectStore for ManifestGetCountingStore {
+        async fn put_opts(
+            &self,
+            l: &Path,
+            p: PutPayload,
+            o: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            l: &Path,
+            o: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &Path, o: GetOptions) -> object_store::Result<GetResult> {
+            if !o.head && l.as_ref() == self.manifest_key.as_str() {
+                self.manifest_gets.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.get_opts(l, o).await
+        }
+        fn delete_stream(
+            &self,
+            locs: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locs)
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            if prefix.is_some_and(|p| p.as_ref().starts_with(self.checkpoint_list_prefix.as_str()))
+            {
+                self.checkpoint_lists.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, p: Option<&Path>) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(p).await
+        }
+        async fn copy_opts(&self, f: &Path, t: &Path, o: CopyOptions) -> object_store::Result<()> {
+            self.inner.copy_opts(f, t, o).await
+        }
+    }
+
+    let fixture = Fixture::new("orphan_manifest_ref_cache").await;
+    let id = fixture.id.clone();
+    let blobs = Arc::new(ObjectStoreBlob::new(fixture.store.clone()));
+    let metadata =
+        Arc::new(ObjectMetadata::new(fixture.store.clone(), &fixture.namespace, None).unwrap());
+    let engine = Engine::new(metadata.clone(), blobs.clone()).with_vector_only_checkpoints(true);
+    let principal = Principal::local(id.tenant.clone()).unwrap();
+    engine
+        .create_index(&principal, &id, &schema())
+        .await
+        .unwrap();
+    let writer = engine
+        .claim_writer(&principal, &id, "orphan-cache-writer")
+        .await
+        .unwrap();
+    engine
+        .apply(
+            &principal,
+            &id,
+            &writer,
+            "seed-cache",
+            vec![Mutation::Upsert {
+                document: crate::model::Document {
+                    key: "doc-live".into(),
+                    vector: vec![1.0, 0.0],
+                    metadata: Default::default(),
+                    text: None,
+                },
+            }],
+        )
+        .await
+        .unwrap();
+    let cp = engine
+        .checkpoint(&principal, &id, &writer, 0)
+        .await
+        .unwrap();
+
+    // Split 260 aged orphans across low and high UUIDs so both 256-entry pages contain aged candidates.
+    let uuid_low = "00000000-0000-4000-8000-000000000001";
+    let uuid_high = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+    let mut last_key = String::new();
+    for (uuid, count) in [(uuid_low, 130usize), (uuid_high, 130usize)] {
+        for i in 0..count {
+            let key = format!(
+                "v1/tenants/{}/indexes/{}/checkpoints/{uuid}/packed-records/{i}",
+                id.tenant, id.index
+            );
+            blobs
+                .put(&key, Bytes::from_static(b"orphan"))
+                .await
+                .unwrap();
+            last_key = key;
+        }
+    }
+    let last_meta = fixture
+        .store
+        .head(&Path::from(last_key.as_str()))
+        .await
+        .unwrap();
+    let last_ms: u64 = last_meta
+        .last_modified
+        .timestamp_millis()
+        .try_into()
+        .unwrap();
+    let aged_now_ms = last_ms + ORPHAN_GRACE_MS + 60_000;
+
+    let manifest_gets = Arc::new(AtomicU64::new(0));
+    let checkpoint_lists = Arc::new(AtomicU64::new(0));
+    let counting_store: Arc<dyn object_store::ObjectStore> = Arc::new(ManifestGetCountingStore {
+        inner: fixture.store.clone(),
+        manifest_key: cp.object.key.clone(),
+        checkpoint_list_prefix: format!(
+            "v1/tenants/{}/indexes/{}/checkpoints",
+            id.tenant, id.index
+        ),
+        manifest_gets: manifest_gets.clone(),
+        checkpoint_lists: checkpoint_lists.clone(),
+    });
+    let counting_blobs = Arc::new(ObjectStoreBlob::new(counting_store));
+    let scanner = OrphanScanner::new(counting_blobs, metadata, &fixture.namespace)
+        .unwrap()
+        .with_max_listed_per_prefix(512)
+        .with_max_deletes_per_scan(512);
+
+    let report = scanner.scan_index(&id, aged_now_ms).await.unwrap();
+    assert!(
+        !report.truncated,
+        "single pass should finish all 260 orphans: {report:?}"
+    );
+    assert_eq!(report.deleted, 260);
+    assert!(
+        checkpoint_lists.load(Ordering::SeqCst) >= 2,
+        "expected multi-page checkpoint listing (lists={})",
+        checkpoint_lists.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        manifest_gets.load(Ordering::SeqCst),
+        1,
+        "checkpoint manifest must be read at most once across pages in a single pass"
+    );
+    assert!(
+        blobs.get(&cp.object).await.is_ok(),
+        "live checkpoint manifest must remain intact"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn orphan_scanner_unordered_listing_does_not_skip_entries_at_soft_deadline() {
+    use crate::object_coordinator::TestStore;
+    use crate::storage::ORPHAN_GRACE_MS;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
+    };
+
+    #[derive(Debug)]
+    struct UnorderedAdvanceOnKeyStore {
+        inner: Arc<TestStore>,
+        order: Arc<Vec<String>>,
+        advance_on_key: Arc<String>,
+        advance_once: Arc<AtomicBool>,
+        advance_by: Duration,
+    }
+    impl std::fmt::Display for UnorderedAdvanceOnKeyStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "UnorderedAdvanceOnKeyStore")
+        }
+    }
+    #[async_trait]
+    impl ObjectStore for UnorderedAdvanceOnKeyStore {
+        async fn put_opts(
+            &self,
+            l: &Path,
+            p: PutPayload,
+            o: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            l: &Path,
+            o: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &Path, o: GetOptions) -> object_store::Result<GetResult> {
+            self.inner.get_opts(l, o).await
+        }
+        fn delete_stream(
+            &self,
+            locs: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            let inner = self.inner.delete_stream(locs);
+            let target = self.advance_on_key.clone();
+            let advance = self.advance_once.clone();
+            let step = self.advance_by;
+            futures::StreamExt::boxed(futures::StreamExt::then(inner, move |item| {
+                let target = target.clone();
+                let advance = advance.clone();
+                async move {
+                    if item
+                        .as_ref()
+                        .ok()
+                        .is_some_and(|path| path.as_ref() == target.as_str())
+                        && advance
+                            .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    {
+                        tokio::time::advance(step).await;
+                    }
+                    item
+                }
+            }))
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            let inner = self.inner.clone();
+            let prefix = prefix.cloned();
+            let order = self.order.clone();
+            futures::StreamExt::boxed(futures::StreamExt::flatten(futures::stream::once(
+                async move {
+                    let items: Vec<object_store::Result<ObjectMeta>> =
+                        futures::StreamExt::collect(inner.list(prefix.as_ref())).await;
+                    let mut ok_items = Vec::new();
+                    let mut err_items = Vec::new();
+                    for item in items {
+                        match item {
+                            Ok(meta) => ok_items.push(meta),
+                            Err(err) => err_items.push(Err(err)),
+                        }
+                    }
+                    ok_items.sort_by_key(|m| {
+                        order
+                            .iter()
+                            .position(|k| k == m.location.as_ref())
+                            .unwrap_or(usize::MAX)
+                    });
+                    let mut out: Vec<object_store::Result<ObjectMeta>> =
+                        ok_items.into_iter().map(Ok).collect();
+                    out.extend(err_items);
+                    futures::stream::iter(out)
+                },
+            )))
+        }
+        async fn list_with_delimiter(&self, p: Option<&Path>) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(p).await
+        }
+        async fn copy_opts(&self, f: &Path, t: &Path, o: CopyOptions) -> object_store::Result<()> {
+            self.inner.copy_opts(f, t, o).await
+        }
+    }
+
+    let fixture = Fixture::new("orphan_unordered_listing").await;
+    let id = fixture.id.clone();
+    let base_blobs = Arc::new(ObjectStoreBlob::new(fixture.store.clone()));
+    let metadata =
+        Arc::new(ObjectMetadata::new(fixture.store.clone(), &fixture.namespace, None).unwrap());
+    let engine =
+        Engine::new(metadata.clone(), base_blobs.clone()).with_vector_only_checkpoints(true);
+    let principal = Principal::local(id.tenant.clone()).unwrap();
+    engine
+        .create_index(&principal, &id, &schema())
+        .await
+        .unwrap();
+
+    let key_a = format!(
+        "v1/tenants/{}/indexes/{}/checkpoints/00000000-0000-4000-8000-000000000001/packed-records/a",
+        id.tenant, id.index
+    );
+    let key_b = format!(
+        "v1/tenants/{}/indexes/{}/checkpoints/11111111-1111-4111-8111-111111111111/packed-records/b",
+        id.tenant, id.index
+    );
+    let key_z = format!(
+        "v1/tenants/{}/indexes/{}/checkpoints/ffffffff-ffff-4fff-8fff-ffffffffffff/packed-records/z",
+        id.tenant, id.index
+    );
+    for key in [&key_a, &key_b, &key_z] {
+        base_blobs
+            .put(key, Bytes::from_static(b"orphan"))
+            .await
+            .unwrap();
+    }
+    let last_meta = fixture
+        .store
+        .head(&Path::from(key_z.as_str()))
+        .await
+        .unwrap();
+    let last_ms: u64 = last_meta
+        .last_modified
+        .timestamp_millis()
+        .try_into()
+        .unwrap();
+    let aged_now_ms = last_ms + ORPHAN_GRACE_MS + 60_000;
+
+    // Return keys in unordered sequence: a, z, b; hit soft deadline right after deleting z.
+    let wrapped_store: Arc<dyn object_store::ObjectStore> = Arc::new(UnorderedAdvanceOnKeyStore {
+        inner: fixture.store.clone(),
+        order: Arc::new(vec![key_a.clone(), key_z.clone(), key_b.clone()]),
+        advance_on_key: Arc::new(key_z.clone()),
+        advance_once: Arc::new(AtomicBool::new(true)),
+        advance_by: Duration::from_secs(8),
+    });
+    let scanner = OrphanScanner::new(
+        Arc::new(ObjectStoreBlob::new(wrapped_store)),
+        metadata,
+        &fixture.namespace,
+    )
+    .unwrap()
+    .with_scan_timeout(Duration::from_secs(10));
+    scanner.store_cursor(
+        &id,
+        OrphanScanCursor {
+            prefix_idx: 1,
+            after_key: None,
+        },
+    );
+
+    let pass1 = scanner
+        .scan_index_with_deadline(
+            &id,
+            aged_now_ms,
+            None,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .unwrap()
+        .expect("soft deadline must return Ok(Some(report))");
+    assert!(
+        pass1.truncated,
+        "pass 1 must truncate at soft deadline: {pass1:?}"
+    );
+    assert_eq!(
+        pass1.deleted, 2,
+        "pass 1 should delete a and z before soft deadline"
+    );
+    let saved = scanner.load_cursor(&id);
+    assert_eq!(
+        saved.prefix_idx, 1,
+        "cursor must stay on PrefixKind::Checkpoints"
+    );
+    assert_eq!(
+        saved.after_key, None,
+        "unordered page (a, z, b) must never persist advancing interior cursor at z"
+    );
+
+    let pass2 = scanner
+        .scan_index_with_deadline(
+            &id,
+            aged_now_ms,
+            None,
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .unwrap()
+        .expect("pass 2 must complete cleanly");
+    assert!(!pass2.truncated, "pass 2 must finish scanning: {pass2:?}");
+    assert_eq!(pass2.deleted, 1, "pass 2 must delete b without skipping it");
+    assert_eq!(scanner.load_cursor(&id), OrphanScanCursor::default());
+    for key in [&key_a, &key_b, &key_z] {
+        assert!(fixture.store.head(&Path::from(key.as_str())).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn orphan_scanner_clears_seeded_cursor_on_error_and_hard_timeout() {
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
+    };
+
+    #[derive(Debug)]
+    struct FailingListStore {
+        fail: AtomicBool,
+        delay: AtomicBool,
+    }
+    impl std::fmt::Display for FailingListStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FailingListStore")
+        }
+    }
+    #[async_trait]
+    impl ObjectStore for FailingListStore {
+        async fn put_opts(
+            &self,
+            _: &Path,
+            _: PutPayload,
+            _: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            unimplemented!()
+        }
+        async fn put_multipart_opts(
+            &self,
+            _: &Path,
+            _: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            unimplemented!()
+        }
+        async fn get_opts(&self, _: &Path, _: GetOptions) -> object_store::Result<GetResult> {
+            if self.delay.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            Err(object_store::Error::Generic {
+                store: "FailingListStore",
+                source: "injected get failure".into(),
+            })
+        }
+        fn delete_stream(
+            &self,
+            locs: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            locs
+        }
+        fn list(
+            &self,
+            _: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            if self.delay.load(Ordering::SeqCst) {
+                return futures::StreamExt::boxed(futures::stream::once(async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Err(object_store::Error::Generic {
+                        store: "FailingListStore",
+                        source: "delayed".into(),
+                    })
+                }));
+            }
+            if self.fail.load(Ordering::SeqCst) {
+                return futures::StreamExt::boxed(futures::stream::once(async {
+                    Err(object_store::Error::Generic {
+                        store: "FailingListStore",
+                        source: "injected list failure".into(),
+                    })
+                }));
+            }
+            futures::StreamExt::boxed(futures::stream::empty())
+        }
+        async fn list_with_delimiter(&self, _: Option<&Path>) -> object_store::Result<ListResult> {
+            unimplemented!()
+        }
+        async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> object_store::Result<()> {
+            unimplemented!()
+        }
+    }
+
+    let raw_store = Arc::new(FailingListStore {
+        fail: AtomicBool::new(true),
+        delay: AtomicBool::new(false),
+    });
+    let store: Arc<dyn ObjectStore> = raw_store.clone();
+    let blobs = Arc::new(ObjectStoreBlob::new(store.clone()));
+    let metadata = Arc::new(ObjectMetadata::new(store, "shard-err-ns", None).unwrap());
+    let id = IndexId {
+        tenant: "tenant".into(),
+        index: "shard-err".into(),
+    };
+    let scanner = OrphanScanner::new(blobs, metadata, "shard-err-ns")
+        .unwrap()
+        .with_scan_timeout(Duration::from_millis(50));
+
+    // Seed cursor, then trigger scan error: cursor must be cleared.
+    scanner.cursors.lock().insert(
+        id.clone(),
+        OrphanScanCursor {
+            prefix_idx: 1,
+            after_key: Some("v1/tenants/tenant/stale-cursor".into()),
+        },
+    );
+    let err = scanner
+        .scan_index_with_deadline(
+            &id,
+            1_000_000,
+            None,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await;
+    assert!(err.is_err(), "expected list failure to propagate");
+    assert!(
+        !scanner.cursors.lock().contains_key(&id),
+        "shard cursor must be cleared on hard scan error"
+    );
+
+    // Seed cursor, then trigger hard timeout: must return Ok(None) and clear cursor.
+    raw_store.fail.store(false, Ordering::SeqCst);
+    raw_store.delay.store(true, Ordering::SeqCst);
+    scanner.cursors.lock().insert(
+        id.clone(),
+        OrphanScanCursor {
+            prefix_idx: 1,
+            after_key: Some("v1/tenants/tenant/stale-cursor".into()),
+        },
+    );
+    let timed_out = scanner
+        .scan_index_with_deadline(
+            &id,
+            1_000_000,
+            None,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert!(timed_out.is_none(), "hard timeout must return Ok(None)");
+    assert!(
+        !scanner.cursors.lock().contains_key(&id),
+        "shard cursor must be cleared on hard timeout"
+    );
+}

@@ -8622,3 +8622,396 @@ async fn m19_01_delta_tombstone_short_keys_reserve_vec_capacity_and_strings() {
     drop(delta_res);
     assert_eq!(ample_budget.reserved_bytes(), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn global_tree_orphan_scan_soft_deadline_preserves_next_after_cursor() {
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Debug)]
+    struct AgedAdvanceOnDeleteStore {
+        inner: Arc<InMemory>,
+        shift: std::time::Duration,
+        advance_next_delete: Arc<AtomicBool>,
+        advance_by: std::time::Duration,
+    }
+
+    impl AgedAdvanceOnDeleteStore {
+        fn adjust(&self, mut meta: ObjectMeta) -> ObjectMeta {
+            meta.last_modified -= self.shift;
+            meta
+        }
+    }
+
+    impl std::fmt::Display for AgedAdvanceOnDeleteStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "AgedAdvanceOnDeleteStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for AgedAdvanceOnDeleteStore {
+        async fn put_opts(
+            &self,
+            l: &Path,
+            p: PutPayload,
+            o: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            l: &Path,
+            o: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &Path, o: GetOptions) -> object_store::Result<GetResult> {
+            let mut res = self.inner.get_opts(l, o).await?;
+            res.meta = self.adjust(res.meta);
+            Ok(res)
+        }
+        fn delete_stream(
+            &self,
+            locs: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            let inner = self.inner.delete_stream(locs);
+            let advance = self.advance_next_delete.clone();
+            let step = self.advance_by;
+            inner
+                .then(move |item| {
+                    let advance = advance.clone();
+                    async move {
+                        if item.is_ok()
+                            && advance
+                                .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                        {
+                            tokio::time::advance(step).await;
+                        }
+                        item
+                    }
+                })
+                .boxed()
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            let shift = self.shift;
+            self.inner
+                .list(prefix)
+                .map(move |item| {
+                    item.map(|mut meta| {
+                        meta.last_modified -= shift;
+                        meta
+                    })
+                })
+                .boxed()
+        }
+        async fn list_with_delimiter(&self, p: Option<&Path>) -> object_store::Result<ListResult> {
+            let mut res = self.inner.list_with_delimiter(p).await?;
+            res.objects = res.objects.into_iter().map(|m| self.adjust(m)).collect();
+            Ok(res)
+        }
+        async fn copy_opts(&self, f: &Path, t: &Path, o: CopyOptions) -> object_store::Result<()> {
+            self.inner.copy_opts(f, t, o).await
+        }
+    }
+
+    let inner = Arc::new(InMemory::new());
+    let advance_next_delete = Arc::new(AtomicBool::new(true));
+    let backend = Arc::new(AgedAdvanceOnDeleteStore {
+        inner: Arc::clone(&inner),
+        shift: std::time::Duration::from_millis(crate::storage::ORPHAN_GRACE_MS + 60_000),
+        advance_next_delete,
+        advance_by: std::time::Duration::from_secs(10),
+    });
+    let blobs = Arc::new(ObjectStoreBlob::new(backend));
+    let tenant = "tenant-grt-deadline";
+    let logical_index = "idx-grt-deadline";
+    let mut keys = Vec::new();
+    for suffix in [
+        "00000000-0000-4000-8000-000000000001",
+        "00000000-0000-4000-8000-000000000002",
+        "00000000-0000-4000-8000-000000000003",
+    ] {
+        let key = format!("v1/tenants/{tenant}/global-trees/{logical_index}/{suffix}/manifest");
+        blobs.put(&key, Bytes::from_static(b"stale")).await.unwrap();
+        keys.push(key);
+    }
+
+    let now_ms = now_epoch_ms().unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let pass1 = super::build::scan_global_tree_orphans_with_page_size_and_deadline_from(
+        blobs.as_ref(),
+        tenant,
+        logical_index,
+        now_ms,
+        100,
+        100,
+        2,
+        None,
+        Some(deadline),
+    )
+    .await
+    .unwrap();
+    assert!(
+        pass1.truncated,
+        "pass 1 must truncate at soft deadline: {pass1:?}"
+    );
+    assert_eq!(
+        pass1.deleted, 1,
+        "pass 1 must delete exactly 1 key before deadline"
+    );
+    assert_eq!(
+        pass1.next_after.as_deref(),
+        Some(keys[0].as_str()),
+        "next_after must point at last deleted key, not reset to None"
+    );
+
+    // Already-expired deadline with an existing cursor must preserve that cursor without resetting.
+    let expired = super::build::scan_global_tree_orphans_with_page_size_and_deadline_from(
+        blobs.as_ref(),
+        tenant,
+        logical_index,
+        now_ms,
+        100,
+        100,
+        2,
+        pass1.next_after.as_deref(),
+        Some(deadline),
+    )
+    .await
+    .unwrap();
+    assert!(expired.truncated);
+    assert_eq!(expired.deleted, 0);
+    assert_eq!(expired.next_after, pass1.next_after);
+
+    // Resuming from pass1.next_after without a deadline deletes the remaining 2 keys and completes.
+    let pass2 = super::build::scan_global_tree_orphans_with_page_size_and_deadline_from(
+        blobs.as_ref(),
+        tenant,
+        logical_index,
+        now_ms,
+        100,
+        100,
+        2,
+        pass1.next_after.as_deref(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(!pass2.truncated, "pass 2 must complete cleanly: {pass2:?}");
+    assert_eq!(pass2.deleted, 2);
+    assert_eq!(pass2.next_after, None);
+    for key in &keys {
+        assert!(inner.head(&Path::from(key.as_str())).await.is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn global_tree_orphan_scan_unordered_listing_does_not_skip_entries_at_deadline() {
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Debug)]
+    struct UnorderedAgedAdvanceOnKeyStore {
+        inner: Arc<InMemory>,
+        shift: std::time::Duration,
+        order: Arc<Vec<String>>,
+        advance_on_key: Arc<String>,
+        advance_once: Arc<AtomicBool>,
+        advance_by: std::time::Duration,
+    }
+
+    impl UnorderedAgedAdvanceOnKeyStore {
+        fn adjust(&self, mut meta: ObjectMeta) -> ObjectMeta {
+            meta.last_modified -= self.shift;
+            meta
+        }
+    }
+
+    impl std::fmt::Display for UnorderedAgedAdvanceOnKeyStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "UnorderedAgedAdvanceOnKeyStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for UnorderedAgedAdvanceOnKeyStore {
+        async fn put_opts(
+            &self,
+            l: &Path,
+            p: PutPayload,
+            o: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            l: &Path,
+            o: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &Path, o: GetOptions) -> object_store::Result<GetResult> {
+            let mut res = self.inner.get_opts(l, o).await?;
+            res.meta = self.adjust(res.meta);
+            Ok(res)
+        }
+        fn delete_stream(
+            &self,
+            locs: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            let inner = self.inner.delete_stream(locs);
+            let target = self.advance_on_key.clone();
+            let advance = self.advance_once.clone();
+            let step = self.advance_by;
+            inner
+                .then(move |item| {
+                    let target = target.clone();
+                    let advance = advance.clone();
+                    async move {
+                        if item
+                            .as_ref()
+                            .ok()
+                            .is_some_and(|path| path.as_ref() == target.as_str())
+                            && advance
+                                .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                        {
+                            tokio::time::advance(step).await;
+                        }
+                        item
+                    }
+                })
+                .boxed()
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            let inner = self.inner.clone();
+            let prefix = prefix.cloned();
+            let shift = self.shift;
+            let order = self.order.clone();
+            futures::stream::once(async move {
+                let items: Vec<object_store::Result<ObjectMeta>> =
+                    inner.list(prefix.as_ref()).collect::<Vec<_>>().await;
+                let mut ok_items = Vec::new();
+                let mut err_items = Vec::new();
+                for item in items {
+                    match item {
+                        Ok(mut meta) => {
+                            meta.last_modified -= shift;
+                            ok_items.push(meta);
+                        }
+                        Err(err) => err_items.push(Err(err)),
+                    }
+                }
+                ok_items.sort_by_key(|m| {
+                    order
+                        .iter()
+                        .position(|k| k == m.location.as_ref())
+                        .unwrap_or(usize::MAX)
+                });
+                let mut out: Vec<object_store::Result<ObjectMeta>> =
+                    ok_items.into_iter().map(Ok).collect();
+                out.extend(err_items);
+                futures::stream::iter(out)
+            })
+            .flatten()
+            .boxed()
+        }
+        async fn list_with_delimiter(&self, p: Option<&Path>) -> object_store::Result<ListResult> {
+            let mut res = self.inner.list_with_delimiter(p).await?;
+            res.objects = res.objects.into_iter().map(|m| self.adjust(m)).collect();
+            Ok(res)
+        }
+        async fn copy_opts(&self, f: &Path, t: &Path, o: CopyOptions) -> object_store::Result<()> {
+            self.inner.copy_opts(f, t, o).await
+        }
+    }
+
+    let inner = Arc::new(InMemory::new());
+    let tenant = "tenant-grt-unordered";
+    let logical_index = "idx-grt-unordered";
+    let key_a = format!(
+        "v1/tenants/{tenant}/global-trees/{logical_index}/00000000-0000-4000-8000-000000000001/manifest"
+    );
+    let key_b = format!(
+        "v1/tenants/{tenant}/global-trees/{logical_index}/11111111-1111-4111-8111-111111111111/manifest"
+    );
+    let key_z = format!(
+        "v1/tenants/{tenant}/global-trees/{logical_index}/ffffffff-ffff-4fff-8fff-ffffffffffff/manifest"
+    );
+
+    // Return keys in unordered sequence: a, z, b; hit deadline right after deleting z.
+    let backend = Arc::new(UnorderedAgedAdvanceOnKeyStore {
+        inner: Arc::clone(&inner),
+        shift: std::time::Duration::from_millis(crate::storage::ORPHAN_GRACE_MS + 60_000),
+        order: Arc::new(vec![key_a.clone(), key_z.clone(), key_b.clone()]),
+        advance_on_key: Arc::new(key_z.clone()),
+        advance_once: Arc::new(AtomicBool::new(true)),
+        advance_by: std::time::Duration::from_secs(10),
+    });
+    let blobs = Arc::new(ObjectStoreBlob::new(backend));
+    for key in [&key_a, &key_b, &key_z] {
+        blobs.put(key, Bytes::from_static(b"stale")).await.unwrap();
+    }
+
+    let now_ms = now_epoch_ms().unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let pass1 = super::build::scan_global_tree_orphans_with_page_size_and_deadline_from(
+        blobs.as_ref(),
+        tenant,
+        logical_index,
+        now_ms,
+        100,
+        100,
+        10,
+        None,
+        Some(deadline),
+    )
+    .await
+    .unwrap();
+    assert!(
+        pass1.truncated,
+        "pass 1 must truncate at deadline: {pass1:?}"
+    );
+    assert_eq!(
+        pass1.deleted, 2,
+        "pass 1 should delete a and z before deadline"
+    );
+    assert_eq!(
+        pass1.next_after, None,
+        "unordered page (a, z, b) must never persist next_after at z"
+    );
+
+    let pass2 = super::build::scan_global_tree_orphans_with_page_size_and_deadline_from(
+        blobs.as_ref(),
+        tenant,
+        logical_index,
+        now_ms,
+        100,
+        100,
+        10,
+        pass1.next_after.as_deref(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(!pass2.truncated, "pass 2 must complete cleanly: {pass2:?}");
+    assert_eq!(pass2.deleted, 1, "pass 2 must delete b without skipping it");
+    assert_eq!(pass2.next_after, None);
+    for key in [&key_a, &key_b, &key_z] {
+        assert!(inner.head(&Path::from(key.as_str())).await.is_err());
+    }
+}

@@ -6,7 +6,7 @@ use crate::{
     query,
     storage::BlobStore,
 };
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -90,12 +90,39 @@ impl VerifiedClosedRetirement<'_> {
     }
 }
 
+pub(crate) enum ClosedRetirementPlanOutcome<'a> {
+    Planned {
+        wal_through: u64,
+        closure: Option<VerifiedClosedRetirement<'a>>,
+    },
+    DeadlineExceeded,
+}
+
 pub(crate) async fn plan_verified_closed_retirement<'a>(
     store: &dyn BlobStore,
     id: &'a IndexId,
     view: &LifecycleView,
 ) -> Result<(u64, Option<VerifiedClosedRetirement<'a>>)> {
-    let closure = inspect(store, id, view).await?;
+    match plan_verified_closed_retirement_with_deadline(store, id, view, None).await? {
+        ClosedRetirementPlanOutcome::Planned {
+            wal_through,
+            closure,
+        } => Ok((wal_through, closure)),
+        ClosedRetirementPlanOutcome::DeadlineExceeded => Err(Error::Dependency(
+            "closed lifecycle deadline exceeded".into(),
+        )),
+    }
+}
+
+pub(crate) async fn plan_verified_closed_retirement_with_deadline<'a>(
+    store: &dyn BlobStore,
+    id: &'a IndexId,
+    view: &LifecycleView,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<ClosedRetirementPlanOutcome<'a>> {
+    let Some(closure) = inspect_with_deadline(store, id, view, deadline).await? else {
+        return Ok(ClosedRetirementPlanOutcome::DeadlineExceeded);
+    };
     let wal_through = closure.plan.wal_through;
     let mut generations: Vec<_> = closure
         .plan
@@ -105,7 +132,10 @@ pub(crate) async fn plan_verified_closed_retirement<'a>(
         .take(CLOSED_GENERATIONS_PER_CYCLE)
         .collect();
     if generations.is_empty() {
-        return Ok((wal_through, None));
+        return Ok(ClosedRetirementPlanOutcome::Planned {
+            wal_through,
+            closure: None,
+        });
     }
     let mut objects = closure.exclusive_objects(&generations);
     while objects.len() > crate::lifecycle::MAX_TREE_RETIREMENT_OBJECTS && generations.len() > 1 {
@@ -117,15 +147,15 @@ pub(crate) async fn plan_verified_closed_retirement<'a>(
             "closed retirement exceeds object limit".into(),
         ));
     }
-    Ok((
+    Ok(ClosedRetirementPlanOutcome::Planned {
         wal_through,
-        Some(VerifiedClosedRetirement {
+        closure: Some(VerifiedClosedRetirement {
             id,
             revision: view.revision,
             generations,
             objects,
         }),
-    ))
+    })
 }
 
 async fn closed_retirement_objects(
@@ -181,6 +211,20 @@ fn corrupt(message: &str) -> Error {
     Error::Corrupt(format!("closed lifecycle {message}"))
 }
 async fn inspect(store: &dyn BlobStore, id: &IndexId, view: &LifecycleView) -> Result<Closure> {
+    inspect_with_deadline(store, id, view, None)
+        .await?
+        .ok_or_else(|| Error::Dependency("closed lifecycle deadline exceeded".into()))
+}
+
+async fn inspect_with_deadline(
+    store: &dyn BlobStore,
+    id: &IndexId,
+    view: &LifecycleView,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Option<Closure>> {
+    if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+        return Ok(None);
+    }
     query::validate_id(id)?;
     query::validate_schema(&view.current.schema).map_err(|_| corrupt("invalid schema"))?;
     if view.revision == 0
@@ -315,13 +359,29 @@ async fn inspect(store: &dyn BlobStore, id: &IndexId, view: &LifecycleView) -> R
     if pending.keys().any(|key| objects.contains_key(key)) {
         return Err(corrupt("ticket overlaps retained roots"));
     }
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    let (timeout, is_soft_deadline) = match deadline {
+        Some(d) => {
+            let remaining = d.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            let cap = std::time::Duration::from_secs(30);
+            if remaining <= cap {
+                (remaining, true)
+            } else {
+                (cap, false)
+            }
+        }
+        None => (std::time::Duration::from_secs(30), false),
+    };
+    let timed = tokio::time::timeout(timeout, async {
         let mut origins: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
         let unique = generations
             .values()
             .map(|manifest| (manifest.object.key.clone(), (*manifest).clone()))
             .collect::<BTreeMap<_, _>>();
-        let fetched: BTreeMap<_, _> = futures::stream::iter(unique)
+        let mut fetched: BTreeMap<String, Vec<ObjectRef>> = BTreeMap::new();
+        let mut stream = futures::stream::iter(unique)
             .map(|(key, manifest)| async move {
                 let references = checkpoint::checkpoint_references(
                     store,
@@ -333,9 +393,19 @@ async fn inspect(store: &dyn BlobStore, id: &IndexId, view: &LifecycleView) -> R
                 .await?;
                 Ok::<_, Error>((key, references))
             })
-            .buffer_unordered(CLOSED_MANIFEST_READS)
-            .try_collect()
-            .await?;
+            .buffer_unordered(CLOSED_MANIFEST_READS);
+        loop {
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                return Ok(None);
+            }
+            match stream.next().await {
+                Some(item) => {
+                    let (key, references) = item?;
+                    fetched.insert(key, references);
+                }
+                None => break,
+            }
+        }
         for manifest in generations.values() {
             for reference in &fetched[&manifest.object.key] {
                 add_object(&mut objects, reference)?;
@@ -375,12 +445,18 @@ async fn inspect(store: &dyn BlobStore, id: &IndexId, view: &LifecycleView) -> R
                 && view.pending_tickets.is_empty()
                 && view.pins.is_empty(),
         };
-        Ok(Closure {
+        Ok(Some(Closure {
             plan,
             objects,
             origins,
-        })
+        }))
     })
-    .await
-    .map_err(|_| Error::Dependency("closed lifecycle deadline exceeded".into()))?
+    .await;
+    match timed {
+        Ok(result) => result,
+        Err(_) if is_soft_deadline => Ok(None),
+        Err(_) => Err(Error::Dependency(
+            "closed lifecycle deadline exceeded".into(),
+        )),
+    }
 }

@@ -10,6 +10,7 @@ mod routing;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use self::build::scan_global_tree_orphans_from_with_deadline;
 pub use self::{
     build::{
         GlobalTreeOrphanScanReport, build_and_publish_global_read_tree,

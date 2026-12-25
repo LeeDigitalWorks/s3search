@@ -312,7 +312,6 @@ impl TextIndexCacheKey {
 #[cfg(feature = "lexical-search")]
 struct CachedTextIndex {
     index: Arc<TextIndex>,
-    bytes: usize,
 }
 
 #[cfg(feature = "lexical-search")]
@@ -328,9 +327,54 @@ const INFLIGHT_TEXT_GATE_PRUNE_THRESHOLD: usize = 64;
 #[cfg(feature = "lexical-search")]
 struct TextIndexCacheState<K> {
     entries: lru::LruCache<K, CachedTextIndex>,
+    /// Tracks unique `Arc<TextIndex>` allocations as `ptr -> (refcount, charged_bytes)`
+    /// so aliased keys sharing one `Arc` are charged to `used_bytes` exactly once.
+    arc_accounting: HashMap<usize, (usize, usize)>,
     used_bytes: usize,
     max_bytes: usize,
     inflight: HashMap<K, std::sync::Weak<tokio::sync::Mutex<()>>>,
+}
+
+#[cfg(feature = "lexical-search")]
+impl<K: Eq + std::hash::Hash> TextIndexCacheState<K> {
+    fn add_arc_charge(&mut self, ptr: usize, bytes: usize) -> bool {
+        if let Some((count, _)) = self.arc_accounting.get_mut(&ptr) {
+            *count += 1;
+            false
+        } else {
+            self.arc_accounting.insert(ptr, (1, bytes));
+            self.used_bytes = self.used_bytes.saturating_add(bytes);
+            true
+        }
+    }
+
+    fn release_arc_charge(&mut self, ptr: usize) {
+        let should_remove = match self.arc_accounting.get_mut(&ptr) {
+            Some((count, _)) => {
+                *count -= 1;
+                *count == 0
+            }
+            None => {
+                debug_assert!(false, "arc_accounting missing entry for cached TextIndex");
+                false
+            }
+        };
+        if should_remove && let Some((_, charged_bytes)) = self.arc_accounting.remove(&ptr) {
+            self.used_bytes = self.used_bytes.saturating_sub(charged_bytes);
+        }
+    }
+
+    fn pop_entry(&mut self, key: &K) -> Option<CachedTextIndex> {
+        let entry = self.entries.pop(key)?;
+        self.release_arc_charge(Arc::as_ptr(&entry.index) as usize);
+        Some(entry)
+    }
+
+    fn pop_lru_entry(&mut self) -> Option<(K, CachedTextIndex)> {
+        let (key, entry) = self.entries.pop_lru()?;
+        self.release_arc_charge(Arc::as_ptr(&entry.index) as usize);
+        Some((key, entry))
+    }
 }
 
 #[cfg(feature = "lexical-search")]
@@ -342,6 +386,7 @@ impl<K: TenantScopedKey + Clone + Eq + std::hash::Hash> TextIndexCache<K> {
                     std::num::NonZeroUsize::new(TEXT_INDEX_CACHE_MAX_ENTRIES)
                         .expect("text index cache entry cap must be non-zero"),
                 ),
+                arc_accounting: HashMap::new(),
                 used_bytes: 0,
                 max_bytes: TEXT_INDEX_CACHE_MAX_BYTES,
                 inflight: HashMap::new(),
@@ -354,10 +399,9 @@ impl<K: TenantScopedKey + Clone + Eq + std::hash::Hash> TextIndexCache<K> {
         let mut state = self.state.lock();
         state.max_bytes = max_bytes.max(1);
         while state.used_bytes > state.max_bytes {
-            let Some((_, evicted)) = state.entries.pop_lru() else {
+            if state.pop_lru_entry().is_none() {
                 break;
-            };
-            state.used_bytes = state.used_bytes.saturating_sub(evicted.bytes);
+            }
         }
     }
 
@@ -418,27 +462,34 @@ impl<K: TenantScopedKey + Clone + Eq + std::hash::Hash> TextIndexCache<K> {
         should_commit: impl FnOnce() -> bool,
     ) -> bool {
         let bytes = index.estimated_bytes();
+        let ptr = Arc::as_ptr(&index) as usize;
         let mut state = self.state.lock();
-        if bytes > state.max_bytes {
+        let effective_bytes = state
+            .arc_accounting
+            .get(&ptr)
+            .map_or(bytes, |&(_, charged)| charged);
+        if effective_bytes > state.max_bytes {
             return false;
         }
         if self.epochs.epoch_of_index(key.index_id()) != expected_epoch || !should_commit() {
             return false;
         }
-        if let Some(old) = state.entries.pop(&key) {
-            state.used_bytes = state.used_bytes.saturating_sub(old.bytes);
-        }
+        let _ = state.pop_entry(&key);
         let max_bytes = state.max_bytes;
-        while state.used_bytes.saturating_add(bytes) > max_bytes
-            || state.entries.len() >= TEXT_INDEX_CACHE_MAX_ENTRIES
-        {
-            let Some((_, evicted)) = state.entries.pop_lru() else {
-                break;
+        loop {
+            let incremental_bytes = if state.arc_accounting.contains_key(&ptr) {
+                0
+            } else {
+                effective_bytes
             };
-            state.used_bytes = state.used_bytes.saturating_sub(evicted.bytes);
+            let over_bytes = state.used_bytes.saturating_add(incremental_bytes) > max_bytes;
+            let over_entries = state.entries.len() >= TEXT_INDEX_CACHE_MAX_ENTRIES;
+            if (!over_bytes && !over_entries) || state.pop_lru_entry().is_none() {
+                break;
+            }
         }
-        state.used_bytes = state.used_bytes.saturating_add(bytes);
-        state.entries.put(key, CachedTextIndex { index, bytes });
+        state.add_arc_charge(ptr, effective_bytes);
+        state.entries.put(key, CachedTextIndex { index });
         true
     }
 
@@ -452,8 +503,7 @@ impl<K: TenantScopedKey + Clone + Eq + std::hash::Hash> TextIndexCache<K> {
             .collect();
         let mut removed = 0;
         for key in keys {
-            if let Some(entry) = state.entries.pop(&key) {
-                state.used_bytes = state.used_bytes.saturating_sub(entry.bytes);
+            if state.pop_entry(&key).is_some() {
                 removed += 1;
             }
         }
@@ -474,6 +524,7 @@ impl<K: TenantScopedKey + Clone + Eq + std::hash::Hash> TextIndexCache<K> {
     pub(super) fn clear(&self) {
         let mut state = self.state.lock();
         state.entries.clear();
+        state.arc_accounting.clear();
         state.used_bytes = 0;
         state.inflight.retain(|_, weak| weak.strong_count() > 0);
     }
@@ -574,5 +625,154 @@ mod tests {
         cache.set_max_bytes(low_limit);
         assert!(cache.used_bytes() <= low_limit);
         assert!(cache.len() <= 8);
+    }
+
+    #[test]
+    fn aliased_arc_entries_are_charged_once_and_released_on_last_removal() {
+        let epochs = TenantEvictionEpochs::new();
+        let cache: TextIndexCache<TextIndexCacheKey> = TextIndexCache::with_epochs(epochs.clone());
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Cosine,
+        };
+        let make_key = |tenant: &str, cursor: u64| {
+            let id = IndexId {
+                tenant: tenant.into(),
+                index: "idx".into(),
+            };
+            let snap = Snapshot {
+                wal_floor: 0,
+                cursor,
+                manifest: None,
+                slot_cut: None,
+                wal: Vec::new(),
+                schema: schema.clone(),
+            };
+            (
+                epochs.epoch_of_index(&id),
+                TextIndexCacheKey::for_snapshot(&id, &snap),
+            )
+        };
+
+        let shared = tiny_text_index(1);
+        let shared_ptr = Arc::as_ptr(&shared) as usize;
+        let entry_bytes = shared.estimated_bytes();
+        let other = tiny_text_index(2);
+        let other_bytes = other.estimated_bytes();
+        let (ep_a, key_a) = make_key("tenant-a", 1);
+        let (ep_b, key_b) = make_key("tenant-b", 2);
+
+        // (a) Alias insertion under max_bytes == entry_bytes keeps both keys live and charges once.
+        cache.set_max_bytes(entry_bytes);
+        assert!(cache.insert_if_epoch(key_a.clone(), shared.clone(), ep_a));
+        assert!(cache.insert_if_epoch(key_b.clone(), shared.clone(), ep_b));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.used_bytes(), entry_bytes);
+        assert!(cache.get(&key_a).is_some());
+        assert!(cache.get(&key_b).is_some());
+        {
+            let state = cache.state.lock();
+            assert_eq!(state.arc_accounting.len(), 1);
+            assert_eq!(
+                state.arc_accounting.get(&shared_ptr),
+                Some(&(2, entry_bytes))
+            );
+        }
+
+        // (b) Evicting the first alias keeps used_bytes at entry_bytes; removing the second drops to 0.
+        assert_eq!(cache.evict_tenant("tenant-a"), 1);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.used_bytes(), entry_bytes);
+        assert!(cache.get(&key_a).is_none());
+        assert!(cache.get(&key_b).is_some());
+        assert_eq!(
+            cache.state.lock().arc_accounting.get(&shared_ptr),
+            Some(&(1, entry_bytes))
+        );
+
+        assert_eq!(cache.evict_tenant("tenant-b"), 1);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.used_bytes(), 0);
+        assert!(cache.state.lock().arc_accounting.is_empty());
+
+        // (c) Replacing one alias with a distinct Arc updates used_bytes accurately.
+        cache.set_max_bytes(entry_bytes + other_bytes);
+        assert!(cache.insert_if_epoch(key_a.clone(), shared.clone(), ep_a));
+        assert!(cache.insert_if_epoch(key_b.clone(), shared.clone(), ep_b));
+        assert_eq!(cache.used_bytes(), entry_bytes);
+
+        assert!(cache.insert_if_epoch(key_a.clone(), other.clone(), ep_a));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.used_bytes(), entry_bytes + other_bytes);
+        assert!(Arc::ptr_eq(&cache.get(&key_a).unwrap(), &other));
+        assert!(Arc::ptr_eq(&cache.get(&key_b).unwrap(), &shared));
+        assert_eq!(cache.state.lock().arc_accounting.len(), 2);
+
+        // Replacing the sole remaining alias of `shared` with the same `other` Arc drops shared's charge.
+        assert!(cache.insert_if_epoch(key_b.clone(), other.clone(), ep_b));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.used_bytes(), other_bytes);
+        assert_eq!(cache.state.lock().arc_accounting.len(), 1);
+
+        // (d) clear() resets arc_accounting and used_bytes to 0.
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.used_bytes(), 0);
+        assert!(cache.state.lock().arc_accounting.is_empty());
+    }
+
+    #[test]
+    fn set_max_bytes_continues_evicting_past_live_alias_until_unique_arc_freed() {
+        let epochs = TenantEvictionEpochs::new();
+        let cache: TextIndexCache<TextIndexCacheKey> = TextIndexCache::with_epochs(epochs.clone());
+        let schema = IndexSchema {
+            version: FORMAT_VERSION,
+            dimension: 2,
+            metric: Metric::Cosine,
+        };
+        let make_key = |cursor: u64| {
+            let id = IndexId {
+                tenant: "tenant-a".into(),
+                index: "idx".into(),
+            };
+            let snap = Snapshot {
+                wal_floor: 0,
+                cursor,
+                manifest: None,
+                slot_cut: None,
+                wal: Vec::new(),
+                schema: schema.clone(),
+            };
+            (
+                epochs.epoch_of_index(&id),
+                TextIndexCacheKey::for_snapshot(&id, &snap),
+            )
+        };
+
+        let shared = tiny_text_index(10);
+        let other = tiny_text_index(11);
+        let shared_bytes = shared.estimated_bytes();
+        let other_bytes = other.estimated_bytes();
+        let (ep1, k1) = make_key(1);
+        let (ep2, k2) = make_key(2);
+        let (ep3, k3) = make_key(3);
+
+        cache.set_max_bytes(shared_bytes + other_bytes);
+        // LRU order (oldest -> newest): k1 (shared), k2 (other), k3 (shared).
+        assert!(cache.insert_if_epoch(k1.clone(), shared.clone(), ep1));
+        assert!(cache.insert_if_epoch(k2.clone(), other.clone(), ep2));
+        assert!(cache.insert_if_epoch(k3.clone(), shared.clone(), ep3));
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.used_bytes(), shared_bytes + other_bytes);
+
+        // Lowering max_bytes to shared_bytes evicts k1 (frees 0) then k2 (frees other_bytes).
+        cache.set_max_bytes(shared_bytes);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.used_bytes(), shared_bytes);
+        assert!(cache.get(&k1).is_none());
+        assert!(cache.get(&k2).is_none());
+        assert!(cache.get(&k3).is_some());
+        assert_eq!(cache.state.lock().arc_accounting.len(), 1);
     }
 }

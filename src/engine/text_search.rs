@@ -1723,6 +1723,16 @@ mod tests {
         let cached = engine.base_text_index_cache.get(&base_key).unwrap();
         assert!(cached.shard_count() >= 2);
         assert!(cached.is_disk_backed());
+        assert_eq!(
+            engine.base_text_index_cache.len(),
+            2,
+            "no-delta Format 16 manifest caches both p_key and base_key aliases"
+        );
+        assert_eq!(
+            engine.base_text_index_cache.used_bytes(),
+            cached.estimated_bytes(),
+            "aliased p_key and base_key sharing one Arc<TextIndex> must be charged once"
+        );
 
         // WAL overlay: delete doc-276 (tombstone) and supersede doc-005, plus add doc-wal.
         engine

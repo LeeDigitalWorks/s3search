@@ -25,17 +25,30 @@ pub(in crate::api) fn charge_active_request_work(units: u64) {
 pub(in crate::api) struct AdmissionReconcileGuard {
     permit: crate::admission::AdmissionPermit,
     metrics: Arc<crate::metrics::Metrics>,
+    workload_label: &'static str,
+    started_at: std::time::Instant,
     reconciled: bool,
 }
 
 impl AdmissionReconcileGuard {
+    #[cfg(test)]
     pub(in crate::api) fn new(
         permit: crate::admission::AdmissionPermit,
         metrics: Arc<crate::metrics::Metrics>,
     ) -> Self {
+        Self::new_with_workload(permit, metrics, "unknown")
+    }
+
+    pub(in crate::api) fn new_with_workload(
+        permit: crate::admission::AdmissionPermit,
+        metrics: Arc<crate::metrics::Metrics>,
+        workload_label: &'static str,
+    ) -> Self {
         Self {
             permit,
             metrics,
+            workload_label,
+            started_at: std::time::Instant::now(),
             reconciled: false,
         }
     }
@@ -68,6 +81,14 @@ impl AdmissionReconcileGuard {
             .permit
             .reconcile_actual_with_downstream_outcome(actual_units, downstream_outcome);
         self.metrics.observe_admission_reconcile(&summary);
+        if !summary.already_reconciled {
+            self.metrics.observe_admission_measured(
+                self.workload_label,
+                summary.estimated_units,
+                summary.effective_actual_units,
+                self.started_at.elapsed(),
+            );
+        }
         self.reconciled = true;
     }
 }
@@ -398,5 +419,103 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn guard_observes_estimate_drift_and_cost_ratio_by_workload() {
+        let metrics = Arc::new(Metrics::default());
+        let controller = test_controller();
+
+        // Underestimated: vector_query est=2, actual=4 (ratio 2.0).
+        let p_under = controller
+            .admit_estimated("t1", Some("c1"), BudgetClass::Query, 2)
+            .unwrap();
+        AdmissionReconcileGuard::new_with_workload(p_under, Arc::clone(&metrics), "vector_query")
+            .finish(4);
+
+        // Exact: filtered_or_hybrid_query est=3, actual=3 (ratio 1.0).
+        let p_exact = controller
+            .admit_estimated("t1", Some("c1"), BudgetClass::Query, 3)
+            .unwrap();
+        AdmissionReconcileGuard::new_with_workload(
+            p_exact,
+            Arc::clone(&metrics),
+            "filtered_or_hybrid_query",
+        )
+        .finish(3);
+
+        // Overestimated: batch_query est=4, actual=2 (ratio 0.5).
+        let p_over = controller
+            .admit_estimated("t1", Some("c1"), BudgetClass::Query, 4)
+            .unwrap();
+        AdmissionReconcileGuard::new_with_workload(p_over, Arc::clone(&metrics), "batch_query")
+            .finish(2);
+
+        // Default constructor falls back to "unknown".
+        let p_unknown = controller
+            .admit_estimated("t1", Some("c1"), BudgetClass::Query, 2)
+            .unwrap();
+        AdmissionReconcileGuard::new(p_unknown, Arc::clone(&metrics)).finish(2);
+
+        // Unrecognized workload label is clamped to "unknown" to preserve low cardinality.
+        let p_clamped = controller
+            .admit_estimated("t1", Some("c1"), BudgetClass::Query, 1)
+            .unwrap();
+        AdmissionReconcileGuard::new_with_workload(
+            p_clamped,
+            Arc::clone(&metrics),
+            "high-cardinality-sentinel",
+        )
+        .finish(2);
+
+        // Observation-only: reconciliation budget accounting is unchanged (20 - 4 - 3 - 2 - 2 - 2 = 7).
+        assert_eq!(
+            controller
+                .remaining_units("t1", BudgetClass::Query)
+                .unwrap(),
+            Some(7)
+        );
+
+        // Cancelled drop without finish() does not record measured drift/ratio.
+        let p_cancel = controller
+            .admit_estimated("t1", Some("c1"), BudgetClass::Query, 1)
+            .unwrap();
+        drop(AdmissionReconcileGuard::new_with_workload(
+            p_cancel,
+            Arc::clone(&metrics),
+            "vector_query",
+        ));
+
+        let rendered = String::from_utf8(metrics.encode_for_test().unwrap()).unwrap();
+        for expected in [
+            r#"s3search_admission_estimate_drift_total{direction="underestimated",workload="vector_query"} 1"#,
+            r#"s3search_admission_estimate_drift_total{direction="exact",workload="filtered_or_hybrid_query"} 1"#,
+            r#"s3search_admission_estimate_drift_total{direction="overestimated",workload="batch_query"} 1"#,
+            r#"s3search_admission_estimate_drift_total{direction="exact",workload="unknown"} 1"#,
+            r#"s3search_admission_estimate_drift_total{direction="underestimated",workload="unknown"} 1"#,
+            r#"s3search_admission_cost_ratio_count{workload="vector_query"} 1"#,
+            r#"s3search_admission_cost_ratio_sum{workload="vector_query"} 2"#,
+            r#"s3search_admission_cost_ratio_count{workload="filtered_or_hybrid_query"} 1"#,
+            r#"s3search_admission_cost_ratio_sum{workload="filtered_or_hybrid_query"} 1"#,
+            r#"s3search_admission_cost_ratio_count{workload="batch_query"} 1"#,
+            r#"s3search_admission_cost_ratio_sum{workload="batch_query"} 0.5"#,
+            r#"s3search_admission_cost_ratio_count{workload="unknown"} 2"#,
+            r#"s3search_admission_cost_ratio_sum{workload="unknown"} 3"#,
+            r#"s3search_admission_request_duration_seconds_count{workload="vector_query"} 1"#,
+            r#"s3search_admission_request_duration_seconds_count{workload="filtered_or_hybrid_query"} 1"#,
+            r#"s3search_admission_request_duration_seconds_count{workload="batch_query"} 1"#,
+            r#"s3search_admission_request_duration_seconds_count{workload="unknown"} 2"#,
+            r#"s3search_admission_reconcile_total{outcome="cancelled_unreconciled"} 1"#,
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing expected metric line `{expected}` in:\n{rendered}"
+            );
+        }
+        assert!(
+            !rendered.contains("high-cardinality-sentinel"),
+            "unexpected high-cardinality label leaked into metrics:\n{rendered}"
+        );
+        assert_eq!(controller.snapshot().unwrap().active_requests, 0);
     }
 }
