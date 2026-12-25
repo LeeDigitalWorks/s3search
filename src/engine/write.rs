@@ -621,6 +621,11 @@ impl Engine {
             blobs: &self.blobs,
             cell_placement: self.cell_placement.as_deref(),
         };
+        let batch_deletes = mutations
+            .iter()
+            .filter(|m| matches!(m, Mutation::Delete { .. }))
+            .count();
+        let batch_upserts = mutations.len().saturating_sub(batch_deletes);
         // Timeout/cancellation cannot establish whether a metadata commit happened.
         let result: Result<CommitToken> = tokio::time::timeout(
             Duration::from_secs(30),
@@ -663,14 +668,20 @@ impl Engine {
         .map_err(Into::into);
         match &result {
             Ok(_) => {
-                let _ = self.record_dirty_compaction_shard(id, false);
+                let _ = self.record_dirty_compaction_shard_work(
+                    id,
+                    false,
+                    batch_upserts,
+                    batch_deletes,
+                );
             }
             Err(Error::Capacity(reason))
                 if reason == crate::metadata::WAL_BATCH_CAPACITY
                     || reason == crate::metadata::WAL_BYTE_CAPACITY
                     || reason == s3v_commit::CUT_MEMBER_CAPACITY =>
             {
-                let _ = self.record_dirty_compaction_shard(id, true);
+                let _ =
+                    self.record_dirty_compaction_shard_work(id, true, batch_upserts, batch_deletes);
             }
             Err(_) => {}
         }

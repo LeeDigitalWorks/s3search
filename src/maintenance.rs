@@ -1128,6 +1128,7 @@ impl OrphanProtectionSet {
 }
 
 const MAX_ORPHAN_SCAN_CURSORS: usize = 4_096;
+const MAX_ORPHAN_LIST_PAGE: usize = 256;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct OrphanScanCursor {
@@ -1154,6 +1155,7 @@ struct PageEvaluationContext<'a> {
     member_prefix: &'a str,
     protected: &'a OrphanProtectionSet,
     stopped: Option<&'a watch::Receiver<bool>>,
+    soft_deadline: Instant,
 }
 
 /// Bounded resumable scan-and-reclaim pass for abandoned pre-CAS / orphaned objects under an index.
@@ -1232,6 +1234,17 @@ impl OrphanScanner {
         .ok_or_else(|| Error::Dependency("global tree orphan scan deadline exceeded".into()))
     }
 
+    fn soft_deadline_for(now: Instant, effective_timeout: Duration) -> Instant {
+        // Reserve a small cooperative margin before the hard timeout so page loops can
+        // stop cleanly and persist their cursor instead of hitting Elapsed.
+        let margin = (effective_timeout / 5).min(Duration::from_secs(2));
+        now + effective_timeout.saturating_sub(margin)
+    }
+
+    fn deadline_reached(deadline: Instant) -> bool {
+        Instant::now() >= deadline
+    }
+
     pub(crate) async fn scan_global_tree_orphans_with_deadline(
         &self,
         logical_id: &IndexId,
@@ -1239,15 +1252,17 @@ impl OrphanScanner {
         deadline: Instant,
     ) -> crate::Result<Option<crate::checkpoint::global_read_tree::GlobalTreeOrphanScanReport>>
     {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
         let effective_timeout = self.scan_timeout.min(remaining);
         if effective_timeout.is_zero() {
             return Ok(None);
         }
+        let soft_deadline = Self::soft_deadline_for(now, effective_timeout);
         let initial_after = self.global_tree_cursors.lock().get(logical_id).cloned();
         let report = match tokio::time::timeout(
             effective_timeout,
-            crate::checkpoint::global_read_tree::scan_global_tree_orphans_from(
+            crate::checkpoint::global_read_tree::scan_global_tree_orphans_from_with_deadline(
                 self.blobs.as_ref(),
                 &logical_id.tenant,
                 &logical_id.index,
@@ -1255,6 +1270,7 @@ impl OrphanScanner {
                 self.max_listed_per_prefix,
                 self.max_deletes_per_scan,
                 initial_after.as_deref(),
+                Some(soft_deadline),
             ),
         )
         .await
@@ -1266,7 +1282,7 @@ impl OrphanScanner {
                 return Err(err);
             }
             Err(_) => {
-                // Reset cursor on timeout so subsequent passes do not stay wedged at one prefix.
+                // Reset cursor on hard timeout so subsequent passes do not stay wedged at one prefix.
                 self.global_tree_cursors.lock().remove(logical_id);
                 return Ok(None);
             }
@@ -1283,6 +1299,8 @@ impl OrphanScanner {
                 cursors.insert(logical_id.clone(), next.clone());
             }
             None => {
+                // Also clears any prior cursor if a backend returned an unordered page
+                // (truncated = true, next_after = None) so the next scan restarts cleanly.
                 cursors.remove(logical_id);
             }
         }
@@ -1336,19 +1354,30 @@ impl OrphanScanner {
     ) -> crate::Result<Option<OrphanScanReport>> {
         s3v_format::layout::validate_index_id(id)?;
         s3v_format::layout::validate_coordination_namespace(&self.namespace)?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
         let effective_timeout = self.scan_timeout.min(remaining);
         if effective_timeout.is_zero() {
             return Ok(None);
         }
+        let soft_deadline = Self::soft_deadline_for(now, effective_timeout);
         match tokio::time::timeout(
             effective_timeout,
-            self.scan_index_inner(id, now_ms, stopped),
+            self.scan_index_inner(id, now_ms, stopped, soft_deadline),
         )
         .await
         {
-            Ok(res) => res.map(Some),
-            Err(_) => Ok(None),
+            Ok(Ok(report)) => Ok(Some(report)),
+            Ok(Err(err)) => {
+                // Preserve cursor on transient list/read errors so the next pass retries
+                // from the exact same offset without restarting from prefix 0.
+                Err(err)
+            }
+            Err(_) => {
+                // Reset cursor on hard timeout so subsequent passes do not stay wedged at one prefix.
+                self.cursors.lock().remove(id);
+                Ok(None)
+            }
         }
     }
 
@@ -1451,7 +1480,7 @@ impl OrphanScanner {
                 Some(group_ctx.object_key)
             }
         };
-        if Self::is_stopped(ctx.stopped) {
+        if Self::is_stopped(ctx.stopped) || Self::deadline_reached(ctx.soft_deadline) {
             return Ok(OrphanPageEntryOutcome::Stopped);
         }
         let proof = crate::storage::VerifiedOrphanProof::new(
@@ -1496,6 +1525,7 @@ impl OrphanScanner {
         id: &IndexId,
         now_ms: u64,
         stopped: Option<&watch::Receiver<bool>>,
+        soft_deadline: Instant,
     ) -> crate::Result<OrphanScanReport> {
         use object_store::path::Path;
 
@@ -1547,9 +1577,16 @@ impl OrphanScanner {
         };
         let mut remaining_budget = self.max_listed_per_prefix;
         let mut report = OrphanScanReport::default();
+        // Cache immutable checkpoint_references closures per manifest within a single pass
+        // so multi-page aged checkpoint scans do not re-fetch identical manifest closures.
+        let mut manifest_refs_cache: std::collections::HashMap<
+            (u64, crate::model::ObjectRef),
+            Vec<String>,
+        > = std::collections::HashMap::new();
 
         while prefix_idx < prefixes.len() {
             if Self::is_stopped(stopped)
+                || Self::deadline_reached(soft_deadline)
                 || remaining_budget == 0
                 || (report.deleted > 0 && report.deleted >= self.max_deletes_per_scan)
             {
@@ -1561,12 +1598,13 @@ impl OrphanScanner {
                 .map(Path::parse)
                 .transpose()
                 .map_err(|_| Error::Corrupt("invalid orphan cursor path".into()))?;
+            let batch_limit = remaining_budget.min(MAX_ORPHAN_LIST_PAGE);
             let page = self
                 .blobs
                 .list_prefix_page(
                     &Path::from(list_root.as_str()),
                     after_path.as_ref(),
-                    remaining_budget,
+                    batch_limit,
                 )
                 .await?;
             remaining_budget = remaining_budget.saturating_sub(page.entries.len());
@@ -1575,6 +1613,24 @@ impl OrphanScanner {
                 prefix_idx += 1;
                 after_key = None;
                 continue;
+            }
+
+            // Exclusive-offset cursor pagination relies on ascending UTF-8 key order across pages
+            // (provided by S3/Spaces ListObjectsV2, InMemory, and StripedObjectStore::merge_list_streams);
+            // the page_ordered check catches within-page violations and resets to None instead of advancing.
+            let page_ordered = after_path
+                .as_ref()
+                .is_none_or(|a| page.entries[0].location.as_ref() > a.as_ref())
+                && page
+                    .entries
+                    .windows(2)
+                    .all(|w| w[0].location.as_ref() < w[1].location.as_ref());
+
+            if Self::deadline_reached(soft_deadline) {
+                if !page_ordered {
+                    after_key = None;
+                }
+                break;
             }
 
             if !Self::page_has_aged_candidates(&page.entries, exact_prefix, now_ms)? {
@@ -1588,6 +1644,10 @@ impl OrphanScanner {
                     last_key = Some(key);
                 }
                 if page.has_more {
+                    if !page_ordered {
+                        after_key = None;
+                        break;
+                    }
                     after_key = last_key;
                 } else {
                     prefix_idx += 1;
@@ -1616,9 +1676,16 @@ impl OrphanScanner {
                 // closed if any protected manifest cannot be read/authenticated.
                 let mut stopped_before_manifests = false;
                 for manifest in protected.take_manifests().into_values() {
-                    if Self::is_stopped(stopped) {
+                    if Self::is_stopped(stopped) || Self::deadline_reached(soft_deadline) {
                         stopped_before_manifests = true;
                         break;
+                    }
+                    let cache_key = (manifest.indexed_through, manifest.object.clone());
+                    if let Some(cached_keys) = manifest_refs_cache.get(&cache_key) {
+                        for key in cached_keys {
+                            protected.insert_key(key.clone());
+                        }
+                        continue;
                     }
                     let references = crate::checkpoint::checkpoint_references(
                         self.blobs.as_ref(),
@@ -1628,11 +1695,17 @@ impl OrphanScanner {
                         &manifest.object,
                     )
                     .await?;
+                    let mut keys = Vec::with_capacity(references.len());
                     for obj in references {
-                        protected.insert_key(obj.key);
+                        protected.insert_key(obj.key.clone());
+                        keys.push(obj.key);
                     }
+                    manifest_refs_cache.insert(cache_key, keys);
                 }
                 if stopped_before_manifests {
+                    if !page_ordered {
+                        after_key = None;
+                    }
                     break;
                 }
             }
@@ -1640,7 +1713,10 @@ impl OrphanScanner {
             let mut page_aborted = false;
             let mut last_inspected_key: Option<String> = None;
             for row in page.entries {
-                if Self::is_stopped(stopped) || report.deleted >= self.max_deletes_per_scan {
+                if Self::is_stopped(stopped)
+                    || Self::deadline_reached(soft_deadline)
+                    || report.deleted >= self.max_deletes_per_scan
+                {
                     page_aborted = true;
                     break;
                 }
@@ -1675,6 +1751,7 @@ impl OrphanScanner {
                     member_prefix: &member_prefix,
                     protected: &protected,
                     stopped,
+                    soft_deadline,
                 };
                 match self
                     .evaluate_and_delete_page_entry(*kind, key.clone(), &ctx)
@@ -1699,13 +1776,19 @@ impl OrphanScanner {
             }
 
             if page_aborted {
-                if let Some(last_key) = last_inspected_key {
+                if !page_ordered {
+                    after_key = None;
+                } else if let Some(last_key) = last_inspected_key {
                     after_key = Some(last_key);
                 }
                 break;
             }
 
             if page.has_more {
+                if !page_ordered {
+                    after_key = None;
+                    break;
+                }
                 after_key = last_inspected_key;
             } else {
                 prefix_idx += 1;

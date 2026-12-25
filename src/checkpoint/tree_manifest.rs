@@ -1,7 +1,7 @@
 //! Format 16 tree-structured checkpoint manifests and chunked metadata directories.
 use super::{
     Checkpoint, LexicalCheckpointPack, MAX_BATCH_BYTES, centroid_blocks, checked_reference,
-    corrupt, decode, fetch_refs_bounded, validate_file_refs, validate_lexical_pack,
+    corrupt, decode, fetch_refs_bounded, validate_file_refs,
 };
 use crate::{
     Error, Result,
@@ -17,8 +17,8 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use s3v_format::{
     checkpoint::RecordPageRange,
     layout::{
-        MAX_CENTROID_DIR_CHUNKS, MAX_LEXICAL_PACK_SHARDS, MAX_RECORD_DIR_CHUNKS,
-        MAX_TREE_CANONICAL_BYTES, MAX_TREE_PACKED_RECORD_PAGES,
+        MAX_CENTROID_DIR_CHUNKS, MAX_RECORD_DIR_CHUNKS, MAX_TREE_CANONICAL_BYTES,
+        MAX_TREE_PACKED_RECORD_PAGES,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -180,19 +180,7 @@ pub(super) fn validate_root_shape(
     }
 
     if let Some(packs) = &checkpoint.lexical_packs {
-        if packs.is_empty() || packs.len() > MAX_LEXICAL_PACK_SHARDS {
-            return Err(corrupt("tree manifest lexical_packs bounds invalid"));
-        }
-        for (idx, entry) in packs.iter().enumerate() {
-            if entry.shard != idx {
-                return Err(corrupt("tree manifest lexical shard ordinal mismatch"));
-            }
-            validate_lexical_pack(
-                &entry.pack,
-                prefix,
-                &format!("lexical/packs/{}", entry.shard),
-            )?;
-        }
+        super::validate_tree_lexical_packs(id, prefix, checkpoint.delta_segments.is_some(), packs)?;
     } else {
         validate_file_refs(&checkpoint.text_files, prefix, "text")?;
     }

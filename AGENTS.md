@@ -26,6 +26,7 @@ Project guide for coding agents and human contributors working in the public Sin
 5. **Pure-vector build (`--no-default-features`):** Changes touching Tantivy lexical search (`lexical-search` feature) must build and pass tests cleanly with `--no-default-features --lib --bins`.
 6. **Bounded resources & explicit error classes:** Bound buffers, channels, caches, and concurrency. Map local capacity/saturation to `429 TooManyRequestsException` (`outcome="capacity"`), never masquerading as a `503` object-storage outage.
 7. **Secret hygiene:** Never commit real credentials, keys, bearer tokens, or private cluster hosts/buckets. Use synthetic inputs in all tests and fixtures.
+8. **Adaptive operational policies over hardcoded magic numbers:** Route operational tuning (compaction debt/age triggers, maintenance concurrency and I/O budgets, retry backoff, multi-tenant admission/CPU fairness) through typed, hardware- or demand-derived policy (`src/resource_policy.rs`) and explicit configuration—never add workload-specific or fixed-tenant-count branches. Keep only wire/storage format identifiers, versioned compatibility boundaries (`COMPATIBILITY.md`), SIMD kernel widths, and hard allocation safety caps constant.
 
 ## Build, Lint & Test Commands
 

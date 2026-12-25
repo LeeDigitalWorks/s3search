@@ -2478,6 +2478,8 @@ pub async fn scan_global_tree_orphans(
     .await
 }
 
+const DEFAULT_GLOBAL_TREE_LIST_PAGE: usize = 256;
+
 pub async fn scan_global_tree_orphans_from(
     blobs: &crate::storage::ObjectStoreBlob,
     tenant: &str,
@@ -2487,8 +2489,7 @@ pub async fn scan_global_tree_orphans_from(
     max_deletes: usize,
     initial_after: Option<&str>,
 ) -> Result<GlobalTreeOrphanScanReport> {
-    const DEFAULT_GLOBAL_TREE_LIST_PAGE: usize = 256;
-    scan_global_tree_orphans_with_page_size_from(
+    scan_global_tree_orphans_with_page_size_and_deadline_from(
         blobs,
         tenant,
         logical_index,
@@ -2497,6 +2498,32 @@ pub async fn scan_global_tree_orphans_from(
         max_deletes,
         DEFAULT_GLOBAL_TREE_LIST_PAGE,
         initial_after,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn scan_global_tree_orphans_from_with_deadline(
+    blobs: &crate::storage::ObjectStoreBlob,
+    tenant: &str,
+    logical_index: &str,
+    now_ms: u64,
+    max_listed: usize,
+    max_deletes: usize,
+    initial_after: Option<&str>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<GlobalTreeOrphanScanReport> {
+    scan_global_tree_orphans_with_page_size_and_deadline_from(
+        blobs,
+        tenant,
+        logical_index,
+        now_ms,
+        max_listed,
+        max_deletes,
+        DEFAULT_GLOBAL_TREE_LIST_PAGE,
+        initial_after,
+        deadline,
     )
     .await
 }
@@ -2524,6 +2551,7 @@ pub(super) async fn scan_global_tree_orphans_with_page_size(
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn scan_global_tree_orphans_with_page_size_from(
     blobs: &crate::storage::ObjectStoreBlob,
@@ -2535,6 +2563,32 @@ pub(super) async fn scan_global_tree_orphans_with_page_size_from(
     page_size: usize,
     initial_after: Option<&str>,
 ) -> Result<GlobalTreeOrphanScanReport> {
+    scan_global_tree_orphans_with_page_size_and_deadline_from(
+        blobs,
+        tenant,
+        logical_index,
+        now_ms,
+        max_listed,
+        max_deletes,
+        page_size,
+        initial_after,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn scan_global_tree_orphans_with_page_size_and_deadline_from(
+    blobs: &crate::storage::ObjectStoreBlob,
+    tenant: &str,
+    logical_index: &str,
+    now_ms: u64,
+    max_listed: usize,
+    max_deletes: usize,
+    page_size: usize,
+    initial_after: Option<&str>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<GlobalTreeOrphanScanReport> {
     s3v_format::layout::validate_resource_id(tenant)?;
     s3v_format::layout::validate_resource_id(logical_index)?;
 
@@ -2543,6 +2597,14 @@ pub(super) async fn scan_global_tree_orphans_with_page_size_from(
     let exact_prefix = format!("{base_prefix}/");
     let list_prefix = object_store::path::Path::from(base_prefix.as_str());
 
+    let mut last_completed_key: Option<String> = initial_after.map(ToOwned::to_owned);
+    let mut report = GlobalTreeOrphanScanReport::default();
+    if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+        report.truncated = true;
+        report.next_after = last_completed_key;
+        return Ok(report);
+    }
+
     let initial_active = read_active_global_tree_prefix(blobs, &base_prefix, &head_key).await?;
     let mut remaining_budget = max_listed.max(1);
     let page_limit = page_size.max(1);
@@ -2550,11 +2612,9 @@ pub(super) async fn scan_global_tree_orphans_with_page_size_from(
         .map(object_store::path::Path::parse)
         .transpose()
         .map_err(|_| corrupt("invalid global read tree listing cursor path"))?;
-    let mut last_completed_key: Option<String> = initial_after.map(ToOwned::to_owned);
-    let mut report = GlobalTreeOrphanScanReport::default();
 
     loop {
-        if remaining_budget == 0 {
+        if remaining_budget == 0 || deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
             report.truncated = true;
             report.next_after = last_completed_key;
             break;
@@ -2566,6 +2626,25 @@ pub(super) async fn scan_global_tree_orphans_with_page_size_from(
         remaining_budget = remaining_budget.saturating_sub(page.entries.len());
         if page.entries.is_empty() {
             report.next_after = None;
+            break;
+        }
+        // Exclusive-offset cursor pagination relies on ascending UTF-8 key order across pages
+        // (provided by S3/Spaces ListObjectsV2, InMemory, and StripedObjectStore::merge_list_streams);
+        // the page_ordered check catches within-page violations and resets next_after to None.
+        let page_ordered = after
+            .as_ref()
+            .is_none_or(|a| page.entries[0].location.as_ref() > a.as_ref())
+            && page
+                .entries
+                .windows(2)
+                .all(|w| w[0].location.as_ref() < w[1].location.as_ref());
+        if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+            report.truncated = true;
+            report.next_after = if page_ordered {
+                last_completed_key
+            } else {
+                None
+            };
             break;
         }
 
@@ -2583,6 +2662,15 @@ pub(super) async fn scan_global_tree_orphans_with_page_size_from(
         };
 
         for row in page.entries {
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                report.truncated = true;
+                report.next_after = if page_ordered {
+                    last_completed_key
+                } else {
+                    None
+                };
+                return Ok(report);
+            }
             let key = row.location.to_string();
             if !key.starts_with(&exact_prefix) {
                 last_completed_key = Some(key);
@@ -2615,9 +2703,14 @@ pub(super) async fn scan_global_tree_orphans_with_page_size_from(
                 continue;
             }
             if report.deleted >= max_deletes {
-                // Stop before this undeleted candidate so the next pass resumes here.
+                // Stop before this undeleted candidate so the next pass resumes here
+                // without skipping an uninspected/undeleted key.
                 report.truncated = true;
-                report.next_after = last_completed_key;
+                report.next_after = if page_ordered {
+                    last_completed_key
+                } else {
+                    None
+                };
                 return Ok(report);
             }
             blobs
@@ -2628,6 +2721,11 @@ pub(super) async fn scan_global_tree_orphans_with_page_size_from(
         }
 
         if !page.has_more {
+            report.next_after = None;
+            break;
+        }
+        if !page_ordered {
+            report.truncated = true;
             report.next_after = None;
             break;
         }

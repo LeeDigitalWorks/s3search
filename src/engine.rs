@@ -37,7 +37,9 @@ pub(crate) struct ReadyDirtyShard {
 }
 
 struct DirtyCompactionEntry {
+    batches: usize,
     writes: usize,
+    deletes: usize,
     urgent: bool,
     ready_on_retry: bool,
     retries: u8,
@@ -298,6 +300,7 @@ pub struct Engine {
     hierarchical_ivf: Option<s3v_index::HierarchicalTrainingOptions>,
     hierarchical_l0_probes: usize,
     max_l1_delta_segments: usize,
+    allow_text_delta_segments: bool,
     checkpoint_spill_dir: Option<std::path::PathBuf>,
     compact_encoding: Option<checkpoint::CompactEncoding>,
     centroid_local_rerank: bool,
@@ -479,6 +482,7 @@ impl Engine {
             hierarchical_ivf: None,
             hierarchical_l0_probes: s3v_query::snapshot::DEFAULT_HIERARCHICAL_L0_PROBES,
             max_l1_delta_segments: 8,
+            allow_text_delta_segments: false,
             checkpoint_spill_dir: None,
             compact_encoding: None,
             centroid_local_rerank: false,
@@ -562,6 +566,16 @@ impl Engine {
     }
 
     pub(crate) fn record_dirty_compaction_shard(&self, id: &IndexId, urgent: bool) -> bool {
+        self.record_dirty_compaction_shard_work(id, urgent, 1, 0)
+    }
+
+    pub(crate) fn record_dirty_compaction_shard_work(
+        &self,
+        id: &IndexId,
+        urgent: bool,
+        writes: usize,
+        deletes: usize,
+    ) -> bool {
         if self.delegated_maintenance.contains(id) {
             return false;
         }
@@ -569,11 +583,13 @@ impl Engine {
         let should_notify = {
             let mut state = self.dirty_compaction.state.lock();
             if let Some(entry) = state.entries.get_mut(id) {
-                entry.writes = entry.writes.saturating_add(1);
+                entry.batches = entry.batches.saturating_add(1);
+                entry.writes = entry.writes.saturating_add(writes);
+                entry.deletes = entry.deletes.saturating_add(deletes);
                 entry.urgent |= urgent;
                 entry.not_before = None;
                 entry.retries = 0;
-                entry.urgent || entry.writes >= min_batches
+                entry.urgent || entry.batches >= min_batches
             } else if state.entries.len() < MAX_DIRTY_COMPACTION_SHARDS
                 || (urgent && evict_oldest_non_urgent(&mut state))
             {
@@ -581,7 +597,9 @@ impl Engine {
                 state.entries.insert(
                     id.clone(),
                     DirtyCompactionEntry {
-                        writes: 1,
+                        batches: 1,
+                        writes,
+                        deletes,
                         urgent,
                         ready_on_retry: false,
                         retries: 0,
@@ -589,7 +607,7 @@ impl Engine {
                         not_before: None,
                     },
                 );
-                urgent || min_batches <= 1
+                urgent || 1 >= min_batches
             } else {
                 false
             }
@@ -625,7 +643,9 @@ impl Engine {
             state.entries.insert(
                 id.clone(),
                 DirtyCompactionEntry {
-                    writes: 1,
+                    batches: 0,
+                    writes: 0,
+                    deletes: 0,
                     urgent: force_flush,
                     ready_on_retry: true,
                     retries: next_retries,
@@ -652,6 +672,14 @@ impl Engine {
         }
         let now = tokio::time::Instant::now();
         let threshold = min_batches.max(1);
+        struct ReadyNormalCandidate {
+            score: u64,
+            fifo_idx: usize,
+            first_dirty_at: tokio::time::Instant,
+            id: IndexId,
+            force_flush: bool,
+            retries: u8,
+        }
         let mut ready_urgent = Vec::new();
         let mut ready_normal = Vec::new();
         let mut remaining_order = std::collections::VecDeque::new();
@@ -664,18 +692,19 @@ impl Engine {
             let ready_class = state.entries.get(&id).and_then(|entry| {
                 let not_delayed = entry.not_before.is_none_or(|t| t <= now);
                 if allowed_tenant(&id.tenant) && not_delayed {
-                    let aged = now.saturating_duration_since(entry.first_dirty_at) >= flush_age;
+                    let age = now.saturating_duration_since(entry.first_dirty_at);
+                    let aged = age >= flush_age;
                     if entry.urgent {
-                        return Some((true, true));
+                        return Some((true, true, age));
                     }
-                    if entry.ready_on_retry || entry.writes >= threshold || aged {
-                        return Some((false, aged));
+                    if entry.ready_on_retry || entry.batches >= threshold || aged {
+                        return Some((false, aged, age));
                     }
                 }
                 None
             });
             match ready_class {
-                Some((true, force_flush)) if ready_urgent.len() < max_items => {
+                Some((true, force_flush, _)) if ready_urgent.len() < max_items => {
                     if let Some(entry) = state.entries.remove(&id) {
                         ready_urgent.push(ReadyDirtyShard {
                             id,
@@ -684,10 +713,27 @@ impl Engine {
                         });
                     }
                 }
-                Some((false, force_flush)) => {
+                Some((false, force_flush, age)) => {
                     // Defer popping until we know whether urgent shards fill max_items.
                     if let Some(entry) = state.entries.get(&id) {
-                        ready_normal.push((id.clone(), force_flush, entry.retries));
+                        let score = self.resource_policy.compaction.dirty_shard_score(
+                            crate::resource_policy::DirtyShardDebt {
+                                writes: entry.writes,
+                                deletes: entry.deletes,
+                                age,
+                                urgent: false,
+                                retries: u32::from(entry.retries),
+                            },
+                        );
+                        let fifo_idx = ready_normal.len();
+                        ready_normal.push(ReadyNormalCandidate {
+                            score,
+                            fifo_idx,
+                            first_dirty_at: entry.first_dirty_at,
+                            id: id.clone(),
+                            force_flush,
+                            retries: entry.retries,
+                        });
                     }
                     remaining_order.push_back(id);
                 }
@@ -701,14 +747,43 @@ impl Engine {
         let mut ready = ready_urgent;
         let normal_budget = max_items.saturating_sub(ready.len());
         let mut selected_normal = std::collections::HashSet::with_capacity(normal_budget);
-        for (id, force_flush, retries) in ready_normal.into_iter().take(normal_budget) {
-            state.entries.remove(&id);
-            selected_normal.insert(id.clone());
-            ready.push(ReadyDirtyShard {
-                id,
-                force_flush,
-                retries,
-            });
+        if normal_budget > 0 {
+            // Reserve one slot for the oldest overdue normal shard so high-score
+            // fresh floods cannot starve aged shards past flush_age.
+            let reserved_idx = ready_normal
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.force_flush)
+                .min_by_key(|(_, c)| (c.first_dirty_at, c.fifo_idx))
+                .map(|(idx, _)| idx);
+            let mut remaining_budget = normal_budget;
+            if let Some(idx) = reserved_idx {
+                let overdue = ready_normal.swap_remove(idx);
+                state.entries.remove(&overdue.id);
+                selected_normal.insert(overdue.id.clone());
+                ready.push(ReadyDirtyShard {
+                    id: overdue.id,
+                    force_flush: overdue.force_flush,
+                    retries: overdue.retries,
+                });
+                remaining_budget -= 1;
+            }
+            if remaining_budget > 0 {
+                ready_normal.sort_unstable_by(|a, b| {
+                    b.score
+                        .cmp(&a.score)
+                        .then_with(|| a.fifo_idx.cmp(&b.fifo_idx))
+                });
+                for candidate in ready_normal.into_iter().take(remaining_budget) {
+                    state.entries.remove(&candidate.id);
+                    selected_normal.insert(candidate.id.clone());
+                    ready.push(ReadyDirtyShard {
+                        id: candidate.id,
+                        force_flush: candidate.force_flush,
+                        retries: candidate.retries,
+                    });
+                }
+            }
         }
         for id in remaining_order {
             if !selected_normal.contains(&id) && state.entries.contains_key(&id) {
@@ -853,6 +928,11 @@ impl Engine {
         }
         self.max_l1_delta_segments = max_segments;
         Ok(self)
+    }
+
+    pub fn with_text_delta_segments(mut self, allow: bool) -> Self {
+        self.allow_text_delta_segments = allow;
+        self
     }
 
     pub fn with_rabitq_compact_candidates(self, rerank: Option<usize>, local_rerank: bool) -> Self {
@@ -1878,6 +1958,208 @@ mod dirty_compaction_tests {
                     retries: 0,
                 },
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn dirty_compaction_cost_score_prefers_delete_heavy_and_preserves_fifo_ties() {
+        tokio::time::pause();
+        let engine = test_engine();
+        engine.set_dirty_compaction_min_batches(4);
+
+        let trickle = shard_id("t1", "trickle-older");
+        let tie_a = shard_id("t1", "tie-a");
+        let tie_b = shard_id("t1", "tie-b");
+        let delete_heavy = shard_id("t1", "delete-heavy");
+
+        // Trickle shard arrives earlier (4 write batches) and ages 10s (score = 4*10 + 10 = 50).
+        for batch in 0..4 {
+            assert_eq!(
+                engine.record_dirty_compaction_shard_work(&trickle, false, 1, 0),
+                batch == 3
+            );
+        }
+        tokio::time::advance(Duration::from_secs(10)).await;
+
+        // Equal-debt fresh shards (score = 4*10 = 40 each) must preserve FIFO tie-break.
+        for batch in 0..4 {
+            assert_eq!(
+                engine.record_dirty_compaction_shard_work(&tie_a, false, 1, 0),
+                batch == 3
+            );
+        }
+        for batch in 0..4 {
+            assert_eq!(
+                engine.record_dirty_compaction_shard_work(&tie_b, false, 1, 0),
+                batch == 3
+            );
+        }
+
+        // Delete-only shard reaches readiness after 4 batches and scores higher (4*20 = 80).
+        for batch in 0..4 {
+            assert_eq!(
+                engine.record_dirty_compaction_shard_work(&delete_heavy, false, 0, 1),
+                batch == 3
+            );
+        }
+
+        let first =
+            engine.take_ready_dirty_compaction_shards(1, 4, Duration::from_secs(300), |_| true);
+        assert_eq!(
+            first,
+            vec![ReadyDirtyShard {
+                id: delete_heavy,
+                force_flush: false,
+                retries: 0,
+            }]
+        );
+
+        let second =
+            engine.take_ready_dirty_compaction_shards(1, 4, Duration::from_secs(300), |_| true);
+        assert_eq!(
+            second,
+            vec![ReadyDirtyShard {
+                id: trickle,
+                force_flush: false,
+                retries: 0,
+            }]
+        );
+
+        let ties =
+            engine.take_ready_dirty_compaction_shards(2, 4, Duration::from_secs(300), |_| true);
+        assert_eq!(
+            ties,
+            vec![
+                ReadyDirtyShard {
+                    id: tie_a,
+                    force_flush: false,
+                    retries: 0,
+                },
+                ReadyDirtyShard {
+                    id: tie_b,
+                    force_flush: false,
+                    retries: 0,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dirty_compaction_readiness_counts_batches_not_mutations() {
+        let engine = test_engine();
+        engine.set_dirty_compaction_min_batches(4);
+
+        let bulk = shard_id("t1", "single-bulk-batch");
+        let bulk_aged = shard_id("t1", "single-bulk-batch-aged");
+
+        // A single 100-mutation batch counts as 1 batch (< min_batches=4), so it neither
+        // notifies nor becomes selectable before flush_age.
+        assert!(!engine.record_dirty_compaction_shard_work(&bulk, false, 100, 0));
+        assert!(!engine.record_dirty_compaction_shard_work(&bulk_aged, false, 100, 0));
+        assert!(
+            engine
+                .take_ready_dirty_compaction_shards(16, 4, Duration::from_secs(30), |_| true)
+                .is_empty()
+        );
+
+        // Two more batches on `bulk` still remain below min_batches=4.
+        assert!(!engine.record_dirty_compaction_shard_work(&bulk, false, 1, 0));
+        assert!(!engine.record_dirty_compaction_shard_work(&bulk, false, 0, 1));
+        assert!(
+            engine
+                .take_ready_dirty_compaction_shards(16, 4, Duration::from_secs(30), |_| true)
+                .is_empty()
+        );
+
+        // Reaching the 4th batch notifies and selects `bulk` without force_flush.
+        assert!(engine.record_dirty_compaction_shard_work(&bulk, false, 1, 0));
+        let ready =
+            engine.take_ready_dirty_compaction_shards(16, 4, Duration::from_secs(30), |_| true);
+        assert_eq!(
+            ready,
+            vec![ReadyDirtyShard {
+                id: bulk,
+                force_flush: false,
+                retries: 0,
+            }]
+        );
+
+        // `bulk_aged` still has only 1 batch, so it becomes ready only once flush_age passes.
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let aged =
+            engine.take_ready_dirty_compaction_shards(16, 4, Duration::from_secs(30), |_| true);
+        assert_eq!(
+            aged,
+            vec![ReadyDirtyShard {
+                id: bulk_aged,
+                force_flush: true,
+                retries: 0,
+            }]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dirty_compaction_reserves_slot_for_oldest_overdue_shard_under_delete_flood() {
+        let engine = test_engine();
+        engine.set_dirty_compaction_min_batches(1);
+
+        let overdue_oldest = shard_id("t1", "overdue-oldest");
+        let overdue_second = shard_id("t1", "overdue-second");
+        let flood_1 = shard_id("t1", "delete-flood-1");
+        let flood_2 = shard_id("t1", "delete-flood-2");
+
+        // Record two low-write shards separated by 10s, then age both past flush_age (300s)
+        // and past the 3,600s score age cap (score = 1*10 + 3,600 = 3,610 each).
+        assert!(engine.record_dirty_compaction_shard_work(&overdue_oldest, false, 1, 0));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(engine.record_dirty_compaction_shard_work(&overdue_second, false, 1, 0));
+        tokio::time::advance(Duration::from_secs(7_190)).await;
+
+        // Fresh 200-delete shards score 200*20 = 4,000, exceeding the capped age score (3,610).
+        assert!(engine.record_dirty_compaction_shard_work(&flood_1, false, 0, 200));
+        assert!(engine.record_dirty_compaction_shard_work(&flood_2, false, 0, 200));
+
+        // With 2 normal slots, the oldest overdue shard claims the reserved slot and the
+        // remaining slot goes to the highest-scoring fresh delete flood (FIFO tie-break).
+        let first =
+            engine.take_ready_dirty_compaction_shards(2, 1, Duration::from_secs(300), |_| true);
+        assert_eq!(
+            first,
+            vec![
+                ReadyDirtyShard {
+                    id: overdue_oldest,
+                    force_flush: true,
+                    retries: 0,
+                },
+                ReadyDirtyShard {
+                    id: flood_1,
+                    force_flush: false,
+                    retries: 0,
+                },
+            ]
+        );
+
+        // Even with only 1 normal slot, the remaining overdue shard still wins over flood_2.
+        let second =
+            engine.take_ready_dirty_compaction_shards(1, 1, Duration::from_secs(300), |_| true);
+        assert_eq!(
+            second,
+            vec![ReadyDirtyShard {
+                id: overdue_second,
+                force_flush: true,
+                retries: 0,
+            }]
+        );
+
+        let third =
+            engine.take_ready_dirty_compaction_shards(1, 1, Duration::from_secs(300), |_| true);
+        assert_eq!(
+            third,
+            vec![ReadyDirtyShard {
+                id: flood_2,
+                force_flush: false,
+                retries: 0,
+            }]
         );
     }
 

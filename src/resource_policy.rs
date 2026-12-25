@@ -17,6 +17,25 @@ pub const DEFAULT_WAL_DEBT_BYTES_PER_BATCH: u64 = 64 * 1024;
 pub const DEFAULT_SMALL_WAL_AGE_LIMIT: Duration = Duration::from_secs(180);
 pub const DEFAULT_HIGH_PRESSURE_AGE_LIMIT: Duration = Duration::from_secs(15);
 
+/// Relative debt weights for cost-based dirty-shard compaction candidate selection (`Wave 36I.6`).
+const DIRTY_SCORE_WRITE_WEIGHT: u64 = 10;
+const DIRTY_SCORE_DELETE_WEIGHT: u64 = 20;
+const DIRTY_SCORE_AGE_WEIGHT_PER_SEC: u64 = 1;
+const DIRTY_SCORE_MAX_AGE_SECS: u64 = 3_600;
+const DIRTY_SCORE_RETRY_WEIGHT: u64 = 5;
+const DIRTY_SCORE_MAX_RETRIES: u64 = 16;
+const DIRTY_SCORE_URGENT_BONUS: u64 = 1_000_000;
+
+/// Accumulated debt signals for ranking ready dirty shards during compaction selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirtyShardDebt {
+    pub writes: usize,
+    pub deletes: usize,
+    pub age: Duration,
+    pub urgent: bool,
+    pub retries: u32,
+}
+
 /// Host and deployment resource envelope used to derive subsystem policies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HardwareProfile {
@@ -153,6 +172,37 @@ impl CompactionPolicy {
             .saturating_add(byte_debt_batches)
             .saturating_add(age_debt_batches);
         effective_batches >= min_batches || wal_age >= age_limit
+    }
+
+    /// Computes a saturating priority score for a dirty shard (higher = compact sooner).
+    ///
+    /// Deletes carry 2x the weight of plain writes so tombstone-heavy shards reclaim space
+    /// sooner. Age ramps linearly up to `DIRTY_SCORE_MAX_AGE_SECS` (or `small_wal_age_limit`
+    /// if larger) to prevent starvation, retries add a modest bounded boost without starving
+    /// normal high-debt shards, and urgent entries receive a heavy bonus alongside the
+    /// queue's urgent-first selection invariant.
+    pub(crate) fn dirty_shard_score(&self, debt: DirtyShardDebt) -> u64 {
+        let writes = u64::try_from(debt.writes).unwrap_or(u64::MAX);
+        let deletes = u64::try_from(debt.deletes).unwrap_or(u64::MAX);
+        let max_age_secs = DIRTY_SCORE_MAX_AGE_SECS.max(self.small_wal_age_limit.as_secs());
+        let age_secs = debt.age.as_secs().min(max_age_secs);
+        let retries = u64::from(debt.retries).min(DIRTY_SCORE_MAX_RETRIES);
+
+        let write_score = writes.saturating_mul(DIRTY_SCORE_WRITE_WEIGHT);
+        let delete_score = deletes.saturating_mul(DIRTY_SCORE_DELETE_WEIGHT);
+        let age_score = age_secs.saturating_mul(DIRTY_SCORE_AGE_WEIGHT_PER_SEC);
+        let retry_score = retries.saturating_mul(DIRTY_SCORE_RETRY_WEIGHT);
+        let urgent_score = if debt.urgent {
+            DIRTY_SCORE_URGENT_BONUS
+        } else {
+            0
+        };
+
+        write_score
+            .saturating_add(delete_score)
+            .saturating_add(age_score)
+            .saturating_add(retry_score)
+            .saturating_add(urgent_score)
     }
 }
 
@@ -738,5 +788,176 @@ mod tests {
             p.unindexed_wal_bytes_limit,
             Duration::ZERO,
         ));
+    }
+
+    #[test]
+    fn dirty_shard_score_table() {
+        let p = CompactionPolicy::default();
+        let cases = [
+            (
+                "zero_empty",
+                DirtyShardDebt {
+                    writes: 0,
+                    deletes: 0,
+                    age: Duration::ZERO,
+                    urgent: false,
+                    retries: 0,
+                },
+                0,
+            ),
+            (
+                "trickle_aged_30s",
+                DirtyShardDebt {
+                    writes: 1,
+                    deletes: 0,
+                    age: Duration::from_secs(30),
+                    urgent: false,
+                    retries: 0,
+                },
+                40,
+            ),
+            (
+                "write_heavy_fresh",
+                DirtyShardDebt {
+                    writes: 16,
+                    deletes: 0,
+                    age: Duration::ZERO,
+                    urgent: false,
+                    retries: 0,
+                },
+                160,
+            ),
+            (
+                "upsert_10",
+                DirtyShardDebt {
+                    writes: 10,
+                    deletes: 0,
+                    age: Duration::ZERO,
+                    urgent: false,
+                    retries: 0,
+                },
+                100,
+            ),
+            (
+                "delete_10",
+                DirtyShardDebt {
+                    writes: 0,
+                    deletes: 10,
+                    age: Duration::ZERO,
+                    urgent: false,
+                    retries: 0,
+                },
+                200,
+            ),
+            (
+                "mixed_10_upsert_10_delete",
+                DirtyShardDebt {
+                    writes: 10,
+                    deletes: 10,
+                    age: Duration::ZERO,
+                    urgent: false,
+                    retries: 0,
+                },
+                300,
+            ),
+            (
+                "age_ramp_60s",
+                DirtyShardDebt {
+                    writes: 0,
+                    deletes: 0,
+                    age: Duration::from_secs(60),
+                    urgent: false,
+                    retries: 0,
+                },
+                60,
+            ),
+            (
+                "age_at_cap",
+                DirtyShardDebt {
+                    writes: 0,
+                    deletes: 0,
+                    age: Duration::from_secs(DIRTY_SCORE_MAX_AGE_SECS),
+                    urgent: false,
+                    retries: 0,
+                },
+                DIRTY_SCORE_MAX_AGE_SECS,
+            ),
+            (
+                "age_above_cap",
+                DirtyShardDebt {
+                    writes: 0,
+                    deletes: 0,
+                    age: Duration::from_secs(DIRTY_SCORE_MAX_AGE_SECS * 10),
+                    urgent: false,
+                    retries: 0,
+                },
+                DIRTY_SCORE_MAX_AGE_SECS,
+            ),
+            (
+                "retry_modest_boost",
+                DirtyShardDebt {
+                    writes: 1,
+                    deletes: 0,
+                    age: Duration::ZERO,
+                    urgent: false,
+                    retries: 2,
+                },
+                20,
+            ),
+            (
+                "retry_capped",
+                DirtyShardDebt {
+                    writes: 0,
+                    deletes: 0,
+                    age: Duration::ZERO,
+                    urgent: false,
+                    retries: 100,
+                },
+                DIRTY_SCORE_MAX_RETRIES * DIRTY_SCORE_RETRY_WEIGHT,
+            ),
+            (
+                "urgent_bonus",
+                DirtyShardDebt {
+                    writes: 1,
+                    deletes: 0,
+                    age: Duration::ZERO,
+                    urgent: true,
+                    retries: 0,
+                },
+                DIRTY_SCORE_URGENT_BONUS + DIRTY_SCORE_WRITE_WEIGHT,
+            ),
+            (
+                "overflow_saturates",
+                DirtyShardDebt {
+                    writes: usize::MAX,
+                    deletes: usize::MAX,
+                    age: Duration::MAX,
+                    urgent: true,
+                    retries: u32::MAX,
+                },
+                u64::MAX,
+            ),
+        ];
+        for (name, debt, expected) in cases {
+            assert_eq!(p.dirty_shard_score(debt), expected, "case={name}");
+        }
+
+        // Write-heavy fresh beats trickle; delete-heavy beats equal-count upsert;
+        // urgent beats non-urgent high debt; capped retries never starve high debt.
+        let trickle = p.dirty_shard_score(cases[1].1);
+        let write_heavy = p.dirty_shard_score(cases[2].1);
+        let upsert_10 = p.dirty_shard_score(cases[3].1);
+        let delete_10 = p.dirty_shard_score(cases[4].1);
+        let age_at_cap = p.dirty_shard_score(cases[7].1);
+        let age_above_cap = p.dirty_shard_score(cases[8].1);
+        let retry_capped = p.dirty_shard_score(cases[10].1);
+        let urgent = p.dirty_shard_score(cases[11].1);
+
+        assert!(write_heavy > trickle);
+        assert!(delete_10 > upsert_10);
+        assert_eq!(delete_10, upsert_10 * 2);
+        assert_eq!(age_at_cap, age_above_cap);
+        assert!(retry_capped < write_heavy);
+        assert!(urgent > write_heavy);
     }
 }

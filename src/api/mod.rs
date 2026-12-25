@@ -2758,7 +2758,7 @@ impl Api {
         fifo_put_trace::mark("api_admitted");
         let io_tenant: Arc<str> = Arc::from(principal.tenant());
         let is_query = operation.trim_start_matches('/') == "QueryVectors";
-        let Some(permit) = permit else {
+        let Some((permit, workload)) = permit else {
             let run = self.dispatch_with_id(
                 principal,
                 operation,
@@ -2779,7 +2779,8 @@ impl Api {
             )
             .await;
         };
-        let reconcile_guard = AdmissionReconcileGuard::new(permit, self.metrics());
+        let reconcile_guard =
+            AdmissionReconcileGuard::new_with_workload(permit, self.metrics(), workload.label());
         let io_owner = if reconcile_guard.used_borrowed_slot() {
             s3v_objstore::IoOwner::HotQuery
         } else {
@@ -2853,8 +2854,12 @@ impl Api {
         let operation = operation.strip_prefix('/').unwrap_or(operation);
         let io_tenant: Arc<str> = Arc::from(principal.tenant());
         let is_query = operation == "QueryVectors";
-        if let Some(permit) = permit {
-            let reconcile_guard = AdmissionReconcileGuard::new(permit, self.metrics());
+        if let Some((permit, workload)) = permit {
+            let reconcile_guard = AdmissionReconcileGuard::new_with_workload(
+                permit,
+                self.metrics(),
+                workload.label(),
+            );
             let io_owner = if reconcile_guard.used_borrowed_slot() {
                 s3v_objstore::IoOwner::HotQuery
             } else {
@@ -3007,7 +3012,7 @@ impl Api {
         operation: &str,
         body: &[u8],
     ) -> std::result::Result<
-        Option<crate::admission::AdmissionPermit>,
+        Option<(crate::admission::AdmissionPermit, AdmissionWorkloadClass)>,
         crate::admission::AdmissionError,
     > {
         if self.admission.is_none() {
@@ -3022,6 +3027,7 @@ impl Api {
             workload,
             estimated_units,
         )
+        .map(|permit| permit.map(|p| (p, workload)))
     }
 
     pub(in crate::api) fn check_admission_concurrency(

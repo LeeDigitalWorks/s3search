@@ -610,7 +610,9 @@ async fn prewarm_on_publish_warms_lexical_base_index_without_cold_query_gets() {
         .await
         .unwrap();
     engine.wait_for_prewarm_for_test(&id).await;
-    assert_eq!(engine.base_text_index_cache.len(), 1);
+    // Non-delta Format 16 manifests store both pack-identity and manifest-alias keys
+    // sharing one refcounted Arc<TextIndex> charge in base_text_index_cache.
+    assert_eq!(engine.base_text_index_cache.len(), 2);
 
     backing.checkpoint_gets.store(0, Ordering::SeqCst);
     let res = engine
