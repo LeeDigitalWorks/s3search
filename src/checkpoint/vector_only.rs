@@ -877,9 +877,10 @@ pub(crate) async fn save_vector_checkpoint_with_options_observed(
                 changed: changed.clone(),
                 upserts: wal_upserts_snapshot.unwrap_or_default(),
             })
-        } else if has_new_text {
-            // One-time transition from a vector-only base with reused record pages to a
-            // lexical-bearing checkpoint: load all live records so no existing text is lost.
+        } else if has_new_text && checkpoint.hierarchical_ivf.is_some() {
+            // One-time transition from a vector-only hierarchical base with reused record pages
+            // to a lexical-bearing checkpoint: load all live records so no existing text is lost
+            // and subsequent incremental L1 checkpoints update lexical packs without re-scanning.
             let (records, _) = crate::read_trace::time(
                 "checkpoint_lexical_source",
                 read_record_pages(store, id, schema, cursor, &checkpoint, RecordSelection::All),
