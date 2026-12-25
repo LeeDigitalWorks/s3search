@@ -48,6 +48,7 @@ pub(crate) struct HierarchicalBuildConfig {
     pub max_l1_delta_segments: usize,
     pub columnar_rerank: Option<s3v_format::VectorStoragePrecision>,
     pub write_l0_filter_hints: bool,
+    pub allow_text_delta_segments: bool,
 }
 
 impl HierarchicalBuildConfig {
@@ -2946,6 +2947,7 @@ mod tests {
                 max_l1_delta_segments: 0,
                 columnar_rerank: None,
                 write_l0_filter_hints: false,
+                allow_text_delta_segments: false,
             },
         )
         .await
@@ -3004,6 +3006,7 @@ mod tests {
                 max_l1_delta_segments: 0,
                 columnar_rerank: None,
                 write_l0_filter_hints: false,
+                allow_text_delta_segments: false,
             }
             .with_write_l0_filter_hints(true),
         )

@@ -380,6 +380,7 @@ impl Engine {
                     max_l1_delta_segments: self.max_l1_delta_segments,
                     columnar_rerank: self.columnar_rerank,
                     write_l0_filter_hints: false,
+                    allow_text_delta_segments: self.allow_text_delta_segments,
                 }
             }),
         }

@@ -298,6 +298,7 @@ pub struct Engine {
     hierarchical_ivf: Option<s3v_index::HierarchicalTrainingOptions>,
     hierarchical_l0_probes: usize,
     max_l1_delta_segments: usize,
+    allow_text_delta_segments: bool,
     checkpoint_spill_dir: Option<std::path::PathBuf>,
     compact_encoding: Option<checkpoint::CompactEncoding>,
     centroid_local_rerank: bool,
@@ -479,6 +480,7 @@ impl Engine {
             hierarchical_ivf: None,
             hierarchical_l0_probes: s3v_query::snapshot::DEFAULT_HIERARCHICAL_L0_PROBES,
             max_l1_delta_segments: 8,
+            allow_text_delta_segments: false,
             checkpoint_spill_dir: None,
             compact_encoding: None,
             centroid_local_rerank: false,
@@ -853,6 +855,11 @@ impl Engine {
         }
         self.max_l1_delta_segments = max_segments;
         Ok(self)
+    }
+
+    pub fn with_text_delta_segments(mut self, allow: bool) -> Self {
+        self.allow_text_delta_segments = allow;
+        self
     }
 
     pub fn with_rabitq_compact_candidates(self, rerank: Option<usize>, local_rerank: bool) -> Self {
