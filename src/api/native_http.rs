@@ -540,7 +540,7 @@ async fn dispatch_inner(
             } else {
                 s3v_objstore::IoOwner::QuietQuery
             };
-            let run = super::ACTIVE_WORK_ACCOUNTING.scope(
+            let run = Box::pin(super::ACTIVE_WORK_ACCOUNTING.scope(
                 reconcile_guard.work_handle(),
                 super::scope_active_request_resources(
                     reconcile_guard.resource_handle(),
@@ -557,7 +557,7 @@ async fn dispatch_inner(
                         request_id.clone(),
                     )),
                 ),
-            );
+            ));
             let request_contended = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let request_started = std::time::Instant::now();
             let wire_res = s3v_objstore::with_io_tenant(

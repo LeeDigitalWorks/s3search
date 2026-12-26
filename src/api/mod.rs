@@ -2786,20 +2786,20 @@ impl Api {
         } else {
             s3v_objstore::IoOwner::QuietQuery
         };
-        let run = ACTIVE_WORK_ACCOUNTING.scope(
+        let run = Box::pin(ACTIVE_WORK_ACCOUNTING.scope(
             reconcile_guard.work_handle(),
             scope_active_request_resources(
                 reconcile_guard.resource_handle(),
-                self.dispatch_with_id(
+                Box::pin(self.dispatch_with_id(
                     principal,
                     operation,
                     body,
                     guard,
                     idempotency_key,
                     request_id,
-                ),
+                )),
             ),
-        );
+        ));
         let request_contended = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let req_started = std::time::Instant::now();
         let response = s3v_objstore::with_io_tenant(
@@ -2882,11 +2882,11 @@ impl Api {
             } else {
                 s3v_objstore::IoOwner::QuietQuery
             };
-            let run = ACTIVE_WORK_ACCOUNTING.scope(
+            let run = Box::pin(ACTIVE_WORK_ACCOUNTING.scope(
                 reconcile_guard.work_handle(),
                 scope_active_request_resources(
                     reconcile_guard.resource_handle(),
-                    self.dispatch_wire_inner(
+                    Box::pin(self.dispatch_wire_inner(
                         principal,
                         operation,
                         body,
@@ -2894,9 +2894,9 @@ impl Api {
                         idempotency_key,
                         request_id,
                         Some(reconcile_guard.estimated_units()),
-                    ),
+                    )),
                 ),
-            );
+            ));
             let request_contended = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let req_started = std::time::Instant::now();
             let (wire_resp, actual_units) = s3v_objstore::with_io_tenant(
@@ -2931,7 +2931,7 @@ impl Api {
                 .observe_request_resources(workload.label(), &resources, req_elapsed);
             return wire_resp;
         }
-        let run = self.dispatch_wire_inner(
+        let run = Box::pin(self.dispatch_wire_inner(
             principal,
             operation,
             body,
@@ -2939,7 +2939,7 @@ impl Api {
             idempotency_key,
             request_id,
             None,
-        );
+        ));
         s3v_objstore::with_io_tenant(
             Arc::clone(&io_tenant),
             s3v_query::snapshot::with_cpu_tenant(io_tenant, async {

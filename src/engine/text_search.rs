@@ -537,16 +537,15 @@ impl Engine {
                 }
             };
             if let Some(deltas) = deltas {
-                let overlay = self
-                    .resolve_lexical_delta_overlay(
-                        id,
-                        schema,
-                        manifest,
-                        &deltas,
-                        overlay_cache,
-                        fill_epoch,
-                    )
-                    .await?;
+                let overlay = Box::pin(self.resolve_lexical_delta_overlay(
+                    id,
+                    schema,
+                    manifest,
+                    &deltas,
+                    overlay_cache,
+                    fill_epoch,
+                ))
+                .await?;
                 // Do not insert raw base_index under manifest base_key when deltas are present.
                 return Ok((base_index, None, Some(overlay)));
             }
@@ -594,7 +593,7 @@ impl Engine {
         filter_owned: Option<Filter>,
         text_fields_owned: Option<BTreeMap<String, f64>>,
     ) -> Result<LexicalBranchOutput> {
-        self.run_cached_or_incremental_lexical_with_overlay_cache(
+        Box::pin(self.run_cached_or_incremental_lexical_with_overlay_cache(
             id,
             snapshot,
             manifest,
@@ -606,7 +605,7 @@ impl Engine {
             filter_owned,
             text_fields_owned,
             Some(&self.lexical_delta_overlay_cache),
-        )
+        ))
         .await
     }
 
@@ -657,8 +656,13 @@ impl Engine {
         }
 
         if !has_wal_tail {
-            let (base_index, base_records, delta_overlay) = self
-                .resolve_base_text_index_with_deltas_cached(id, &schema, manifest, overlay_cache)
+            let (base_index, base_records, delta_overlay) =
+                Box::pin(self.resolve_base_text_index_with_deltas_cached(
+                    id,
+                    &schema,
+                    manifest,
+                    overlay_cache,
+                ))
                 .await?;
             if let Some(delta_overlay) = delta_overlay {
                 match delta_overlay {
@@ -759,8 +763,13 @@ impl Engine {
         }
 
         let ((base_index, _, delta_overlay), (wal_superseded, wal_live_tail)) = tokio::try_join!(
-            self.resolve_base_text_index_with_deltas_cached(id, &schema, manifest, overlay_cache),
-            self.load_wal_tail_overlay(id, snapshot.clone()),
+            Box::pin(self.resolve_base_text_index_with_deltas_cached(
+                id,
+                &schema,
+                manifest,
+                overlay_cache,
+            )),
+            Box::pin(self.load_wal_tail_overlay(id, snapshot.clone())),
         )?;
 
         if let Some(DeltaOverlayResolution::Cached(cached_overlay)) = delta_overlay {
@@ -928,8 +937,8 @@ impl Engine {
             && let Some(manifest) = snapshot.manifest.clone()
         {
             let cursor = snapshot.cursor;
-            let (hits, lexical_stats, base_records, tail_docs) = self
-                .run_cached_or_incremental_lexical(
+            let (hits, lexical_stats, base_records, tail_docs) =
+                Box::pin(self.run_cached_or_incremental_lexical(
                     id,
                     &snapshot,
                     &manifest,
@@ -940,7 +949,7 @@ impl Engine {
                     top_k,
                     filter_owned,
                     text_fields_owned,
-                )
+                ))
                 .await?;
             let mut docs = BTreeMap::new();
             if want_docs && !hits.is_empty() {
@@ -1196,7 +1205,7 @@ impl Engine {
                 )
                 .await
             };
-            let lexical_fut = self.run_cached_or_incremental_lexical(
+            let lexical_fut = Box::pin(self.run_cached_or_incremental_lexical(
                 id,
                 &snapshot,
                 &manifest,
@@ -1207,7 +1216,7 @@ impl Engine {
                 BRANCH_CANDIDATES,
                 filter_owned.clone(),
                 text_fields_owned.clone(),
-            );
+            ));
             let (vector_opt, (lexical_hits, _lexical_stats, base_records, tail_docs)) =
                 tokio::try_join!(vector_fut, lexical_fut)?;
 
